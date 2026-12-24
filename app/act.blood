@@ -180,7 +180,10 @@ priv fn State.read(mut s: State) {
 }
 
 pub fn on(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
-    if !(heard is .Beat | .Tick) { s.due.touch(s.now) }
+    if !(heard is .Tick | .Hint(_) | .Hinted(_) | .Hush) {
+        s.due.touch(s.now)
+        s.tip.off()
+    }
     let .Some(msg) = blud.overview.on(mut s, move heard, mut cmds) else { return }
     match move msg {
         .Open(id) => {
@@ -353,17 +356,16 @@ pub fn on(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.sized && s.active && !info.focused { s.left_at = s.now }
             s.active = info.focused
             let first = !s.sized
+            let was = s.frame()
             let grew = s.w != info.w || s.h != info.h
             s.sized = true
             s.w = info.w
             s.h = info.h
-            blud.start.refit(mut s)
-            if first { return s.settle_in(mut cmds) }
-            if !grew || s.desk.spaces.is_empty() { return }
-            let f = s.frame()
-            s.desk.reveal(f)
-            s.arrange()
-            s.slide(mut cmds, HELD)
+            if first {
+                blud.start.refit(mut s)
+                return s.settle_in(mut cmds)
+            }
+            if grew { s.resettle(was, mut cmds) }
         }
         .New { choose } => {
             blud.start.open(mut s, choose)
@@ -396,18 +398,69 @@ pub fn on(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
                 _ => s.palette.hold(mut cmds, ui.key("root"))
             }
         }
-        .Beat => s.beat = (s.beat + 1) % blud.halftone.LEVELS
         .Tick => {
             s.read()
             s.refresh()
             s.tend()
         }
+        .Side(act) => s.side_act(act, mut cmds)
+        .Hint(tip) => s.tip.hint(move tip, mut cmds)
+        .Hinted(turn) => s.tip.due(turn)
+        .Hush => s.tip.hush()
     }
 }
 
-const ACTIONS: [(str, str, str); 15] = [
+priv fn State.side_act(mut s: State, act: blud.sidebar.Act, mut cmds: ui.Cmds<Msg>) {
+    match act {
+        .Toggle => {
+            let was = s.frame()
+            s.sidebar.hidden = !s.sidebar.hidden
+            s.edge = .None
+            s.keep_place(was)
+            s.settle_in(mut cmds)
+        }
+        .Grab(x) => s.edge = .Some(s.side() - x)
+        .Pull(x) => {
+            let .Some(held) = s.edge else { return }
+            let was = s.frame()
+            s.sidebar.width = blud.sidebar.width(x + held - blud.look.GAP, s.w)
+            s.resettle(was, mut cmds)
+        }
+        .Drop => {
+            s.edge = .None
+            if !s.over.open && s.desk.focused() is .Some(t) { cmds.focus(blud.stage.reply_id(s, t)) }
+        }
+        .Reset => {
+            let was = s.frame()
+            s.edge = .None
+            s.sidebar.width = blud.sidebar.WIDE
+            s.keep_place(was)
+            s.settle_in(mut cmds)
+        }
+    }
+}
+
+priv fn State.keep_place(mut s: State, was: blud.strip.Frame) {
+    if s.desk.spaces.is_empty() || was.w <= 0.0 { return }
+    let now = s.frame()
+    let at = s.desk.at
+    let on = s.desk.spaces[at].strip.focus
+    let left = s.desk.spaces[at].strip.left_of(on, was) - s.desk.spaces[at].strip.scroll
+    s.desk.spaces[at].strip.scroll = s.desk.spaces[at].strip.clamp_scroll((s.desk.spaces[at].strip.left_of(on, now) - left * now.w / was.w).round(), now)
+}
+
+priv fn State.resettle(mut s: State, was: blud.strip.Frame, mut cmds: ui.Cmds<Msg>) {
+    blud.start.refit(mut s)
+    s.keep_place(was)
+    if s.desk.spaces.is_empty() { return }
+    s.desk.reveal(s.frame())
+    s.arrange()
+    s.slide(mut cmds, HELD)
+}
+
+const ACTIONS: [(str, str, str); 16] = [
     ("new", "start a new session", "ctrl n"),
-    ("overview", "see every workspace", "alt o"),
+    ("overview", "see all projects", "alt o"),
     ("settle", "settle this session", "alt s"),
     ("close", "close this tile", "alt q"),
     ("wider", "change the column width", "alt r"),
@@ -421,6 +474,7 @@ const ACTIONS: [(str, str, str); 15] = [
     ("back", "go back", "alt b"),
     ("theme", "switch between light and dark", ""),
     ("pair", "pair with t3 code again", ""),
+    ("sidebar", "show or hide the sidebar", "ctrl b"),
 ]
 
 pub fn State.entries(s: State) -> Vec<blud.palette.Entry> {
@@ -428,13 +482,13 @@ pub fn State.entries(s: State) -> Vec<blud.palette.Entry> {
     for x in s.sessions {
         if !x.listed() { continue }
         let state = x.state()
-        let note = if x.finished > 0 { blud.clock.finished(x.finished, s.now, s.offset) } else { "" }
+        let says = blud.mark.words(s, x)
         out.push(blud.palette.Entry {
             id: "s:${x.id}"
             group: if state.waits_on_you() && !x.settled { .Waiting } else if x.settled { .Session } else { .Recent }
             title: x.title.clone()
             place: s.project_name(x.project)
-            note
+            note: if state is .Needs(_) { says.state } else { says.line() }
             state: .Some(state)
             used: std.num.max(x.visited, x.finished)
         })
@@ -468,6 +522,7 @@ priv fn State.run_entry(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
         "back" => cmds.send(.Back)
         "theme" => cmds.send(.Dye)
         "pair" => cmds.send(.Pair)
+        "sidebar" => cmds.send(.Side(.Toggle))
         _ => {}
     }
 }
@@ -476,6 +531,7 @@ pub fn keys(mut v: ui.View<Msg>, s: State) {
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New { choose: false })
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .New { choose: true })
     v.key(.Char { ch: 'N' }, ui.Mods { cmd: true, shift: true }, .New { choose: true })
+    v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .Side(.Toggle))
     if s.over.open {
         blud.overview.keys(mut v, s)
         return
