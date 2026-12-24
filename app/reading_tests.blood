@@ -1,0 +1,287 @@
+namespace blud.reading
+
+struct Room { state: blud.State, scene: ui.Scene<blud.Msg>, shell: ui.FakeShell, now: u64 = 1_000_000_000 }
+
+priv fn view(s: blud.State, mut v: ui.View<blud.Msg>) {
+    v.stack("root", ui.Box { h: .Fill }) { mut v => v.row("main", ui.Box { h: .Fill }) { mut v => blud.stage.draw(mut v, s) } }
+    blud.keys(mut v, s)
+}
+
+priv fn heard(mut s: blud.State, move m: blud.Msg, move cmds: ui.Cmds<blud.Msg>) -> ui.Cmds<blud.Msg> {
+    blud.on(mut s, move m, mut cmds)
+    move cmds
+}
+
+priv fn Room.new() -> Room {
+    let state = blud.State { look: blud.look.Look.of(.Dark) }
+    blud.demo.fill(mut state)
+    let r = Room { state: move state, scene: ui.Scene.open<blud.Msg>(4096, 1140.0, 900.0), shell: ui.FakeShell {} }
+    r.input(.Tick { now_ns: 1_000_000_000 })
+    let t = r.state.desk.focused() ?? 0
+    ui.dispatch_with(mut r.scene, mut r.state, .Focus(t), view, heard)
+    r.show()
+    r.state.out = []
+    r
+}
+
+priv fn Room.show(mut r: Room) { let _ = r.scene.step_with(r.state, mut r.shell, ui.OutlineText {}, view) }
+
+priv fn Room.input(mut r: Room, e: ui.Input) {
+    r.scene.input_with(mut r.state, e, view, heard)
+    r.show()
+}
+
+priv fn Room.pause(mut r: Room) {
+    r.now += 900_000_000
+    r.input(.Tick { now_ns: r.now })
+}
+
+priv fn Room.click(mut r: Room, x: f32, y: f32) {
+    r.input(.Down { x, y })
+    r.input(.Up { x, y })
+}
+
+priv fn Room.sweep(mut r: Room, from: (f32, f32), to: (f32, f32)) {
+    r.input(.Down { x: from.0, y: from.1 })
+    for k in 1..7u64 {
+        let t = k.to_f32() / 6.0
+        r.input(.Move { x: from.0 + (to.0 - from.0) * t, y: from.1 + (to.1 - from.1) * t })
+    }
+    r.input(.Up { x: to.0, y: to.1 })
+    r.pause()
+}
+
+priv fn Room.key(mut r: Room, key: ui.KeyIn, mods: ui.Mods) { r.input(.Key { key, mods }) }
+
+priv fn Room.left(r: Room) -> f32 { r.state.places()[0].x }
+
+priv fn Room.spot(r: Room, words: str) -> (f32, f32) {
+    let t = r.state.tiles[0]
+    for i in 0..t.flow.blocks.len() {
+        let s = t.flow.sheet(t.thread, i)
+        let found = s.find(words)
+        if found.is_empty() { continue }
+        let row = s.row_of(found[0].0)
+        let tint = s.tints(row, found[0].0, found[0].1)[0]
+        return (r.left() + s.rows[row].x + tint.col * blud.select.CELL + 1.0, blud.stage.BAR + blud.look.HEADER + t.flow.blocks[i].top.to_f32() * blud.select.LINE - t.flow.offset + s.rows[row].y + 9.0)
+    }
+    (0.0, 0.0)
+}
+
+priv fn Room.copied(mut r: Room) -> str {
+    for e in std.mem.take(mut r.state.out) { if e is .Copy(text) { return text.clone() } }
+    ""
+}
+
+const CTRL: ui.Mods = ui.Mods { cmd: true }
+
+test "dragging over messages and code copies clean text" {
+    provide { std.sys.Host } {
+        let r = Room.new()
+        let from = r.spot("started from")
+        let to = r.spot("Links to")
+        r.sweep(from, (to.0 + 5.0 * blud.select.CELL, to.1))
+        r.key(.Char { ch: 'c' }, CTRL)
+        let text = r.copied()
+        assert text.starts_with("started from.\n\nThe callback read next after clearing the session cookie, so it was always empty. It")
+        assert text.contains("our own origin:\n\nconst next = url.searchParams.get(\"next\") ?? \"/\"\nreturn safe") && text.ends_with("\n\n- Links")
+        r.key(.Escape, ui.Mods {})
+        assert !r.state.read.picked()
+        r.key(.Char { ch: 'c' }, CTRL)
+        assert r.copied() == ""
+    }
+}
+
+test "two clicks take a word, three a line, and shift stretches from the last click" {
+    provide { std.sys.Host } {
+        let r = Room.new()
+        let at = r.spot("cookie")
+        r.click(at.0 + 9.0, at.1)
+        assert !r.state.read.picked()
+        r.click(at.0 + 9.0, at.1)
+        assert r.state.picked_text() == "cookie"
+        r.click(at.0 + 9.0, at.1)
+        assert r.state.picked_text().starts_with("The callback read") && r.state.picked_text().ends_with("own origin:")
+        let far = r.spot("tests pass")
+        let near = r.spot("Links")
+        r.click(near.0, near.1)
+        assert !r.state.read.picked()
+        let t = r.state.tiles[0].id
+        r.send(.Down { tile: t, x: far.0 - r.left(), y: far.1 - blud.stage.BAR - blud.look.HEADER, ax: far.0, ay: far.1, clicks: 1, keep: true })
+        assert r.state.picked_text() == "Links to other sites fall back to the home page.\n- Old bookmarks without next still work.\n\nAll 42 auth "
+    }
+}
+
+priv fn Room.send(mut r: Room, act: Act) {
+    ui.dispatch_with(mut r.scene, mut r.state, .Read(act.clone()), view, heard)
+    r.show()
+}
+
+test "a click opens a group and a drag across it only selects" {
+    provide { std.sys.Host } {
+        let r = Room.new()
+        let shut = r.state.tiles[0].flow.lines
+        let at = r.spot("ran 2 commands")
+        r.sweep(at, (at.0 + 60.0, at.1))
+        assert r.state.tiles[0].flow.lines == shut && r.state.picked_text() == "ran 2 co"
+        r.click(at.0, at.1)
+        assert r.state.tiles[0].flow.lines == shut + 4 && !r.state.read.picked()
+        let step = r.spot("rg -n redirect")
+        r.sweep(step, (step.0 + 200.0, step.1))
+        assert r.state.picked_text() == "rg -n redirect src/auth" && r.state.tiles[0].flow.lines == shut + 4
+    }
+}
+
+test "copy buttons give the code alone or the whole reply as markdown" {
+    provide { std.sys.Host } {
+        let r = Room.new()
+        let w = r.left() + r.state.tiles[0].w
+        let code = r.spot("const next")
+        r.input(.Move { x: code.0, y: code.1 })
+        assert r.state.read.over is .Some(o) && o.under.code is .Some(_) && o.under.reply
+        r.click(w - 40.0, code.1 - 20.0)
+        assert r.copied() == "const next = url.searchParams.get(\"next\") ?? \"/\"\nreturn safe(next, url.origin) ? redirect(next) : redirect(\"/\")"
+        assert r.state.read.copied != "" && !r.state.read.picked()
+        for _ in 0..12 { r.send(.Fade) }
+        assert r.state.read.copied == "" && !r.state.read.fading()
+        let last = r.spot("All 42")
+        r.input(.Move { x: last.0, y: last.1 })
+        r.click(w - 40.0, last.1 + 20.0)
+        let whole = r.copied()
+        assert whole.contains("```ts\nconst next") && whole.contains("**after**")
+    }
+}
+
+test "a click on a path asks to open that line and a drag over it does not" {
+    provide { std.sys.Host } {
+        let r = Room.new()
+        for p in mut r.state.projects { p.folder = "/work" }
+        r.state.arrange()
+        let at = r.spot("src/auth/callback.ts:18")
+        r.input(.Move { x: at.0 + 4.0, y: at.1 })
+        assert r.state.read.pointer() is .Pointer
+        r.sweep(at, (at.0 + 80.0, at.1))
+        assert r.state.out.is_empty()
+        r.click(at.0 + 4.0, at.1)
+        assert r.state.out == [.Show { tile: r.state.tiles[0].id, folder: "/work", path: "src/auth/callback.ts", line: 18 }]
+        r.input(.Move { x: at.0 - 60.0, y: at.1 })
+        assert r.state.read.pointer() is .Text
+    }
+}
+
+priv fn Room.long(mut r: Room) {
+    r.state.tiles[0].thread = blud.thread.Thread.new("s4")
+    blud.demo.play_long(mut r.state.tiles[0].thread)
+    r.state.tiles[0].thread.older = false
+    r.state.h = 420.0
+    r.state.arrange()
+    r.input(.Resize { width: 1140.0, height: 420.0 })
+}
+
+priv fn Room.rest(mut r: Room) {
+    for _ in 0..60 {
+        if !r.state.read.moving() { return }
+        r.send(.Pull)
+    }
+}
+
+test "page keys and the latest button move the view from the reply box" {
+    provide { std.sys.Host } {
+        let r = Room.new()
+        r.long()
+        let end = r.state.tiles[0].flow.offset
+        assert end > 200.0 && r.state.tiles[0].flow.stuck
+        r.key(.PageUp, ui.Mods {})
+        r.rest()
+        let up = r.state.tiles[0].flow.offset
+        assert up < end - 100.0 && !r.state.tiles[0].flow.stuck
+        r.key(.PageDown, ui.Mods {})
+        r.rest()
+        assert (r.state.tiles[0].flow.offset - end).abs() < 0.01
+        r.key(.Home, CTRL)
+        r.rest()
+        assert r.state.tiles[0].flow.offset == 0.0
+        let room = r.state.tiles[0].room(true)
+        assert r.state.tiles[0].flow.away(room)
+        r.click(r.left() + r.state.tiles[0].w * 0.5, blud.stage.BAR + blud.look.HEADER + room - 20.0)
+        r.rest()
+        assert r.state.tiles[0].flow.stuck
+        r.key(.Home, CTRL)
+        r.rest()
+        r.key(.End, CTRL)
+        r.rest()
+        assert r.state.tiles[0].flow.stuck
+    }
+}
+
+test "holding the pointer past the edge keeps scrolling and selecting" {
+    provide { std.sys.Host } {
+        let r = Room.new()
+        r.long()
+        let end = r.state.tiles[0].flow.offset
+        let at = r.spot("answer 31")
+        r.input(.Down { x: at.0, y: at.1 })
+        r.input(.Move { x: at.0, y: at.1 - 40.0 })
+        r.input(.Move { x: at.0, y: 10.0 })
+        assert r.state.read.moving()
+        for _ in 0..200 { r.send(.Pull) }
+        r.input(.Up { x: at.0, y: 10.0 })
+        assert !r.state.read.moving() && r.state.tiles[0].flow.offset == 0.0 && end > 0.0
+        let text = r.state.picked_text()
+        assert text.contains("question 22\n\nanswer 23\n\nwith a second paragraph\n\nquestion 24") && text.ends_with("question 30")
+    }
+}
+
+test "the scrollbar follows the pointer from where it was taken" {
+    provide { std.sys.Host } {
+        let r = Room.new()
+        r.long()
+        let room = r.state.tiles[0].room(true)
+        let w = r.state.tiles[0].w
+        let thumb = r.state.tiles[0].flow.thumb(w, room) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let top = blud.stage.BAR + blud.look.HEADER
+        r.sweep((r.left() + w - 5.0, top + thumb.y + 6.0), (r.left() + w - 5.0, top + 8.0))
+        assert r.state.tiles[0].flow.offset == 0.0 && r.state.read.glow > 0 && !r.state.read.picked()
+    }
+}
+
+test "news below is said only while you are scrolled up" {
+    let t = blud.thread.Thread.new("s4")
+    blud.demo.play_long(mut t)
+    let f = blud.transcript.Flow.new()
+    f.follow(t, 60)
+    f.settle(200.0)
+    let more = blud.thread.Thread.new("s4")
+    blud.demo.play(mut more, "s4")
+    assert !f.news
+    f.scroll(-200.0, 200.0)
+    assert f.away(200.0) && !f.news
+    t.lines.push(t.lines[0])
+    t.rev += 1
+    f.follow(t, 60)
+    f.settle(200.0)
+    assert f.news
+    f.scroll(9999.0, 200.0)
+    assert !f.news && !f.away(200.0)
+}
+
+test "find marks every match and enter walks them both ways" {
+    provide { std.sys.Host } {
+        let r = Room.new()
+        r.key(.Char { ch: 'f' }, CTRL)
+        assert r.state.read.seek is .Some(_)
+        r.input(.Commit { text: "NEXT" })
+        let count = if r.state.read.seek is .Some(q) { q.hits.len() } else { 0 }
+        assert count == 6
+        let was = if r.state.read.seek is .Some(q) { q.at } else { 99 }
+        r.key(.Enter, ui.Mods {})
+        assert r.state.read.seek is .Some(q) && q.at == (was + 1) % 6
+        r.key(.Enter, ui.Mods { shift: true })
+        r.key(.Enter, ui.Mods { shift: true })
+        assert r.state.read.seek is .Some(q) && q.at == (was + 5) % 6
+        r.key(.Escape, ui.Mods {})
+        assert r.state.read.seek is .None
+        r.input(.Commit { text: "hi" })
+        assert r.state.tiles[0].draft.text == "hi"
+    }
+}
