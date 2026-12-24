@@ -356,15 +356,24 @@ priv fn project_rows(s: blud.State) -> Vec<Row> {
     out
 }
 
-priv fn rows(s: blud.State, slot: Slot, query: str) -> Vec<Row> {
-    let c = s.sheet.choice
-    let all = match slot {
-        .Project => project_rows(s)
-        .Model => model_rows(s.offers, c.model, query != "")
-        .Options => if c.model is .Some(m) && s.offers.model(m) is .Some(it) { option_rows(it, m) } else { [] }
-        .Access => access_rows(s.offers, c)
-        .Where => where_rows(s.sheet.refs, c)
+priv fn choice_rows(o: Offers, c: Choice, slot: Slot, all: bool) -> Vec<Row> {
+    match slot {
+        .Model => model_rows(o, c.model, all)
+        .Options => if c.model is .Some(m) && o.model(m) is .Some(it) { option_rows(it, m) } else { [] }
+        .Access => access_rows(o, c)
+        _ => []
     }
+}
+
+priv fn rows(s: blud.State, slot: Slot, query: str) -> Vec<Row> {
+    match slot {
+        .Project => narrow(project_rows(s), query)
+        .Where => narrow(where_rows(s.sheet.refs, s.sheet.choice), query)
+        _ => narrow(choice_rows(s.offers, s.sheet.choice, slot, query != ""), query)
+    }
+}
+
+priv fn narrow(move all: Vec<Row>, query: str) -> Vec<Row> {
     if query == "" { return all }
     let words = std.text.lower(query).split(" ")
     all.filter { r =>
@@ -416,7 +425,7 @@ priv fn Menu.reveal(mut m: Menu) {
     if n >= m.top + m.tall { m.top = n + 1 - m.tall }
 }
 
-priv fn Menu.go(mut m: Menu, by: i64) {
+pub fn Menu.go(mut m: Menu, by: i64) {
     let left = by.abs()
     let i = m.at.to_i64()
     while left > 0 {
@@ -435,7 +444,7 @@ priv fn Menu.go(mut m: Menu, by: i64) {
     }
 }
 
-priv fn Menu.wheel(mut m: Menu, dy: f32) {
+pub fn Menu.wheel(mut m: Menu, dy: f32) {
     let all = m.entries().len()
     let most = if all > m.tall { all - m.tall } else { 0 }
     let to = m.top.to_f32() * blud.look.ROW + m.slack + dy
@@ -443,6 +452,21 @@ priv fn Menu.wheel(mut m: Menu, dy: f32) {
     m.top = (held / blud.look.ROW).floor().to_u64()
     m.slack = held - m.top.to_f32() * blud.look.ROW
 }
+
+pub fn Menu.of(o: Offers, c: Choice, slot: Slot, most: u64) -> Menu {
+    let m = Menu { slot, rows: choice_rows(o, c, slot, false) }
+    m.tall = std.num.min(m.entries().len(), most)
+    m.aim()
+    m
+}
+
+pub fn Menu.hunt(mut m: Menu, o: Offers, c: Choice, text: str) {
+    m.query = text.clone()
+    m.rows = narrow(choice_rows(o, c, m.slot, text.trim() != ""), text.trim())
+    m.aim()
+}
+
+pub fn Menu.height(m: Menu) -> f32 { FIND + 4.0 + std.num.max(m.tall, 1).to_f32() * blud.look.ROW + EDGE }
 
 priv fn fits(s: blud.State) -> u64 {
     let left = s.h - top_of(s) - message_height(s) - trouble_height(s) - BAND - FIND - EDGE * 3.0
@@ -530,6 +554,11 @@ pub fn open(mut s: blud.State, choose: bool) {
     if choose { show(mut s, .Project) }
 }
 
+pub fn open_in(mut s: blud.State, project: str) {
+    open(mut s, false)
+    if s.sheet.project != project { aim(mut s, project) }
+}
+
 pub fn offered(mut s: blud.State, part: str) {
     let had = s.offers.known
     s.offers.hear(part)
@@ -614,6 +643,8 @@ priv fn launch(mut s: blud.State) -> Act {
         title
         instance: model.instance.clone()
         model: model.model.clone()
+        picked: .Some(model.clone())
+        runtime: .Some(c.runtime)
         run: .Starting
         live: .Some(.Starting)
         live_since: s.now
@@ -698,41 +729,52 @@ priv fn shown(mut w: std.json.Writer, n: u64, kind: str, body: (mut std.json.Wri
     }
 }
 
+pub fn Choice.slots(c: Choice, o: Offers) -> Vec<Slot> {
+    if c.model is .Some(m) && o.model(m) is .Some(it) && !it.controls.is_empty() { [.Model, .Options, .Access] } else { [.Model, .Access] }
+}
+
 priv fn slots(s: blud.State) -> Vec<Slot> {
-    let out: Vec<Slot> = [.Project, .Model]
-    if s.sheet.choice.model is .Some(m) && s.offers.model(m) is .Some(it) && !it.controls.is_empty() { out.push(.Options) }
-    out.push(.Access)
+    let out: Vec<Slot> = [.Project]
+    out.append_copy(s.sheet.choice.slots(s.offers))
     if s.sheet.refs.ground is .Git | .Unread(_) { out.push(.Where) }
     out
+}
+
+pub fn Choice.put(mut c: Choice, o: Offers, slot: Slot, r: Row) {
+    match slot {
+        .Model => {
+            let next = blud.commands.Selection { instance: r.of.clone(), model: r.id.clone() }
+            if c.model is .Some(old) && o.model(next) is .Some(it) {
+                for k in it.controls {
+                    let v = k.at(old)
+                    if v != k.value { next.set(k.id, move v) }
+                }
+            }
+            c.runtime = o.runtime_for(next.instance, c.runtime)
+            c.model = .Some(next)
+        }
+        .Options => {
+            let .Some(now) = c.model.clone() else { return }
+            let flag = o.model(now) is .Some(it) && it.controls.any({ k => k.id == r.of && k.value is .Flag(_) })
+            now.set(r.of, if flag { .Flag(r.id == "on") } else { .Text(r.id.clone()) })
+            c.model = .Some(now)
+        }
+        .Access => c.runtime = blud.commands.Runtime.parse(r.id) ?? c.runtime
+        .Where => {
+            c.tree = r.of == TREE
+            if r.of == TREE { c.base = r.id.clone() }
+        }
+        .Project => {}
+    }
 }
 
 priv fn pick(mut s: blud.State, r: Row) {
     let .Some(m) = s.sheet.menu.clone() else { return }
     s.sheet.trouble = ""
-    match m.slot {
-        .Project => { if r.id != s.sheet.project { aim(mut s, r.id) } }
-        .Model => {
-            let next = blud.commands.Selection { instance: r.of.clone(), model: r.id.clone() }
-            if s.sheet.choice.model is .Some(old) && s.offers.model(next) is .Some(it) {
-                for c in it.controls {
-                    let v = c.at(old)
-                    if v != c.value { next.set(c.id, move v) }
-                }
-            }
-            s.sheet.choice.runtime = s.offers.runtime_for(next.instance, s.sheet.choice.runtime)
-            s.sheet.choice.model = .Some(next)
-        }
-        .Options => {
-            let .Some(now) = s.sheet.choice.model.clone() else { return }
-            let flag = s.offers.model(now) is .Some(it) && it.controls.any({ c => c.id == r.of && c.value is .Flag(_) })
-            now.set(r.of, if flag { .Flag(r.id == "on") } else { .Text(r.id.clone()) })
-            s.sheet.choice.model = .Some(now)
-        }
-        .Access => s.sheet.choice.runtime = blud.commands.Runtime.parse(r.id) ?? s.sheet.choice.runtime
-        .Where => {
-            s.sheet.choice.tree = r.of == TREE
-            if r.of == TREE { s.sheet.choice.base = r.id.clone() }
-        }
+    if m.slot is .Project { if r.id != s.sheet.project { aim(mut s, r.id) } } else {
+        let c = s.sheet.choice.clone()
+        c.put(s.offers, m.slot, r)
+        s.sheet.choice = c
     }
     keep(mut s)
 }
@@ -891,18 +933,22 @@ pub fn frame(s: blud.State) -> blud.composer.Frame {
     blud.composer.Frame { width: width(s), most: most_lines(s), focused: true, placeholder: if s.projects.is_empty() { "add a project in t3 code, and it appears here" } else { "what needs doing" } }
 }
 
-priv fn label(s: blud.State, slot: Slot) -> str {
-    let c = s.sheet.choice
+pub fn Choice.word(c: Choice, o: Offers, slot: Slot) -> str {
     match slot {
-        .Project => if s.sheet.project == "" { "no project" } else { s.project_name(s.sheet.project) }
+        .Project => ""
         .Model => {
-            if c.model is .Some(m) { return if s.offers.model(m) is .Some(it) && it.name != "" { it.name.clone() } else { m.model.clone() } }
-            if s.offers.known { "no agent is ready" } else { "finding models" }
+            if c.model is .Some(m) { return if o.model(m) is .Some(it) && it.name != "" { it.name.clone() } else { m.model.clone() } }
+            if o.known { "no agent is ready" } else { "finding models" }
         }
-        .Options => if c.model is .Some(m) && s.offers.model(m) is .Some(it) { options_words(it, m) } else { "" }
+        .Options => if c.model is .Some(m) && o.model(m) is .Some(it) { options_words(it, m) } else { "" }
         .Access => permission(c.runtime).0
         .Where => if !c.tree { "this folder" } else if c.base == "" { "new worktree" } else { "new worktree from ${c.base}" }
     }
+}
+
+priv fn label(s: blud.State, slot: Slot) -> str {
+    if !(slot is .Project) { return s.sheet.choice.word(s.offers, slot) }
+    if s.sheet.project == "" { "no project" } else { s.project_name(s.sheet.project) }
 }
 
 pub fn shorten(mut words: Vec<str>, room: u64) {
@@ -918,7 +964,7 @@ pub fn shorten(mut words: Vec<str>, room: u64) {
     for i in 0..words.len() { words[i] = ui.tokens.fit(words[i], size[i], .Right) }
 }
 
-priv fn say(mut v: ui.View<blud.Msg>, key: str, words: str, face: u8, color: ui.Color) {
+priv fn say<M>(mut v: ui.View<M>, key: str, words: str, face: u8, color: ui.Color) {
     v.text(key, words, v.style(blud.look.ink(face, 13.0, color)))
 }
 
@@ -953,50 +999,55 @@ priv fn asks(slot: Slot) -> str {
     }
 }
 
-priv fn line(mut v: ui.View<blud.Msg>, s: blud.State, m: Menu, e: Entry, wide: f32) {
+priv fn line<M>(mut v: ui.View<M>, look: blud.look.Look, m: Menu, e: Entry, wide: f32, send: (move Event) -> M) {
     let r = m.rows[e.row]
     if e.head {
-        v.row("head", ui.Box { h: .Fixed(blud.look.ROW), align: .End, pad: ui.Insets { left: INSET, bottom: 4.0 } }) { mut v => say(mut v, "t", r.group, blud.look.SIDE, s.look.faint) }
+        v.row("head", ui.Box { h: .Fixed(blud.look.ROW), align: .End, pad: ui.Insets { left: INSET, bottom: 4.0 } }) { mut v => say(mut v, "t", r.group, blud.look.SIDE, look.faint) }
         return
     }
-    let on = e.row == m.at
+    let at = e.row
+    let on = at == m.at
     let shut = r.why != ""
-    let hover = if shut { s.look.tile } else if on { s.look.selected } else { ui.Color.mix_srgb(s.look.tile, s.look.selected, 0.4) }
-    let style = v.style(ui.Style { bg: .Some(if on { s.look.selected } else { s.look.tile }), hover_bg: .Some(hover), radius: blud.look.RADIUS, pad: ui.Insets.xy(INSET, 0.0) })
+    let hover = if shut { look.tile } else if on { look.selected } else { ui.Color.mix_srgb(look.tile, look.selected, 0.4) }
+    let style = v.style(ui.Style { bg: .Some(if on { look.selected } else { look.tile }), hover_bg: .Some(hover), radius: blud.look.RADIUS, pad: ui.Insets.xy(INSET, 0.0) })
     let room = ((wide - INSET * 2.0) / CELL).floor().to_u64()
     let name = ui.tokens.fit(r.label, room, .Right)
     let spare = room - std.num.min(name.str_width() + 5, room)
     let note = blud.transcript.one_line(if shut { r.why } else { r.note })
+    let said = if spare > 3 { ui.tokens.fit(note, spare, if m.slot is .Project { .Left } else { .Right }) } else { "" }
+    let dot = v.style(ui.Style { bg: .Some(if on { look.text } else { look.quiet }) })
+    let face = if r.on { blud.look.SIDE_STRONG } else { blud.look.SIDE }
+    let marked = r.on
     v.row("row", ui.Box { h: .Fixed(blud.look.ROW), align: .Center, gap: 8.0, style }) { mut v =>
-        if !shut { v.on_click(.Start(.Press(e.row))) }
-        say(mut v, "l", name, if r.on { blud.look.SIDE_STRONG } else { blud.look.SIDE }, if shut { s.look.faint } else { s.look.text })
-        if r.on { v.rect("mark", ui.Box { w: .Fixed(MARK), h: .Fixed(MARK), style: v.style(ui.Style { bg: .Some(if on { s.look.text } else { s.look.quiet }) }) }) }
+        if !shut { v.on_click(send(.Press(at))) }
+        say(mut v, "l", name, face, if shut { look.faint } else { look.text })
+        if marked { v.rect("mark", ui.Box { w: .Fixed(MARK), h: .Fixed(MARK), style: dot }) }
         v.space()
-        if spare > 3 { say(mut v, "n", ui.tokens.fit(note, spare, if m.slot is .Project { .Left } else { .Right }), blud.look.SIDE, if on { s.look.quiet } else { s.look.faint }) }
+        if said != "" { say(mut v, "n", said, blud.look.SIDE, if on { look.quiet } else { look.faint }) }
     }
 }
 
-priv fn menu(mut v: ui.View<blud.Msg>, s: blud.State, m: Menu, wide: f32) {
+pub fn list<M>(mut v: ui.View<M>, look: blud.look.Look, m: Menu, wide: f32, send: (move Event) -> M) {
     let all = m.entries()
-    let field = v.style(ui.Style { bg: .Some(s.look.raised), radius: blud.look.RADIUS, font: ui.Font.sized(13.0, blud.look.SIDE), color: .Some(if m.query == "" { s.look.faint } else { s.look.text }), caret_ink: .Some(s.look.text), pad: ui.Insets.xy(INSET, 5.0) })
+    let field = v.style(ui.Style { bg: .Some(look.raised), radius: blud.look.RADIUS, font: ui.Font.sized(13.0, blud.look.SIDE), color: .Some(if m.query == "" { look.faint } else { look.text }), caret_ink: .Some(look.text), pad: ui.Insets.xy(INSET, 5.0) })
     v.col("menu", ui.Box { pad: ui.Insets { left: EDGE, right: EDGE, bottom: EDGE } }) { mut v =>
-        v.field("find", asks(m.slot), m.query, ui.FieldSpec { h: .Fixed(FIND), style: field }) { move t => .Start(.Typed(move t)) }
+        v.field("find", asks(m.slot), m.query, ui.FieldSpec { h: .Fixed(FIND), style: field }) { move t => send(.Typed(move t)) }
         v.spacer("gap", .Fill, .Fixed(4.0))
         v.col("rows", ui.Box { h: .Fixed(m.tall.to_f32() * blud.look.ROW) }) { mut v =>
             if all.len() > m.tall {
                 let deep = m.tall.to_f32() * blud.look.ROW
                 let h = std.num.max(deep * m.tall.to_f32() / all.len().to_f32(), THUMB)
                 let y = (deep - h) * m.top.to_f32() / (all.len() - m.tall).to_f32()
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: wide - EDGE * 2.0 + 3.0, y, w: 2.0, h }, fill: s.look.line })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: wide - EDGE * 2.0 + 3.0, y, w: 2.0, h }, fill: look.line })
             }
             if all.is_empty() {
-                v.row("none", ui.Box { h: .Fixed(blud.look.ROW), align: .Center, pad: ui.Insets { left: INSET } }) { mut v => say(mut v, "t", if m.query == "" { "nothing to choose from yet" } else { "nothing matches ${m.query.trim()}" }, blud.look.SIDE, s.look.quiet) }
+                v.row("none", ui.Box { h: .Fixed(blud.look.ROW), align: .Center, pad: ui.Insets { left: INSET } }) { mut v => say(mut v, "t", if m.query == "" { "nothing to choose from yet" } else { "nothing matches ${m.query.trim()}" }, blud.look.SIDE, look.quiet) }
             }
-            for n in m.top..std.num.min(m.top + m.tall, all.len()) { v.col_ix(n, ui.Box {}) { mut v => line(mut v, s, m, all[n], wide - EDGE * 2.0) } }
+            for n in m.top..std.num.min(m.top + m.tall, all.len()) { v.col_ix(n, ui.Box {}) { mut v => line(mut v, look, m, all[n], wide - EDGE * 2.0, send) } }
         }
     }
     v.on_input() { move e => match e.kind {
-        .Wheel { dy, .. } => .Send(.Start(.Wheel(dy)))
+        .Wheel { dy, .. } => .Send(send(.Wheel(dy)))
         _ => .Pass
     } }
 }
@@ -1048,7 +1099,7 @@ priv fn sheet(mut v: ui.View<blud.Msg>, s: blud.State) {
             }
         }
         chips(mut v, s, wide)
-        if s.sheet.menu is .Some(m) { menu(mut v, s, m, wide) }
+        if s.sheet.menu is .Some(m) { list(mut v, s.look, m, wide) { move e => .Start(move e) } }
     }
     v.on_input() { move e => if e.kind is .Down { .. } | .Wheel { .. } { .Take } else { .Pass } }
 }
