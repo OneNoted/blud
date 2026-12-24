@@ -22,6 +22,7 @@ You need Linux on x86-64 with a Vulkan driver, [Blood](https://blood-lang.org) 0
 git clone https://github.com/OneNoted/blud
 cd blud
 sh tools/setup.sh
+blood pkg fetch
 BLOOD_CC="$PWD/vendor/wgpu/bin/clang" blood build app.main -o dist/blud
 dist/blud pair
 dist/blud
