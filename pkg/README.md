@@ -11,5 +11,6 @@ Carry these over when updating to a newer Blood release, unless it already has t
 | File | Change |
 |---|---|
 | `ui/linux/wayland_linux.c`, `x11_linux.c`, `ui/ui_host_abi.h` | Right and middle buttons, sideways scrolling, and telling a touchpad from a wheel |
+| `ui/linux/wayland_linux.c`, `shell_linux.c`, `ui/ui_host_abi.h`, `ui/host/abi.blood`, `ui/interaction.blood` | Diagonal resize and grabbing pointer shapes on Wayland |
 | `ui/view.blood`, `ui/step.blood` | Raw input says when a key repeats, and focus waits for a tile that is still sliding into view |
 | `ui/package.blood` and the other manifests | Test batches and the test-only `verify` dependency are left out |
