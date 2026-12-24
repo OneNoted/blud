@@ -1,0 +1,75 @@
+namespace blud.session
+
+priv fn done(id: str, finished: i64, visited: i64) -> Session {
+    Session { id: id.clone(), run: .Completed, finished, visited }
+}
+
+priv fn asking(id: str, kind: str, at: i64) -> Session {
+    Session { id: id.clone(), run: .Running, live: .Some(.Running), ask: .Some(Ask { id: "r", kind: kind.clone(), at }) }
+}
+
+test "a full record is read and a patch changes only what it names" {
+    let s = Session {}
+    s.absorb(std.json.Cursor.new("""
+        {"id":"t1","projectId":"p1","title":"Fix login","status":"running","branch":"main","activityRunStatus":"running",
+         "activityRunStartedAt":"2026-12-23T20:43:54.293Z","latestRunCompletedAt":null,"lastVisitedAt":"2026-12-23T20:00:00.000Z",
+         "lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":"t1"},"pendingRuntimeRequest":null,
+         "modelSelection":{"instanceId":"claude","model":"opus"},"somethingNew":[1,2]}
+        """))?
+    assert s.id == "t1" && s.model == "opus" && s.kin is .Own && s.finished == 0
+    assert s.state() is .Working
+    s.absorb(std.json.Cursor.new("""
+        {"status":"completed","activityRunStatus":null,"latestRunCompletedAt":"2026-12-23T20:50:00.500Z"}
+        """))?
+    assert s.title == "Fix login" && s.branch == "main"
+    assert s.finished == millis("2026-12-23T20:50:00.500Z") && s.finished % 1000 == 500
+    assert s.state() is .Fresh
+}
+
+test "a finished session you never opened still counts as new" {
+    assert done("a", 50, 0).state() is .Fresh
+    assert done("a", 50, 60).state() is .Seen
+}
+
+test "quiet, stopped and seen failures do not call for you" {
+    assert Session { quiet: true, ..done("a", 50, 0) }.state() is .Quiet
+    assert Session { run: .Interrupted, finished: 50 }.state() is .Quiet
+    assert Session { run: .Failed, finished: 50, visited: 60 }.state() is .Seen
+    assert Session { run: .Failed, finished: 50, visited: 40 }.state() is .Failed
+    assert Session { run: .Failed, finished: 50, visited: 60, error_class: "usage_limit" }.state() is .Limited
+}
+
+test "work held by agents is not finished yet" {
+    assert Session { held: true, ..done("a", 50, 0) }.state() is .Held
+    assert asking("a", "auth_refresh", 1).state() is .Working
+}
+
+test "finished sessions are listed in the order they finished" {
+    let all: Vec<Session> = [done("a", 10, 0), done("b", 30, 40), done("c", 20, 0)]
+    let l = Lists.of(all, 100)
+    assert l.finished == [1, 2, 0]
+    assert l.next_unread(all) == .Some(0)
+}
+
+test "the longest wait comes first and failures follow requests" {
+    let all: Vec<Session> = [
+        Session { id: "f", run: .Failed, finished: 1 },
+        asking("late", "command", 90),
+        asking("early", "user_input", 10),
+        done("d", 5, 0),
+    ]
+    let l = Lists.of(all, 100)
+    assert l.waiting == [2, 1, 0]
+    assert l.next_waiting() == .Some(2)
+}
+
+test "agents, settled and sleeping sessions stay out of the lists" {
+    let all: Vec<Session> = [
+        Session { kin: .Agent, ..done("a", 10, 0) },
+        Session { settled: true, ..done("b", 10, 0) },
+        Session { snoozed_until: 500, ..done("c", 10, 0) },
+        Session { snoozed_until: 500, ..asking("d", "command", 90) },
+    ]
+    let l = Lists.of(all, 100)
+    assert l.finished.is_empty() && l.waiting == [3]
+}

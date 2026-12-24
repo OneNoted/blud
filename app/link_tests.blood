@@ -1,0 +1,97 @@
+namespace blud.link
+
+test "orders keep their turn and closing comes after the last one" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host } {
+        let link = Link.open()?
+        link.ask(.Watch("a"))
+        link.ask(.Unwatch("a"))
+        link.shut()
+        link.ask(.Retry)
+        assert link.next() is .Ok(o) && o is .Watch(id) && id == "a"
+        assert link.next() is .Ok(o) && o is .Unwatch(_)
+        assert link.next() is .Err(q) && q is .Shut
+        link.finish()
+    }
+}
+
+priv fn woken(link: Link, mut poll: std.sys.Poller) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(0))?
+    if !ready.is_empty() { return false }
+    link.ask(.Retry)
+    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(1_000_000_000))?
+    ready.len() == 1 && ready[0].token == WAKE
+}
+
+test "an order wakes the side that is waiting" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host } {
+        let link = Link.open()?
+        let ok = false
+        if link.poller() is .Some(poll) {
+            ok = woken(link, mut poll) ?? false
+            let _ = try std.sys.Poll.close(mut poll)
+        }
+        assert ok && link.poller() is .None
+        link.finish()
+    }
+}
+
+priv fn pour(link: Link, n: u64) needs { UiWake } {
+    for i in 0..n { link.tell(.Reply { ticket: i, body: "" }) }
+}
+
+test "a slow reader holds the other side back and loses nothing" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, UiWake } {
+        let link = Link.open()?
+        let got: Vec<Note> = []
+        let held: u64 = 0
+        scope {
+            let other = fork { pour(link, 1000) }
+            while link.notes.len() < NOTES { std.sys.Clock.sleep(std.time.millis(1)) }
+            std.sys.Clock.sleep(std.time.millis(20))
+            held = link.notes.len()
+            while got.len() < 1000 {
+                std.sys.Clock.sleep(std.time.millis(1))
+                got.append_move(link.drain())
+            }
+            std.tasks.Task.join_ok(move other)
+        }
+        link.finish()
+        assert held == 256 && got.len() == 1000
+        for i in 0..1000u64 { assert got[i] is .Reply { ticket, .. } && ticket == i }
+    }
+}
+
+test "closing frees a side that is held back" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, UiWake } {
+        let link = Link.open()?
+        scope {
+            let other = fork { pour(link, 1000) }
+            std.sys.Clock.sleep(std.time.millis(20))
+            link.shut()
+            std.tasks.Task.join_ok(move other)
+        }
+        assert link.drain().len() <= 256
+        link.finish()
+    }
+}
+
+test "the window is woken once for each time it looks" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host } {
+        let link = Link.open()?
+        assert hand_over(link, .Opened) == 0
+        link.attach(7)
+        assert link.drain().len() == 1
+        assert hand_over(link, .Synced) == 7 && hand_over(link, .Synced) == 0
+        assert link.drain().len() == 2
+        assert hand_over(link, .Synced) == 7
+        link.shut()
+        assert link.drain().len() == 1 && hand_over(link, .Synced) == 0
+        link.finish()
+    }
+}

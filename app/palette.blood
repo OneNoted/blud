@@ -1,0 +1,515 @@
+namespace blud.palette
+
+pub const ROWS: u64 = 12
+pub const WIDTH: f32 = 640.0
+
+const CELL: f32 = 7.306
+const LINE: f32 = 44.0
+const FOOT: f32 = 30.0
+const EDGE: f32 = 8.0
+const MARGIN: f32 = 96.0
+const PLACE: f32 = 132.0
+const NOTE: f32 = 72.0
+
+@derive(Copy, Eq, Show)
+pub enum Group { Waiting, Recent, Session, Project, Action }
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub id: str
+    pub group: Group
+    pub title: str
+    pub place: str = ""
+    pub note: str = ""
+    pub hint: str = ""
+    pub state: Option<blud.session.State> = .None
+    pub used: i64 = 0
+}
+
+@derive(Eq, Show)
+pub enum Act { Nothing, Changed, Run(str), Beside(str), Close }
+
+@derive(Eq)
+pub enum Event {
+    Typed(str)
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Press(u64)
+    Wheel { dy: f32, room: u64 }
+    Hold
+}
+
+@derive(Eq, Show)
+pub struct Row {
+    pub entry: u64
+    pub late: bool = false
+    pub title: Vec<u64> = []
+    pub place: Vec<u64> = []
+}
+
+pub struct Palette {
+    pub open: bool = false
+    pub query: str = ""
+    pub chosen: u64 = 0
+    pub top: u64 = 0
+    pub entries: Vec<Entry> = []
+    pub rows: Vec<Row> = []
+    own: u64 = 0
+    slack: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+priv enum Only { All, Actions, Projects }
+
+@derive(Copy)
+priv struct Rank { row: u64, band: u64, score: i64 }
+
+priv fn section(g: Group) -> u64 {
+    match g {
+        .Waiting => 0
+        .Recent => 1
+        .Action => 2
+        .Project => 3
+        .Session => 4
+    }
+}
+
+priv fn line(mut text: str) {
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) > 126 {
+            text = ui.field_single_line(text)
+            return
+        }
+    }
+}
+
+priv fn flat(mut e: Entry) {
+    line(mut e.title)
+    line(mut e.place)
+    line(mut e.note)
+    line(mut e.hint)
+}
+
+priv fn settle(move given: Vec<Entry>) -> Vec<Entry> {
+    given.sort_by { a, b =>
+        let by_group = section(a.group).cmp(section(b.group))
+        if !(by_group is .Equal) || a.group is .Waiting { by_group } else { b.used.cmp(a.used) }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<Entry> = Vec.with_capacity(given.len())
+    for e in move given {
+        if !seen.insert(e.id.clone()) { continue }
+        flat(mut e)
+        out.push(move e)
+    }
+    out
+}
+
+pub fn Palette.show(move entries: Vec<Entry>) -> Palette {
+    let p = Palette { open: true, entries: settle(move entries) }
+    p.own = p.entries.len()
+    p.rank()
+    p
+}
+
+priv fn split(query: str) -> (Only, str) {
+    let q = query.trim()
+    if q.starts_with(">") { return (.Actions, q[1..].trim()) }
+    if q.starts_with("#") { return (.Projects, q[1..].trim()) }
+    (.All, move q)
+}
+
+priv fn Palette.hunting(p: Palette) -> bool { split(p.query).1 != "" }
+
+priv fn allows(only: Only, g: Group) -> bool {
+    match only {
+        .All => true
+        .Actions => g is .Action
+        .Projects => g is .Project
+    }
+}
+
+priv fn starts(hay: [u8], k: u64) -> bool {
+    let c = hay[k - 1]
+    fuzzy.boundary_after_u8(c, hay[k]) > 0 || (c < 128 && !std.text.is_ascii_alnum(c))
+}
+
+priv fn near(at: Vec<u64>, hay: [u8], letters: u64) -> bool {
+    let strays: u64 = 0
+    for i in 0..at.len() {
+        let k = at[i]
+        let joined = (i > 0 && at[i - 1] + 1 == k) || (i + 1 < at.len() && k + 1 == at[i + 1])
+        if !joined && k > 0 && !starts(hay, k) {
+            if i == 0 { return false }
+            strays += 1
+        }
+    }
+    strays == 0 || (strays == 1 && letters > 2)
+}
+
+priv fn find(mut m: fuzzy.Matcher, word: str, hay: str) -> Option<fuzzy.Match> {
+    let .Some(hit) = m.match_indices(word, hay) else { return .None }
+    if near(hit.positions, hay, word.len()) { return .Some(move hit) }
+    let slot = fuzzy.AnchorSlot.new(word, .Fold)
+    let .Some(span) = m.anchored_span(slot, hay, .Exact) else { return .None }
+    let positions: Vec<u64> = []
+    for k in span.start..span.end { positions.push(k) }
+    .Some(fuzzy.Match { score: m.anchored_score(slot, hay, .Exact) ?? 0, positions })
+}
+
+priv fn mark(mut into: Vec<u64>, more: Vec<u64>) {
+    for k in more { if !into.contains(k) { into.push(k) } }
+    into.sort()
+}
+
+priv fn judge(mut m: fuzzy.Matcher, words: Vec<str>, whole: str, e: Entry, mut row: Row) -> Option<(u64, i64)> {
+    let band: u64 = 1
+    let score: i64 = 0
+    for word in words {
+        if find(mut m, word, e.title) is .Some(hit) {
+            score += hit.score
+            mark(mut row.title, hit.positions)
+        } else if find(mut m, word, e.place) is .Some(hit) {
+            band = 2
+            score += hit.score
+            mark(mut row.place, hit.positions)
+        } else {
+            return .None
+        }
+    }
+    if band == 1 && std.text.lower(e.title) == whole { band = 0 }
+    .Some((band, score))
+}
+
+priv fn Palette.rank(mut p: Palette) {
+    let (only, rest) = split(p.query)
+    let words = std.text.split_whitespace(rest)
+    let whole = std.text.lower(rest)
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let found: Vec<Row> = []
+    let ranks: Vec<Rank> = []
+    for i in 0..p.own {
+        if !allows(only, p.entries[i].group) { continue }
+        let row = Row { entry: i }
+        let .Some(got) = judge(mut m, words, whole, p.entries[i], mut row) else { continue }
+        ranks.push(Rank { row: found.len(), band: got.0, score: got.1 })
+        found.push(move row)
+    }
+    if !words.is_empty() {
+        ranks.sort_by { a, b =>
+            let by_band = a.band.cmp(b.band)
+            if by_band is .Equal { b.score.cmp(a.score) } else { by_band }
+        }
+    }
+    p.rows = []
+    for r in ranks { p.rows.push(std.mem.replace(mut found[r.row], Row { entry: 0 })) }
+}
+
+pub fn Palette.typed(mut p: Palette, move text: str) -> Act {
+    if text == p.query { return .Nothing }
+    let (only, rest) = split(text)
+    let (was, had) = split(p.query)
+    p.query = move text
+    if only == was && rest == had { return .Changed }
+    p.entries.truncate(p.own)
+    p.chosen = 0
+    p.top = 0
+    p.slack = 0.0
+    p.rank()
+    .Changed
+}
+
+pub fn Palette.asks(p: Palette) -> str {
+    let (only, rest) = split(p.query)
+    if only is .All { move rest } else { "" }
+}
+
+pub fn Palette.found(mut p: Palette, asked: str, move late: Vec<Entry>) -> Act {
+    if !p.open || asked == "" || asked != p.asks() { return .Nothing }
+    let before = p.rows.len()
+    for e in move late {
+        if p.rows.any({ r => p.entries[r.entry].id == e.id }) { continue }
+        flat(mut e)
+        p.rows.push(Row { entry: p.entries.len(), late: true })
+        p.entries.push(move e)
+    }
+    if p.rows.len() == before { .Nothing } else { .Changed }
+}
+
+pub fn Palette.renew(mut p: Palette, fresh: Vec<Entry>) -> Act {
+    let changed = false
+    for at in 0..p.entries.len() {
+        let .Some(k) = fresh.find_index({ e => e.id == p.entries[at].id }) else { continue }
+        let next = Entry { group: p.entries[at].group, ..fresh[k].clone() }
+        flat(mut next)
+        if next == p.entries[at] { continue }
+        for row in mut p.rows {
+            if row.entry != at { continue }
+            if next.title != p.entries[at].title { row.title = [] }
+            if next.place != p.entries[at].place { row.place = [] }
+        }
+        p.entries[at] = move next
+        changed = true
+    }
+    if changed { .Changed } else { .Nothing }
+}
+
+priv fn Palette.go(mut p: Palette, to: u64) -> Act {
+    if p.rows.is_empty() { return .Nothing }
+    let at = std.num.min(to, p.rows.len() - 1)
+    let same = at == p.chosen
+    p.chosen = at
+    if at < p.top { p.top = at }
+    if at >= p.top + ROWS { p.top = at + 1 - ROWS }
+    if same { .Nothing } else { .Changed }
+}
+
+priv fn Palette.run(mut p: Palette, row: u64, beside: bool) -> Act {
+    if row >= p.rows.len() { return .Nothing }
+    let e = p.entries[p.rows[row].entry].clone()
+    p = Palette {}
+    if beside && e.group is .Waiting | .Recent | .Session { .Beside(e.id.clone()) } else { .Run(e.id.clone()) }
+}
+
+pub fn Palette.key(mut p: Palette, key: ui.KeyIn, mods: ui.Mods) -> Act {
+    let plain = mods == ui.Mods {}
+    let ctrl = mods == ui.Mods { cmd: true }
+    let up = p.chosen - std.num.min(p.chosen, 1)
+    let page = p.chosen - std.num.min(p.chosen, ROWS - 1)
+    match key {
+        .Escape => {
+            p = Palette {}
+            .Close
+        }
+        .Char(ch) if ctrl && ch == 'k' => {
+            p = Palette {}
+            .Close
+        }
+        .Enter if plain || ctrl => p.run(p.chosen, ctrl)
+        .Down | .Tab if plain => p.go(p.chosen + 1)
+        .Up if plain => p.go(up)
+        .Tab if mods == ui.Mods { shift: true } => p.go(up)
+        .PageDown if plain => p.go(p.chosen + ROWS - 1)
+        .PageUp if plain => p.go(page)
+        .Home if ctrl => p.go(0)
+        .End if ctrl => p.go(p.rows.len())
+        _ => .Nothing
+    }
+}
+
+priv fn first(p: Palette, room: u64) -> u64 {
+    let top = if p.chosen >= p.top + room { p.chosen + 1 - room } else { p.top }
+    std.num.min(top, p.rows.len() - std.num.min(p.rows.len(), room))
+}
+
+priv fn Palette.wheel(mut p: Palette, dy: f32, room: u64) -> Act {
+    if p.rows.len() <= room { return .Nothing }
+    p.slack += dy
+    let steps = (p.slack / blud.look.ROW).to_i64()
+    if steps == 0 { return .Nothing }
+    p.slack -= steps.to_f32() * blud.look.ROW
+    let was = first(p, room)
+    let last = (p.rows.len() - room).to_i64()
+    let top = std.num.clamp(was.to_i64() + steps, 0, last).to_u64()
+    if top == was { return .Nothing }
+    p.top = top
+    p.chosen = std.num.clamp(p.chosen, top, top + room - 1)
+    .Changed
+}
+
+pub fn Palette.take(mut p: Palette, move e: Event) -> Act {
+    match move e {
+        .Typed(text) => p.typed(move text)
+        .Key { key, mods } => p.key(key, mods)
+        .Press(row) => p.run(row, false)
+        .Wheel { dy, room } => p.wheel(dy, room)
+        .Hold => .Nothing
+    }
+}
+
+pub fn field(root: ui.Id) -> ui.Id { root.child("palette").child("place").child("panel").child("query") }
+
+pub fn Palette.hold<M>(p: Palette, mut cmds: ui.Cmds<M>, root: ui.Id) { if p.open { cmds.focus(field(root)) } }
+
+priv fn label(p: Palette, row: Row) -> str {
+    if row.late { return "in messages" }
+    match p.entries[row.entry].group {
+        .Waiting => "waiting"
+        .Recent => if p.hunting() { "sessions" } else { "recent" }
+        .Session => "sessions"
+        .Project => "projects"
+        .Action => "actions"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Span { pub text: str, pub lit: bool }
+
+pub fn spans(text: str, marks: Vec<u64>, room: u64) -> Vec<Span> {
+    let shown = ui.tokens.fit(text, room, .Right)
+    let kept = if shown == text { shown.len() } else { shown.len() - std.num.min(shown.len(), 3) }
+    let out: Vec<Span> = []
+    let at: u64 = 0
+    while at < shown.len() {
+        let next = std.text.cluster_bounded(shown, at, shown.len()).end
+        let lit = at < kept && marks.contains(at)
+        let n = out.len()
+        if n > 0 && out[n - 1].lit == lit { out[n - 1].text.push(shown[at..next]) } else { out.push(Span { text: shown[at..next].clone(), lit }) }
+        at = next
+    }
+    out
+}
+
+priv fn say<M>(mut v: ui.View<M>, key: str, words: str, face: u8, size: f32, color: ui.Color) {
+    v.text(key, words, v.style(blud.look.ink(face, size, color)))
+}
+
+priv fn cells_in(wide: f32, size: f32) -> u64 { (wide / (CELL * size / 13.0)).floor().to_u64() }
+
+priv fn letters<M>(mut v: ui.View<M>, key: str, text: str, marks: Vec<u64>, wide: f32, quiet: ui.Color, full: ui.Color) {
+    let off = v.style(blud.look.ink(blud.look.SIDE, 13.0, quiet))
+    let on = v.style(blud.look.ink(blud.look.SIDE_STRONG, 13.0, full))
+    let parts = spans(text, marks, cells_in(wide, 13.0))
+    v.row(key, ui.Box { w: .Fixed(wide), align: .Center }) { mut v =>
+        for i in 0..parts.len() { v.text("$i", parts[i].text, if parts[i].lit { on } else { off }) }
+    }
+}
+
+priv fn cells<M>(mut v: ui.View<M>, p: Palette, row: Row, on: bool, look: blud.look.Look, art: blud.art.Art, beat: u8, wide: f32) {
+    let e = p.entries[row.entry]
+    let faint = if on { look.quiet } else { look.faint }
+    let middle = if wide < 440.0 { "" } else if e.place != "" || e.hint == "" { e.place } else { e.note }
+    let spare = wide - 16.0 - 26.0
+    let most = if middle == "" { spare * 0.5 } else { NOTE + PLACE * 0.7 }
+    let right = ui.tokens.fit(if e.hint != "" { e.hint } else { e.note }, cells_in(most, 13.0), .Right)
+    let end = std.num.max(std.num.min(NOTE, most), right.str_width().to_f32() * CELL)
+    let left = spare - 8.0 - (if middle == "" { end } else { NOTE + 8.0 + PLACE })
+    v.row("drop", ui.Box { w: .Fixed(blud.art.BIG), h: .Fixed(blud.art.BIG) }) { mut v =>
+        if e.state is .Some(state) {
+            let drop = if state is .Needs(_) { blud.halftone.Drop.Calling } else { state.drop(beat) }
+            v.image("d", ui.Size { w: blud.art.BIG, h: blud.art.BIG }, art.drop(drop, false))
+        }
+    }
+    letters(mut v, "title", e.title, row.title, left, if p.hunting() { look.quiet } else { look.text }, look.text)
+    if middle != "" { letters(mut v, "place", middle, row.place, PLACE + NOTE - end, faint, look.text) }
+    v.row("end", ui.Box { w: .Fixed(end), justify: .End }) { mut v => say(mut v, "t", right, blud.look.SIDE, 13.0, faint) }
+}
+
+priv fn list<M>(mut v: ui.View<M>, p: Palette, look: blud.look.Look, art: blud.art.Art, beat: u8, wide: f32, room: u64, send: (move Event) -> M) {
+    let top = first(p, room)
+    let margin = if wide < 360.0 { 0.0 } else { MARGIN }
+    if p.rows.len() > room {
+        let step = room.to_f32() * blud.look.ROW / p.rows.len().to_f32()
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: wide + 3.0, y: top.to_f32() * step, w: 2.0, h: room.to_f32() * step }, fill: look.line })
+    }
+    let said = ""
+    for n in top..std.num.min(top + room, p.rows.len()) {
+        let on = n == p.chosen
+        let name = label(p, p.rows[n])
+        let style = v.style(ui.Style {
+            radius: blud.look.RADIUS
+            bg: .Some(if on { look.selected } else { look.raised })
+            hover_bg: .Some(if on { look.selected } else { ui.Color.mix_srgb(look.raised, look.selected, 0.4) })
+            pad: ui.Insets.xy(8.0, 0.0)
+        })
+        v.row_ix(n, ui.Box { h: .Fixed(blud.look.ROW), align: .Center }) { mut v =>
+            if margin > 0.0 {
+                v.row("name", ui.Box { w: .Fixed(margin), pad: ui.Insets { left: 8.0 } }) { mut v =>
+                    if name != said { say(mut v, "t", name, blud.look.SIDE, 13.0, look.faint) }
+                }
+            }
+            v.row("row", ui.Box { h: .Fill, align: .Center, gap: 8.0, style }) { mut v =>
+                v.on_click(send(.Press(n)))
+                cells(mut v, p, p.rows[n], on, look, art, beat, wide - margin)
+            }
+        }
+        said = name
+    }
+}
+
+priv fn does(p: Palette) -> str {
+    if p.rows.is_empty() { return "escape closes" }
+    match p.entries[p.rows[p.chosen].entry].group {
+        .Action => "enter runs it"
+        .Project => "enter opens it"
+        _ => "enter opens, ctrl enter opens beside"
+    }
+}
+
+priv fn nothing(p: Palette) -> (str, str) {
+    let (only, rest) = split(p.query)
+    let hint = match only {
+        .All => if rest == "" { "sessions, projects and actions show up as you add them" } else { "try fewer letters, > for actions or # for projects" }
+        .Actions => "try fewer letters, or take away the > to search everything"
+        .Projects => "try fewer letters, or take away the # to search everything"
+    }
+    let kind = match only {
+        .All => "nothing"
+        .Actions => "no action"
+        .Projects => "no project"
+    }
+    (if rest == "" { "$kind here yet" } else { "$kind matches $rest" }, hint)
+}
+
+priv fn empty<M>(mut v: ui.View<M>, p: Palette, look: blud.look.Look) {
+    let (what, hint) = nothing(p)
+    v.col("empty", ui.Box { pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 14.0 }, gap: 4.0 }) { mut v =>
+        say(mut v, "what", ui.tokens.fit(what, 80, .Right), blud.look.SIDE_STRONG, 13.0, look.text)
+        say(mut v, "hint", hint, blud.look.SIDE, 13.0, look.quiet)
+    }
+}
+
+const KEYS: [(ui.KeyIn, ui.Mods); 12] = [
+    (.Escape, ui.Mods {}),
+    (.Char(107), ui.Mods { cmd: true }),
+    (.Enter, ui.Mods {}),
+    (.Enter, ui.Mods { cmd: true }),
+    (.Down, ui.Mods {}),
+    (.Up, ui.Mods {}),
+    (.Tab, ui.Mods {}),
+    (.Tab, ui.Mods { shift: true }),
+    (.PageDown, ui.Mods {}),
+    (.PageUp, ui.Mods {}),
+    (.Home, ui.Mods { cmd: true }),
+    (.End, ui.Mods { cmd: true }),
+]
+
+pub fn draw<M>(mut v: ui.View<M>, p: Palette, look: blud.look.Look, art: blud.art.Art, beat: u8, send: (move Event) -> M) {
+    if !p.open { return }
+    let vw = v.width()
+    let vh = v.height()
+    let wide = std.num.max(std.num.min(WIDTH, vw - 32.0), 120.0)
+    let room = std.num.clamp(((vh - LINE - FOOT - EDGE * 4.0) / blud.look.ROW).to_i64(), 1, ROWS.to_i64()).to_u64()
+    let tall = LINE + room.to_f32() * blud.look.ROW + FOOT + EDGE * 2.0
+    let above = std.num.max(std.num.min(vh * 0.14, (vh - tall) * 0.5), EDGE)
+    let dim = v.style(ui.Style { overlay: true, bg: .Some(look.desk.with_alpha(0.66)) })
+    let panel = v.style(ui.Style { overlay: true, bg: .Some(look.raised), radius: blud.look.RADIUS, pad: ui.Insets.all(EDGE) })
+    let field = v.style(ui.Style { bg: .Some(look.tile), radius: blud.look.RADIUS, font: ui.Font.sized(17.0, blud.look.SIDE), color: .Some(if p.query == "" { look.faint } else { look.text }), caret_ink: .Some(look.text), pad: ui.Insets.xy(8.0, 5.0) })
+    v.stack("palette", ui.Box { h: .Fill, style: dim }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill })
+        v.on_click(send(.Key { key: .Escape, mods: ui.Mods {} }))
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: above } }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(wide), style: panel }) { mut v =>
+                v.describe_dialog()
+                for k in KEYS { v.key(k.0, k.1, send(.Key { key: k.0, mods: k.1 })) }
+                v.field("query", "find a session, project or action", p.query, ui.FieldSpec { h: .Fixed(LINE - EDGE), style: field }) { move t => send(.Typed(move t)) }
+                v.spacer("gap", .Fill, .Fixed(EDGE))
+                if p.rows.is_empty() { empty(mut v, p, look) } else {
+                    v.col("rows", ui.Box {}) { mut v => list(mut v, p, look, art, beat, wide - EDGE * 2.0, room, send) }
+                }
+                v.row("foot", ui.Box { h: .Fixed(FOOT), align: .End, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 2.0 } }) { mut v =>
+                    say(mut v, "go", ui.tokens.fit(does(p), cells_in(wide - 32.0, 12.0), .Right), blud.look.SIDE, 12.0, look.faint)
+                    v.space()
+                    if wide >= 560.0 { say(mut v, "how", "> actions, # projects", blud.look.SIDE, 12.0, look.faint) }
+                }
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Wheel { dy, .. } => .Send(send(.Wheel { dy, room }))
+                    .Down { .. } => .Send(send(.Hold))
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,754 @@
+namespace blud.net
+
+const SOCK: std.sys.Token = std.sys.Token { raw: 1 }
+const CHUNK: u64 = 262_144
+const BIGGEST: u64 = 67_108_864
+const PART: u8 = 0x1e
+const PATH: str = "/ws?orchestrationProtocol=2&frameParts=1"
+
+const SECOND: u64 = 1_000_000_000
+const PING_AFTER: u64 = 5 * SECOND
+const DEAD_AFTER: u64 = 15 * SECOND
+const OPEN_WITHIN: u64 = 15 * SECOND
+const SYNC_WITHIN: u64 = 75 * SECOND
+const ANSWER_WITHIN: u64 = 60 * SECOND
+const STEADY_AFTER: u64 = 30 * SECOND
+
+const SHELL: str = "orchestration.subscribeShell"
+const THREAD: str = "orchestration.subscribeThread"
+const CONFIG: str = "subscribeServerConfig"
+
+pub struct Broken { pub why: str }
+
+pub struct Barred { pub why: str }
+
+priv struct Watched {
+    id: str
+    request: u64 = 0
+    cursor: u64 = 0
+    strikes: u64 = 0
+    restarts: u64 = 0
+}
+
+@derive(Copy)
+priv struct Asked {
+    request: u64
+    ticket: u64
+    until: u64
+}
+
+priv struct Batch {
+    reset: bool = false
+    projects: Vec<blud.session.Project> = []
+    gone_projects: Vec<str> = []
+    touched: Set<str> = Set.new()
+}
+
+pub struct Talk {
+    pub open: bool = false
+    pub synced: bool = false
+    pub notes: Vec<blud.link.Note> = []
+    pub out: Vec<str> = []
+    sessions: Map<str, blud.session.Session> = Map.new()
+    last: u64 = 0
+    shell: u64 = 0
+    cursor: u64 = 0
+    shell_strikes: u64 = 0
+    renewals: u64 = 0
+    config: u64 = 0
+    config_again: bool = false
+    watched: Vec<Watched> = []
+    asked: Vec<Asked> = []
+    parts: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn whole(payload: str) -> bool {
+    let c = std.json.Cursor.new(payload)
+    try {
+        c.skip_value()?
+        c.at_end()
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn request_id(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let f = c.field("requestId")?
+    if f.kind()? is .Str { std.num.parse_u64(f.as_str()?) ?? 0 } else { f.as_u64()? }
+}
+
+priv fn Talk.request(mut t: Talk, tag: str, payload: str) -> u64 {
+    t.last += 1
+    t.out.push("{\"_tag\":\"Request\",\"id\":\"${t.last}\",\"tag\":${quote(tag)},\"payload\":$payload,\"headers\":[]}")
+    t.last
+}
+
+priv fn Talk.interrupt(mut t: Talk, request: u64) {
+    if t.open && request != 0 { t.out.push("{\"_tag\":\"Interrupt\",\"requestId\":\"$request\"}") }
+}
+
+priv fn Talk.ack(mut t: Talk, request: u64) { t.out.push("{\"_tag\":\"Ack\",\"requestId\":\"$request\"}") }
+
+priv fn Talk.ask_shell(mut t: Talk) {
+    let from = if t.cursor > 0 { ",\"afterSequence\":${t.cursor}" } else { "" }
+    t.shell = t.request(SHELL, "{\"requestCompletionMarker\":true,\"omitIdleSubagents\":true,\"omitOlderSettled\":true,\"acceptShellDeltas\":true$from}")
+}
+
+priv fn Talk.renew_shell(mut t: Talk) {
+    t.interrupt(t.shell)
+    t.cursor = 0
+    t.ask_shell()
+}
+
+priv fn Talk.ask_config(mut t: Talk) { t.config = t.request(CONFIG, "{\"omitKeybindings\":true,\"workspaceSnapshotsOnDemand\":true}") }
+
+priv fn Talk.ask_thread(mut t: Talk, i: u64) {
+    let w = t.watched[i].clone()
+    let from = if w.cursor > 0 { ",\"afterSequence\":${w.cursor}" } else { "" }
+    let deltas = if w.restarts < 2 { ",\"acceptTextDeltas\":true" } else { "" }
+    let payload = "{\"threadId\":${quote(w.id)},\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true$deltas$from}"
+    let request = t.request(THREAD, payload)
+    t.watched[i].request = request
+}
+
+priv fn Talk.find(t: Talk, id: str) -> Option<u64> { t.watched.find_index({ w => w.id == id }) }
+
+pub fn Talk.opened(mut t: Talk) {
+    t.open = true
+    t.synced = false
+    t.shell_strikes = 0
+    t.renewals = 0
+    t.config_again = false
+    t.notes.push(.Opened)
+    t.ask_config()
+    t.ask_shell()
+    for i in 0..t.watched.len() {
+        t.watched[i].strikes = 0
+        t.ask_thread(i)
+    }
+}
+
+pub fn Talk.closed(mut t: Talk) {
+    t.open = false
+    t.synced = false
+    t.shell = 0
+    t.config = 0
+    t.out.clear()
+    t.parts.clear()
+    for w in mut t.watched { w.request = 0 }
+    let asked = std.mem.take(mut t.asked)
+    for a in asked {
+        t.notes.push(.Failure { ticket: a.ticket, tag: "lost", why: "The connection dropped before T3 Code answered." })
+    }
+}
+
+pub fn Talk.order(mut t: Talk, move order: blud.link.Order, now: u64) {
+    match move order {
+        .Watch(id) => {
+            if t.find(id) is .Some(i) {
+                t.interrupt(t.watched[i].request)
+                t.watched[i].cursor = 0
+                t.watched[i].strikes = 0
+                t.watched[i].restarts += 1
+                if t.open { t.ask_thread(i) }
+            } else {
+                t.watched.push(Watched { id })
+                if t.open { t.ask_thread(t.watched.len() - 1) }
+            }
+        }
+        .Unwatch(id) => {
+            let .Some(i) = t.find(id) else { return }
+            t.interrupt(t.watched[i].request)
+            let _ = try t.watched.swap_remove(i)
+        }
+        .Call { ticket, tag, payload } => {
+            if !t.open {
+                t.notes.push(.Failure { ticket, tag: "offline", why: "blud is not connected to T3 Code." })
+            } else if !whole(payload) {
+                t.notes.push(.Failure { ticket, tag: "payload", why: "blud made a request that is not valid JSON." })
+            } else {
+                let request = t.request(tag, payload)
+                t.asked.push(Asked { request, ticket, until: now + ANSWER_WITHIN })
+            }
+        }
+        .Pair | .Retry => {}
+    }
+}
+
+pub fn Talk.ping(mut t: Talk) { t.out.push("{\"_tag\":\"Ping\"}") }
+
+pub fn Talk.expire(mut t: Talk, now: u64) {
+    let late: u64 = 0
+    while late < t.asked.len() && t.asked[late].until <= now {
+        t.notes.push(.Failure { ticket: t.asked[late].ticket, tag: "timeout", why: "T3 Code did not answer in time." })
+        late += 1
+    }
+    if late > 0 { t.asked.drop_front(late) }
+}
+
+pub fn Talk.hear(mut t: Talk, text: str) fails { Broken, Barred } {
+    if text.is_empty() { return }
+    if text.byte(0) == PART {
+        let rest: view str = text[1..]
+        t.parts.push_str(rest)
+        if t.parts.len() > BIGGEST { fail Broken { why: "T3 Code sent a message that is too large." } }
+        return
+    }
+    if t.parts.is_empty() { return t.read(text)? }
+    let all = std.mem.replace(mut t.parts, std.bytes.Bytes.new())
+    all.push_str(text)
+    t.read(all)?
+}
+
+priv fn Talk.read(mut t: Talk, src: [u8]) fails { Broken, Barred } {
+    let c = std.json.Cursor.new(src)
+    try {
+        if c.kind()? is .Array {
+            while c.next_elem()? is .Some(one) { t.frame(one)? }
+        } else {
+            t.frame(c)?
+        }
+    } catch {
+        std.json.Bad { .. } => {
+            t.cursor = 0
+            fail Broken { why: "T3 Code sent a message blud cannot read." }
+        }
+        _ => ?
+    }
+}
+
+priv fn Talk.frame(mut t: Talk, c: std.json.Cursor) fails { Broken, Barred, std.json.Bad } {
+    match c.field("_tag")?.as_str()? {
+        "Chunk" => t.chunk(request_id(c)?, c.field("values")?)?
+        "Exit" => t.exit(request_id(c)?, c.field("exit")?)?
+        "Defect" => fail Broken { why: "T3 Code rejected a message from blud." }
+        _ => {}
+    }
+}
+
+priv fn Talk.chunk(mut t: Talk, request: u64, values: std.json.Cursor) fails { std.json.Bad } {
+    if request == 0 { return }
+    if request == t.shell {
+        t.shell_items(values)?
+        if t.shell == request { t.ack(request) }
+        return
+    }
+    if request == t.config {
+        let _ = try t.config_items(values)
+        t.ack(request)
+        return
+    }
+    if t.watched.find_index({ w => w.request == request }) is .Some(i) {
+        let read = try t.thread_items(i, values)
+        if read is .Ok(_) { return t.ack(request) }
+        t.interrupt(request)
+        t.give_up(i, "blud cannot read this session.")
+        return
+    }
+    if t.asked.find_index({ a => a.request == request }) is .Some(i) {
+        t.interrupt(request)
+        t.notes.push(.Failure { ticket: t.asked[i].ticket, tag: "stream", why: "This request answers with a stream." })
+        t.asked.retain { a => a.request != request }
+    }
+}
+
+priv fn pick(c: std.json.Cursor, keys: [str]) -> Option<str> fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    for key in keys {
+        let .Some(f) = c.opt_field(key)? else { continue }
+        out.push_str(if out.is_empty() { "{" } else { "," })
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+        out.push_bytes(f.raw()?)
+    }
+    if out.is_empty() { return .None }
+    out.push_str("}")
+    (try out.to_str()).ok()
+}
+
+priv fn Talk.config_items(mut t: Talk, values: std.json.Cursor) fails { std.json.Bad } {
+    let each = values
+    while each.next_elem()? is .Some(item) {
+        let holder = match item.str_or("type", "")? {
+            "snapshot" => item.opt_field("config")?
+            "providerStatuses" | "settingsUpdated" => item.opt_field("payload")?
+            _ => Option<std.json.Cursor>.None
+        }
+        let .Some(h) = holder else { continue }
+        if pick(h, ["providers", "settings"])? is .Some(part) { t.notes.push(.Providers(part)) }
+    }
+}
+
+priv fn Talk.flush(mut t: Talk, mut b: Batch) {
+    let done = std.mem.replace(mut b, Batch {})
+    if !done.reset && done.touched.is_empty() && done.projects.is_empty() && done.gone_projects.is_empty() { return }
+    let sessions: Vec<blud.session.Session> = Vec.with_capacity(done.touched.len())
+    let gone: Vec<str> = []
+    for id in done.touched.items_view() {
+        if t.sessions.get_view_str(id) is .Some(s) { sessions.push(s.to_owned()) } else { gone.push(id.clone()) }
+    }
+    t.notes.push(.Sessions { reset: done.reset, projects: done.projects, sessions, gone, gone_projects: done.gone_projects })
+}
+
+priv fn read_project(c: std.json.Cursor) -> blud.session.Project {
+    let p = blud.session.Project {}
+    let _ = try p.absorb(c)
+    p
+}
+
+priv fn read_session(c: std.json.Cursor) -> blud.session.Session {
+    let s = blud.session.Session {}
+    let _ = try s.absorb(c)
+    s
+}
+
+priv fn Batch.keep_project(mut b: Batch, move p: blud.session.Project) {
+    if p.id.is_empty() { return }
+    b.projects.retain { q => q.id != p.id }
+    b.gone_projects.retain { q => q != p.id }
+    b.projects.push(move p)
+}
+
+priv fn Batch.drop_project(mut b: Batch, id: str) {
+    b.projects.retain { q => q.id != id }
+    if !b.gone_projects.contains(id) { b.gone_projects.push(id.clone()) }
+}
+
+priv fn Talk.keep(mut t: Talk, mut b: Batch, move s: blud.session.Session) {
+    if s.id.is_empty() { return }
+    let _ = b.touched.insert_str_view(s.id)
+    let id = s.id.clone()
+    t.sessions.insert(move id, move s)
+}
+
+priv fn Talk.lose(mut t: Talk, mut b: Batch, id: str) {
+    let _ = t.sessions.remove(id)
+    let _ = b.touched.insert_str_view(id)
+}
+
+priv fn Talk.replace_all(mut t: Talk, mut b: Batch, snapshot: std.json.Cursor) fails { std.json.Bad } {
+    t.sessions.clear()
+    b = Batch { reset: true }
+    if snapshot.opt_field("projects")? is .Some(list) {
+        let each = list
+        while each.next_elem()? is .Some(p) {
+            let project = read_project(p)
+            if !project.id.is_empty() { b.projects.push(move project) }
+        }
+    }
+    if snapshot.opt_field("threads")? is .Some(list) {
+        let each = list
+        while each.next_elem()? is .Some(s) { t.keep(mut b, read_session(s)) }
+    }
+    t.cursor = snapshot.u64_or("snapshotSequence", 0)?
+}
+
+priv fn Talk.patch(mut t: Talk, id: str, change: std.json.Cursor) -> bool {
+    let .Some(i) = t.sessions.index_of_str_opt(id) else { return false }
+    t.sessions.with_value_mut(i) { mut s => let _ = try s.absorb(change) }
+    true
+}
+
+priv fn Talk.shell_items(mut t: Talk, values: std.json.Cursor) fails { std.json.Bad } {
+    let b = Batch {}
+    let each = values
+    while each.next_elem()? is .Some(item) {
+        let kind = item.str_or("kind", "")?
+        if kind == "snapshot" {
+            if item.opt_field("resolvedRepositoryIdentityRoots")? is .Some(_) { continue }
+            t.replace_all(mut b, item.field("snapshot")?)?
+            continue
+        }
+        if kind == "synchronized" {
+            t.cursor = std.num.max(t.cursor, item.u64_or("throughSequence", 0)?)
+            t.flush(mut b)
+            t.synced = true
+            t.notes.push(.Synced)
+            continue
+        }
+        let at = item.u64_or("sequence", 0)?
+        if at <= t.cursor { continue }
+        let active = item.str_or("location", "active")? == "active"
+        match kind {
+            "project.updated" => b.keep_project(read_project(item.field("project")?))
+            "project.removed" => b.drop_project(item.field("projectId")?.as_str()?)
+            "thread.updated" => {
+                let s = read_session(item.field("thread")?)
+                if active { t.keep(mut b, move s) } else { t.lose(mut b, s.id) }
+            }
+            "thread.patched" => {
+                let id = item.field("threadId")?.as_str()?
+                if !active {
+                    t.lose(mut b, id)
+                } else if t.patch(id, item.field("patch")?) {
+                    let _ = b.touched.insert_str_view(id)
+                } else if t.renewals < 3 {
+                    t.renewals += 1
+                    t.renew_shell()
+                    break
+                }
+            }
+            "thread.removed" => t.lose(mut b, item.field("threadId")?.as_str()?)
+            _ => {}
+        }
+        t.cursor = at
+        t.shell_strikes = 0
+    }
+    t.flush(mut b)
+}
+
+priv fn Talk.thread_items(mut t: Talk, i: u64, values: std.json.Cursor) fails { std.json.Bad } {
+    let items: Vec<blud.thread.Event> = []
+    let each = values
+    while each.next_elem()? is .Some(item) {
+        let kind = item.str_or("kind", "")?
+        let whole_thread = kind == "snapshot"
+        let at = item.u64_or(if whole_thread { "snapshotSequence" } else { "sequence" }, 0)?
+        if !whole_thread && kind != "synchronized" {
+            if at <= t.watched[i].cursor { continue }
+            t.watched[i].strikes = 0
+        }
+        let event = if whole_thread { blud.thread.decode(item)? } else { blud.thread.decode(item) ?? .None }
+        if move event is .Some(e) && !(e is .Passed(_)) { items.push(move e) }
+        if at > 0 { t.watched[i].cursor = at }
+    }
+    if items.len() > 0 { t.notes.push(.Thread { id: t.watched[i].id.clone(), items }) }
+}
+
+priv fn Talk.give_up(mut t: Talk, i: u64, why: str) {
+    let w = t.watched.swap_remove(i) ?? return
+    t.notes.push(.ThreadLost { id: w.id, why: why.clone() })
+}
+
+priv fn answer(exit: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(v) = exit.get_field("value")? else { return "null" }
+    std.bytes.to_str(v.raw()?) ?? "null"
+}
+
+priv fn Talk.exit(mut t: Talk, request: u64, exit: std.json.Cursor) fails { Broken, Barred, std.json.Bad } {
+    if request == 0 { return }
+    let fine = exit.str_or("_tag", "")? == "Success"
+    if t.asked.find_index({ a => a.request == request }) is .Some(i) {
+        let ticket = t.asked[i].ticket
+        t.asked.retain { a => a.request != request }
+        if fine {
+            let read = try answer(exit)
+            if move read is .Ok(body) {
+                t.notes.push(.Reply { ticket, body })
+            } else {
+                t.notes.push(.Failure { ticket, tag: "unreadable", why: "T3 Code answered in a way blud cannot read." })
+            }
+        } else {
+            let f = blud.commands.Fault.read(exit)
+            t.notes.push(.Failure { ticket, tag: f.tag, why: f.text })
+        }
+        return
+    }
+    let f = if fine { blud.commands.Fault { tag: "ended", text: "T3 Code ended the updates." } } else { blud.commands.Fault.read(exit) }
+    let barred = f.tag == "EnvironmentAuthorizationError"
+    if request == t.shell {
+        if barred { fail Barred { why: f.text } }
+        t.shell_strikes += 1
+        if t.shell_strikes > 1 { fail Broken { why: f.text } }
+        t.cursor = 0
+        t.ask_shell()
+    } else if request == t.config {
+        t.config = 0
+        if !t.config_again && !barred {
+            t.config_again = true
+            t.ask_config()
+        }
+    } else if t.watched.find_index({ w => w.request == request }) is .Some(i) {
+        t.watched[i].strikes += 1
+        if barred || t.watched[i].strikes > 1 { return t.give_up(i, f.text) }
+        if f.tag == "Die" { t.watched[i].cursor = 0 }
+        t.ask_thread(i)
+    }
+}
+
+priv enum End {
+    Stopped
+    Pair
+    Closed(str)
+    Refused(str)
+}
+
+@derive(Copy)
+priv enum Turn { Going, Again, Pair, Stop }
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Broken } {
+    std.sys.Random.bytes(n) ?? fail Broken { why: "This machine has no random numbers." }
+}
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { Broken } {
+    let raw = random(4)?
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+priv fn nonce() -> [u8; 16] needs { std.sys.Random } fails { Broken } {
+    let raw = random(16)?
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = raw[i] }
+    out
+}
+
+priv fn pause_ms(failures: u64, roll: u64) -> u64 {
+    let most: u64 = if failures == 0 { 250 } else { std.num.min(1000 << std.num.min(failures, 9), 300_000) }
+    most / 2 + roll % (most / 2 + 1)
+}
+
+priv fn write_some(fd: std.os.Fd, bytes: [u8]) -> Option<u64> needs { std.sys.Net } fails { Broken } {
+    try { .Some(std.sys.Net.send_vectored2(fd, bytes, [])?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock { .None } else { fail Broken { why: "The connection to T3 Code broke." } }
+        }
+    }
+}
+
+priv fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { Broken } {
+    try { .Some(std.sys.Net.recv_upto(fd, mut into, CHUNK)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock { .None } else { fail Broken { why: "The connection to T3 Code broke." } }
+        }
+    }
+}
+
+priv fn push_out(fd: std.os.Fd, mut c: http.WsClient, mut t: Talk) -> bool
+    needs { std.sys.Net, std.sys.Random } fails { Broken } {
+    for text in t.out {
+        let m = mask()?
+        c.send_text(text, m) ?? fail Broken { why: "The connection to T3 Code closed." }
+    }
+    t.out.clear()
+    while c.has_pending_reply() {
+        let m = mask()?
+        let _ = c.encode_next_reply(m)
+    }
+    while c.has_tx() {
+        let .Some(n) = write_some(fd, c.tx_view())? else { return false }
+        c.consume_tx(n)
+    }
+    true
+}
+
+priv fn watch(mut p: std.sys.Poller, fd: std.os.Fd, fresh: bool, writes: bool) needs { std.sys.Poll } fails { Broken } {
+    let base = std.sys.Interest.of(.Readable)
+    let want = if writes { base.with(.Writable) } else { base }
+    try {
+        if fresh {
+            std.sys.Poll.register_fd(mut p, fd.borrow(), SOCK, want)?
+        } else {
+            std.sys.Poll.modify_fd(mut p, fd.borrow(), SOCK, want)?
+        }
+    } catch { std.sys.IoError { .. } => fail Broken { why: "The connection to T3 Code cannot be watched." } }
+}
+
+priv fn tell_all(link: blud.link.Link, mut t: Talk) needs { blud.link.UiWake } {
+    let notes = std.mem.take(mut t.notes)
+    for n in move notes { link.tell(move n) }
+}
+
+priv fn take_orders(link: blud.link.Link, mut t: Talk) -> Turn needs { std.sys.Clock } {
+    let turn: Turn = .Going
+    loop {
+        match move link.next() {
+            .Ok(order) => match move order {
+                .Pair => return .Pair
+                .Retry => turn = .Again
+                other => t.order(move other, std.sys.Clock.now())
+            }
+            .Err(q) => return if q is .Shut { .Stop } else { turn }
+        }
+    }
+}
+
+priv fn refusal(e: http.WsError) -> End {
+    match e {
+        .BadUpgrade { status, .. } => match status {
+            400 | 401 | 403 => .Refused("T3 Code no longer accepts blud's sign-in.")
+            426 => .Refused("This T3 Code server speaks another protocol version.")
+            _ => .Closed("T3 Code refused the connection ($status).")
+        }
+        _ => .Closed("T3 Code broke off the connection.")
+    }
+}
+
+@derive(Copy)
+priv struct Pulse {
+    began: u64
+    heard: u64
+    pinged: u64 = 0
+}
+
+priv fn next_beat(p: Pulse, t: Talk) -> u64 {
+    let at = if !t.open {
+        p.began + OPEN_WITHIN
+    } else if p.pinged == 0 {
+        p.heard + PING_AFTER
+    } else {
+        std.num.max(p.heard + DEAD_AFTER, p.pinged + PING_AFTER)
+    }
+    if t.open && !t.synced { at = std.num.min(at, p.began + SYNC_WITHIN) }
+    if t.asked.len() > 0 { at = std.num.min(at, t.asked[0].until) }
+    at
+}
+
+priv fn beat(mut p: Pulse, mut t: Talk, now: u64) fails { Broken } {
+    t.expire(now)
+    if !t.open {
+        if now >= p.began + OPEN_WITHIN { fail Broken { why: "T3 Code did not open the connection in time." } }
+        return
+    }
+    if !t.synced && now >= p.began + SYNC_WITHIN { fail Broken { why: "T3 Code did not send its sessions in time." } }
+    if p.pinged == 0 {
+        if now >= p.heard + PING_AFTER {
+            t.ping()
+            p.pinged = now
+        }
+    } else if now >= p.heard + DEAD_AFTER && now >= p.pinged + PING_AFTER {
+        fail Broken { why: "T3 Code stopped answering." }
+    }
+}
+
+priv fn listen(link: blud.link.Link, mut p: std.sys.Poller, fd: std.os.Fd, mut t: Talk, host: str, token: str) -> End
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, blud.link.UiWake } fails { Broken, Barred } {
+    let limits = http.WsClientConfig { max_frame_bytes: BIGGEST, max_message_bytes: BIGGEST }
+    let key = nonce()?
+    let c = http.WsClient.connect(host, PATH, key, [("Authorization", "Bearer $token")], .None, limits) ?? return .Refused("The saved sign-in is damaged.")
+    watch(mut p, fd, true, true)?
+    let armed = true
+    let ready: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(CHUNK)
+    let pulse = Pulse { began: std.sys.Clock.now(), heard: std.sys.Clock.now() }
+    loop {
+        match take_orders(link, mut t) {
+            .Stop => return .Stopped
+            .Pair => return .Pair
+            _ => {}
+        }
+        tell_all(link, mut t)
+        let clear = push_out(fd, mut c, mut t)?
+        if armed == clear {
+            armed = !clear
+            watch(mut p, fd, false, armed)?
+        }
+        let now = std.sys.Clock.now()
+        let next = next_beat(pulse, t)
+        let _ = std.sys.Poll.wait(mut p, mut ready, .Some(if next > now { next - now } else { 0 })) ?? fail Broken { why: "The connection to T3 Code cannot be watched." }
+        if std.tasks.scope_cancelled() { return .Stopped }
+        let readable = false
+        for e in ready { if e.token == SOCK && (e.readable || e.hangup) { readable = true } }
+        while readable {
+            buf.clear()
+            let .Some(n) = read_some(fd, mut buf)? else { break }
+            pulse.heard = std.sys.Clock.now()
+            pulse.pinged = 0
+            let events: Vec<http.WsEvent> = []
+            let bad: Option<End> = .None
+            if n == 0 {
+                c.on_eof(mut events)
+            } else {
+                try { c.receive(buf, mut events)? } catch { e => bad = .Some(refusal(e)) }
+            }
+            for e in events {
+                match e {
+                    .Opened { .. } => t.opened()
+                    .Message(m) => if m is .Text(text) { t.hear(text)? }
+                    .Closed(_) => return .Closed("T3 Code closed the connection.")
+                    _ => {}
+                }
+            }
+            if move bad is .Some(end) { return move end }
+            tell_all(link, mut t)
+            if n < CHUNK { break }
+        }
+        beat(mut pulse, mut t, std.sys.Clock.now())?
+    }
+}
+
+priv fn dial(link: blud.link.Link, mut p: std.sys.Poller, mut t: Talk, places: blud.auth.Places) -> End
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, blud.link.UiWake } {
+    let port = try { blud.auth.port(places)? } catch { blud.auth.Trouble { why } => return .Closed(why.clone()) }
+    let found = try { blud.auth.token(places)? } catch { blud.auth.Trouble { why } => return .Refused(why.clone()) }
+    let .Some(token) = found else { return .Refused("blud is not paired with T3 Code yet.") }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 })) ?? return .Closed("T3 Code is not running.")
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? return .Closed("The connection to T3 Code cannot be watched.")
+    defer { let _ = try std.sys.Poll.deregister_fd(mut p, fd.borrow()) }
+    try { listen(link, mut p, fd, mut t, "127.0.0.1:$port", token)? } catch {
+        Broken { why } => .Closed(why.clone())
+        Barred { why } => .Refused(why.clone())
+    }
+}
+
+priv fn rest(link: blud.link.Link, mut p: std.sys.Poller, mut t: Talk, until: Option<u64>) -> Turn
+    needs { std.sys.Poll, std.sys.Clock, blud.link.UiWake } {
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        let turn = take_orders(link, mut t)
+        tell_all(link, mut t)
+        if !(turn is .Going) { return turn }
+        let now = std.sys.Clock.now()
+        if until is .Some(end) && now >= end { return .Going }
+        let wait = if until is .Some(end) { Option<u64>.Some(end - now) } else { Option<u64>.None }
+        let _ = std.sys.Poll.wait(mut p, mut ready, wait) ?? return .Stop
+        if std.tasks.scope_cancelled() { return .Stop }
+    }
+}
+
+pub fn serve(link: blud.link.Link, places: blud.auth.Places)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
+        std.tasks.Tasks, blud.link.UiWake
+    } {
+    let .Some(p) = link.poller() else { return }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let t = Talk {}
+    let failures: u64 = 0
+    loop {
+        let began = std.sys.Clock.now()
+        let end = dial(link, mut p, mut t, places)
+        let was_open = t.open
+        t.closed()
+        tell_all(link, mut t)
+        let turn: Turn = match move end {
+            .Stopped => return
+            .Pair => .Pair
+            .Refused(why) => {
+                failures = 0
+                link.tell(.Refused { why })
+                rest(link, mut p, mut t, .None)
+            }
+            .Closed(why) => {
+                if was_open && std.sys.Clock.now() - began >= STEADY_AFTER { failures = 0 }
+                if !was_open && failures == 0 { failures = 1 }
+                let roll = std.sys.Clock.now() / 1000
+                let ms = pause_ms(failures, roll)
+                failures += 1
+                link.tell(.Lost { why, retry_ms: ms })
+                rest(link, mut p, mut t, .Some(std.sys.Clock.now() + ms * 1_000_000))
+            }
+        }
+        while turn is .Pair {
+            let trouble = try {
+                blud.auth.pair(places)?
+                ""
+            } catch { blud.auth.Trouble { why } => why.clone() }
+            let queued = take_orders(link, mut t)
+            while queued is .Pair { queued = take_orders(link, mut t) }
+            if queued is .Stop { return }
+            if trouble.is_empty() {
+                turn = .Again
+            } else {
+                link.tell(.Refused { why: trouble })
+                turn = if queued is .Again { .Again } else { rest(link, mut p, mut t, .None) }
+            }
+        }
+        if turn is .Stop { return }
+        if turn is .Again { failures = 0 }
+    }
+}

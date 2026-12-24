@@ -1,0 +1,764 @@
+namespace blud.composer
+
+const CELL: f32 = 7.8
+const LINE: f32 = 20.0
+const SIDES: f32 = 12.0
+const ENDS: f32 = 8.0
+const TAB: u64 = 4
+const NOTE: f32 = 12.0
+const NOTE_CELL: f32 = 6.744
+const PAUSE: u64 = 1_500_000_000
+const STEPS: u64 = 400
+const GLANCE: u64 = 2000
+const LEAST: f32 = 124.8
+
+@derive(Copy, Eq, Show)
+pub enum Way { Left, Right, WordLeft, WordRight, Up, Down, Home, End, Top, Bottom }
+
+@derive(Copy, Eq, Show)
+pub enum Unit { Cell, Word, Line }
+
+@derive(Copy, Eq, Show)
+pub enum Run { None, Type, Rub, Cut }
+
+@derive(Eq, Show)
+pub enum Act { Nothing, Changed, Enter, Leave, Send, SendOther, Copy(str), Paste }
+
+@derive(Eq, Show)
+pub enum Verb {
+    Enter
+    Leave
+    Send
+    SendOther
+    Type(str)
+    Compose { text: str, caret: u64 }
+    Go { way: Way, keep: bool }
+    Rub(Way)
+    Undo
+    Redo
+    All
+    Copy
+    Cut
+    Paste
+    Press { clicks: u32, keep: bool }
+    Drag
+    Drop
+    Wheel(f32)
+}
+
+@derive(Eq, Show)
+pub struct Frame {
+    pub width: f32
+    pub most: u64 = 8
+    pub focused: bool = false
+    pub caret: bool = true
+    pub placeholder: str = ""
+    pub hint: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub from: u64
+    pub to: u64
+    pub cells: u64
+    pub soft: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Grab {
+    pub unit: Unit
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Eq, Show)
+pub struct Step {
+    pub at: u64
+    pub gone: str
+    pub came: str
+    pub caret: u64
+    pub mark: u64
+}
+
+@derive(Eq, Show)
+pub struct Draft {
+    pub text: str = ""
+    pub caret: u64 = 0
+    pub mark: u64 = 0
+    pub preedit: str = ""
+    pub preedit_caret: u64 = 0
+    pub rev: u64 = 0
+    pub top: f32 = 0.0
+    pub follow: bool = true
+    pub hug: bool = false
+    pub goal: Option<f32> = .None
+    pub grab: Option<Grab> = .None
+    pub steps: Vec<Step> = []
+    pub done: u64 = 0
+    pub run: Run = .None
+    pub run_at: u64 = 0
+}
+
+priv struct Plan {
+    text: str
+    caret: u64
+    lines: Vec<Line>
+    row: u64
+    rows: u64
+    foot: bool
+    top: f32
+}
+
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+pub fn clean(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let past: std.text.Char = 0
+    for c in text.chars() {
+        if c == '\r' || c == 0x85 || c == 0x2028 || c == 0x2029 || c == '\n' && past != '\r' {
+            out.push("\n")
+        } else if c == '\t' || c >= ' ' && (c < 127 || c >= 160) {
+            out.push(std.text.from_scalar(c))
+        }
+        past = c
+    }
+    out
+}
+
+priv fn advance(s: str, at: u64, col: u64) -> (u64, u64) {
+    let b = s.byte(at)
+    if b == '\t' { return (at + 1, TAB - col % TAB) }
+    if b < 128 && (at + 1 == s.len() || s.byte(at + 1) < 128) { return (at + 1, 1) }
+    let next = std.text.next_grapheme(s, at)
+    (next, std.text.str_width_range(s, at, next))
+}
+
+pub fn wrap(s: str, cols: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let cells: u64 = 0
+    let gap: u64 = 0
+    let gap_cells: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == '\n' {
+            out.push(Line { from, to: at, cells, soft: false })
+            at += 1
+            from = at
+            cells = 0
+            gap = at
+            continue
+        }
+        let (next, w) = advance(s, at, cells)
+        if blank(s.byte(at)) {
+            cells += w
+            at = next
+            gap = at
+            gap_cells = cells
+        } else if cells > 0 && cells + w > cols {
+            if gap > from {
+                out.push(Line { from, to: gap, cells: gap_cells, soft: true })
+                from = gap
+                cells -= gap_cells
+            } else {
+                out.push(Line { from, to: at, cells, soft: true })
+                from = at
+                cells = 0
+            }
+            gap = from
+        } else {
+            cells += w
+            at = next
+        }
+    }
+    out.push(Line { from, to: at, cells, soft: false })
+    out
+}
+
+priv fn line_of(lines: Vec<Line>, at: u64, hug: bool) -> u64 {
+    let i = lines.len() - 1
+    while i > 0 && lines[i].from > at { i -= 1 }
+    if hug && i > 0 && lines[i].from == at && lines[i - 1].soft { i - 1 } else { i }
+}
+
+priv fn cells_to(s: str, line: Line, pos: u64) -> u64 {
+    let at = line.from
+    let col: u64 = 0
+    while at < pos && at < line.to {
+        let (next, w) = advance(s, at, col)
+        at = next
+        col += w
+    }
+    col
+}
+
+priv fn at_cell(s: str, line: Line, x: f32) -> u64 {
+    let at = line.from
+    let col: u64 = 0
+    while at < line.to {
+        let (next, w) = advance(s, at, col)
+        if x < col.to_f32() + w.to_f32() * 0.5 { return at }
+        at = next
+        col += w
+    }
+    at
+}
+
+priv fn under(s: str, line: Line, x: f32) -> u64 {
+    let at = line.from
+    let col: u64 = 0
+    while at < line.to {
+        let (next, w) = advance(s, at, col)
+        col += w
+        if next >= line.to || x < col.to_f32() { return at }
+        at = next
+    }
+    at
+}
+
+priv fn class(s: str, at: u64) -> u8 {
+    let b = s.byte(at)
+    if blank(b) { return 0 }
+    if b < 128 { return if std.text.is_ascii_alnum(b) || b == '_' { 1 } else { 2 } }
+    let c = std.text.decode_char(s, at).c
+    if std.text.is_whitespace(c) { 0 } else if std.text.is_alphanumeric(c) { 1 } else { 2 }
+}
+
+priv fn word_left(s: str, from: u64) -> u64 {
+    let at = from
+    while at > 0 && class(s, std.text.prev_grapheme(s, at)) == 0 { at = std.text.prev_grapheme(s, at) }
+    if at == 0 { return 0 }
+    let kind = class(s, std.text.prev_grapheme(s, at))
+    while at > 0 && class(s, std.text.prev_grapheme(s, at)) == kind { at = std.text.prev_grapheme(s, at) }
+    at
+}
+
+priv fn word_right(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && class(s, at) == 0 { at = std.text.next_grapheme(s, at) }
+    if at == s.len() { return at }
+    let kind = class(s, at)
+    while at < s.len() && class(s, at) == kind { at = std.text.next_grapheme(s, at) }
+    at
+}
+
+priv fn line_around(s: str, at: u64) -> (u64, u64) {
+    let from = std.text.rskip_bytes(s, at) { b => b != '\n' }
+    let to = std.text.skip_bytes(s, at) { b => b != '\n' }
+    (from, to)
+}
+
+priv fn word_around(s: str, at: u64) -> (u64, u64) {
+    let (first, last) = line_around(s, at)
+    if first == last { return (at, at) }
+    let kind = class(s, at)
+    let from = at
+    let to = at
+    while from > first && class(s, std.text.prev_grapheme(s, from)) == kind { from = std.text.prev_grapheme(s, from) }
+    while to < last && class(s, to) == kind { to = std.text.next_grapheme(s, to) }
+    (from, to)
+}
+
+priv fn around(s: str, at: u64, unit: Unit) -> (u64, u64) {
+    match unit {
+        .Cell => (at, at)
+        .Word => word_around(s, at)
+        .Line => line_around(s, at)
+    }
+}
+
+pub fn lines_in(h: f32) -> u64 { std.num.max(((h - ENDS * 2.0) / LINE).floor(), 1.0).to_u64() }
+
+priv fn Frame.room(f: Frame) -> f32 { std.num.max(f.width - SIDES * 2.0, CELL) }
+
+priv fn cols(f: Frame) -> u64 { cells_in(f.room()) }
+
+priv fn Frame.beside(f: Frame) -> f32 { if f.hint == "" { f.room() } else { f.room() - f.hint.str_width().to_f32() * NOTE_CELL - CELL * 3.0 } }
+
+priv fn cells_in(w: f32) -> u64 { std.num.max((w / CELL + 0.01).floor(), 1.0).to_u64() }
+
+pub fn Draft.of(text: str) -> Draft {
+    let kept = clean(text)
+    let end = kept.len()
+    Draft { text: move kept, caret: end, mark: end }
+}
+
+pub fn Draft.is_blank(d: Draft) -> bool { d.text.trim_view().is_empty() }
+
+pub fn Draft.range(d: Draft) -> (u64, u64) { (std.num.min(d.caret, d.mark), std.num.max(d.caret, d.mark)) }
+
+pub fn Draft.selected(d: Draft) -> str from {} {
+    let (from, to) = d.range()
+    d.text[from..to].clone()
+}
+
+pub fn Draft.take(mut d: Draft) -> str {
+    let rev = d.rev + 1
+    let old = std.mem.replace(mut d, Draft { rev })
+    old.text.clone()
+}
+
+priv fn spliced(s: str, from: u64, to: u64, with: str) -> str {
+    let out = std.text.with_capacity(s.len() + with.len())
+    out.push(s[..from])
+    out.push(with)
+    out.push(s[to..])
+    out
+}
+
+priv fn Draft.shown(d: Draft) -> str {
+    if d.preedit == "" { d.text.clone() } else { spliced(d.text, d.caret, d.caret, d.preedit) }
+}
+
+priv fn plan(d: Draft, f: Frame) -> Plan {
+    let text = d.shown()
+    let caret = d.caret + d.preedit_caret
+    let lines = wrap(text, cols(f))
+    let row = line_of(lines, caret, d.hug)
+    let rows = std.num.min(lines.len(), std.num.max(f.most, 1))
+    let last = lines[lines.len() - 1].cells.to_f32() * CELL
+    let foot = f.hint != "" && (lines.len() > rows || std.num.max(last, LEAST) > f.beside())
+    let top = d.top
+    let y = row.to_f32() * LINE
+    let tall = rows.to_f32() * LINE
+    if d.follow { top = std.num.clamp(top, y + LINE - tall, y) }
+    top = std.num.clamp(top, 0.0, lines.len().to_f32() * LINE - tall)
+    Plan { text: move text, caret, lines: move lines, row, rows, foot, top }
+}
+
+priv fn Plan.height(p: Plan, f: Frame) -> f32 {
+    let rows = if f.focused { p.rows + (if p.foot { 1 } else { 0 }) } else { 1 }
+    rows.to_f32() * LINE + ENDS * 2.0
+}
+
+priv fn Plan.hit(p: Plan, x: f32, y: f32, unit: Unit) -> (u64, bool) {
+    let last = (p.lines.len() - 1).to_f32()
+    let row = std.num.clamp(((y - ENDS + p.top) / LINE).floor(), 0.0, last).to_u64()
+    let line = p.lines[row]
+    if !(unit is .Cell) { return (under(p.text, line, (x - SIDES) / CELL), false) }
+    let at = at_cell(p.text, line, (x - SIDES) / CELL)
+    (at, line.soft && at == line.to)
+}
+
+priv fn caret_x(p: Plan, f: Frame) -> f32 {
+    std.num.min(cells_to(p.text, p.lines[p.row], p.caret), cols(f)).to_f32() * CELL
+}
+
+pub fn Draft.height(d: Draft, f: Frame) -> f32 { if f.focused { plan(d, f).height(f) } else { LINE + ENDS * 2.0 } }
+
+pub fn Draft.caret_box(d: Draft, f: Frame) -> ui.Rect {
+    let p = plan(d, f)
+    ui.Rect { x: SIDES + caret_x(p, f) - 1.0, y: ENDS + p.row.to_f32() * LINE - p.top, w: 2.0, h: LINE }
+}
+
+priv fn Draft.put(mut d: Draft, mark: u64, caret: u64, hug: bool, goal: Option<f32>) {
+    if d.mark != mark || d.caret != caret || d.hug != hug || !d.follow { d.rev += 1 }
+    d.mark = mark
+    d.caret = caret
+    d.hug = hug
+    d.goal = goal
+    d.follow = true
+    d.run = .None
+}
+
+priv fn Draft.splice(mut d: Draft, from: u64, to: u64, with: str) {
+    d.text = spliced(d.text, from, to, with)
+    d.grab = .None
+    d.rev += 1
+}
+
+priv fn Draft.merge(mut d: Draft, from: u64, to: u64, with: str, run: Run, now: u64) -> bool {
+    if run is .None || run != d.run || d.steps.is_empty() || now > d.run_at + PAUSE { return false }
+    let gone = d.text[from..to].clone()
+    let i = d.steps.len() - 1
+    let at = d.steps[i].at
+    match run {
+        .Type => {
+            let came = d.steps[i].came.len()
+            if gone != "" || with == "" || came == 0 || at + came != from { return false }
+            if blank(with.byte(0)) && !blank(d.steps[i].came.byte(came - 1)) { return false }
+            d.steps[i].came.push(with)
+        }
+        .Rub => {
+            if to != at { return false }
+            gone.push(d.steps[i].gone)
+            d.steps[i].gone = move gone
+            d.steps[i].at = from
+        }
+        _ => {
+            if from != at { return false }
+            d.steps[i].gone.push(gone)
+        }
+    }
+    true
+}
+
+priv fn Draft.replace(mut d: Draft, from: u64, to: u64, with: str, run: Run, now: u64) {
+    if from == to && with == "" { return }
+    d.steps.truncate(d.done)
+    if !d.merge(from, to, with, run, now) {
+        if d.steps.len() == STEPS { let _ = try d.steps.remove(0) }
+        d.steps.push(Step { at: from, gone: d.text[from..to].clone(), came: with.clone(), caret: d.caret, mark: d.mark })
+    }
+    d.done = d.steps.len()
+    d.splice(from, to, with)
+    let end = from + with.len()
+    d.put(end, end, false, .None)
+    d.run = run
+    d.run_at = now
+}
+
+pub fn Draft.write(mut d: Draft, text: str) {
+    let (from, to) = d.range()
+    d.preedit = ""
+    d.preedit_caret = 0
+    d.replace(from, to, clean(text), .None, 0)
+}
+
+pub fn Draft.undo(mut d: Draft) {
+    if d.done == 0 { return }
+    d.done -= 1
+    let s = d.steps[d.done].clone()
+    d.splice(s.at, s.at + s.came.len(), s.gone)
+    d.put(s.mark, s.caret, false, .None)
+}
+
+pub fn Draft.redo(mut d: Draft) {
+    if d.done == d.steps.len() { return }
+    let s = d.steps[d.done].clone()
+    d.done += 1
+    d.splice(s.at, s.at + s.gone.len(), s.came)
+    let end = s.at + s.came.len()
+    d.put(end, end, false, .None)
+}
+
+priv fn Draft.toward(d: Draft, way: Way) -> u64 {
+    let at = d.caret
+    match way {
+        .Left => if at == 0 { 0 } else { std.text.prev_grapheme(d.text, at) }
+        .Right => if at == d.text.len() { at } else { std.text.next_grapheme(d.text, at) }
+        .WordLeft => word_left(d.text, at)
+        .WordRight => word_right(d.text, at)
+        .Bottom => d.text.len()
+        _ => 0
+    }
+}
+
+priv fn Draft.climb(mut d: Draft, down: bool, keep: bool, f: Frame) {
+    let p = plan(d, f)
+    let goal = d.goal ?? cells_to(p.text, p.lines[p.row], p.caret).to_f32()
+    let edge = if down { p.row + 1 == p.lines.len() } else { p.row == 0 }
+    let line = p.lines[if edge { p.row } else if down { p.row + 1 } else { p.row - 1 }]
+    let to = if !edge { at_cell(p.text, line, goal) } else if down { d.text.len() } else { 0 }
+    d.put(if keep { d.mark } else { to }, to, !edge && line.soft && to == line.to, .Some(goal))
+}
+
+priv fn Draft.go(mut d: Draft, way: Way, keep: bool, f: Frame) {
+    let (from, to) = d.range()
+    match way {
+        .Up | .Down => d.climb(way is .Down, keep, f)
+        .Home | .End => {
+            let p = plan(d, f)
+            let line = p.lines[p.row]
+            let at = if way is .Home { line.from } else { line.to }
+            d.put(if keep { d.mark } else { at }, at, way is .End && line.soft, .None)
+        }
+        .Left if !keep && from != to => d.put(from, from, false, .None)
+        .Right if !keep && from != to => d.put(to, to, false, .None)
+        _ => {
+            let at = d.toward(way)
+            d.put(if keep { d.mark } else { at }, at, false, .None)
+        }
+    }
+}
+
+priv fn Draft.rub(mut d: Draft, way: Way, now: u64) {
+    let (from, to) = d.range()
+    if from != to {
+        d.replace(from, to, "", .None, now)
+        return
+    }
+    let at = d.toward(way)
+    let run: Run = match way {
+        .Left => .Rub
+        .Right => .Cut
+        _ => .None
+    }
+    d.replace(std.num.min(at, d.caret), std.num.max(at, d.caret), "", run, now)
+}
+
+priv fn Draft.reach(mut d: Draft, at: u64, hug: bool) {
+    let .Some(g) = d.grab else { return }
+    let (from, to) = around(d.text, at, g.unit)
+    let back = from < g.from
+    let caret = if back { from } else { to }
+    d.put(if back { g.to } else { g.from }, caret, hug && caret == at, .None)
+}
+
+priv fn Draft.press(mut d: Draft, x: f32, y: f32, clicks: u32, keep: bool, f: Frame) {
+    let p = plan(d, f)
+    if !f.focused && p.lines.len() > 1 { return }
+    let unit: Unit = match clicks % 3 {
+        2 => .Word
+        0 => .Line
+        _ => .Cell
+    }
+    let (at, hug) = p.hit(x, std.num.clamp(y, ENDS, ENDS + p.rows.to_f32() * LINE - 1.0), unit)
+    let (from, to) = if keep && unit is .Cell { (d.mark, d.mark) } else { around(d.text, at, unit) }
+    d.grab = .Some(Grab { unit, from, to })
+    d.reach(at, hug)
+}
+
+priv fn Draft.drag(mut d: Draft, x: f32, y: f32, f: Frame) {
+    let .Some(g) = d.grab else { return }
+    let (at, hug) = plan(d, f).hit(x, y, g.unit)
+    if g.unit is .Cell && at == d.caret && hug == d.hug { return }
+    d.reach(at, hug)
+}
+
+priv fn Draft.wheel(mut d: Draft, dy: f32, f: Frame) {
+    let p = plan(d, f)
+    let top = std.num.clamp(p.top + dy, 0.0, (p.lines.len() - p.rows).to_f32() * LINE)
+    if top == p.top { return }
+    d.top = top
+    d.follow = false
+    d.rev += 1
+}
+
+priv fn Draft.compose(mut d: Draft, text: str, caret: u64, now: u64) {
+    let (from, to) = d.range()
+    if text != "" { d.replace(from, to, "", .None, now) }
+    let flat = clean(text).replace("\n", " ")
+    d.preedit_caret = flat.floor_char_boundary(std.num.min(caret, flat.len()))
+    d.preedit = move flat
+    d.follow = true
+    d.rev += 1
+}
+
+priv fn Draft.hush(mut d: Draft) {
+    if d.preedit == "" { return }
+    d.preedit = ""
+    d.preedit_caret = 0
+    d.rev += 1
+}
+
+priv fn bare(m: ui.Mods) -> bool { !(m.cmd || m.opt || m.ctrl) }
+
+priv fn chord(key: ui.KeyIn, m: ui.Mods) -> Option<Verb> {
+    if m.opt || m.ctrl { return .None }
+    let keep = m.shift
+    match key {
+        .Enter => .Some(if m.cmd { .SendOther } else if keep { .Type("\n") } else { .Send })
+        .Escape => if m.cmd || keep { .None } else { .Some(.Leave) }
+        .Space => if m.cmd { .None } else { .Some(.Type(" ")) }
+        .Left => .Some(.Go { way: if m.cmd { .WordLeft } else { .Left }, keep })
+        .Right => .Some(.Go { way: if m.cmd { .WordRight } else { .Right }, keep })
+        .Up => if m.cmd { .None } else { .Some(.Go { way: .Up, keep }) }
+        .Down => if m.cmd { .None } else { .Some(.Go { way: .Down, keep }) }
+        .Home => .Some(.Go { way: if m.cmd { .Top } else { .Home }, keep })
+        .End => .Some(.Go { way: if m.cmd { .Bottom } else { .End }, keep })
+        .Backspace => .Some(.Rub(if m.cmd { .WordLeft } else { .Left }))
+        .Delete => .Some(.Rub(if m.cmd { .WordRight } else { .Right }))
+        .Char { ch } => if m.cmd { letter(ch, keep) } else { .Some(.Type(std.text.from_scalar(ch))) }
+        _ => .None
+    }
+}
+
+priv fn letter(ch: u32, shift: bool) -> Option<Verb> {
+    match ch {
+        'v' => .Some(.Paste)
+        'z' => .Some(if shift { .Redo } else { .Undo })
+        'a' if !shift => .Some(.All)
+        'c' if !shift => .Some(.Copy)
+        'x' if !shift => .Some(.Cut)
+        'y' if !shift => .Some(.Redo)
+        _ => .None
+    }
+}
+
+priv fn Draft.scrolls(d: Draft, f: Frame) -> bool {
+    let p = plan(d, f)
+    p.lines.len() > p.rows
+}
+
+priv fn Draft.typed(d: Draft, e: ui.InputEvent, f: Frame) -> Option<Verb> {
+    match e.kind {
+        .Text { text } => if bare(e.mods) { .Some(.Type(text.clone())) } else { .None }
+        .Composing { text, caret } => if text == "" && d.preedit == "" { .None } else { .Some(.Compose { text: text.clone(), caret }) }
+        .Wheel { dx, dy, .. } => if bare(e.mods) && !e.mods.shift && dy.abs() > dx.abs() && d.scrolls(f) { .Some(.Wheel(dy)) } else { .None }
+        .Key { key, repeat } => {
+            if repeat && key is .Enter && !e.mods.shift { return .None }
+            let v = chord(key, e.mods)
+            if d.caret == d.mark && (v == .Some(.Copy) || v == .Some(.Cut)) { .None } else { move v }
+        }
+        _ => .None
+    }
+}
+
+pub fn Draft.verb(d: Draft, e: ui.InputEvent, f: Frame) -> Option<Verb> {
+    match e.kind {
+        .Focus => .Some(.Enter)
+        .Blur => .Some(.Leave)
+        .Down { button, clicks } => if button is .Left && bare(e.mods) { .Some(.Press { clicks, keep: e.mods.shift }) } else { .None }
+        .Move => if d.grab is .Some(_) { .Some(.Drag) } else { .None }
+        .Up { .. } | .Cancel => if d.grab is .Some(_) { .Some(.Drop) } else { .None }
+        _ => if f.focused { d.typed(e, f) } else { .None }
+    }
+}
+
+priv fn Draft.perform(mut d: Draft, verb: Verb, e: ui.InputEvent, f: Frame) -> Act {
+    let (from, to) = d.range()
+    match verb {
+        .Enter => return .Enter
+        .Send => return if d.is_blank() { .Nothing } else { .Send }
+        .SendOther => return if d.is_blank() { .Nothing } else { .SendOther }
+        .Paste => return .Paste
+        .Copy => return .Copy(d.selected())
+        .Leave => {
+            d.grab = .None
+            d.run = .None
+            return .Leave
+        }
+        .Cut => {
+            let gone = d.selected()
+            d.replace(from, to, "", .None, e.time_ns)
+            return .Copy(move gone)
+        }
+        .Press { clicks, keep } => {
+            d.press(e.x, e.y, clicks, keep, f)
+            if !f.focused { return .Enter }
+        }
+        .Type(text) => d.replace(from, to, clean(text), .Type, e.time_ns)
+        .Compose { text, caret } => d.compose(text, caret, e.time_ns)
+        .Go { way, keep } => d.go(way, keep, f)
+        .Rub(way) => d.rub(way, e.time_ns)
+        .Undo => d.undo()
+        .Redo => d.redo()
+        .All => d.put(0, d.text.len(), false, .None)
+        .Drag => d.drag(e.x, e.y, f)
+        .Drop => d.grab = .None
+        .Wheel(dy) => d.wheel(dy, f)
+    }
+    .Changed
+}
+
+pub fn Draft.on(mut d: Draft, e: ui.InputEvent, f: Frame) -> Act {
+    let .Some(verb) = d.verb(e, f) else { return .Nothing }
+    let rev = d.rev
+    if !(verb is .Compose { .. } | .Wheel(_) | .Drop | .Enter) { d.hush() }
+    let act = d.perform(verb, e, f)
+    if f.focused { d.top = plan(d, f).top }
+    if act is .Changed && d.rev == rev { .Nothing } else { move act }
+}
+
+priv fn paint<Msg>(mut v: ui.View<Msg>, words: str, x: f32, y: f32, cells: u64, color: ui.Color) {
+    if words == "" { return }
+    let _ = v.paint_text(words, ui.PaintText {
+        at: ui.Rect { x, y, w: (cells + 1).to_f32() * CELL, h: LINE }
+        color
+        font: ui.Font.sized(13.0, blud.look.TEXT)
+    })
+}
+
+priv fn even(s: str, at: u64, next: u64) -> bool {
+    let b = s.byte(at)
+    if next == at + 1 { b != '\t' } else { next == at + 2 && b >= 0xC3 && b <= 0xC9 }
+}
+
+priv fn paint_line<Msg>(mut v: ui.View<Msg>, s: str, line: Line, x: f32, y: f32, color: ui.Color) {
+    let at = line.from
+    let col: u64 = 0
+    let start = at
+    let start_col: u64 = 0
+    while at < line.to {
+        let (next, w) = advance(s, at, col)
+        if !even(s, at, next) {
+            paint(mut v, s[start..at], x + start_col.to_f32() * CELL, y, col - start_col, color)
+            if s.byte(at) != '\t' { paint(mut v, s[at..next], x + col.to_f32() * CELL, y, w, color) }
+            start = next
+            start_col = col + w
+        }
+        at = next
+        col += w
+    }
+    paint(mut v, s[start..line.to], x + start_col.to_f32() * CELL, y, col - start_col, color)
+}
+
+priv fn paint_whole<Msg>(mut v: ui.View<Msg>, s: str, x: f32, y: f32, color: ui.Color) {
+    paint_line(mut v, s, Line { from: 0, to: s.len(), cells: 0, soft: false }, x, y, color)
+}
+
+priv fn paint_note<Msg>(mut v: ui.View<Msg>, look: blud.look.Look, f: Frame, y: f32) {
+    let cells = std.num.max((f.room() / NOTE_CELL).floor(), 1.0).to_u64()
+    let _ = v.paint_text(ui.tokens.fit(f.hint, cells, .Right), ui.PaintText {
+        at: ui.Rect { x: SIDES, y, w: f.room(), h: LINE }
+        color: look.faint
+        font: ui.Font { size_pt: NOTE, face: blud.look.SIDE, align: .Right }
+    })
+}
+
+priv fn paint_glance<Msg>(mut v: ui.View<Msg>, d: Draft, look: blud.look.Look, f: Frame) {
+    let empty = d.text == ""
+    let noted = f.hint != "" && f.beside() >= LEAST
+    let room = cells_in(if noted { f.beside() } else { f.room() })
+    let head = d.text[..d.text.floor_char_boundary(std.num.min(d.text.len(), GLANCE))].clone()
+    let words = ui.tokens.fit(if empty { f.placeholder.clone() } else { head.replace("\n", " ").replace("\t", " ") }, room, .Right)
+    paint_whole(mut v, words, SIDES, ENDS, if empty { look.faint } else { look.quiet })
+    if noted { paint_note(mut v, look, f, ENDS) }
+}
+
+priv fn paint_rows<Msg>(mut v: ui.View<Msg>, d: Draft, p: Plan, look: blud.look.Look, f: Frame) {
+    let (from, to) = d.range()
+    let first = (p.top / LINE).floor().to_u64()
+    let end = std.num.min(first + p.rows + 1, p.lines.len())
+    let tint = ui.Color.mix_srgb(look.raised, look.quiet, 0.3)
+    for i in first..end {
+        let line = p.lines[i]
+        let y = i.to_f32() * LINE - p.top
+        if d.preedit != "" {
+            let a = std.num.max(d.caret, line.from)
+            let b = std.num.min(d.caret + d.preedit.len(), line.to)
+            if a < b {
+                let x = cells_to(p.text, line, a).to_f32() * CELL
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + 2.0, y: y + 17.0, w: cells_to(p.text, line, b).to_f32() * CELL - x, h: 1.0 }, fill: look.quiet })
+            }
+        } else if from <= line.to && to > line.from && from != to {
+            let x = cells_to(p.text, line, std.num.max(from, line.from)).to_f32() * CELL
+            let x2 = cells_to(p.text, line, std.num.min(to, line.to)).to_f32() * CELL + (if to > line.to && !line.soft { CELL * 0.5 } else { 0.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + 2.0, y, w: std.num.min(x2, f.room()) - x, h: LINE }, fill: tint })
+        }
+        paint_line(mut v, p.text, line, 2.0, y, look.text)
+    }
+    if p.text == "" { paint_whole(mut v, ui.tokens.fit(f.placeholder, cells_in(if p.foot { f.room() } else { f.beside() }), .Right), 2.0, 0.0, look.faint) }
+    if !f.caret { return }
+    let x = caret_x(p, f)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: if x > 0.0 { x + 1.0 } else { 0.0 }, y: p.row.to_f32() * LINE - p.top + 1.0, w: 2.0, h: LINE - 2.0 }, fill: look.text })
+}
+
+priv fn paint_thumb<Msg>(mut v: ui.View<Msg>, p: Plan, look: blud.look.Look, f: Frame) {
+    if p.lines.len() == p.rows { return }
+    let tall = p.rows.to_f32() * LINE
+    let all = p.lines.len().to_f32() * LINE
+    let h = std.num.max(tall * tall / all, 12.0)
+    let y = ENDS + (tall - h) * p.top / (all - tall)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: f.width - 6.0, y, w: 3.0, h }, fill: look.line, radius: 1.5 })
+}
+
+pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, d: Draft, look: blud.look.Look, f: Frame, send: (move ui.InputEvent) -> ui.Reply<Msg>) {
+    let p = if f.focused { plan(d, f) } else { plan(Draft {}, f) }
+    let tall = p.height(f)
+    let style = v.style(ui.Style { bg: .Some(look.raised), radius: blud.look.RADIUS, clip_children: true, pad: ui.Insets { left: SIDES - 2.0, top: ENDS } })
+    let inner = v.style(ui.Style { clip_children: true })
+    v.stack(key, ui.Box { w: .Fixed(f.width), h: .Fixed(tall), style }) { mut v =>
+        if f.focused {
+            paint_thumb(mut v, p, look, f)
+            if f.hint != "" { paint_note(mut v, look, f, tall - ENDS - LINE) }
+            v.stack("text", ui.Box { w: .Fixed(f.room() + 4.0), h: .Fixed(p.rows.to_f32() * LINE), style: inner }) { mut v =>
+                paint_rows(mut v, d, p, look, f)
+            }
+        } else {
+            paint_glance(mut v, d, look, f)
+        }
+    }
+    v.on_input() { move e => if d.verb(e, f) is .Some(_) { send(move e) } else { .Pass } }
+}

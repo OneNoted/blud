@@ -1,0 +1,651 @@
+namespace blud.composer
+
+const PARTS: [str; 14] = ["a", "b", "c", "a", "b", " ", " ", "\n", "\t", ".", "å", "日", "👍", "e\u{301}"]
+const WIDE: Frame = Frame { width: 336.0, focused: true }
+
+priv fn frame(cols: u64) -> Frame { Frame { width: cols.to_f32() * CELL + SIDES * 2.0, most: 3, focused: true } }
+
+priv fn event(kind: ui.InputKind, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind: kind.clone(), x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods, time_ns: 1_000 }
+}
+
+priv fn press(mut d: Draft, key: ui.KeyIn, mods: ui.Mods, f: Frame) -> Act { d.on(event(.Key { key, repeat: false }, mods), f) }
+
+priv fn plain(mut d: Draft, key: ui.KeyIn) -> Act { press(mut d, key, ui.Mods {}, WIDE) }
+
+priv fn ctrl(mut d: Draft, key: ui.KeyIn) -> Act { press(mut d, key, ui.Mods { cmd: true }, WIDE) }
+
+priv fn shift(mut d: Draft, key: ui.KeyIn) -> Act { press(mut d, key, ui.Mods { shift: true }, WIDE) }
+
+priv fn say(mut d: Draft, text: str) {
+    for c in text.chars() { let _ = d.on(event(.Text { text: std.text.from_scalar(c) }, ui.Mods {}), WIDE) }
+}
+
+priv fn point(mut d: Draft, kind: ui.InputKind, col: f32, row: f32, f: Frame) -> Act {
+    d.on(ui.InputEvent { x: SIDES + col * CELL, y: ENDS + (row + 0.5) * LINE, ..event(kind, ui.Mods {}) }, f)
+}
+
+priv fn click(mut d: Draft, clicks: u32, col: f32, row: f32, f: Frame) -> Act {
+    point(mut d, .Down { button: .Left, clicks }, col, row, f)
+}
+
+struct Model {
+    parts: Vec<str> = []
+    caret: u64 = 0
+    mark: u64 = 0
+}
+
+priv fn Model.text(m: Model) -> str { std.text.join(m.parts, "") }
+
+priv fn Model.offset(m: Model, n: u64) -> u64 {
+    let at: u64 = 0
+    for i in 0..n { at += m.parts[i].len() }
+    at
+}
+
+priv fn Model.kind(m: Model, i: u64) -> u64 {
+    match m.parts[i] {
+        " " | "\n" | "\t" => 0
+        "." | "👍" => 2
+        _ => 1
+    }
+}
+
+priv fn Model.swap(mut m: Model, from: u64, to: u64, with: str) {
+    let next: Vec<str> = []
+    for i in 0..from { next.push(m.parts[i].clone()) }
+    if with != "" { next.push(with.clone()) }
+    m.caret = next.len()
+    m.mark = m.caret
+    for i in to..m.parts.len() { next.push(m.parts[i].clone()) }
+    m.parts = move next
+}
+
+priv fn Model.toward(m: Model, way: Way) -> u64 {
+    let at = m.caret
+    match way {
+        .Left => if at > 0 { at - 1 } else { 0 }
+        .Right => std.num.min(at + 1, m.parts.len())
+        .WordLeft => {
+            while at > 0 && m.kind(at - 1) == 0 { at -= 1 }
+            if at == 0 { return 0 }
+            let kind = m.kind(at - 1)
+            while at > 0 && m.kind(at - 1) == kind { at -= 1 }
+            at
+        }
+        .WordRight => {
+            while at < m.parts.len() && m.kind(at) == 0 { at += 1 }
+            if at == m.parts.len() { return at }
+            let kind = m.kind(at)
+            while at < m.parts.len() && m.kind(at) == kind { at += 1 }
+            at
+        }
+        .Bottom => m.parts.len()
+        _ => 0
+    }
+}
+
+priv fn Model.type_in(mut m: Model, with: str) {
+    let (from, to) = (std.num.min(m.caret, m.mark), std.num.max(m.caret, m.mark))
+    m.swap(from, to, with)
+}
+
+priv fn Model.rub(mut m: Model, way: Way) {
+    if m.caret == m.mark { m.mark = m.toward(way) }
+    m.type_in("")
+}
+
+priv fn Model.go(mut m: Model, way: Way, keep: bool) {
+    let (from, to) = (std.num.min(m.caret, m.mark), std.num.max(m.caret, m.mark))
+    if !keep && from != to && way is .Left {
+        m.caret = from
+    } else if !keep && from != to && way is .Right {
+        m.caret = to
+    } else {
+        m.caret = m.toward(way)
+    }
+    if !keep { m.mark = m.caret }
+}
+
+priv fn key_for(way: Way) -> (ui.KeyIn, bool) {
+    match way {
+        .Left => (.Left, false)
+        .Right => (.Right, false)
+        .WordLeft => (.Left, true)
+        .WordRight => (.Right, true)
+        .Top => (.Home, true)
+        _ => (.End, true)
+    }
+}
+
+const WAYS: [Way; 6] = [.Left, .Right, .WordLeft, .WordRight, .Top, .Bottom]
+
+priv fn same(d: Draft, m: Model) -> bool {
+    d.text == m.text() && d.caret == m.offset(m.caret) && d.mark == m.offset(m.mark)
+}
+
+priv fn seen(d: Draft, f: Frame) -> bool {
+    let p = plan(d, f)
+    let y = p.row.to_f32() * LINE
+    p.top >= 0.0 && y >= p.top && y + LINE <= p.top + p.rows.to_f32() * LINE
+}
+
+priv fn random_edit(mut d: Draft, mut m: Model, mut r: std.rand.Rng, f: Frame) {
+    let dice = r.below(20)
+    if dice < 10 {
+        let part = PARTS[r.below(PARTS.len())]
+        m.type_in(part)
+        let _ = if part == "\n" { press(mut d, .Enter, ui.Mods { shift: true }, f) } else { d.on(event(.Text { text: part.clone() }, ui.Mods {}), f) }
+    } else if dice < 13 {
+        let (way, key, cmd) = match r.below(4) {
+            0 => (Way.Left, ui.KeyIn.Backspace, false)
+            1 => (Way.Right, ui.KeyIn.Delete, false)
+            2 => (Way.WordLeft, ui.KeyIn.Backspace, true)
+            _ => (Way.WordRight, ui.KeyIn.Delete, true)
+        }
+        m.rub(way)
+        let _ = press(mut d, key, ui.Mods { cmd }, f)
+    } else {
+        let way = WAYS[r.below(if dice < 19 { 4 } else { 6 })]
+        let keep = r.below(3) == 0
+        let (key, cmd) = key_for(way)
+        m.go(way, keep)
+        let _ = press(mut d, key, ui.Mods { cmd, shift: keep }, f)
+    }
+}
+
+test "random editing matches a plain list of characters" {
+    for seed in 0..60u64 {
+        let r = std.rand.seeded(seed)
+        let d = Draft {}
+        let m = Model {}
+        let f = frame(3 + r.below(12))
+        for _ in 0..150u64 {
+            random_edit(mut d, mut m, mut r, f)
+            assert same(d, m)
+            assert seen(d, f)
+        }
+    }
+}
+
+test "undoing everything gives back every earlier text, and redoing returns to the last" {
+    for seed in 100..140u64 {
+        let r = std.rand.seeded(seed)
+        let d = Draft.of("start here")
+        let m = Model { parts: ["s", "t", "a", "r", "t", " ", "h", "e", "r", "e"], caret: 10, mark: 10 }
+        let f = frame(9)
+        let past: Vec<str> = [d.text.clone()]
+        for _ in 0..80u64 {
+            random_edit(mut d, mut m, mut r, f)
+            past.push(d.text.clone())
+        }
+        let last = d.text.clone()
+        let steps = d.done
+        for _ in 0..steps {
+            let _ = press(mut d, .Char { ch: 'z' }, ui.Mods { cmd: true }, f)
+            assert past.contains(d.text)
+        }
+        assert d.text == "start here" && d.done == 0
+        for _ in 0..steps { let _ = press(mut d, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, f) }
+        assert d.text == last
+    }
+}
+
+priv fn width_of(parts: Vec<str>, from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from && (parts[end - 1] == " " || parts[end - 1] == "\t") { end -= 1 }
+    let col: u64 = 0
+    for i in from..end { col += if parts[i] == "\t" { TAB - col % TAB } else { parts[i].str_width() } }
+    col
+}
+
+priv fn slow_wrap(parts: Vec<str>, cols: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from <= parts.len() {
+        let end = from
+        while end < parts.len() && parts[end] != "\n" { end += 1 }
+        let at = from
+        loop {
+            let cut = end
+            while cut > at && width_of(parts, at, cut) > cols { cut -= 1 }
+            if cut == end { break }
+            let word = cut
+            while word > at && !((parts[word - 1] == " " || parts[word - 1] == "\t") && parts[word] != " " && parts[word] != "\t") { word -= 1 }
+            let next = if word > at { word } else { std.num.max(cut, at + 1) }
+            if next == end { break }
+            out.push((at, next))
+            at = next
+        }
+        out.push((at, end))
+        from = end + 1
+    }
+    out
+}
+
+test "lines wrap at words, or inside a word that is too long" {
+    for seed in 0..300u64 {
+        let r = std.rand.seeded(seed)
+        let parts: Vec<str> = []
+        for _ in 0..r.below(60) { parts.push(PARTS[r.below(PARTS.len())].clone()) }
+        let cols = 2 + r.below(12)
+        let want = slow_wrap(parts, cols)
+        let m = Model { parts: parts.clone() }
+        let got = wrap(m.text(), cols)
+        assert got.len() == want.len()
+        for i in 0..got.len() { assert got[i].from == m.offset(want[i].0) && got[i].to == m.offset(want[i].1) }
+    }
+}
+
+test "up and down keep the column across short and wrapped lines" {
+    let d = Draft.of("abcdefgh\nab\nabcdefgh")
+    let _ = plain(mut d, .Left)
+    assert d.caret == 19
+    let _ = plain(mut d, .Up)
+    assert d.caret == 11
+    let _ = plain(mut d, .Up)
+    assert d.caret == 7
+    let _ = plain(mut d, .Up)
+    assert d.caret == 0
+    let _ = plain(mut d, .Down)
+    assert d.caret == 11
+    let _ = plain(mut d, .Down)
+    assert d.caret == 19
+    let w = Draft.of("one two three four")
+    let f = frame(9)
+    let _ = press(mut w, .Up, ui.Mods {}, f)
+    assert w.caret == 12
+    let _ = press(mut w, .Up, ui.Mods {}, f)
+    assert w.caret == 4
+    let _ = press(mut w, .Down, ui.Mods {}, f)
+    let _ = press(mut w, .Down, ui.Mods {}, f)
+    assert w.caret == 18
+}
+
+test "every caret place can be reached by going up and down through a wrapped text" {
+    for seed in 0..40u64 {
+        let r = std.rand.seeded(seed)
+        let text = ""
+        for _ in 0..50u64 { text.push(PARTS[r.below(PARTS.len())]) }
+        let f = frame(4 + r.below(8))
+        let d = Draft.of(text)
+        let _ = press(mut d, .Home, ui.Mods { cmd: true }, f)
+        let lines = wrap(text, cols(f))
+        for i in 0..lines.len() {
+            assert plan(d, f).row == i
+            assert seen(d, f)
+            let _ = press(mut d, .Down, ui.Mods {}, f)
+        }
+        assert d.caret == text.len()
+    }
+}
+
+test "home and end stay on the line you see" {
+    let f = frame(9)
+    let d = Draft.of("one two three four")
+    let _ = press(mut d, .Home, ui.Mods { cmd: true }, f)
+    let _ = press(mut d, .End, ui.Mods {}, f)
+    assert d.caret == 8 && d.hug && plan(d, f).row == 0
+    let _ = press(mut d, .End, ui.Mods {}, f)
+    assert d.caret == 8 && plan(d, f).row == 0
+    let _ = press(mut d, .Home, ui.Mods {}, f)
+    assert d.caret == 0
+    let _ = press(mut d, .End, ui.Mods { shift: true }, f)
+    assert d.selected() == "one two "
+}
+
+test "undo goes back a word at a time, and a pause starts a new step" {
+    let d = Draft {}
+    say(mut d, "one two")
+    assert ctrl(mut d, .Char { ch: 'z' }) == .Changed && d.text == "one"
+    let _ = ctrl(mut d, .Char { ch: 'z' })
+    assert d.text == "" && ctrl(mut d, .Char { ch: 'z' }) == .Nothing
+    let _ = ctrl(mut d, .Char { ch: 'y' })
+    assert d.text == "one" && d.caret == 3
+    let _ = d.on(ui.InputEvent { time_ns: PAUSE * 2, ..event(.Text { text: "s" }, ui.Mods {}) }, WIDE)
+    let _ = ctrl(mut d, .Char { ch: 'z' })
+    assert d.text == "one"
+    for _ in 0..3u64 { let _ = plain(mut d, .Backspace) }
+    assert d.text == ""
+    let _ = ctrl(mut d, .Char { ch: 'z' })
+    assert d.text == "one" && d.caret == 3
+}
+
+test "typing over a selection undoes in one step and selects it again" {
+    let d = Draft.of("keep this word")
+    let _ = press(mut d, .Left, ui.Mods { cmd: true, shift: true }, WIDE)
+    say(mut d, "line")
+    assert d.text == "keep this line"
+    let _ = ctrl(mut d, .Char { ch: 'z' })
+    assert d.text == "keep this word" && d.selected() == "word" && d.done == 0
+}
+
+test "enter sends, shift+enter breaks the line, ctrl+enter sends the other way, escape leaves" {
+    let d = Draft {}
+    assert plain(mut d, .Enter) == .Nothing && ctrl(mut d, .Enter) == .Nothing
+    say(mut d, "go")
+    assert shift(mut d, .Enter) == .Changed && d.text == "go\n"
+    assert plain(mut d, .Enter) == .Send && ctrl(mut d, .Enter) == .SendOther && d.text == "go\n"
+    assert plain(mut d, .Escape) == .Leave && d.text == "go\n"
+    let rev = d.rev
+    assert d.take() == "go\n" && d.text == "" && d.done == 0 && d.rev > rev
+}
+
+test "copy, cut and paste" {
+    let d = Draft.of("red blue")
+    assert ctrl(mut d, .Char { ch: 'c' }) == .Nothing
+    let _ = press(mut d, .Left, ui.Mods { cmd: true, shift: true }, WIDE)
+    assert ctrl(mut d, .Char { ch: 'c' }) == .Copy("blue") && d.text == "red blue"
+    assert ctrl(mut d, .Char { ch: 'x' }) == .Copy("blue") && d.text == "red "
+    assert ctrl(mut d, .Char { ch: 'v' }) == .Paste && d.text == "red "
+    d.write("a\r\nb\rc\u{1b}[0m\td\u{7f}")
+    assert d.text == "red a\nb\nc[0m\td" && d.caret == d.text.len()
+    let _ = ctrl(mut d, .Char { ch: 'z' })
+    assert d.text == "red "
+    assert ctrl(mut d, .Char { ch: 'a' }) == .Changed && d.selected() == "red "
+}
+
+test "keys that belong to the app pass through" {
+    let d = Draft.of("text")
+    let alt = ui.Mods { opt: true }
+    let meta = ui.Mods { ctrl: true }
+    let cmd = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    for k in [ui.KeyIn.Left, ui.KeyIn.Up, ui.KeyIn.Enter, ui.KeyIn.Char { ch: 'a' }] {
+        assert d.verb(event(.Key { key: k, repeat: false }, alt), WIDE) == .None
+        assert d.verb(event(.Key { key: k, repeat: false }, meta), WIDE) == .None
+    }
+    let alone: Vec<u32> = ['k', 'n', 'b', '.', 'f', 'd', 'j', 'c']
+    for ch in alone { assert d.verb(event(.Key { key: .Char { ch }, repeat: false }, cmd), WIDE) == .None }
+    let shifted: Vec<u32> = ['a', 'm', 'e', 'n', 's']
+    for ch in shifted { assert d.verb(event(.Key { key: .Char { ch }, repeat: false }, both), WIDE) == .None }
+    for k in [ui.KeyIn.Tab, ui.KeyIn.PageUp, ui.KeyIn.PageDown, ui.KeyIn.F { n: 6 }] { assert d.verb(event(.Key { key: k, repeat: false }, ui.Mods {}), WIDE) == .None }
+    assert d.verb(event(.Text { text: "z" }, alt), WIDE) == .None
+    let away = Frame { focused: false, ..WIDE }
+    assert d.verb(event(.Text { text: "z" }, ui.Mods {}), away) == .None
+    assert d.verb(event(.Key { key: .Enter, repeat: false }, ui.Mods {}), away) == .None
+}
+
+test "click, drag and double click select what is under the pointer" {
+    let f = frame(20)
+    let d = Draft.of("one two_three, four\nlast")
+    assert click(mut d, 1, 2.3, 0.0, f) == .Changed && d.caret == 2 && d.mark == 2
+    assert point(mut d, .Move, 6.8, 0.0, f) == .Changed && d.selected() == "e two"
+    assert point(mut d, .Up { button: .Left }, 6.8, 0.0, f) == .Nothing
+    assert point(mut d, .Move, 0.0, 1.0, f) == .Nothing && d.selected() == "e two"
+    let _ = click(mut d, 2, 6.0, 0.0, f)
+    assert d.selected() == "two_three" && d.caret == 13
+    let _ = point(mut d, .Move, 1.0, 0.0, f)
+    assert d.selected() == "one two_three" && d.caret == 0
+    let _ = point(mut d, .Move, 1.0, 1.0, f)
+    assert d.selected() == "two_three, four\nlast"
+    let _ = point(mut d, .Cancel, 0.0, 0.0, f)
+    let _ = click(mut d, 3, 6.0, 0.0, f)
+    assert d.selected() == "one two_three, four"
+    let _ = click(mut d, 1, 50.0, 9.0, f)
+    assert d.caret == d.text.len() && d.mark == d.caret
+}
+
+test "a click in a composer that shows one line focuses it and leaves a long draft alone" {
+    let away = Frame { width: 400.0 }
+    let d = Draft.of("short")
+    assert click(mut d, 1, 2.0, 0.0, away) == .Enter && d.caret == 2
+    let long = Draft.of("two\nlines")
+    assert click(mut long, 1, 1.0, 0.0, away) == .Enter && long.caret == 9
+    assert point(mut long, .Move, 0.0, 0.0, Frame { focused: true, ..away }) == .Nothing
+}
+
+test "the wheel scrolls inside, and typing brings the caret back" {
+    let f = frame(10)
+    let d = Draft.of("1\n2\n3\n4\n5\n6")
+    let _ = press(mut d, .End, ui.Mods { cmd: true }, f)
+    assert plan(d, f).top == 60.0
+    let up = ui.InputKind.Wheel { dx: 0.0, dy: -45.0, precise: true }
+    assert d.on(event(up, ui.Mods {}), f) == .Changed && plan(d, f).top == 15.0
+    assert d.on(event(up, ui.Mods {}), f) == .Changed && d.on(event(up, ui.Mods {}), f) == .Nothing
+    say(mut d, "x")
+    assert seen(d, f)
+    assert d.verb(event(.Wheel { dx: 9.0, dy: 2.0, precise: true }, ui.Mods {}), f) == .None
+    assert Draft.of("1").verb(event(up, ui.Mods {}), f) == .None
+}
+
+test "text being composed shows at the caret and is only kept when committed" {
+    let d = Draft.of("ab")
+    let _ = plain(mut d, .Left)
+    assert d.on(event(.Composing { text: "にほ", caret: 3 }, ui.Mods {}), WIDE) == .Changed
+    let p = plan(d, WIDE)
+    assert d.text == "ab" && p.text == "aにほb" && p.caret == 4 && caret_x(p, WIDE) == CELL * 3.0
+    assert d.on(event(.Text { text: "日本" }, ui.Mods {}), WIDE) == .Changed && d.text == "a日本b" && d.preedit == ""
+    let _ = d.on(event(.Composing { text: "x", caret: 99 }, ui.Mods {}), WIDE)
+    assert d.preedit_caret == 1
+    let _ = d.on(event(.Blur, ui.Mods {}), WIDE)
+    assert d.preedit == "" && d.text == "a日本b"
+}
+
+test "it grows a line at a time up to its limit, and makes room for the hint" {
+    let f = frame(20)
+    let d = Draft {}
+    assert d.height(f) == LINE + ENDS * 2.0
+    d.write("1\n2")
+    assert d.height(f) == LINE * 2.0 + ENDS * 2.0
+    d.write("\n3\n4\n5")
+    assert d.height(f) == LINE * 3.0 + ENDS * 2.0
+    assert d.height(Frame { focused: false, ..f }) == LINE + ENDS * 2.0
+    let hinted = Frame { width: 400.0, focused: true, hint: "enter sends" }
+    let last: f32 = 0.0
+    let grows = Draft {}
+    for _ in 0..120u64 {
+        grows.write("a")
+        let h = grows.height(hinted)
+        assert h >= last && h <= last + LINE + ENDS * 2.0
+        last = h
+    }
+    assert lines_in(196.0) == 9 && lines_in(5.0) == 1
+}
+
+test "editing while the button is down ends the drag" {
+    let f = frame(20)
+    let d = Draft.of("one two three")
+    let _ = click(mut d, 1, 13.0, 0.0, f)
+    let _ = point(mut d, .Move, 4.0, 0.0, f)
+    let _ = press(mut d, .Backspace, ui.Mods {}, f)
+    assert d.text == "one " && point(mut d, .Move, 2.0, 0.0, f) == .Nothing
+    assert d.caret == 4 && d.mark == 4
+    let _ = click(mut d, 1, 4.0, 0.0, f)
+    let _ = d.undo()
+    assert point(mut d, .Move, 0.0, 0.0, f) == .Nothing && d.selected() == "two three"
+}
+
+test "a double click takes the word under the pointer, up to its last letter" {
+    let d = Draft.of("one two three four")
+    let f = frame(9)
+    let _ = click(mut d, 2, 2.8, 0.0, f)
+    assert d.selected() == "one"
+    let _ = click(mut d, 2, 3.2, 0.0, f)
+    assert d.selected() == " "
+    let _ = click(mut d, 2, 30.0, 0.0, f)
+    assert d.selected() == " " && d.caret == 8
+    let _ = click(mut d, 2, 30.0, 2.0, f)
+    assert d.selected() == "four"
+    let wide = Draft.of("日本 x")
+    let _ = click(mut wide, 2, 3.9, 0.0, f)
+    assert wide.selected() == "日本"
+}
+
+test "a click on the edge of a scrolled box stays on the lines you see" {
+    let f = frame(10)
+    let d = Draft.of("1\n2\n3\n4\n5\n6")
+    let _ = d.on(event(.Wheel { dx: 0.0, dy: -20.0, precise: true }, ui.Mods {}), f)
+    assert plan(d, f).top == 40.0
+    let _ = d.on(ui.InputEvent { x: SIDES, y: 2.0, ..event(.Down { button: .Left, clicks: 1 }, ui.Mods {}) }, f)
+    assert d.caret == 4 && plan(d, f).top == 40.0
+    let _ = d.on(ui.InputEvent { x: SIDES, y: ENDS * 2.0 + LINE * 3.0 - 1.0, ..event(.Down { button: .Left, clicks: 1 }, ui.Mods {}) }, f)
+    assert d.caret == 8 && plan(d, f).top == 40.0
+}
+
+test "a held enter does not send" {
+    let d = Draft.of("not yet")
+    let held = ui.InputKind.Key { key: .Enter, repeat: true }
+    assert d.on(event(held, ui.Mods {}), WIDE) == .Nothing && d.on(event(held, ui.Mods { cmd: true }), WIDE) == .Nothing
+    assert d.on(event(held, ui.Mods { shift: true }), WIDE) == .Changed && d.text == "not yet\n"
+}
+
+test "other line breaks become plain ones, and characters without a fixed width are drawn alone" {
+    assert clean("a\u{2028}b\u{2029}c\u{85}d\u{9b}e\r\n\r\nf\r") == "a\nb\nc\nde\n\nf\n"
+    assert !even("\u{ad}", 0, 2) && even("å", 0, 2)
+}
+
+const ODD: [str; 32] = [
+    "a", "b", " ", "\n", "\t", "long words here ", ".", "å", "日", "👍", "e\u{301}", "\u{301}", "\u{200d}", "\u{200b}", "\u{feff}", "👨‍👩‍👧",
+    "🇸", "🇪", "\u{fe0f}", "❤", "\u{2028}", "\u{85}", "\u{ad}", "\u{a0}", "가", "\u{1100}", "\u{1161}", "ש", "\u{202e}", "ﷺ", "क्ष", "\r\n",
+]
+const KEYS: [ui.KeyIn; 12] = [.Left, .Right, .Up, .Down, .Home, .End, .Backspace, .Delete, .Enter, .Space, .Escape, .Tab]
+const CHORDS: [u32; 6] = ['a', 'c', 'x', 'v', 'z', 'y']
+const WIDTHS: [f32; 8] = [336.0, 336.0, 336.0, 60.0, 25.0, 0.0, -16.0, 9000.0]
+
+priv fn odd_event(mut r: std.rand.Rng) -> ui.InputEvent {
+    let shift = r.below(3) == 0
+    let cmd = r.below(4) == 0
+    let x = r.below(500).to_f32() - 50.0
+    let y = r.below(300).to_f32() - 60.0
+    let time_ns = r.below(4) * 1_000_000_000
+    let kind: ui.InputKind = match r.below(24) {
+        0 | 1 | 2 | 3 | 4 | 5 => .Text { text: ODD[r.below(ODD.len())].clone() }
+        6 | 7 | 8 | 9 => .Key { key: KEYS[r.below(KEYS.len())], repeat: false }
+        10 | 11 => .Key { key: .Char { ch: CHORDS[r.below(CHORDS.len())] }, repeat: false }
+        12 | 13 | 14 => .Down { button: .Left, clicks: 1 + r.below(4).to_u32() }
+        15 | 16 | 17 | 18 => .Move
+        19 => .Up { button: .Left }
+        20 => .Wheel { dx: 0.0, dy: r.below(200).to_f32() - 100.0, precise: true }
+        21 => .Composing { text: ODD[r.below(ODD.len())].clone(), caret: r.below(6) }
+        22 => .Composing { text: "", caret: 0 }
+        _ => if shift { .Blur } else { .Focus }
+    }
+    let held = kind is .Key { .. }
+    ui.InputEvent { kind, x, y, rect: ui.Rect.zero(), mods: ui.Mods { cmd: cmd && held, shift }, time_ns }
+}
+
+priv fn assert_sound(d: Draft, f: Frame) {
+    assert d.caret <= d.text.len() && d.mark <= d.text.len()
+    assert d.text.is_char_boundary(d.caret) && d.text.is_char_boundary(d.mark)
+    let p = plan(d, f)
+    assert p.top >= 0.0 && p.top <= (p.lines.len() - p.rows).to_f32() * LINE
+    assert p.lines[p.lines.len() - 1].to == p.text.len()
+    let box = d.caret_box(f)
+    assert box.x >= SIDES - 1.0 && box.x <= SIDES + cols(f).to_f32() * CELL
+}
+
+test "odd characters, sizes and orders of events never leave the caret outside the text" {
+    for seed in 0..120u64 {
+        let r = std.rand.seeded(seed + 9000)
+        let d = Draft {}
+        for _ in 0..200u64 {
+            let f = Frame { width: WIDTHS[r.below(WIDTHS.len())], most: r.below(6), focused: r.below(8) != 0, hint: if r.below(2) == 0 { "enter sends" } else { "" } }
+            let act = d.on(odd_event(mut r), f)
+            if act is .Paste { d.write("p\r\nq\u{1b}日") }
+            if act is .Send && r.below(3) == 0 { let _ = d.take() }
+            assert_sound(d, f)
+        }
+    }
+}
+
+@derive(Eq)
+enum Msg { Input(ui.InputEvent) }
+
+struct Stage {
+    draft: Draft = Draft {}
+    focused: bool = false
+    width: f32 = 336.0
+    acts: Vec<Act> = []
+}
+
+priv fn Stage.frame(s: Stage) -> Frame { Frame { width: s.width, focused: s.focused, placeholder: "message", hint: "enter sends" } }
+
+priv fn show(s: Stage, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        draw(mut v, "box", s.draft, blud.look.Look.of(.Dark), s.frame()) { move e => .Send(.Input(move e)) }
+        v.rect("rest", ui.Box { h: .Fill })
+    }
+}
+
+priv fn take(mut s: Stage, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Input(e) => {
+            let act = s.draft.on(e, s.frame())
+            match act {
+                .Enter => s.focused = true
+                .Leave => {
+                    s.focused = false
+                    cmds.focus(ui.Id.none())
+                }
+                _ => {}
+            }
+            s.acts.push(move act)
+        }
+    }
+    move cmds
+}
+
+test "a real scene focuses it, types into it, composes in it and leaves it" {
+    let w = ui.Scene.open<Msg>(64, 800.0, 600.0)
+    let sh = ui.FakeShell {}
+    let s = Stage {}
+    w.input_with(mut s, .Tick { now_ns: 1_000_000_000 }, show, take)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut s, .Commit { text: "lost" }, show, take)
+    assert s.draft.text == "" && !s.focused
+    w.input_with(mut s, .Down { x: 40.0, y: 18.0 }, show, take)
+    w.input_with(mut s, .Up { x: 40.0, y: 18.0 }, show, take)
+    assert s.focused
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut s, .Commit { text: "hi" }, show, take)
+    w.input_with(mut s, .Key { key: .Space }, show, take)
+    w.input_with(mut s, .Preedit { text: "ab", cursor_start: 0, cursor_end: 1 }, show, take)
+    assert s.draft.preedit == "ab" && s.draft.preedit_caret == 1
+    w.input_with(mut s, .Commit { text: "there", composed: true }, show, take)
+    assert s.draft.text == "hi there" && s.draft.preedit == ""
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut s, .Key { key: .Enter }, show, take)
+    assert s.acts[s.acts.len() - 1] == .Send
+    w.input_with(mut s, .Key { key: .Escape }, show, take)
+    assert !s.focused
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut s, .Commit { text: "lost" }, show, take)
+    assert s.draft.text == "hi there" && !s.focused
+    w.input_with(mut s, .Focus { id: ui.key("root").child("box") }, show, take)
+    assert s.focused
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut s, .Commit { text: "!" }, show, take)
+    assert s.draft.text == "hi there!"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut s, .Tick { now_ns: 9_000_000_000 }, show, take)
+    w.input_with(mut s, .Down { x: SIDES + CELL * 3.0, y: 18.0 }, show, take)
+    w.input_with(mut s, .Move { x: SIDES + CELL * 8.0, y: 400.0 }, show, take)
+    assert s.draft.selected() == "there"
+    w.input_with(mut s, .Up { x: SIDES + CELL * 8.0, y: 400.0 }, show, take)
+    w.input_with(mut s, .Move { x: SIDES, y: 18.0 }, show, take)
+    assert s.draft.selected() == "there" && s.draft.grab == .None
+}
+
+test "it draws and takes a drag at any width" {
+    for width in WIDTHS {
+        for focused in [false, true] {
+            let r = std.rand.seeded(7)
+            let text = ""
+            for _ in 0..90u64 { text.push(ODD[r.below(ODD.len())]) }
+            let w = ui.Scene.open<Msg>(64, 800.0, 600.0)
+            let sh = ui.FakeShell {}
+            let s = Stage { draft: Draft.of(text), focused, width }
+            s.draft.mark = 0
+            w.input_with(mut s, .Tick { now_ns: 1_000_000_000 }, show, take)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, show)
+            w.input_with(mut s, .Down { x: 5.0, y: 18.0 }, show, take)
+            w.input_with(mut s, .Move { x: 90.0, y: 40.0 }, show, take)
+            w.input_with(mut s, .Commit { text: "x" }, show, take)
+            w.input_with(mut s, .Move { x: 20.0, y: 10.0 }, show, take)
+            w.input_with(mut s, .Up { x: 20.0, y: 10.0 }, show, take)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, show)
+            assert_sound(s.draft, s.frame())
+        }
+    }
+}

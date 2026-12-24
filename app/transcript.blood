@@ -1,0 +1,366 @@
+namespace blud.transcript
+
+pub const LINE: f32 = 20.0
+pub const CELL: f32 = 7.8
+const TAIL: u64 = 12
+
+pub enum Body {
+    You(blud.prose.Page)
+    Reply(blud.prose.Page)
+    Steps { from: u64, to: u64, open: bool, live: bool, details: Vec<Detail> }
+    Todo(u64)
+    One { row: u64 }
+    Fault { said: str, lines: Vec<blud.composer.Line> }
+}
+
+pub struct Detail { row: u64, page: Option<blud.prose.Page>, lines: u64 }
+
+pub struct Block {
+    pub key: str
+    pub rev: u64
+    pub top: u64 = 0
+    pub lines: u64 = 0
+    pub body: Body
+}
+
+pub struct Flow {
+    pub columns: u64 = 0
+    pub blocks: Vec<Block> = []
+    pub lines: u64 = 0
+    pub offset: f32 = 0.0
+    pub stuck: bool = true
+    pub opened: Set<str> = Set.new()
+    priv seen: u64 = 0
+    priv folds: u64 = 0
+    priv built: u64 = 0
+}
+
+pub fn Flow.new() -> Flow { Flow {} }
+
+pub fn group(key: str) -> str { "group:$key" }
+
+priv fn words(source: str, columns: u64, live: bool) -> blud.prose.Page {
+    let p = blud.prose.Page.new(blud.prose.Want { columns, fold: true, breaks: true })
+    p.show(source, live)
+    p
+}
+
+priv fn detail(t: blud.thread.Thread, at: u64, columns: u64) -> Option<blud.prose.Page> {
+    let r = t.row(at)
+    match r.what {
+        .Command(c) => if c.output == "" { .None } else { .Some(words("```\n${last_lines(c.output, TAIL)}\n```", columns, false)) }
+        .Edit(e) => if e.patch == "" || r.failed() { .None } else { .Some(blud.prose.diff(named_patch(e), blud.prose.Want { columns })) }
+        .Thought => .Some(words(r.text, columns, false))
+        .Tool(k) => if k.output == "" { .None } else { .Some(words("```\n${last_lines(k.output, TAIL)}\n```", columns, false)) }
+        _ => .None
+    }
+}
+
+pub fn named_patch(e: blud.thread.Edit) -> str {
+    if !e.patch.starts_with("@@") || e.files.is_empty() { return e.patch.clone() }
+    let path = e.files[0].path.clone()
+    "--- a/$path\n+++ b/$path\n${e.patch}"
+}
+
+priv fn last_lines(s: str, most: u64) -> str {
+    let all = s.trim().lines()
+    if all.len() <= most { return s.trim() }
+    std.text.join(all.slice(all.len() - most, all.len()), "\n")
+}
+
+priv fn Flow.build(f: Flow, t: blud.thread.Thread, l: blud.thread.Line, key: str, move old: Option<Block>) -> Block {
+    let r = t.row(l.from)
+    if l.steps {
+        let open = f.opened.contains_str(group(key))
+        let live = l.tally.busy > 0
+        let n: u64 = 1
+        let details: Vec<Detail> = []
+        if open {
+            for i in l.from..l.to {
+                let page: Option<blud.prose.Page> = if f.opened.contains_str(t.row(i).id) { detail(t, i, f.columns - 4) } else { .None }
+                let lines = if page is .Some(p) { p.lines.len() } else { 0 }
+                n += 1 + lines
+                details.push(Detail { row: i, page: move page, lines })
+            }
+        } else if live {
+            n += 1
+        }
+        return Block { key: key.clone(), rev: l.rev, lines: n + 1, body: .Steps { from: l.from, to: l.to, open, live, details } }
+    }
+    match r.what {
+        .You(_) => {
+            let p = words(r.text, f.columns - 2, false)
+            Block { key: key.clone(), rev: l.rev, lines: p.lines.len() + 2, body: .You(move p) }
+        }
+        .Reply(_) | .Plan => {
+            let page = match move old {
+                .Some(b) => {
+                    let Block { body, .. } = move b
+                    match move body {
+                        .Reply(p) => move p
+                        _ => blud.prose.Page.new(blud.prose.Want { columns: f.columns, fold: true })
+                    }
+                }
+                .None => blud.prose.Page.new(blud.prose.Want { columns: f.columns, fold: true })
+            }
+            page.show(r.text, r.live)
+            Block { key: key.clone(), rev: l.rev, lines: page.lines.len() + 1, body: .Reply(move page) }
+        }
+        .Todo(steps) => Block { key: key.clone(), rev: l.rev, lines: steps.len() + 1, body: .Todo(l.from) }
+        .Error(_) => {
+            let said = if r.text == "" { r.title.clone() } else { r.text.trim() }
+            let lines = blud.composer.wrap(said, f.columns)
+            Block { key: key.clone(), rev: l.rev, lines: lines.len() + 1, body: .Fault { said, lines } }
+        }
+        _ => Block { key: key.clone(), rev: l.rev, lines: 2, body: .One { row: l.from } }
+    }
+}
+
+pub fn Flow.follow(mut f: Flow, t: blud.thread.Thread, columns: u64) {
+    if f.seen == t.rev && f.columns == columns && f.folds == f.built { return }
+    let fresh = f.columns != columns
+    f.columns = columns
+    let held = f.anchor()
+    let past: Map<str, Block> = Map.new()
+    for b in move std.mem.take(mut f.blocks) { past.insert(b.key.clone(), move b) }
+    let forced = f.folds != f.built
+    let top: u64 = 0
+    for l in t.lines {
+        let key = t.row(l.from).id.clone()
+        let old = past.remove(key)
+        let keep = if old is .Some(b) { !fresh && b.rev == l.rev && !(forced && l.steps) } else { false }
+        let block = if keep { (move old) ?? continue } else { f.build(t, l, key, if fresh { .None } else { move old }) }
+        block.top = top
+        top += block.lines
+        f.blocks.push(move block)
+    }
+    f.lines = top
+    f.seen = t.rev
+    f.built = f.folds
+    f.hold(held)
+}
+
+priv fn Flow.anchor(f: Flow) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    if f.stuck { return out }
+    for b in f.blocks {
+        if (b.top + b.lines).to_f32() * LINE <= f.offset { continue }
+        out.push((b.key.clone(), f.offset - b.top.to_f32() * LINE))
+        if out.len() == 8 { break }
+    }
+    out
+}
+
+priv fn Flow.hold(mut f: Flow, held: Vec<(str, f32)>) {
+    for h in held {
+        if f.blocks.find_index({ b => b.key == h.0 }) is .Some(i) {
+            f.offset = std.num.max(f.blocks[i].top.to_f32() * LINE + h.1, 0.0)
+            return
+        }
+    }
+}
+
+pub fn Flow.toggle(mut f: Flow, key: str) {
+    if !f.opened.remove(key) { let _ = f.opened.insert(key.clone()) }
+    f.folds += 1
+}
+
+pub fn Flow.most(f: Flow, height: f32) -> f32 { std.num.max(f.lines.to_f32() * LINE - height, 0.0) }
+
+pub fn Flow.settle(mut f: Flow, height: f32) {
+    let most = f.most(height)
+    f.offset = if f.stuck { most } else { std.num.clamp(f.offset, 0.0, most) }
+}
+
+pub fn Flow.scroll(mut f: Flow, by: f32, height: f32) {
+    let most = f.most(height)
+    f.offset = std.num.clamp(f.offset + by, 0.0, most)
+    f.stuck = f.offset >= most - 1.0
+}
+
+pub fn Flow.key_at(f: Flow, t: blud.thread.Thread, y: f32) -> Option<str> {
+    let line = ((y + f.offset) / LINE).floor().to_u64()
+    for b in f.blocks {
+        if line < b.top || line >= b.top + b.lines { continue }
+        let at = line - b.top
+        if b.body is .Steps { details, .. } {
+            if at == 0 { return .Some(group(b.key)) }
+            let n: u64 = 1
+            for d in details {
+                if at == n { return .Some(t.row(d.row).id.clone()) }
+                n += 1 + d.lines
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+struct Pen { look: blud.look.Look, w: f32, h: f32, dim: bool }
+
+priv fn Pen.put(p: Pen, mut v: ui.View<blud.Msg>, words: str, x: f32, y: f32, face: u8, color: ui.Color) {
+    let _ = v.paint_text(words, ui.PaintText { at: ui.Rect { x, y, w: 4000.0, h: LINE }, color, font: ui.Font.sized(13.0, face) })
+}
+
+priv fn Pen.fill(p: Pen, mut v: ui.View<blud.Msg>, x: f32, y: f32, w: f32, h: f32, color: ui.Color, radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: color, radius })
+}
+
+priv fn Pen.ink(p: Pen) -> ui.Color { if p.dim { p.look.quiet } else { p.look.text } }
+
+priv fn Pen.style(p: Pen, s: blud.prose.Style, kind: blud.prose.Kind) -> (u8, ui.Color) {
+    let face = if s.strong || kind is .Heading(_) { blud.look.BOLD } else if s.slant { blud.look.NOTE } else { blud.look.TEXT }
+    match s.role {
+        .Code | .Literal => (face, p.look.literal)
+        .Heading | .Strong => (blud.look.BOLD, p.ink())
+        .Slant => (blud.look.NOTE, p.ink())
+        .Comment => (blud.look.NOTE, p.look.faint)
+        .Keyword => (blud.look.BOLD, p.ink())
+        .Type => (face, p.look.kind)
+        .Faint | .Struck | .Done => (face, p.look.faint)
+        .Mark | .Todo => (face, p.look.quiet)
+        .Plus => (face, p.look.plus)
+        .Minus => (face, p.look.red)
+        _ => (face, p.ink())
+    }
+}
+
+priv fn Pen.line(p: Pen, mut v: ui.View<blud.Msg>, page: blud.prose.Page, at: u64, x: f32, y: f32) {
+    let l = page.lines[at]
+    match l.kind {
+        .Code | .Label | .Same(_, _) => p.fill(mut v, x - 6.0, y, p.w - x + 6.0 - blud.look.PAD + 6.0, LINE, p.look.code, 0.0)
+        .Plus(_) => p.fill(mut v, x - 6.0, y, p.w - x + 12.0 - blud.look.PAD, LINE, p.look.plus_wash, 0.0)
+        .Minus(_) => p.fill(mut v, x - 6.0, y, p.w - x + 12.0 - blud.look.PAD, LINE, p.look.minus_wash, 0.0)
+        .Rule => p.fill(mut v, x, y + 10.0, p.w - x - blud.look.PAD, 1.0, p.look.line, 0.0)
+        _ => {}
+    }
+    let left = x + l.inset.to_f32() * CELL
+    for s in page.on(at) {
+        let look = p.style(s.style, l.kind)
+        let sx = left + s.col.to_f32() * CELL
+        p.put(mut v, page.words(s), sx, y, look.0, look.1)
+        if s.style.link is .Some(_) { p.fill(mut v, sx, y + 17.0, s.cols.to_f32() * CELL, 1.0, p.look.line, 0.0) }
+    }
+}
+
+pub fn tally(t: blud.thread.Tally) -> str {
+    let parts: Vec<str> = []
+    if t.commands > 0 { parts.push(if t.commands == 1 { "ran a command" } else { "ran ${t.commands} commands" }) }
+    if t.edits > 0 { parts.push(if t.edits == 1 { "edited a file" } else { "edited ${t.edits} files" }) }
+    if t.searches > 0 { parts.push(if t.searches == 1 { "searched once" } else { "searched ${t.searches} times" }) }
+    if t.webs > 0 { parts.push("looked online") }
+    if t.tools > 0 { parts.push(if t.tools == 1 { "used a tool" } else { "used ${t.tools} tools" }) }
+    if parts.is_empty() { return "thought about it" }
+    std.text.join(parts, ", ")
+}
+
+pub fn label(t: blud.thread.Thread, r: blud.thread.Row) -> str {
+    match r.what {
+        .Command(_) => "$$ ${one_line(if r.text == "" { r.title } else { r.text })}"
+        .Edit(e) => if e.files.is_empty() { one_line(r.title) } else { "edit ${blud.plain.path(e.files[0].path, t.folder)}" }
+        .Thought => one_line(r.text)
+        .Tool(k) => "${k.name} ${one_line(k.input)}"
+        .Approval(p) => "${verdict(p.decision)} ${first_line(r.text)}"
+        .Question(q) => if q.questions.any({ x => x.answer != "" }) { "you answered ${std.text.join([x.answer.clone() for x in q.questions if x.answer != ""], ", ")}" } else { "asked: ${first_line(r.text)}" }
+        _ => one_line(if r.title == "" { r.text } else { r.title })
+    }
+}
+
+priv fn first_line(s: str) -> str {
+    let all = s.trim().lines()
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+priv fn verdict(decision: str) -> str {
+    match decision {
+        "accept" => "you approved"
+        "acceptForSession" | "acceptAlways" => "you allowed"
+        "decline" => "you declined"
+        "cancel" => "you cancelled"
+        _ => "wants to run"
+    }
+}
+
+pub fn one_line(s: str) -> str { std.text.join(s.trim().lines(), " ") }
+
+priv fn result(r: blud.thread.Row) -> (str, bool) {
+    if r.state.busy() { return ("", false) }
+    match r.what {
+        .Command(c) => if c.code is .Some(n) && n != 0 { ("exit $n", true) } else { ("", false) }
+        .Edit(e) => if r.failed() { ("failed", true) } else if e.counted { ("+${e.added} -${e.removed}", false) } else { ("", false) }
+        _ => if r.failed() { ("failed", true) } else { ("", false) }
+    }
+}
+
+priv fn Pen.step(p: Pen, mut v: ui.View<blud.Msg>, t: blud.thread.Thread, r: blud.thread.Row, x: f32, y: f32) {
+    let end = result(r)
+    let room = ((p.w - x - blud.look.PAD) / CELL).floor().to_u64()
+    let taken = end.0.len() + 2
+    let words = ui.tokens.fit(label(t, r), if room > taken { room - taken } else { 1 }, .Right)
+    p.put(mut v, words, x, y, blud.look.TEXT, if r.state.busy() { p.ink() } else { p.look.quiet })
+    p.put(mut v, end.0, p.w - blud.look.PAD - end.0.len().to_f32() * CELL, y, blud.look.TEXT, if end.1 { p.look.red } else { p.look.faint })
+}
+
+priv fn Pen.block(p: Pen, mut v: ui.View<blud.Msg>, t: blud.thread.Thread, b: Block, y0: f32) {
+    let x = blud.look.PAD
+    match b.body {
+        .You(page) => {
+            p.fill(mut v, x - 6.0, y0, p.w - x * 2.0 + 12.0, (b.lines - 1).to_f32() * LINE, p.look.raised, blud.look.RADIUS)
+            for i in 0..page.lines.len() { p.at(mut v, page, i, x + CELL - 2.0, y0 + 10.0 + i.to_f32() * LINE) }
+        }
+        .Reply(page) => { for i in 0..page.lines.len() { p.at(mut v, page, i, x, y0 + i.to_f32() * LINE) } }
+        .Steps { from, to, open, live, details } => {
+            let n = to - from
+            let line = t.lines.find_index({ l => l.from == from }) ?? 0
+            p.put(mut v, if open { "- ${tally(t.lines[line].tally)}" } else { "+ ${tally(t.lines[line].tally)}" }, x, y0, blud.look.NOTE, p.look.faint)
+            if t.lines[line].tally.failed > 0 {
+                let bad = "${t.lines[line].tally.failed} failed"
+                p.put(mut v, bad, p.w - x - bad.len().to_f32() * CELL, y0, blud.look.TEXT, p.look.red)
+            }
+            if !open {
+                if live { p.step(mut v, t, t.row(to - 1), x + CELL * 2.0, y0 + LINE) }
+                return
+            }
+            let k: u64 = 1
+            for d in details {
+                let y = y0 + k.to_f32() * LINE
+                if y > 0.0 - LINE && y < p.h { p.step(mut v, t, t.row(d.row), x + CELL * 2.0, y) }
+                k += 1
+                if d.page is .Some(page) { for i in 0..page.lines.len() { p.at(mut v, page, i, x + CELL * 4.0, y0 + (k + i).to_f32() * LINE) } }
+                k += d.lines
+            }
+        }
+        .Todo(row) => {
+            if t.row(row).what is .Todo(steps) {
+                for i in 0..steps.len() {
+                    let s = steps[i]
+                    let done = s.state.over()
+                    let mark = if done { "[x]" } else if s.state is .Running { "[>]" } else { "[ ]" }
+                    p.put(mut v, mark, x, y0 + i.to_f32() * LINE, blud.look.TEXT, p.look.faint)
+                    p.put(mut v, one_line(s.text), x + CELL * 4.0, y0 + i.to_f32() * LINE, blud.look.TEXT, if done { p.look.faint } else { p.ink() })
+                }
+            }
+        }
+        .One { row } => {
+            let r = t.row(row)
+            let room = ((p.w - x * 2.0) / CELL).floor().to_u64()
+            p.put(mut v, ui.tokens.fit(label(t, r), room, .Right), x, y0, blud.look.NOTE, p.look.quiet)
+        }
+        .Fault { said, lines } => { for i in 0..lines.len() { p.put(mut v, said[lines[i].from..lines[i].to], x, y0 + i.to_f32() * LINE, blud.look.TEXT, p.look.red) } }
+    }
+}
+
+priv fn Pen.at(p: Pen, mut v: ui.View<blud.Msg>, page: blud.prose.Page, i: u64, x: f32, y: f32) {
+    if y > 0.0 - LINE && y < p.h { p.line(mut v, page, i, x, y) }
+}
+
+pub fn Flow.draw(f: Flow, mut v: ui.View<blud.Msg>, t: blud.thread.Thread, look: blud.look.Look, w: f32, h: f32, dim: bool) {
+    let p = Pen { look, w, h, dim }
+    let from = (f.offset / LINE).floor().to_u64()
+    let to = ((f.offset + h) / LINE).ceil().to_u64()
+    for b in f.blocks {
+        if b.top + b.lines <= from { continue }
+        if b.top >= to { break }
+        p.block(mut v, t, b, b.top.to_f32() * LINE - f.offset)
+    }
+}

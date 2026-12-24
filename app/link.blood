@@ -1,0 +1,120 @@
+namespace blud.link
+
+pub enum Note {
+    Opened
+    Lost { why: str, retry_ms: u64 }
+    Refused { why: str }
+    Sessions {
+        reset: bool
+        projects: Vec<blud.session.Project>
+        sessions: Vec<blud.session.Session>
+        gone: Vec<str>
+        gone_projects: Vec<str>
+    }
+    Synced
+    Providers(str)
+    Thread { id: str, items: Vec<blud.thread.Event> }
+    ThreadLost { id: str, why: str }
+    NoOlder { id: str, why: str }
+    Reply { ticket: u64, body: str }
+    Failure { ticket: u64, tag: str, why: str }
+}
+
+pub enum Order {
+    Watch(str)
+    Unwatch(str)
+    Call { ticket: u64, tag: str, payload: str }
+    Pair
+    Retry
+}
+
+@derive(Copy, Eq, Show)
+pub enum Quiet { Empty, Shut }
+
+pub shareable extern service UiWake {
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+const NOTES: u64 = 256
+const WAKE: std.sys.Token = std.sys.Token { raw: 2 }
+
+pub struct Link {
+    priv notes: std.sync.Channel<Note>
+    priv orders: std.sync.Channel<Order>
+    priv polls: std.sync.Channel<std.sys.Poller>
+    priv waker: std.sys.Waker
+    priv host: Atomic<u64>
+    priv pending: Atomic<u32>
+}
+
+pub fn Link.open() -> Link needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let waker = poll.waker(WAKE)?
+    let polls: std.sync.Channel<std.sys.Poller> = std.sync.Channel.unbounded()
+    let _ = polls.try_send(move poll)
+    Link {
+        notes: std.sync.Channel.new(NOTES)
+        orders: std.sync.Channel.unbounded()
+        polls
+        waker
+        host: Atomic.new(0)
+        pending: Atomic.new(0)
+    }
+}
+
+pub fn Link.ask(link: Link, move order: Order) {
+    let _ = link.orders.try_send(move order)
+    link.waker.wake()
+}
+
+pub fn Link.attach(link: Link, host: u64) { link.host.store(host, .SeqCst) }
+
+pub fn Link.drain(link: Link) -> Vec<Note> {
+    link.pending.store(0, .SeqCst)
+    let out: Vec<Note> = []
+    let _ = link.notes.drain(mut out)
+    out
+}
+
+pub fn Link.shut(link: Link) {
+    link.attach(0)
+    link.orders.close()
+    link.notes.close()
+    link.waker.wake()
+}
+
+pub fn Link.finish(move link: Link) needs { std.sys.Poll } {
+    let Link { notes, orders, polls, waker, host: _, pending: _ } = move link
+    std.sync.Channel.release(move notes)
+    std.sync.Channel.release(move orders)
+    if polls.try_recv() is .Ok(poll) {
+        let _ = try std.sys.Poll.close(mut poll)
+    }
+    std.sync.Channel.release(move polls)
+    std.sys.Waker.release(move waker)
+}
+
+priv fn hand_over(link: Link, move note: Note) -> u64 {
+    if link.notes.send(move note) is .Err(_) { return 0 }
+    if link.pending.swap(1, .SeqCst) != 0 { return 0 }
+    link.host.load(.SeqCst)
+}
+
+pub fn Link.tell(link: Link, move note: Note) needs { UiWake } {
+    let host = hand_over(link, move note)
+    if host != 0 { let _ = UiWake.post(host, ui.app.FD_WAKE_EVENT_KIND.to_u64(), 0, -1, 0) }
+}
+
+pub fn Link.next(link: Link) -> Result<Order, Quiet> {
+    match move link.orders.try_recv() {
+        .Ok(order) => .Ok(move order)
+        .Err(e) => .Err(if e is .Empty { .Empty } else { .Shut })
+    }
+}
+
+pub fn Link.poller(link: Link) -> Option<std.sys.Poller> {
+    match move link.polls.try_recv() {
+        .Ok(poll) => .Some(move poll)
+        .Err(_) => .None
+    }
+}

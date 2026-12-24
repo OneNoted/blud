@@ -1,0 +1,241 @@
+namespace app
+
+@derive(Copy, Eq)
+pub enum Win { Main }
+
+fn draw(_w: Win, s: blud.State, mut v: ui.View<blud.Msg>) {
+    let root = v.style(ui.Style { bg: .Some(s.look.desk) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("main", ui.Box { h: .Fill }) { mut v =>
+            v.col("side", ui.Box { w: .Fixed(blud.look.SIDEBAR + blud.look.GAP), h: .Fill, pad: ui.Insets { left: blud.look.GAP, top: blud.look.GAP } }) { mut v => blud.sidebar.draw(mut v, s) }
+            if s.over.open { blud.overview.draw(mut v, s) } else { blud.stage.draw(mut v, s) }
+        }
+        if s.palette.open { blud.palette.draw(mut v, s.palette, s.look, s.art, s.beat) { move e => .Search(move e) } }
+        blud.start.draw(mut v, s)
+    }
+    blud.keys(mut v, s)
+}
+
+fn shell(s: blud.State, mut sh: ui.app.Shell<Win, blud.Msg>) {
+    sh.window(.Main, "blud", 1440.0, 900.0)
+    sh.on_change { info => .Size(info) }
+    sh.every("tick", std.time.millis(1000), .Tick)
+    if s.active && !s.lists.working.is_empty() { sh.every("beat", std.time.millis(125), .Beat) }
+}
+
+priv fn call(s: blud.State, e: blud.Effect) -> Option<blud.commands.Call> needs { std.sys.Random } fails { std.os.Errno } {
+    match e {
+        .Send { thread, text, steer } => .Some(blud.commands.send(blud.commands.Message {
+            thread: thread.clone()
+            id: blud.commands.new_id()?
+            text: text.clone()
+            delivery: if steer { .Auto } else { .Queue }
+        })?)
+        .Decide { thread, request, decision } => .Some(blud.commands.decide(thread, request, blud.commands.Decision.parse(decision) ?? .Decline)?)
+        .Answer { thread, request, answers } => .Some(blud.commands.answer(thread, request, answers)?)
+        .Stop(thread) => .Some(blud.commands.stop(thread)?)
+        .StopAgent { thread, run, agent } => .Some(blud.commands.stop_agent(thread, run, agent)?)
+        .Item { session, item, .. } => .Some(blud.commands.turn_item(session, item))
+        .Family(thread) => .Some(blud.commands.family(thread))
+        .Settle { thread, run } => .Some(blud.commands.settle(thread, run)?)
+        .Visit { thread, seen } => .Some(blud.commands.visit(thread, seen, true)?)
+        .Launch { launch, .. } => .Some(blud.commands.launch(blud.commands.Launch { message: blud.commands.new_id()?, ..launch.clone() })?)
+        .Refs { folder, query, .. } => .Some(blud.commands.refs(folder, query))
+        _ => .None
+    }
+}
+
+priv fn perform(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.history.Ask>, mut s: blud.State, mut r: ui.app.Runner<Win, blud.Msg>) needs { std.sys.Random, ui.WindowHost } {
+    for e in std.mem.take(mut s.out) {
+        match e {
+            .Watch(id) => { if link is .Some(l) { l.ask(.Watch(id.clone())) } }
+            .Unwatch(id) => { if link is .Some(l) { l.ask(.Unwatch(id.clone())) } }
+            .Pair => { if link is .Some(l) { l.ask(.Pair) } }
+            .Older { session, cursor } => { let _ = asks.try_send(blud.history.Ask { session: session.clone(), cursor: cursor.clone() }) }
+            .Copy(text) => { let _ = r.with_window(.Main, { mut w => { let _ = w.clipboard_write(text) } }) }
+            .Paste(tile) => {
+                let text = ""
+                let _ = r.with_window(.Main, { mut w => text = w.clipboard_read() ?? "" })
+                if text != "" {
+                    s.paste(tile, text)
+                    r.invalidate(.Main)
+                }
+            }
+            _ => {
+                let ticket = match e {
+                    .Launch { ticket, .. } => ticket
+                    .Refs { ticket, .. } => ticket
+                    .Item { ticket, .. } => ticket
+                    _ => s.ticket()
+                }
+                let made = try call(s, e)
+                if e is .Family(_) { s.families.push(ticket) }
+                match made {
+                    .Ok(.Some(c)) => {
+                        if link is .Some(l) { l.ask(.Call { ticket, tag: c.tag.clone(), payload: c.payload.clone() }) } else {
+                            blud.demo.answer(mut s, e)
+                            r.invalidate(.Main)
+                        }
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => s.hear(.Failure { ticket, tag: "random", why: "This computer gave no random numbers." })
+                }
+            }
+        }
+    }
+}
+
+priv fn wall() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+struct Snap { path: str = "", after: i64 = 3000, open: u64 = 0, say: str = "", view: str = "" }
+
+priv fn Snap.read() -> Snap needs { std.sys.Env } {
+    Snap {
+        path: std.sys.Env.var("BLUD_SNAP") ?? ""
+        after: std.num.parse_i64(std.sys.Env.var("BLUD_SNAP_AFTER") ?? "3000") ?? 3000
+        open: std.num.parse_u64(std.sys.Env.var("BLUD_SNAP_OPEN") ?? "0") ?? 0
+        say: std.sys.Env.var("BLUD_SNAP_SAY") ?? ""
+        view: std.sys.Env.var("BLUD_DEMO") ?? ""
+    }
+}
+
+priv fn run(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.history.Ask>, jobs: std.sync.Channel<str>, move memory: blud.memory.Memory, light: bool, forced: f32, fonts: str, snap: Snap) needs { std.sys.Clock, std.sys.Random, ui.WindowHost } {
+    let r = ui.app.Runner.open<Win, blud.Msg>()
+    defer r.close()
+    for cut in blud.look.CUTS { r.font(cut.0, "$fonts/OpenMonoKinky-${cut.1}.ttf") }
+    let s = blud.State { look: blud.look.Look.of(if light { .Light } else { .Dark }), now: wall(), since: wall() }
+    s.offset = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0) * 1000
+    s.spare = blud.commands.new_id() ?? ""
+    if link is .None {
+        if snap.view.contains("one") { blud.demo.fill_one(mut s) } else if snap.view.contains("many") { blud.demo.fill_many(mut s) } else { blud.demo.fill(mut s) }
+        if snap.view == "canvas" {
+            s.desk.flip(s.frame())
+            s.arrange()
+        }
+        if snap.view == "cards" {
+            s.desk.flip(s.frame())
+            s.desk.spaces[0].canvas.zoom_to(0.4, blud.canvas.Point { x: 0.0, y: 0.0 })
+            s.arrange()
+        }
+        if snap.view.ends_with("agents") || snap.view == "time" { blud.demo.crew(mut s, snap.view == "time") }
+        if snap.view == "find" { s.palette = blud.palette.Palette.show(s.entries()) }
+        if snap.view == "ask" {
+            s.desk.spaces[0].strip.focus = 2
+            s.desk.reveal(s.frame())
+            s.arrange()
+        }
+    } else {
+        s.recall(move memory)
+    }
+    let baked: f32 = 0.0
+    let dyed = light
+    let began = wall()
+    let opened = false
+    let turns: u64 = 0
+    while r.next(mut s, shell, draw, blud.on) {
+        turns += 1
+        if std.mem.replace(mut s.sheet.called, false) { let _ = r.send(mut s, .Main, .Start(.Recall), blud.on) }
+        if turns == 8 && link is .None { for m in blud.demo.steps(snap.view) { let _ = r.send(mut s, .Main, m.clone(), blud.on) } }
+        if link is .Some(l) {
+            s.now = wall()
+            l.attach(r.window_handle(.Main))
+            if s.due.take(s.now) && jobs.try_send(s.remember()) is .Err(_) { s.due.touch(s.now) }
+            let notes = l.drain()
+            if !notes.is_empty() {
+                for n in move notes { s.hear(move n) }
+                r.invalidate(.Main)
+            }
+        }
+        if snap.path != "" {
+            let gone = wall() - began
+            if !opened && gone > snap.after / 3 && !s.sessions.is_empty() {
+                opened = true
+                for i in 0..std.num.min(snap.open, s.sessions.len()) {
+                    let id = s.sessions[i].id.clone()
+                    let _ = r.send(mut s, .Main, .Open(id), blud.on)
+                }
+                if snap.say != "" && !s.tiles.is_empty() {
+                    let to = s.tiles[s.tiles.len() - 1].session.clone()
+                    s.out.push(.Send { thread: to, text: snap.say.clone(), steer: true })
+                }
+            }
+            if gone > snap.after {
+                let _ = r.with_window(.Main, { mut w => { let _ = w.screenshot(snap.path) } })
+                return
+            }
+        }
+        perform(link, asks, mut s, mut r)
+        if s.spare == "" { s.spare = blud.commands.new_id() ?? "" }
+        let scale = if forced > 0.0 { forced } else if r.window(.Main) is .Some(info) { info.scale } else { 0.0 }
+        let pale = s.look.theme is .Light
+        if scale == 0.0 || (scale == baked && pale == dyed) { continue }
+        if r.with_window(.Main, { mut w => s.art = blud.art.Art.make(mut w, scale, pale) }) {
+            baked = scale
+            dyed = pale
+        }
+        r.invalidate(.Main)
+    }
+    if link is .Some(_) {
+        s.left_at = wall()
+        let _ = jobs.try_send(s.remember())
+    }
+}
+
+priv fn find_fonts() -> str needs { std.sys.Fs } {
+    let here = std.path.resolve("/proc/self/exe") ?? ""
+    let dir = std.path.parent(std.path.parent(here) ?? "") ?? ""
+    let beside = std.path.join(dir, "assets/fonts")
+    if std.sys.Fs.exists(beside) ?? false { beside } else { "assets/fonts" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, blud.link.UiWake } {
+        let fonts = std.sys.Env.var("BLUD_FONTS") ?? find_fonts()
+        let light = std.sys.Env.var("BLUD_THEME") is .Some(t) && t == "light"
+        let forced = (std.num.parse_f64(std.sys.Env.var("BLUD_SCALE") ?? "0") ?? 0.0).to_f32()
+        if std.sys.Env.var("BLUD_DEMO") is .Some(_) {
+            let none: std.sync.Channel<str> = std.sync.Channel.new(1)
+            let asks: std.sync.Channel<blud.history.Ask> = std.sync.Channel.new(8)
+            run(.None, asks, none, blud.memory.Memory {}, light, forced, fonts, Snap.read())
+            std.sync.Channel.release(move asks)
+            std.sync.Channel.release(move none)
+            return 0
+        }
+        let places = blud.auth.Places.find()
+        if std.os.args().contains("pair") {
+            let done = try blud.auth.pair(places)
+            match done {
+                .Ok(_) => std.sys.Stdio.eprintln("paired with t3 code")
+                .Err(e) => std.sys.Stdio.eprintln(e.why)
+            }
+            return if done is .Ok(_) { 0 } else { 1 }
+        }
+        let link = blud.link.Link.open() ?? return 1
+        let file = blud.memory.path() ?? "blud-desk.json"
+        let start = blud.memory.load(file)
+        let blud.memory.Start { memory, save_to, .. } = move start
+        let light = light || memory.theme is .Light
+        let snap = Snap.read()
+        let jobs: std.sync.Channel<str> = std.sync.Channel.new(8)
+        let troubles: std.sync.Channel<std.sys.IoError> = std.sync.Channel.new(8)
+        let asks: std.sync.Channel<blud.history.Ask> = std.sync.Channel.new(32)
+        let write = save_to is .Some(_)
+        scope {
+            let net = fork { blud.net.serve(link, places) }
+            let keeper = fork { if write { blud.memory.keep(file, jobs, troubles) } }
+            let past = fork { blud.history.serve(link, asks, places) }
+            run(.Some(link), asks, jobs, move memory, light, forced, fonts, snap)
+            link.shut()
+            jobs.close()
+            asks.close()
+            std.tasks.Task.join_ok(move net)
+            std.tasks.Task.join_ok(move keeper)
+            std.tasks.Task.join_ok(move past)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move troubles)
+        link.finish()
+    }
+    0
+}

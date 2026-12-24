@@ -1,0 +1,560 @@
+namespace blud.net
+
+priv fn thread(id: str, title: str) -> str {
+    "{\"id\":\"$id\",\"projectId\":\"p1\",\"title\":\"$title\",\"status\":\"running\"}"
+}
+
+priv fn full(at: u64, threads: str) -> str {
+    "{\"kind\":\"snapshot\",\"snapshot\":{\"snapshotSequence\":$at,\"projects\":[{\"id\":\"p1\",\"title\":\"blud\"}],\"threads\":[$threads]}}"
+}
+
+priv fn chunk(request: u64, values: str) -> str {
+    "{\"_tag\":\"Chunk\",\"requestId\":\"$request\",\"values\":[$values]}"
+}
+
+priv fn updated(at: u64, id: str, title: str) -> str {
+    "{\"kind\":\"thread.updated\",\"sequence\":$at,\"location\":\"active\",\"thread\":${thread(id, title)}}"
+}
+
+priv fn patched(at: u64, id: str, change: str) -> str {
+    "{\"kind\":\"thread.patched\",\"sequence\":$at,\"location\":\"active\",\"threadId\":\"$id\",\"patch\":$change}"
+}
+
+priv fn failed(request: u64, cause: str) -> str {
+    "{\"_tag\":\"Exit\",\"requestId\":\"$request\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[$cause]}}"
+}
+
+priv fn copy(at: u64) -> str {
+    "{\"kind\":\"snapshot\",\"snapshotSequence\":$at,\"projection\":{\"thread\":{\"title\":\"One\"}}}"
+}
+
+priv fn step(at: u64, kind: str) -> str {
+    "{\"kind\":\"event\",\"sequence\":$at,\"event\":{\"type\":\"$kind\",\"payload\":{}}}"
+}
+
+priv fn started() -> Talk {
+    let t = Talk {}
+    t.opened()
+    t.notes.clear()
+    t
+}
+
+priv fn heard(mut t: Talk, text: str) -> Vec<blud.link.Note> fails { Broken, Barred } {
+    t.out.clear()
+    t.hear(text)?
+    std.mem.take(mut t.notes)
+}
+
+const SHELL_ID: u64 = 2
+
+test "opening asks for providers and sessions and then for watched threads" {
+    let t = Talk {}
+    t.order(.Watch("a\"b"), 0)
+    assert t.out.is_empty()
+    t.opened()
+    assert t.out.len() == 3
+    assert t.out[0].contains("subscribeServerConfig")
+    assert t.out[1].contains("orchestration.subscribeShell") && !t.out[1].contains("afterSequence")
+    assert t.out[2].contains("\"threadId\":\"a\\\"b\"") && t.out[2].contains("\"headers\":[]")
+}
+
+test "a first load replaces everything and later changes send whole sessions" {
+    let t = started()
+    let n = heard(mut t, chunk(SHELL_ID, "${full(10, "${thread("a", "One")},${thread("b", "Two")}")},{\"kind\":\"synchronized\"}"))?
+    assert n.len() == 2 && n[1] is .Synced && t.synced
+    assert n[0] is .Sessions { reset, projects, sessions, .. } && reset && projects.len() == 1 && sessions.len() == 2 && sessions[0].id == "a"
+    assert t.out == ["{\"_tag\":\"Ack\",\"requestId\":\"2\"}"]
+    n = heard(mut t, chunk(SHELL_ID, "${patched(11, "a", "{\"title\":\"New\"}")},${patched(12, "a", "{\"status\":\"failed\"}")}"))?
+    assert n.len() == 1
+    assert n[0] is .Sessions { reset, sessions, .. } && !reset && sessions.len() == 1 && sessions[0].title == "New" && sessions[0].project == "p1"
+    n = heard(mut t, chunk(SHELL_ID, "${updated(13, "c", "Three")},{\"kind\":\"thread.removed\",\"sequence\":14,\"location\":\"active\",\"threadId\":\"c\"}"))?
+    assert n[0] is .Sessions { sessions, gone, .. } && sessions.is_empty() && gone == ["c"]
+}
+
+test "a repository refresh neither empties the list nor moves the cursor" {
+    let t = started()
+    let _ = heard(mut t, chunk(SHELL_ID, full(10, thread("a", "One"))))?
+    let n = heard(mut t, chunk(SHELL_ID, "{\"kind\":\"snapshot\",\"resolvedRepositoryIdentityRoots\":[\"/x\"],\"snapshot\":{\"snapshotSequence\":99,\"threads\":[],\"projects\":[]}}"))?
+    assert n.is_empty() && t.out.len() == 1
+    n = heard(mut t, chunk(SHELL_ID, updated(11, "a", "Later")))?
+    assert n.len() == 1
+}
+
+test "changes already seen are dropped" {
+    let t = started()
+    let _ = heard(mut t, chunk(SHELL_ID, full(10, thread("a", "One"))))?
+    assert heard(mut t, chunk(SHELL_ID, updated(10, "a", "Old")))?.is_empty()
+}
+
+test "a patch for an unknown session starts the list over" {
+    let t = started()
+    let _ = heard(mut t, chunk(SHELL_ID, full(10, thread("a", "One"))))?
+    let n = heard(mut t, chunk(SHELL_ID, "${patched(11, "zz", "{}")},${updated(12, "a", "Skipped")}"))?
+    assert n.is_empty()
+    assert t.out[0].contains("Interrupt") && t.out[1].contains("subscribeShell") && !t.out[1].contains("afterSequence") && t.out.len() == 2
+    assert heard(mut t, chunk(SHELL_ID, updated(13, "a", "From the old stream")))?.is_empty()
+    n = heard(mut t, chunk(3, full(20, thread("zz", "Found"))))?
+    assert n[0] is .Sessions { reset, sessions, .. } && reset && sessions[0].id == "zz"
+}
+
+test "a new connection resumes where the last one stopped" {
+    let t = started()
+    t.order(.Watch("a"), 0)
+    let _ = heard(mut t, chunk(SHELL_ID, "${full(10, thread("a", "One"))},{\"kind\":\"synchronized\",\"throughSequence\":15}"))?
+    let n = heard(mut t, chunk(3, "${copy(7)},${step(8, "thread.deleted")},${step(8, "thread.deleted")},${step(9, "not.known.yet")}"))?
+    assert n[0] is .Thread { id, items } && id == "a" && items.len() == 2
+    t.closed()
+    t.opened()
+    assert t.out.len() == 3 && t.out[1].contains("\"afterSequence\":15") && t.out[2].contains("\"afterSequence\":9")
+}
+
+test "watching again starts from a fresh copy and gives up on deltas after two tries" {
+    let t = started()
+    t.order(.Watch("a"), 0)
+    let _ = heard(mut t, chunk(3, copy(7)))?
+    t.order(.Watch("a"), 0)
+    assert t.out[1].contains("\"requestId\":\"3\"") && t.out[2].contains("acceptTextDeltas") && !t.out[2].contains("afterSequence")
+    t.order(.Watch("a"), 0)
+    assert !t.out[4].contains("acceptTextDeltas")
+    t.order(.Unwatch("a"), 0)
+    assert t.out[5].contains("Interrupt") && t.out.len() == 6
+    assert heard(mut t, chunk(5, step(8, "late")))?.is_empty() && t.out.is_empty()
+}
+
+test "a thread stream that fails is asked for once more and then given up" {
+    let t = started()
+    t.order(.Watch("a"), 0)
+    let _ = heard(mut t, chunk(3, copy(7)))?
+    let gone = "{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"OrchestrationV2GetThreadProjectionError\",\"message\":\"Thread a not found\"}}"
+    assert heard(mut t, failed(3, gone))?.is_empty()
+    assert t.out[0].contains("\"afterSequence\":7")
+    let n = heard(mut t, failed(4, gone))?
+    assert n[0] is .ThreadLost { id, why } && id == "a" && why == "Thread a not found"
+    assert t.out.is_empty()
+}
+
+test "a session that cannot be read is given up and let go" {
+    let t = started()
+    t.order(.Watch("a"), 0)
+    let n = heard(mut t, chunk(3, "{\"kind\":\"snapshot\",\"snapshotSequence\":7}"))?
+    assert n[0] is .ThreadLost { id, .. } && id == "a"
+    assert t.out == ["{\"_tag\":\"Interrupt\",\"requestId\":\"3\"}"]
+}
+
+test "an unreadable change makes the next connection start over" {
+    let t = started()
+    let _ = heard(mut t, chunk(SHELL_ID, full(10, thread("a", "One"))))?
+    let bad = "{\"kind\":\"thread.updated\",\"sequence\":12,\"location\":\"active\"}"
+    let n: Option<Vec<blud.link.Note>> = try heard(mut t, chunk(SHELL_ID, "${patched(11, "a", "{\"title\":\"New\"}")},$bad"))
+    assert n is .None
+    t.closed()
+    t.opened()
+    assert t.out[1].contains("subscribeShell") && !t.out[1].contains("afterSequence")
+}
+
+test "a session with an unreadable change is let go and the others go on" {
+    let t = started()
+    t.order(.Watch("a"), 0)
+    t.order(.Watch("b"), 0)
+    let n = heard(mut t, chunk(3, "${copy(7)},{\"kind\":\"event\",\"sequence\":\"8\"}"))?
+    assert n.len() == 1 && n[0] is .ThreadLost { id, .. } && id == "a"
+    assert t.out == ["{\"_tag\":\"Interrupt\",\"requestId\":\"3\"}"]
+    n = heard(mut t, chunk(4, copy(7)))?
+    assert n.len() == 1 && n[0] is .Thread { id, .. } && id == "b"
+}
+
+test "an unreadable configuration does not cost the connection" {
+    let t = started()
+    assert heard(mut t, chunk(1, "{\"type\":5}"))?.is_empty()
+    assert t.out == ["{\"_tag\":\"Ack\",\"requestId\":\"1\"}"]
+}
+
+test "a stream that dies right after its first answer is not asked for again and again" {
+    let t = started()
+    t.order(.Watch("a"), 0)
+    let gone = "{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"OrchestrationV2GetThreadProjectionError\",\"message\":\"Broken row\"}}"
+    let synced = "{\"kind\":\"synchronized\"}"
+    let _ = heard(mut t, chunk(3, "${copy(7)},$synced"))?
+    assert heard(mut t, failed(3, gone))?.is_empty() && t.out.len() == 1
+    let _ = heard(mut t, chunk(4, synced))?
+    assert heard(mut t, failed(4, gone))?[0] is .ThreadLost { .. }
+    let _ = heard(mut t, chunk(SHELL_ID, "${full(10, thread("a", "One"))},$synced"))?
+    assert heard(mut t, failed(SHELL_ID, gone))?.is_empty() && t.out[0].contains("subscribeShell")
+    let _ = heard(mut t, chunk(5, "${full(10, thread("a", "One"))},$synced"))?
+    let n: Option<Vec<blud.link.Note>> = try heard(mut t, failed(5, gone))
+    assert n is .None
+}
+
+test "a stream that ends after news is asked for once more each time" {
+    let t = started()
+    t.order(.Watch("a"), 0)
+    let _ = heard(mut t, chunk(3, copy(7)))?
+    let end = "{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"LiveStreamBufferError\",\"message\":\"Full\"}}"
+    for i in 0..4u64 {
+        let _ = heard(mut t, chunk(3 + i, step(8 + i, "thread.deleted")))?
+        assert heard(mut t, failed(3 + i, end))?.is_empty()
+        assert t.out[0].contains("\"afterSequence\":${8 + i}")
+    }
+}
+
+priv fn nested(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push("[") }
+    for _ in 0..n { s.push("]") }
+    s
+}
+
+test "an answer blud cannot read still ends its call" {
+    let t = started()
+    t.order(.Call { ticket: 9, tag: "server.probe", payload: "{}" }, 0)
+    let n = heard(mut t, "{\"_tag\":\"Exit\",\"requestId\":\"3\",\"exit\":{\"_tag\":\"Success\",\"value\":${nested(200)}}}")?
+    assert n.len() == 1 && n[0] is .Failure { ticket, tag, .. } && ticket == 9 && tag == "unreadable"
+}
+
+test "calls are answered by ticket and never sent twice" {
+    let t = started()
+    t.out.clear()
+    t.order(.Call { ticket: 70, tag: "vcs.listRefs", payload: "{\"cwd\":\"/x\"}" }, 0)
+    t.order(.Call { ticket: 71, tag: "server.probe", payload: "{}" }, 0)
+    t.order(.Call { ticket: 72, tag: "server.probe", payload: "{oops" }, 0)
+    assert t.out.len() == 2 && t.out[0].contains("\"payload\":{\"cwd\":\"/x\"}")
+    assert t.notes[0] is .Failure { ticket, tag, .. } && ticket == 72 && tag == "payload"
+    t.notes.clear()
+    let n = heard(mut t, "[{\"_tag\":\"Exit\",\"requestId\":\"3\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"refs\":[1]}}},{\"_tag\":\"Pong\"}]")?
+    assert n[0] is .Reply { ticket, body } && ticket == 70 && body == "{\"refs\":[1]}"
+    t.closed()
+    assert t.notes.len() == 1
+    assert t.notes[0] is .Failure { ticket, tag, .. } && ticket == 71 && tag == "lost"
+    t.notes.clear()
+    t.order(.Call { ticket: 73, tag: "server.probe", payload: "{}" }, 0)
+    assert t.out.is_empty()
+    assert t.notes[0] is .Failure { tag, .. } && tag == "offline"
+}
+
+test "a call that is never answered fails after a minute" {
+    let t = started()
+    t.order(.Call { ticket: 1, tag: "server.probe", payload: "{}" }, 5 * SECOND)
+    t.expire(64 * SECOND)
+    assert t.notes.is_empty()
+    t.expire(65 * SECOND)
+    assert t.notes[0] is .Failure { tag, .. } && tag == "timeout"
+}
+
+test "a refused call carries the server's tag and its reason" {
+    let t = started()
+    t.order(.Call { ticket: 5, tag: "orchestration.dispatchCommand", payload: "{}" }, 0)
+    let n = heard(mut t, failed(3, "{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"OrchestrationV2DispatchCommandError\",\"message\":\"Stop it before settling.\"}}"))?
+    assert n[0] is .Failure { ticket, tag, why } && ticket == 5 && tag == "OrchestrationV2DispatchCommandError" && why == "Stop it before settling."
+}
+
+test "a stream that crashed is asked for from the start" {
+    let t = started()
+    t.order(.Watch("a"), 0)
+    let _ = heard(mut t, chunk(3, copy(7)))?
+    let _ = heard(mut t, failed(3, "{\"_tag\":\"Die\",\"defect\":\"x\"}"))?
+    assert t.out[0].contains("subscribeThread") && !t.out[0].contains("afterSequence")
+}
+
+test "a sign-in without the right to read sessions blocks instead of retrying" {
+    let t = started()
+    let why = "{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":\"Missing scope.\",\"requiredScope\":\"orchestration:read\"}}"
+    let said = try {
+        t.hear(failed(SHELL_ID, why))?
+        ""
+    } catch {
+        Barred { why } => why.clone()
+        Broken { .. } => "broken"
+    }
+    assert said.starts_with("blud may not ") && said.contains("Pair it again")
+}
+
+test "a long message in parts is read once, when its last part arrives" {
+    let t = started()
+    let text = chunk(SHELL_ID, "${full(10, thread("a", "Größe"))},{\"kind\":\"synchronized\"}")
+    let at = text.find("öß")? + 2
+    assert heard(mut t, "\u{1e}${text[..40]}")?.is_empty()
+    assert heard(mut t, "\u{1e}${text[40..at]}")?.is_empty()
+    let n = heard(mut t, text[at..])?
+    assert n.len() == 2
+    assert n[0] is .Sessions { sessions, .. } && sessions[0].title == "Größe"
+}
+
+test "only providers and settings are passed on from the server's configuration" {
+    let t = started()
+    let first = "{\"version\":1,\"type\":\"snapshot\",\"config\":{\"cwd\":\"/\",\"settings\":{\"a\":1},\"providers\":[{\"instanceId\":\"codex\"}]}}"
+    let later = "{\"version\":1,\"type\":\"settingsUpdated\",\"payload\":{\"settings\":{\"a\":2}}}"
+    let n = heard(mut t, chunk(1, "$first,$later,{\"version\":1,\"type\":\"hostPressureUpdated\",\"payload\":{}}"))?
+    assert n.len() == 2
+    assert n[0] is .Providers(raw) && raw == "{\"providers\":[{\"instanceId\":\"codex\"}],\"settings\":{\"a\":1}}"
+    assert n[1] is .Providers(raw) && raw == "{\"settings\":{\"a\":2}}"
+}
+
+test "silence is met with a ping at five seconds and a break at fifteen" {
+    let t = started()
+    t.synced = true
+    let p = Pulse { began: 0, heard: 0 }
+    t.out.clear()
+    beat(mut p, mut t, 4 * SECOND)?
+    assert t.out.is_empty() && next_beat(p, t) == 5 * SECOND
+    beat(mut p, mut t, 5 * SECOND)?
+    beat(mut p, mut t, 9 * SECOND)?
+    assert t.out == ["{\"_tag\":\"Ping\"}"] && next_beat(p, t) == 15 * SECOND
+    assert (try beat(mut p, mut t, 15 * SECOND)) is .Err(_)
+    let late = Pulse { began: 0, heard: 0, pinged: 14 * SECOND }
+    beat(mut late, mut t, 16 * SECOND)?
+    assert (try beat(mut late, mut t, 19 * SECOND)) is .Err(_)
+}
+
+test "a server that never syncs is dropped after seventy-five seconds" {
+    let t = started()
+    let p = Pulse { began: 0, heard: 74 * SECOND }
+    beat(mut p, mut t, 74 * SECOND)?
+    assert next_beat(p, t) == 75 * SECOND
+    assert (try beat(mut p, mut t, 75 * SECOND)) is .Err(_)
+}
+
+test "waits grow from a quarter second to five minutes" {
+    assert pause_ms(0, 0) == 125 && pause_ms(0, 125) == 250
+    assert pause_ms(1, 0) == 1000 && pause_ms(1, 1000) == 2000
+    assert pause_ms(3, 0) == 4000
+    assert pause_ms(40, 0) == 150_000 && pause_ms(40, 150_000) == 300_000
+}
+
+priv fn read_head(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    while true {
+        let text = std.bytes.to_str(rx) ?? ""
+        if text.contains("\r\n\r\n") {
+            rx.clear()
+            return text
+        }
+        if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { return "" }
+    }
+    ""
+}
+
+priv fn header(head: str, name: str) -> str {
+    for line in head.lines() {
+        if line.starts_with(name) { return line[name.len()..].trim() }
+    }
+    ""
+}
+
+priv fn send(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut out, true, 1, text, .None)
+    std.sys.Net.send(fd, out)?
+}
+
+priv fn next_text(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        match http.ws_decode_frame(rx, 1_000_000) {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                return std.bytes.to_str(frame.payload) ?? ""
+            }
+            _ => if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { return "" }
+        }
+    }
+}
+
+priv fn until_text(fd: std.os.Fd, mut rx: std.bytes.Bytes, want: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let text = next_text(fd, mut rx)?
+        if text.is_empty() || text.contains(want) { return text }
+    }
+}
+
+priv fn welcome(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = read_head(fd, mut rx)?
+    let accept = http.websocket_accept_key(header(head, "Sec-WebSocket-Key:"))
+    std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
+    head
+}
+
+priv fn play(listener: std.os.Fd, seen: std.sync.Channel<str>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = seen.try_send(welcome(fd, mut rx)?)
+        let _ = seen.try_send(until_text(fd, mut rx, "subscribeShell")?)
+        let text = chunk(2, "${full(10, thread("a", "One"))},{\"kind\":\"synchronized\"}")
+        send(fd, "\u{1e}${text[..50]}")?
+        send(fd, "\u{1e}${text[50..90]}")?
+        send(fd, text[90..])?
+        let _ = seen.try_send(until_text(fd, mut rx, "Ack")?)
+    }
+    rx.clear()
+    {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = welcome(fd, mut rx)?
+        let _ = seen.try_send(until_text(fd, mut rx, "subscribeShell")?)
+        send(fd, chunk(4, "${patched(11, "a", "{\"title\":\"Two\"}")},{\"kind\":\"synchronized\"}"))?
+        let _ = seen.try_send(until_text(fd, mut rx, "server.probe")?)
+        send(fd, "{\"_tag\":\"Exit\",\"requestId\":\"5\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"ok\":true}}}")?
+        let _ = until_text(fd, mut rx, "never")?
+    }
+}
+
+priv fn turn_away(listener: std.os.Fd) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let _ = read_head(fd, mut rx) ?? ""
+    let _ = try std.sys.Net.send(fd, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+}
+
+priv fn play_quietly(listener: std.os.Fd, seen: std.sync.Channel<str>) needs { std.sys.Net } {
+    let r = try play(listener, seen)
+    if r is .Err(_) { let _ = seen.try_send("the fake server failed") }
+}
+
+priv fn wait_for(link: blud.link.Link, mut got: Vec<blud.link.Note>, n: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10 * SECOND
+    while got.len() < n && std.sys.Clock.now() < until {
+        got.append_move(link.drain())
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "a dropped connection comes back, resumes and stops cleanly" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, blud.link.UiWake } {
+        let dir = std.test.TempDir.with_prefix("blud-net")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let places = blud.auth.Places { runtime: std.path.join(dir.path(), "run.json"), token: std.path.join(dir.path(), "s/token"), tool: "" }
+        std.sys.Fs.write_atomic(places.runtime, std.bytes.of_str("{\"port\":${std.sys.Net.local_port(listener)?}}"))?
+        blud.auth.keep(places, "secret.token")?
+        let link = blud.link.Link.open()?
+        let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let got: Vec<blud.link.Note> = []
+        scope {
+            let server = fork { play_quietly(listener, seen) }
+            let net = fork { serve(link, places) }
+            wait_for(link, mut got, 7)
+            link.ask(.Call { ticket: 9, tag: "server.probe", payload: "{}" })
+            wait_for(link, mut got, 8)
+            link.shut()
+            std.tasks.Task.join_ok(move net)
+            std.tasks.Task.join_ok(move server)
+        }
+        link.finish()
+        let said: Vec<str> = []
+        let _ = seen.drain(mut said)
+        std.sync.Channel.release(move seen)
+        assert got.len() == 8
+        assert got[0] is .Opened
+        assert got[1] is .Sessions { reset, sessions, .. } && reset && sessions[0].title == "One"
+        assert got[2] is .Synced
+        assert got[3] is .Lost { retry_ms, .. } && retry_ms <= 2000
+        assert got[4] is .Opened
+        assert got[5] is .Sessions { reset, sessions, .. } && !reset && sessions[0].title == "Two"
+        assert got[6] is .Synced
+        assert got[7] is .Reply { ticket, body } && ticket == 9 && body == "{\"ok\":true}"
+        assert said[0].starts_with("GET /ws?orchestrationProtocol=2&frameParts=1 HTTP/1.1")
+        assert said[0].contains("Authorization: Bearer secret.token\r\n") && !said[0].contains("Origin:")
+        assert !said[1].contains("afterSequence") && said[2].contains("\"requestId\":\"2\"")
+        assert said[3].contains("\"afterSequence\":10")
+    }
+}
+
+test "a refused sign-in waits for you and does not retry by itself" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, blud.link.UiWake } {
+        let dir = std.test.TempDir.with_prefix("blud-net")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let places = blud.auth.Places { runtime: std.path.join(dir.path(), "run.json"), token: std.path.join(dir.path(), "s/token"), tool: "" }
+        std.sys.Fs.write_atomic(places.runtime, std.bytes.of_str("{\"port\":${std.sys.Net.local_port(listener)?}}"))?
+        let link = blud.link.Link.open()?
+        let got: Vec<blud.link.Note> = []
+        scope {
+            let net = fork { serve(link, places) }
+            wait_for(link, mut got, 1)
+            link.ask(.Call { ticket: 1, tag: "server.probe", payload: "{}" })
+            wait_for(link, mut got, 2)
+            let _ = try blud.auth.keep(places, "old")
+            let server = fork { turn_away(listener) }
+            link.ask(.Retry)
+            wait_for(link, mut got, 3)
+            std.tasks.Task.join_ok(move server)
+            std.sys.Clock.sleep(std.time.millis(400))
+            got.append_move(link.drain())
+            link.shut()
+            std.tasks.Task.join_ok(move net)
+        }
+        link.finish()
+        assert got.len() == 3
+        assert got[0] is .Refused { why } && why.contains("not paired")
+        assert got[1] is .Failure { tag, .. } && tag == "offline"
+        assert got[2] is .Refused { why } && why.contains("no longer accepts")
+    }
+}
+
+priv fn host_pairing(listener: std.os.Fd, seen: std.sync.Channel<str>) needs { std.sys.Net } fails { std.sys.IoError } {
+    while true {
+        let rx = std.bytes.Bytes.new()
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let head = read_head(fd, mut rx)?
+        if head.is_empty() { return }
+        let _ = seen.try_send(head.clone())
+        if head.starts_with("POST") {
+            let body = "{\"access_token\":\"new.token\"}"
+            std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+            std.sys.Net.shutdown_write(fd)?
+        } else {
+            let accept = http.websocket_accept_key(header(head, "Sec-WebSocket-Key:"))
+            std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
+        }
+        while std.sys.Net.recv_upto(fd, mut rx, 4096)? > 0 { rx.clear() }
+    }
+}
+
+priv fn host_pairing_quietly(listener: std.os.Fd, seen: std.sync.Channel<str>) needs { std.sys.Net } {
+    let _ = try host_pairing(listener, seen)
+}
+
+test "pressing pair twice pairs once and connects with the new sign-in" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, blud.link.UiWake } {
+        provide { blud.auth.FakeTool(blud.auth.SAID.clone()) } {
+            let dir = std.test.TempDir.with_prefix("blud-net")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let places = blud.auth.Places { runtime: std.path.join(dir.path(), "run.json"), token: std.path.join(dir.path(), "s/token"), tool: "" }
+            std.sys.Fs.write_atomic(places.runtime, std.bytes.of_str("{\"port\":$port}"))?
+            let link = blud.link.Link.open()?
+            let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+            let got: Vec<blud.link.Note> = []
+            scope {
+                let server = fork { host_pairing_quietly(listener, seen) }
+                let net = fork { serve(link, places) }
+                wait_for(link, mut got, 1)
+                link.ask(.Pair)
+                link.ask(.Pair)
+                wait_for(link, mut got, 2)
+                std.sys.Clock.sleep(std.time.millis(300))
+                got.append_move(link.drain())
+                link.shut()
+                std.tasks.Task.join_ok(move net)
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+                std.tasks.Task.join_ok(move server)
+            }
+            link.finish()
+            let heads: Vec<str> = []
+            let _ = seen.drain(mut heads)
+            std.sync.Channel.release(move seen)
+            assert got.len() == 2 && got[0] is .Refused { .. } && got[1] is .Opened
+            assert heads.len() == 2 && heads[0].starts_with("POST /oauth/token ")
+            assert heads[1].contains("Authorization: Bearer new.token\r\n")
+            assert blud.auth.token(places)? == .Some("new.token")
+        }
+    }
+}

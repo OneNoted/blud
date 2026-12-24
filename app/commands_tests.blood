@@ -1,0 +1,305 @@
+namespace blud.commands
+
+priv layer Broken: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}
+
+priv fn said_in(c: Call, key: str) -> str fails { std.json.Bad } { std.json.Cursor.new(c.payload).str_or(key, "")? }
+
+priv fn has(c: Call, part: str) -> bool { c.payload.contains(part) }
+
+priv fn opus() -> Selection { Selection { instance: "claudeAgent", model: "opus", options: [Choice { id: "effort", value: .Text("high") }] } }
+
+priv fn draft(prompt: str, place: Place) -> Launch {
+    Launch { thread: "t1", message: "m1", project: "p1", prompt: prompt.clone(), model: opus(), runtime: .Ask, place: place.clone() }
+}
+
+priv fn bare(c: Call) -> str { c.payload.replace("\"commandId\":\"${c.command_id}\",", "") }
+
+priv fn fault(json: str) -> Fault { Fault.read(std.json.Cursor.new(json)) }
+
+priv fn refused(message: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("_tag", "OrchestrationV2DispatchCommandError")
+        w.field_str("message", message)
+    }
+    fault(w.finish()).text
+}
+
+const CONFIG: str = """
+    {"providers":[
+      {"instanceId":"off","driver":"codex","enabled":false,"status":"disabled","models":[{"slug":"a","name":"A","isCustom":false,"capabilities":null}]},
+      {"instanceId":"gone","driver":"codex","enabled":true,"availability":"unavailable","unavailableReason":"Codex is not installed.","message":"no","status":"error","models":[]},
+      {"instanceId":"sick","driver":"codex","displayName":"Work Codex","enabled":true,"status":"error","message":"Sign in to Codex.","models":[{"slug":"b","name":"B","isCustom":false,"isDefault":true,"capabilities":null}]},
+      {"instanceId":"claudeAgent","driver":"claudeAgent","enabled":true,"status":"ready","supportedRuntimeModes":["approval-required","something-new","full-access"],
+       "subProviders":[{"name":"Shut","unavailableReason":"Signed out."},{"name":"Open"}],
+       "models":[
+         {"slug":"mine","name":"Mine","isCustom":true,"capabilities":null},
+         {"slug":"first","name":"First","isCustom":false,"isDefault":true,"subProvider":"Shut","capabilities":{}},
+         {"slug":"opus","name":"Opus","isCustom":false,"badge":"new","subProvider":"Open","capabilities":{"optionDescriptors":[
+           {"id":"effort","label":"Effort","type":"select","options":[{"id":"low","label":"Low"},{"id":"high","label":"High","isDefault":true},{"id":"ultrathink","label":"Ultrathink"}],"promptInjectedValues":["ultrathink"]},
+           {"id":"fastMode","label":"Fast","type":"boolean","currentValue":true},
+           {"id":"dial","label":"Dial","type":"range"}]}}]}],
+     "settings":{"defaultModelSelection":{"instanceId":"sick","model":"b"},"defaultRuntimeMode":"approval-required","defaultThreadEnvMode":null,"newWorktreesStartFromOrigin":true,
+       "projectSettingsOverrides":{"p1":{"defaultModelSelection":{"instanceId":"claudeAgent","model":"opus","options":[{"id":"fastMode","value":false}]},"defaultThreadEnvMode":"worktree"},"p2":{"defaultModelSelection":null}}}}
+    """
+
+test "every command has its own id and names its session" {
+    let (a, b) = provide { std.sys.Random.Live } { (stop("t1")?, stop("t1")?) }
+    assert a.tag == "orchestration.dispatchCommand" && said_in(a, "type")? == "thread.stop" && said_in(a, "threadId")? == "t1"
+    assert said_in(a, "commandId")? == a.command_id && a.command_id != b.command_id
+    let id = std.Uuid.parse(a.command_id)?
+    assert id.version() == 4 && id.text() == a.command_id
+}
+
+test "a command is not made without an id" {
+    assert provide { Broken } { (try stop("t1")).is_err() }
+    assert family("t1").command_id == ""
+}
+
+test "a session starts where you chose, with your permissions" {
+    provide { std.sys.Random.Fixed } {
+        let root = launch(draft("Fix it", .Root))?
+        assert root.tag == "orchestration.launchThread" && said_in(root, "threadId")? == "t1" && said_in(root, "commandId")? == root.command_id
+        assert said_in(root, "runtimeMode")? == "approval-required" && said_in(root, "interactionMode")? == "default"
+        assert has(root, r#""workspaceStrategy":{"type":"root"}"#) && has(root, r#""options":[{"id":"effort","value":"high"}]"#)
+        assert has(launch(draft("x", .NewTree { base: "main", fetch: true }))?, r#"{"type":"worktree","baseRef":"main","startFromOrigin":true}"#)
+        assert has(launch(draft("x", .NewTree { base: "", fetch: true }))?, r#"{"type":"worktree"}"#)
+        assert has(launch(draft("x", .Tree { path: "/w", branch: "b" }))?, r#"{"type":"existing_worktree","worktreePath":"/w","branch":"b"}"#)
+    }
+}
+
+test "a launch carries the prompt, its ids and every choice" {
+    let l = Launch { mode: .Plan, runtime: .Edits, ..draft(" Fix\n  it ", .Root) }
+    let c = provide { std.sys.Random.Fixed } { launch(l)? }
+    assert bare(c) == r#"{"creationSource":"web","threadId":"t1","projectId":"p1","title":"Fix it","generateTitle":true,"modelSelection":{"instanceId":"claudeAgent","model":"opus","options":[{"id":"effort","value":"high"}]},"runtimeMode":"auto-accept-edits","interactionMode":"plan","workspaceStrategy":{"type":"root"},"initialMessage":{"messageId":"m1","text":" Fix\n  it","attachments":[]}}"#
+}
+
+test "a title is the start of the prompt on one line" {
+    assert title("Fix\n  the\tlogin ") == "Fix the login"
+    assert title(" \n ") == "New thread"
+    assert title(std.text.repeat("ab ", 30)) == "${std.text.repeat("ab ", 16)}ab..."
+}
+
+test "a message carries its text and id" {
+    let c = provide { std.sys.Random.Fixed } { send(Message { thread: "t1", id: "m1", text: " Go on " })? }
+    assert bare(c) == r#"{"type":"message.dispatch","threadId":"t1","createdBy":"user","creationSource":"web","messageId":"m1","text":"Go on","attachments":[],"deliveryIntent":"auto","dispatchMode":{"type":"start_immediately"}}"#
+}
+
+test "a message says how it should arrive" {
+    provide { std.sys.Random.Fixed } {
+        let m = Message { thread: "t1", id: "m1", text: "Go on" }
+        assert has(send(m)?, r#""deliveryIntent":"auto","dispatchMode":{"type":"start_immediately"}"#)
+        assert has(send(Message { delivery: .Steer, ..m.clone() })?, r#""deliveryIntent":"steer","dispatchMode":{"type":"start_immediately"}"#)
+        let queued = send(Message { delivery: .Queue, ..m.clone() })?
+        assert has(queued, r#""dispatchMode":{"type":"queue_after_active"}"#) && !has(queued, "deliveryIntent")
+        assert !has(queued, "modelSelection") && has(send(Message { model: .Some(opus()), ..m.clone() })?, "modelSelection")
+    }
+}
+
+test "text keeps its indentation and a slash command starts at the slash" {
+    assert tidy("\n\n    if x\n        y\n\n") == "    if x\n        y"
+    assert tidy("  hello  ") == "hello"
+    assert tidy(" \n  /compact keep\nthe plan ") == "/compact keep\nthe plan"
+    assert tidy("  /usr/bin is\nfull") == "  /usr/bin is\nfull"
+    assert tidy(" \n\t") == ""
+}
+
+test "a reason goes along only when you decline" {
+    provide { std.sys.Random.Fixed } {
+        assert has(decide("t1", "r1", .Decline, " Use staging. ")?, r#""decision":"decline","feedback":"Use staging.""#)
+        assert !has(decide("t1", "r1", .Decline, "  ")?, "feedback")
+        assert !has(decide("t1", "r1", .Accept, "Fine")?, "feedback")
+    }
+    assert Decision.parse("acceptForSession") == .Some(.AcceptForSession) && Decision.parse("maybe") == .None
+}
+
+test "each session action sends its own command" {
+    provide { std.sys.Random.Fixed } {
+        for (c, kind) in [(stop("t1")?, "thread.stop"), (resume_queue("t1")?, "queue.resume"), (mark_unread("t1")?, "thread.mark-unread"), (settle("t1")?, "thread.settle"),
+            (pin("t1")?, "thread.pin"), (unpin("t1")?, "thread.unpin"), (archive("t1")?, "thread.archive"), (unarchive("t1")?, "thread.unarchive")] {
+            assert c.tag == DISPATCH && bare(c) == "{\"type\":\"$kind\",\"threadId\":\"t1\"}"
+        }
+        assert bare(unsettle("t1")?) == r#"{"type":"thread.unsettle","threadId":"t1","reason":"user"}"#
+        assert bare(unsnooze("t1")?) == r#"{"type":"thread.unsnooze","threadId":"t1","reason":"user"}"#
+        assert bare(settle("t1", "r1")?) == r#"{"type":"thread.settle","threadId":"t1","expectedLatestRunId":"r1"}"#
+        assert bare(snooze("t1", 1_798_020_000_000)?) == r#"{"type":"thread.snooze","threadId":"t1","snoozedUntil":"2026-12-23T10:00:00.000Z"}"#
+        assert bare(visit("t1", 1_798_020_000_007, true)?) == r#"{"type":"thread.visit","threadId":"t1","visitedAt":"2026-12-23T10:00:00.007Z","opened":true}"#
+        assert !has(visit("t1", 0, false)?, "opened")
+        assert bare(stop_agent("t1", "r1", "a1")?) == r#"{"type":"subagent.stop","threadId":"t1","runId":"r1","subagentId":"a1"}"#
+        assert bare(dismiss("t1", "q1")?) == r#"{"type":"thread.user-input.dismiss","threadId":"t1","requestId":"q1"}"#
+    }
+}
+
+test "changes to a session name what changes" {
+    provide { std.sys.Random.Fixed } {
+        assert bare(rename("t1", " Login ")?) == r#"{"type":"thread.metadata.update","threadId":"t1","title":"Login"}"#
+        assert bare(set_model("t1", Selection { instance: "codex", model: "gpt" })?) == r#"{"type":"thread.model-selection.set","threadId":"t1","modelSelection":{"instanceId":"codex","model":"gpt"}}"#
+        for (r, wire) in [(Runtime.Ask, "approval-required"), (Runtime.Edits, "auto-accept-edits"), (Runtime.Auto, "auto"), (Runtime.Full, "full-access")] {
+            assert bare(set_runtime("t1", r)?) == "{\"type\":\"thread.runtime-mode.set\",\"threadId\":\"t1\",\"runtimeMode\":\"$wire\"}" && Runtime.parse(wire) == .Some(r)
+        }
+        assert bare(set_mode("t1", .Plan)?) == r#"{"type":"thread.interaction-mode.set","threadId":"t1","interactionMode":"plan"}"#
+        assert bare(set_mode("t1", .Build)?) == r#"{"type":"thread.interaction-mode.set","threadId":"t1","interactionMode":"default"}"#
+    }
+}
+
+test "answers are text or lists and skipped questions stay out" {
+    let c = provide { std.sys.Random.Fixed } {
+        answer("t1", "r1", [Answer { question: "a", picks: ["Yes"] }, Answer { question: "b", picks: ["1"], many: true }, Answer { question: "c", picks: [] }])?
+    }
+    assert has(c, r#""answers":{"a":"Yes","b":["1"]}"#)
+}
+
+test "choosing none of several is an answer" {
+    let c = provide { std.sys.Random.Fixed } { answer("t1", "r1", [Answer { question: "a", picks: [], many: true }])? }
+    assert has(c, r#""answers":{"a":[]}"#)
+}
+
+test "times are UTC with milliseconds" {
+    assert stamp(0) == "1970-01-01T00:00:00.000Z" && stamp(1_798_020_000_007) == "2026-12-23T10:00:00.007Z"
+    assert blud.session.millis(stamp(1_798_020_000_120)) == 1_798_020_000_120
+    assert stamp(-5) == "1970-01-01T00:00:00.000Z" && stamp(std.i64.MAX).starts_with("2262-")
+}
+
+test "a search needs two letters and stops at the server's limit" {
+    assert search(" a ") == .None && search("") == .None
+    let .Some(c) = search(std.text.repeat("😀", 150)) else { fail std.NotFound {} }
+    assert said_in(c, "query")? == std.text.repeat("😀", 100) && !has(c, "olderSettledBefore")
+    assert find("t1", " ") == .None && find("t1", " a ", 2) is .Some(_)
+    let .Some(old) = search("login", 500, 1_798_020_000_000) else { fail std.NotFound {} }
+    assert has(old, r#""limit":50,"olderSettledBefore":"2026-12-23T10:00:00.000Z""#)
+}
+
+test "a turn is compared with the one before it" {
+    assert turn_diff("t1", 3).payload == r#"{"threadId":"t1","fromTurnCount":2,"toTurnCount":3}"#
+    assert turn_diff("t1", 0).payload == r#"{"threadId":"t1","fromTurnCount":0,"toTurnCount":0}"#
+    assert history_path("t1", "a/b+c&d") == "/api/orchestration/threads/t1/history?cursor=a%2Fb%2Bc%26d"
+}
+
+test "reads ask for what they name" {
+    assert family("t1") == Call { tag: "orchestration.getThreadFamily", payload: r#"{"threadId":"t1"}"# }
+    assert full_diff("t1", 4) == Call { tag: "orchestration.getFullThreadDiff", payload: r#"{"threadId":"t1","toTurnCount":4}"# }
+    assert turn_item("t1", "i1") == Call { tag: "orchestration.getTurnItem", payload: r#"{"threadId":"t1","itemId":"i1"}"# }
+    assert older_settled(1_798_020_000_000, "t9", 80) == Call { tag: "orchestration.getOlderSettledThreads", payload: r#"{"before":{"settledAt":"2026-12-23T10:00:00.000Z","threadId":"t9"},"limit":50}"# }
+    assert !has(older_settled(0, "", 5), "threadId")
+    assert config() == Call { tag: "server.getConfig", payload: "{}" }
+    assert watch_config() == Call { tag: "subscribeServerConfig", payload: r#"{"omitKeybindings":true}"# }
+    assert refresh_models() == Call { tag: "server.refreshProviders", payload: r#"{"modelCatalogOnly":true}"# }
+    assert refs("/p", " fix ", 100) == Call { tag: "vcs.listRefs", payload: r#"{"cwd":"/p","query":"fix","cursor":100,"limit":100}"# }
+    assert refs("/p").payload == r#"{"cwd":"/p","limit":100}"#
+}
+
+test "the picker knows what can run and why the rest cannot" {
+    let .Some(all) = Provider.read_all(std.json.Cursor.new(CONFIG))? else { fail std.NotFound {} }
+    assert all.len() == 4 && !all[0].usable && !all[1].usable && all[1].why == "Codex is not installed."
+    assert all[2].usable && !all[2].healthy && all[2].name == "Work Codex" && all[2].why == "Sign in to Codex."
+    let claude = all[3].clone()
+    assert claude.name == "Claude" && claude.healthy && claude.runtimes == [.Ask, .Full] && all[0].runtimes.len() == 4
+    assert claude.models[1].blocked == "Signed out." && claude.models[2].blocked == "" && claude.models[2].fresh
+}
+
+test "controls start at the default and leave out levels you type" {
+    let .Some(all) = Provider.read_all(std.json.Cursor.new(CONFIG))? else { fail std.NotFound {} }
+    let model = all[3].models[2].clone()
+    assert model.controls.len() == 2 && model.controls[0].picks.len() == 2
+    assert model.controls[0].value == .Text("high") && model.controls[1].value == .Flag(true)
+    let s = Selection { instance: "claudeAgent", model: "opus" }
+    assert model.controls[0].at(s) == .Text("high")
+    s.set("effort", .Text("low"))
+    s.set("effort", .Text("low"))
+    s.set("fastMode", .Flag(false))
+    assert s.options.len() == 2 && model.controls[0].at(s) == .Text("low") && model.controls[1].at(s) == .Flag(false)
+    s.set("effort", .Text("removed"))
+    assert model.controls[0].at(s) == .Text("high")
+}
+
+test "a new session starts with a model that can run" {
+    let .Some(all) = Provider.read_all(std.json.Cursor.new(CONFIG))? else { fail std.NotFound {} }
+    let fallback = Option.Some(Selection { instance: "claudeAgent", model: "opus" })
+    assert starting_model(all, .None) == fallback
+    assert starting_model(all, .Some(Selection { instance: "off", model: "a" })) == fallback
+    assert starting_model(all, .Some(Selection { instance: "sick", model: "b" })) == .Some(Selection { instance: "sick", model: "b" })
+    assert starting_model([], .None) == .None
+}
+
+test "a provider that is ready goes before one with a warning" {
+    let both = r#"{"providers":[{"instanceId":"w","enabled":true,"status":"warning","models":[{"slug":"a"}]},{"instanceId":"r","enabled":true,"status":"ready","models":[{"slug":"b"}]}]}"#
+    let .Some(all) = Provider.read_all(std.json.Cursor.new(both))? else { fail std.NotFound {} }
+    assert starting_model(all, .None) == .Some(Selection { instance: "r", model: "b" })
+    let _ = all.pop()?
+    assert starting_model(all, .None) == .Some(Selection { instance: "w", model: "a" })
+}
+
+test "one provider blud cannot read does not hide the rest" {
+    let .Some(all) = Provider.read_all(std.json.Cursor.new(r#"{"providers":[null,{"instanceId":"odd","models":5},{"instanceId":"good","enabled":true,"models":[]}]}"#))? else { fail std.NotFound {} }
+    assert all.len() == 1 && all[0].id == "good"
+}
+
+test "asking for new models does not empty the picker" {
+    assert Provider.read_all(std.json.Cursor.new(r#"{"providers":[]}"#))? == .None
+}
+
+test "a project's own defaults come before the server's" {
+    let c = std.json.Cursor.new(CONFIG)
+    let .Some(own) = Defaults.read(c, "p1")? else { fail std.NotFound {} }
+    assert own.runtime is .Ask && own.worktree && own.fetch
+    assert own.model == .Some(Selection { instance: "claudeAgent", model: "opus", options: [Choice { id: "fastMode", value: .Flag(false) }] })
+    let .Some(cleared) = Defaults.read(c, "p2")? else { fail std.NotFound {} }
+    assert cleared.model == .None && !cleared.worktree
+    let .Some(other) = Defaults.read(c, "p3")? else { fail std.NotFound {} }
+    assert other.model == .Some(Selection { instance: "sick", model: "b" })
+}
+
+test "config events change only what they carry" {
+    let statuses = std.json.Cursor.new(r#"{"type":"providerStatuses","payload":{"providers":[]}}"#)
+    let settings = std.json.Cursor.new(r#"{"type":"settingsUpdated","payload":{"settings":{"defaultRuntimeMode":"auto"}}}"#)
+    let first = "{\"type\":\"snapshot\",\"config\":$CONFIG}"
+    assert Provider.read_all(statuses)? == .Some([]) && Defaults.read(statuses, "p1")? == .None
+    assert Provider.read_all(settings)? == .None && Defaults.read(settings, "p1")? == .Some(Defaults { runtime: .Auto })
+    assert Provider.read_all(std.json.Cursor.new(first))? is .Some(_)
+}
+
+test "refusals speak about this session, not its id" {
+    assert refused("Thread 0b1f6c1e-7a52-4c8e-9c1b-3f0d5a9e2b11 is still running. Stop it before settling.") == "This session is still running. Stop it before settling."
+    assert refused("Queued run run:thread:0b1f6c1e-7a52-4c8e-9c1b-3f0d5a9e2b11:ordinal:4 is not queued.") == "This queued turn is not queued."
+    assert refused("Provider instance \"codex\" is disabled for project 5c0f1d7a-20c4-4a3e-8f55-6a1e2b3c4d5e.") == "Provider instance \"codex\" is disabled for this project."
+    assert refused("Runtime request request:0b1f6c1e-7a52-4c8e-9c1b-3f0d5a9e2b11:1 is resolved.") == "That request was already answered."
+    assert refused("Command c0000000-0000-4000-8000-000000000001 was previously rejected: Answer each question before sending.") == "Answer each question before sending."
+    assert refused("Branch \"fix-0b1f\" already exists in project \"blud\".") == "Branch \"fix-0b1f\" already exists in project \"blud\"."
+    assert refused("Thread 0b1f6c1e-7a52-4c8e-9c1b-3f0d5a9e2b11 snooze wake time 2026-12-23T10:00:00.000Z is not in the future.") == "Choose a time in the future."
+    assert refused("Copied 3 of 9 files at 10:00:00.") == "Copied 3 of 9 files at 10:00:00."
+    assert refused("Thread thread:subagent:0123456789abcdef is already archived.") == "This session is already archived."
+    assert refused("Provider session provider-session:provider-instance:codex:shared was not found.") == "This provider session was not found."
+    assert refused("Claude could not read the file at /w/0b1f6c1e-7a52-4c8e-9c1b-3f0d5a9e2b11/a.md.") == "Claude could not read the file at /w/0b1f6c1e-7a52-4c8e-9c1b-3f0d5a9e2b11/a.md."
+    assert refused("Branch \"0b1f6c1e-7a52-4c8e-9c1b-3f0d5a9e2b11\" already exists in project \"blud\".") == "Branch \"0b1f6c1e-7a52-4c8e-9c1b-3f0d5a9e2b11\" already exists in project \"blud\"."
+    assert refused("") == VAGUE
+}
+
+test "a failed start says why, or asks you to send again" {
+    let why = fault(r#"{"_tag":"Failure","cause":[{"_tag":"Fail","error":{"_tag":"OrchestrationV2ThreadLaunchError","commandId":"c1","projectId":"p1","message":"Failed to launch thread","cause":{"name":"ThreadLaunchError","message":"Thread launch c1 failed during provision-worktree.","cause":{"name":"Error","message":"Branch \"feature\" already exists in project \"blud\"."}}}}]}"#)
+    assert why.text == "Branch \"feature\" already exists in project \"blud\"." && why.fix is .None && why.detail == "Failed to launch thread"
+    let silent = fault(r#"{"_tag":"Fail","error":{"_tag":"OrchestrationV2ThreadLaunchError","message":"Failed to launch thread","cause":{"name":"ThreadLaunchError","message":"Thread launch c1 failed during create-thread."}}}"#)
+    assert silent.text == "T3 Code could not start the session. Try again."
+    assert fault(r#"{"_tag":"OrchestrationV2ThreadLaunchError","message":"Failed to launch thread","threadIdTaken":true}"#).fix is .NewThread
+}
+
+test "changes that are not saved yet say so" {
+    let early = fault(r#"{"_tag":"OrchestrationGetTurnDiffError","message":"Failed to load turn diff","cause":{"name":"E","message":"Checkpoint unavailable for thread t1 turn 3: Checkpoint ref is unavailable for turn 3."}}"#)
+    assert early.text.starts_with("T3 Code has no changes saved for that turn.") && early.detail.starts_with("Checkpoint unavailable")
+    assert fault(r#"{"_tag":"OrchestrationGetFullThreadDiffError","message":"Failed to load full thread diff"}"#).text == "T3 Code could not load the changes. Try again."
+}
+
+test "a missing permission or a dead pairing sends you to pair again" {
+    let scope = fault(r#"{"_tag":"Failure","cause":[{"_tag":"Fail","error":{"_tag":"EnvironmentAuthorizationError","message":"missing","requiredScope":"orchestration:operate"}}]}"#)
+    assert scope.fix is .Pair && scope.text == "blud may not run sessions here. Pair it again and allow that."
+    assert fault(r#"{"_tag":"EnvironmentAuthInvalidError","code":"auth_invalid","reason":"invalid_credential"}"#).fix is .Pair
+}
+
+test "crashes, cancels and noise still give a sentence" {
+    assert fault(r#"{"_tag":"Failure","cause":[{"_tag":"Die","defect":"Unknown request tag: x"}]}"#).text.starts_with("This T3 Code server is too old")
+    assert fault(r#"{"_tag":"Failure","cause":[{"_tag":"Die","defect":{"name":"Error","message":"boom"}}]}"#).detail == "boom"
+    assert fault(r#"{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":3}]}"#).tag == "Interrupt"
+    assert fault(r#"{"_tag":"Failure","cause":[]}"#).text == VAGUE && fault("not json").text == VAGUE
+    assert fault(r#"{"_tag":"GitCommandError","operation":"x","command":"git","cwd":"/x","reason":"not_a_repository","detail":"fatal"}"#).text.contains("not a Git repository")
+}

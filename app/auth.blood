@@ -1,0 +1,161 @@
+namespace blud.auth
+
+pub struct Trouble { pub why: str }
+
+@derive(Eq, Show)
+pub struct Places {
+    pub runtime: str
+    pub token: str
+    pub tool: str
+}
+
+pub const SCOPES: [str; 4] = ["orchestration:read", "orchestration:operate", "filesystem:read", "terminal:read"]
+pub const LABEL: str = "blud"
+
+const LONGEST: u64 = 16_384
+const PATIENCE_NS: u64 = 30_000_000_000
+const GRANT: str = "urn:ietf:params:oauth:grant-type:token-exchange"
+const PAIRING: str = "urn:t3:params:oauth:token-type:environment-bootstrap"
+const ACCESS: str = "urn:ietf:params:oauth:token-type:access_token"
+
+pub fn Places.of(home: str, state: str) -> Places {
+    let base = if state.starts_with("/") { state.clone() } else { std.path.join(home, ".local/state") }
+    Places {
+        runtime: std.path.join(home, ".t3/userdata/server-runtime.json")
+        token: std.path.join(base, "blud/token")
+        tool: std.path.join(home, ".t3/bin/t3")
+    }
+}
+
+pub fn Places.find() -> Places needs { std.sys.Env } {
+    Places.of(std.sys.Env.var("HOME") ?? "/", std.sys.Env.var("XDG_STATE_HOME") ?? "")
+}
+
+pub fn port(p: Places) -> u16 needs { std.sys.Fs } fails { Trouble } {
+    let raw = try { std.sys.Fs.read_regular_bounded(p.runtime, LONGEST)? } catch {
+        std.sys.IoError { .. } => fail Trouble { why: "T3 Code is not running." }
+    }
+    let n = try { std.json.Cursor.new(raw).field("port")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
+    if n == 0 || n > 65_535 { fail Trouble { why: "T3 Code's address file has no port in it." } }
+    n.to_u16()
+}
+
+pub fn token(p: Places) -> Option<str> needs { std.sys.Fs } fails { Trouble } {
+    let fd = try { std.sys.Fs.open(p.token, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail Trouble { why: "The saved sign-in cannot be opened." }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail Trouble { why: "The saved sign-in cannot be checked." }
+    if !(st.kind is .File) { fail Trouble { why: "The saved sign-in is not a regular file." } }
+    if (st.mode & 0o077) != 0 { fail Trouble { why: "Other users can read the saved sign-in." } }
+    if st.len == 0 || st.len > LONGEST { fail Trouble { why: "The saved sign-in is damaged." } }
+    let raw = std.sys.Fs.read_exact_at(fd, 0, st.len) ?? fail Trouble { why: "The saved sign-in cannot be read." }
+    let text = std.bytes.to_str(raw) ?? ""
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    let clean = text.trim()
+    if clean.is_empty() { fail Trouble { why: "The saved sign-in is damaged." } }
+    .Some(clean)
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+pub fn keep(p: Places, token: str) needs { std.sys.Fs } fails { Trouble } {
+    let dir = std.path.parent_in(.Posix, p.token) ?? fail Trouble { why: "There is no place to save the sign-in." }
+    let seed = std.sys.Fs.temp_seed("token")
+    let fresh = "${p.token}.${seed.0}.${seed.1}"
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(std.path.parent_in(.Posix, dir) ?? "/")?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+        }
+        write_private(fresh, token)?
+        std.sys.Fs.rename(fresh, p.token)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove(fresh)
+            fail Trouble { why: "The sign-in could not be saved: ${kind.message()}." }
+        }
+    }
+}
+
+priv fn wanted() -> Vec<str> { [s.clone() for s in SCOPES] }
+
+pub fn read_pairing(said: str) -> Option<str> {
+    for line in said.lines() {
+        if line.starts_with("Token: ") { return .Some(line[7..].trim()) }
+    }
+    .None
+}
+
+priv fn run_pair(program: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "pair")
+    for scope_name in SCOPES {
+        std.sys.arg(mut cmd, "--scope")
+        std.sys.arg(mut cmd, scope_name)
+    }
+    std.sys.arg(mut cmd, "--ttl")
+    std.sys.arg(mut cmd, "5m")
+    std.sys.arg(mut cmd, "--label")
+    std.sys.arg(mut cmd, LABEL)
+    cmd.timeout_ns = PATIENCE_NS
+    std.sys.Process.run_status(cmd)?
+}
+
+pub fn request(p: Places) -> str needs { std.sys.Process } fails { Trouble } {
+    let out = try { run_pair("t3")? } catch {
+        std.sys.IoError { .. } => {
+            run_pair(p.tool) ?? fail Trouble { why: "The t3 command was not found." }
+        }
+    }
+    if out.timed_out { fail Trouble { why: "T3 Code took too long to pair." } }
+    read_pairing(out.stdout) ?? fail Trouble { why: "T3 Code did not hand out a pairing code." }
+}
+
+priv fn field(mut s: str, key: str, value: str) {
+    if !s.is_empty() { s.push("&") }
+    std.url.push_query(mut s, key, value)
+}
+
+pub fn form(pairing: str) -> str {
+    let s = ""
+    field(mut s, "grant_type", GRANT)
+    field(mut s, "subject_token", pairing)
+    field(mut s, "subject_token_type", PAIRING)
+    field(mut s, "requested_token_type", ACCESS)
+    field(mut s, "scope", std.text.join(wanted(), " "))
+    field(mut s, "client_label", LABEL)
+    field(mut s, "client_device_type", "desktop")
+    s
+}
+
+pub fn exchange(port: u16, pairing: str) -> str needs { http.Client } fails { Trouble } {
+    let options = http.RequestOptions { headers: [("Content-Type", "application/x-www-form-urlencoded")] }
+    let r = try {
+        http.Client.post("http://127.0.0.1:$port/oauth/token", .Bytes(std.bytes.of_str(form(pairing))), options)?
+    } catch { _ => fail Trouble { why: "T3 Code could not be reached to pair." } }
+    if r.status != 200 { fail Trouble { why: "T3 Code refused the pairing code (${r.status})." } }
+    try { std.json.Cursor.new(r.text()?).field("access_token")?.as_str()? } catch {
+        _ => fail Trouble { why: "T3 Code answered the pairing in an unknown way." }
+    }
+}
+
+pub fn pair(p: Places)
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks
+    } fails { Trouble } {
+    let at = port(p)?
+    let pairing = request(p)?
+    provide { http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        keep(p, exchange(at, pairing)?)?
+    }
+}

@@ -1,0 +1,603 @@
+namespace blud
+
+pub const HELD: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.0, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.0, bounce: 0.0 } }
+
+pub fn State.slide(s: State, mut cmds: ui.Cmds<Msg>, token: ui.motion.Token) {
+    if s.desk.spaces.is_empty() { return }
+    let w = s.desk.spaces[s.desk.at]
+    if w.mode is .Strip { cmds.animate(blud.stage.strip_id(), .X, 0.0 - w.strip.scroll, token) }
+}
+
+pub fn State.settle_in(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.sheet.open { cmds.focus(blud.start.focus(s)) } else if s.over.open { s.hold(mut cmds) }
+    if s.over.open { return }
+    if s.desk.spaces.is_empty() { return }
+    let f = s.frame()
+    s.desk.reveal(f)
+    s.arrange()
+    s.slide(mut cmds, ui.motion.TRAIL)
+    if !s.sheet.open && s.desk.focused() is .Some(t) { cmds.focus(blud.stage.reply_id(s, t)) }
+}
+
+pub fn State.go(mut s: State, id: str, mark: bool) {
+    let .Some(i) = s.session(id) else { return }
+    let project = s.sessions[i].project.clone()
+    if mark { let _ = s.desk.jump(id, project) } else { let _ = s.desk.open(id, project) }
+}
+
+priv fn State.thread_of(s: State, tile: u64) -> str {
+    if s.tile_at(tile) is .Some(i) { s.tiles[i].session.clone() } else { "" }
+}
+
+priv fn State.shut(mut s: State, tile: u64) {
+    let from = blud.agents.of(s.desk.session(tile))
+    let _ = s.desk.close(tile)
+    if from is .Some(id) && s.desk.tile(id) is .Some(t) && s.desk.space_of(t) == .Some(s.desk.at) { let _ = s.desk.focus_tile(t) }
+}
+
+priv fn State.toggle_agents(mut s: State) {
+    let .Some(t) = s.desk.focused() else { return }
+    let id = s.desk.session(t).to_owned()
+    if blud.agents.of(id) is .Some(_) {
+        s.shut(t)
+        return
+    }
+    if s.desk.tile(blud.agents.key(id)) is .Some(c) {
+        let _ = s.desk.close(c)
+        let _ = s.desk.focus_tile(t)
+        return
+    }
+    if s.session(id) is .None { return }
+    let at = s.desk.at
+    let beside: blud.strip.Width = if s.desk.spaces[at].strip.find(t) is .Some(c) {
+        match s.desk.spaces[at].strip.columns[c.0].width {
+            .Third => .TwoThirds
+            .TwoThirds => .Third
+            _ => .Half
+        }
+    } else {
+        .Half
+    }
+    let _ = s.desk.open(blud.agents.key(id), s.desk.spaces[at].project.clone())
+    let on = s.desk.spaces[s.desk.at].strip.focus
+    s.desk.spaces[s.desk.at].strip.columns[on].width = beside
+}
+
+priv fn State.crew(mut s: State, tile: u64, act: blud.agents.Act, mut cmds: ui.Cmds<Msg>) {
+    if act is .Press { .. } | .Show(_) && s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) }
+    let .Some(i) = s.crew_at(tile) else { return }
+    if act is .Show(_) { cmds.focus(blud.stage.reply_id(s, tile)) }
+    let thread = s.crews[i].session.clone()
+    match s.crews[i].on(act) {
+        .Nothing => {}
+        .Open(id) => {
+            let _ = s.desk.jump(id, s.desk.spaces[s.desk.at].project.clone())
+            s.settle_in(mut cmds)
+        }
+        .Stop { run, agent } => {
+            s.out.push(.StopAgent { thread, run: run.clone(), agent: agent.clone() })
+            let child = s.crews[i].child(agent)
+            if child != "" { s.out.push(.Stop(child)) }
+        }
+        .Halt(id) => s.out.push(.Stop(id.clone()))
+    }
+}
+
+priv fn State.write(mut s: State, tile: u64, e: ui.InputEvent, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.tile_at(tile) else { return }
+    let f = s.tiles[i].box(s.desk.focused() == .Some(tile))
+    if e.kind is .Focus { s.typing = tile }
+    if e.kind is .Blur && s.typing == tile { s.typing = 0 }
+    let act = s.tiles[i].draft.on(e, f)
+    match act {
+        .Enter => { if s.desk.focus_tile(tile) { s.settle_in(mut cmds) } }
+        .Send | .SendOther => {
+            if s.tiles[i].draft.is_blank() { return }
+            let text = s.tiles[i].draft.take()
+            s.tiles[i].flow.stuck = true
+            s.tiles[i].trouble = ""
+            s.out.push(.Send { thread: s.tiles[i].session.clone(), text, steer: act is .Send })
+        }
+        .Copy(text) => s.out.push(.Copy(text.clone()))
+        .Paste => s.out.push(.Paste(tile))
+        .Leave => { if e.kind is .Key { .. } { cmds.focus(ui.Id.none()) } }
+        _ => {}
+    }
+    s.tiles[i].fit(true)
+    s.keep_draft(i)
+}
+
+priv fn State.keep_draft(mut s: State, i: u64) {
+    let text = s.tiles[i].draft.text.clone()
+    let id = s.tiles[i].session.clone()
+    if text.is_empty() { let _ = s.drafts.shift_remove(id) } else { s.drafts.insert(id, text) }
+}
+
+priv fn State.reach_back(mut s: State, i: u64) {
+    if s.tiles[i].flow.offset > 600.0 || !s.tiles[i].thread.older { return }
+    let cursor = s.tiles[i].thread.cursor.clone()
+    if cursor == "" || cursor == s.tiles[i].reaching { return }
+    s.tiles[i].reaching = cursor.clone()
+    s.out.push(.Older { session: s.tiles[i].session.clone(), cursor })
+}
+
+priv fn State.fetch_item(mut s: State, i: u64, key: str) {
+    let source = if s.tiles[i].thread.find(key) is .Some(r) && r.more && !r.state.busy() {
+        if r.source == "" { s.tiles[i].session.clone() } else { r.source.clone() }
+    } else {
+        return
+    }
+    let ticket = s.expect(.Item { session: s.tiles[i].session.clone() })
+    s.out.push(.Item { ticket, session: source, item: key.clone() })
+}
+
+priv fn State.reopen(mut s: State, i: u64) {
+    let id = s.tiles[i].session.clone()
+    s.tiles[i].thread = blud.thread.Thread.new(id)
+    s.tiles[i].trouble = ""
+    s.out.push(.Watch(id))
+}
+
+pub fn State.paste(mut s: State, tile: u64, text: str) {
+    if tile == 0 { return blud.start.paste(mut s, text) }
+    let .Some(i) = s.tile_at(tile) else { return }
+    s.tiles[i].draft.write(text)
+    s.tiles[i].fit(true)
+    s.keep_draft(i)
+    s.due.touch(s.now)
+}
+
+priv fn State.decide(mut s: State, tile: u64, decision: str) {
+    let .Some(i) = s.tile_at(tile) else { return }
+    if blud.ask.open(s.tiles[i]) is .Some(a) && !a.question() {
+        s.out.push(.Decide { thread: s.tiles[i].session.clone(), request: a.id.clone(), decision: decision.clone() })
+    }
+}
+
+priv fn State.submit(mut s: State, tile: u64) {
+    let .Some(i) = s.tile_at(tile) else { return }
+    let .Some(a) = blud.ask.open(s.tiles[i]) else { return }
+    let answers: Vec<blud.commands.Answer> = []
+    for q in a.questions {
+        let picks: Vec<str> = []
+        for p in s.tiles[i].picked { if p.0 == q.id { picks.push(p.1.clone()) } }
+        if picks.is_empty() && q.required { return }
+        if !picks.is_empty() { answers.push(blud.commands.Answer { question: q.id.clone(), picks, many: q.many }) }
+    }
+    s.out.push(.Answer { thread: s.tiles[i].session.clone(), request: a.id.clone(), answers })
+    s.tiles[i].picked = []
+}
+
+priv fn State.read(mut s: State) {
+    if !s.active || s.over.open { return }
+    let .Some(t) = s.desk.focused() else { return }
+    let .Some(i) = s.tile_at(t) else { return }
+    if !s.tiles[i].thread.loaded || !s.tiles[i].flow.stuck { return }
+    let .Some(n) = s.session(s.tiles[i].session) else { return }
+    if !(s.sessions[n].state() is .Fresh | .Failed) { return }
+    s.out.push(.Visit { thread: s.tiles[i].session.clone(), seen: s.sessions[n].finished })
+    s.sessions[n].visited = s.sessions[n].finished
+}
+
+pub fn on(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
+    if !(heard is .Beat | .Tick) { s.due.touch(s.now) }
+    let .Some(msg) = blud.overview.on(mut s, move heard, mut cmds) else { return }
+    match move msg {
+        .Open(id) => {
+            s.go(id, false)
+            s.settle_in(mut cmds)
+        }
+        .Waiting => {
+            if s.lists.next_waiting() is .Some(i) {
+                s.go(s.sessions[i].id.clone(), true)
+                s.settle_in(mut cmds)
+            }
+        }
+        .Unread => {
+            if s.lists.next_unread(s.sessions) is .Some(i) {
+                s.go(s.sessions[i].id.clone(), true)
+                s.settle_in(mut cmds)
+            }
+        }
+        .Back => { if s.desk.back() { s.settle_in(mut cmds) } }
+        .Project(id) => {
+            if s.scope == id { s.scope = "" } else {
+                s.scope = id.clone()
+                s.desk.visit(id)
+            }
+            s.settle_in(mut cmds)
+        }
+        .Filter(t) => s.filter = move t
+        .Unfilter => {
+            s.filter = ""
+            s.settle_in(mut cmds)
+        }
+        .Dye => s.look = blud.look.Look.of(if s.look.theme is .Dark { .Light } else { .Dark })
+        .Focus(t) => { if s.desk.focus_tile(t) { s.settle_in(mut cmds) } }
+        .Close(t) => {
+            s.shut(t)
+            s.settle_in(mut cmds)
+        }
+        .Walk(d) => {
+            s.desk.walk(d)
+            s.settle_in(mut cmds)
+        }
+        .Shift(d) => {
+            s.desk.shift(d)
+            s.settle_in(mut cmds)
+        }
+        .Space(by) => {
+            s.desk.step_space(by)
+            s.settle_in(mut cmds)
+        }
+        .Wider => {
+            if s.desk.spaces.is_empty() { return }
+            let at = s.desk.at
+            let c = s.desk.spaces[at].strip.focus
+            if c < s.desk.spaces[at].strip.columns.len() { s.desk.spaces[at].strip.columns[c].width = s.desk.spaces[at].strip.columns[c].width.next() }
+            s.settle_in(mut cmds)
+        }
+        .Stack => {
+            if s.desk.spaces.is_empty() { return }
+            s.desk.spaces[s.desk.at].strip.stack_left()
+            s.settle_in(mut cmds)
+        }
+        .Unstack => {
+            if s.desk.spaces.is_empty() { return }
+            s.desk.spaces[s.desk.at].strip.unstack()
+            s.settle_in(mut cmds)
+        }
+        .Centre => {
+            if s.desk.spaces.is_empty() { return }
+            let f = s.frame()
+            s.desk.spaces[s.desk.at].strip.centre(f)
+            s.arrange()
+            s.slide(mut cmds, ui.motion.TRAIL)
+        }
+        .Flip => {
+            if s.desk.spaces.is_empty() { return }
+            s.desk.flip(s.frame())
+            s.settle_in(mut cmds)
+        }
+        .Fit => {
+            if s.desk.spaces.is_empty() { return }
+            let f = s.frame()
+            s.desk.spaces[s.desk.at].canvas.fit(f)
+            s.arrange()
+        }
+        .Undo => { if s.desk.undo() is .Some(_) { s.settle_in(mut cmds) } }
+        .Settle => {
+            let .Some(t) = s.desk.focused() else { return }
+            let id = s.thread_of(t)
+            if s.session(id) is .Some(i) {
+                s.out.push(.Settle { thread: id, run: s.sessions[i].run_id.clone() })
+                let _ = s.desk.close(t)
+                s.settle_in(mut cmds)
+            }
+        }
+        .Halt => {
+            let .Some(t) = s.desk.focused() else { return }
+            if s.crew_at(t) is .Some(_) { s.crew(t, .Stop, mut cmds) } else { s.out.push(.Stop(s.thread_of(t))) }
+        }
+        .Pan { dx, dy } => {
+            if s.desk.spaces.is_empty() { return }
+            let f = s.frame()
+            let at = s.desk.at
+            if s.desk.spaces[at].mode is .Canvas {
+                s.desk.spaces[at].canvas.pan(0.0 - dx, 0.0 - dy)
+            } else {
+                s.desk.spaces[at].strip.scroll = s.desk.spaces[at].strip.clamp_scroll(s.desk.spaces[at].strip.scroll + dx, f)
+            }
+            s.arrange()
+            s.slide(mut cmds, HELD)
+        }
+        .Zoom { by, x, y } => {
+            if s.desk.spaces.is_empty() || !(s.desk.spaces[s.desk.at].mode is .Canvas) { return }
+            s.desk.spaces[s.desk.at].canvas.step_zoom(by, blud.canvas.Point { x, y })
+            s.arrange()
+        }
+        .Glide { dy, x, y } => {
+            if !blud.stage.free(s) { return }
+            let now = s.desk.spaces[s.desk.at].canvas.zoom
+            s.desk.spaces[s.desk.at].canvas.zoom_to(now * std.f32.exp(0.0 - std.num.clamp(dy, -60.0, 60.0) * 0.005), blud.canvas.Point { x, y })
+            s.arrange()
+        }
+        .Drag { tile, dx, dy, first, size } => {
+            let at = s.desk.at
+            if first {
+                if s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { cmds.focus(blud.stage.reply_id(s, tile)) }
+                let grip: blud.canvas.Grip = if size { .Size(blud.canvas.Sides { right: true, bottom: true }) } else { .Move }
+                s.grab = s.desk.spaces[at].canvas.grab(tile, grip, blud.canvas.Point { x: 0.0, y: 0.0 })
+            }
+            if s.grab is .Some(g) {
+                let _ = s.desk.spaces[at].canvas.drag(g, blud.canvas.Point { x: dx, y: dy })
+                s.arrange()
+            }
+        }
+        .Roll { tile, by } => {
+            let .Some(i) = s.tile_at(tile) else { return }
+            let room = s.tiles[i].room(s.desk.focused() == .Some(tile))
+            s.tiles[i].flow.scroll(by, room)
+            s.reach_back(i)
+        }
+        .Tap { tile, y } => {
+            let .Some(i) = s.tile_at(tile) else { return }
+            if !s.tiles[i].thread.loaded && s.tiles[i].trouble != "" { s.reopen(i) }
+            if s.tiles[i].flow.key_at(s.tiles[i].thread, y) is .Some(key) {
+                s.tiles[i].flow.toggle(key)
+                s.tiles[i].flow.stuck = false
+                s.fetch_item(i, key)
+                s.tiles[i].fit(true)
+            }
+            if s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) }
+        }
+        .Write { tile, event } => s.write(tile, event, mut cmds)
+        .Decide { tile, request: _, decision } => s.decide(tile, decision)
+        .Pick { tile, question, value, many } => {
+            let .Some(i) = s.tile_at(tile) else { return }
+            let had = s.tiles[i].picked.contains((question.clone(), value.clone()))
+            let kept: Vec<(str, str)> = []
+            for p in s.tiles[i].picked { if p.0 != question || (many && p.1 != value) { kept.push(p.clone()) } }
+            s.tiles[i].picked = kept
+            if !had { s.tiles[i].picked.push((question, value)) }
+            if !many { s.submit(tile) }
+        }
+        .Submit { tile } => s.submit(tile)
+        .Over(_) => {}
+        .Agents => {
+            s.toggle_agents()
+            s.settle_in(mut cmds)
+        }
+        .Crew { tile, act } => s.crew(tile, act, mut cmds)
+        .Size(info) => {
+            if s.sized && s.active && !info.focused { s.left_at = s.now }
+            s.active = info.focused
+            let first = !s.sized
+            let grew = s.w != info.w || s.h != info.h
+            s.sized = true
+            s.w = info.w
+            s.h = info.h
+            blud.start.refit(mut s)
+            if first { return s.settle_in(mut cmds) }
+            if !grew || s.desk.spaces.is_empty() { return }
+            let f = s.frame()
+            s.desk.reveal(f)
+            s.arrange()
+            s.slide(mut cmds, HELD)
+        }
+        .New { choose } => {
+            blud.start.open(mut s, choose)
+            cmds.focus(blud.start.focus(s))
+        }
+        .Start(e) => match blud.start.take(mut s, e) {
+            .Focus => cmds.focus(blud.start.focus(s))
+            .Settle => s.settle_in(mut cmds)
+            .Stay => {}
+        }
+        .Pair => s.out.push(.Pair)
+        .Find => {
+            blud.start.hide(mut s)
+            if s.palette.open { s.palette.open = false } else { s.palette = blud.palette.Palette.show(s.entries()) }
+            if s.palette.open { s.palette.hold(mut cmds, ui.key("root")) } else { s.settle_in(mut cmds) }
+        }
+        .Search(e) => {
+            match s.palette.take(move e) {
+                .Run(id) => s.run_entry(id, mut cmds)
+                .Beside(id) => {
+                    if !s.desk.spaces.is_empty() && s.desk.spaces[s.desk.at].project != "" && id.starts_with("s:") {
+                        let here = s.desk.spaces[s.desk.at].project.clone()
+                        let _ = s.desk.open(id[2..], here)
+                        s.settle_in(mut cmds)
+                    } else {
+                        s.run_entry(id, mut cmds)
+                    }
+                }
+                .Close => s.settle_in(mut cmds)
+                _ => s.palette.hold(mut cmds, ui.key("root"))
+            }
+        }
+        .Beat => s.beat = (s.beat + 1) % blud.halftone.LEVELS
+        .Tick => {
+            s.read()
+            s.refresh()
+            s.tend()
+        }
+    }
+}
+
+const ACTIONS: [(str, str, str); 15] = [
+    ("new", "start a new session", "ctrl n"),
+    ("overview", "see every workspace", "alt o"),
+    ("settle", "settle this session", "alt s"),
+    ("close", "close this tile", "alt q"),
+    ("wider", "change the column width", "alt r"),
+    ("flip", "switch between strip and canvas", "alt v"),
+    ("fit", "fit the canvas", "alt 0"),
+    ("undo", "undo", "alt z"),
+    ("agents", "show the agents", "alt g"),
+    ("stop", "stop the agent", "ctrl ."),
+    ("waiting", "go to the longest wait", "alt a"),
+    ("unread", "go to the oldest unread result", "alt d"),
+    ("back", "go back", "alt b"),
+    ("theme", "switch between light and dark", ""),
+    ("pair", "pair with t3 code again", ""),
+]
+
+pub fn State.entries(s: State) -> Vec<blud.palette.Entry> {
+    let out: Vec<blud.palette.Entry> = []
+    for x in s.sessions {
+        if !x.listed() { continue }
+        let state = x.state()
+        let note = if x.finished > 0 { blud.clock.finished(x.finished, s.now, s.offset) } else { "" }
+        out.push(blud.palette.Entry {
+            id: "s:${x.id}"
+            group: if state.waits_on_you() && !x.settled { .Waiting } else if x.settled { .Session } else { .Recent }
+            title: x.title.clone()
+            place: s.project_name(x.project)
+            note
+            state: .Some(state)
+            used: std.num.max(x.visited, x.finished)
+        })
+    }
+    for p in s.projects { if !p.archived { out.push(blud.palette.Entry { id: "p:${p.id}", group: .Project, title: p.title.clone() }) } }
+    for a in ACTIONS { out.push(blud.palette.Entry { id: "a:${a.0}", group: .Action, title: a.1.clone(), hint: a.2.clone() }) }
+    out
+}
+
+priv fn State.run_entry(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
+    let what = id[2..].clone()
+    if id.starts_with("s:") { return cmds.send(.Open(what)) }
+    if id.starts_with("p:") {
+        if s.over.open { return cmds.send(.Project(what)) }
+        s.desk.visit(what)
+        return s.settle_in(mut cmds)
+    }
+    match what {
+        "new" => cmds.send(.New { choose: false })
+        "settle" => cmds.send(.Settle)
+        "close" => { if (if s.over.open { s.desk.tile(s.over.on) } else { s.desk.focused() }) is .Some(t) { cmds.send(.Close(t)) } }
+        "overview" => cmds.send(.Over(.Toggle))
+        "wider" => cmds.send(.Wider)
+        "flip" => cmds.send(.Flip)
+        "fit" => cmds.send(.Fit)
+        "undo" => cmds.send(.Undo)
+        "agents" => cmds.send(.Agents)
+        "stop" => cmds.send(.Halt)
+        "waiting" => cmds.send(.Waiting)
+        "unread" => cmds.send(.Unread)
+        "back" => cmds.send(.Back)
+        "theme" => cmds.send(.Dye)
+        "pair" => cmds.send(.Pair)
+        _ => {}
+    }
+}
+
+pub fn keys(mut v: ui.View<Msg>, s: State) {
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New { choose: false })
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .New { choose: true })
+    v.key(.Char { ch: 'N' }, ui.Mods { cmd: true, shift: true }, .New { choose: true })
+    if s.over.open {
+        blud.overview.keys(mut v, s)
+        return
+    }
+    let alt = ui.Mods { opt: true }
+    v.key(.Char { ch: 'o' }, alt, .Over(.Toggle))
+    let move_it = ui.Mods { opt: true, cmd: true }
+    let ctrl = ui.Mods { cmd: true }
+    let ways: [(ui.KeyIn, u32, blud.canvas.Dir); 4] = [(.Left, 'h', .Left), (.Right, 'l', .Right), (.Up, 'k', .Up), (.Down, 'j', .Down)]
+    for d in ways {
+        v.key(d.0, alt, .Walk(d.2))
+        v.key(.Char { ch: d.1 }, alt, .Walk(d.2))
+        v.key(d.0, move_it, .Shift(d.2))
+        v.key(.Char { ch: d.1 }, move_it, .Shift(d.2))
+    }
+    v.key(.Char { ch: 'u' }, alt, .Space(1))
+    v.key(.Char { ch: 'i' }, alt, .Space(-1))
+    v.key(.Char { ch: 'a' }, alt, .Waiting)
+    v.key(.Char { ch: 'd' }, alt, .Unread)
+    v.key(.Char { ch: 'b' }, alt, .Back)
+    v.key(.Char { ch: 'r' }, alt, .Wider)
+    v.key(.Char { ch: ',' }, alt, .Stack)
+    v.key(.Char { ch: '.' }, alt, .Unstack)
+    v.key(.Char { ch: 'c' }, alt, .Centre)
+    v.key(.Char { ch: 'v' }, alt, .Flip)
+    v.key(.Char { ch: '0' }, alt, .Fit)
+    v.key(.Char { ch: 'z' }, alt, .Undo)
+    v.key(.Char { ch: 's' }, alt, .Settle)
+    v.key(.Char { ch: 'g' }, alt, .Agents)
+    v.key(.Char { ch: '.' }, ctrl, .Halt)
+    v.key(.Char { ch: 'k' }, ctrl, .Find)
+    if s.typing == 0 { v.key(.Escape, ui.Mods {}, .Unfilter) }
+    if s.desk.focused() is .Some(t) {
+        v.key(.Char { ch: 'q' }, alt, .Close(t))
+        v.key(.Char { ch: 'y' }, alt, .Decide { tile: t, request: "", decision: "accept" })
+        v.key(.Char { ch: 'n' }, alt, .Decide { tile: t, request: "", decision: "decline" })
+    }
+}
+
+priv fn State.answered(mut s: State, move want: Want, body: str) {
+    match move want {
+        .Launch(sent) => blud.start.started(mut s, sent.session)
+        .Refs { project, query } => blud.start.learned(mut s, project, query, body)
+        .Item { session } => {
+            let .Some(i) = s.tiles.find_index { t => t.session == session } else { return }
+            let row = try blud.thread.read_item(std.json.Cursor.new(body))
+            if move row is .Ok(.Some(r)) && s.tiles[i].thread.fill(move r) {
+                let focused = s.desk.focused() == .Some(s.tiles[i].id)
+                s.tiles[i].fit(focused)
+            }
+        }
+    }
+}
+
+priv fn State.refused(mut s: State, move want: Want, tag: str, why: str) {
+    match move want {
+        .Launch(sent) => blud.start.refused(mut s, sent, tag, why)
+        .Refs { project, query } => blud.start.unread(mut s, project, query, why)
+        .Item { .. } => {}
+    }
+}
+
+pub fn State.hear(mut s: State, move note: blud.link.Note) {
+    match move note {
+        .Opened => {}
+        .Synced => {
+            s.net = .Open
+            blud.start.synced(mut s)
+            let known: Vec<str> = [x.id.clone() for x in s.sessions if !x.settled && x.archived_at == 0]
+            let _ = s.desk.prune { id => known.contains(blud.agents.of(id) ?? id) }
+            s.arrange()
+            for c in s.crews { if !s.out.contains(.Family(c.session.clone())) { s.out.push(.Family(c.session.clone())) } }
+        }
+        .Lost { why, .. } => s.net = .Lost(move why)
+        .Refused { why } => s.net = .Barred(move why)
+        .Sessions { reset, projects, sessions, gone, gone_projects } => {
+            if reset {
+                s.sessions = [x.clone() for x in s.sessions if s.starting(x.id) is .Some(_)]
+                s.projects = []
+            }
+            for p in projects {
+                if s.projects.find_index({ x => x.id == p.id }) is .Some(i) { s.projects[i] = p.clone() } else { s.projects.push(p.clone()) }
+            }
+            for x in sessions {
+                let fresh = x.clone()
+                if fresh.visited == 0 && fresh.finished > 0 && fresh.finished < s.since { fresh.visited = fresh.finished }
+                if s.session(x.id) is .Some(i) { s.sessions[i] = move fresh } else { s.sessions.push(move fresh) }
+            }
+            if !gone.is_empty() { s.sessions.retain { x => !gone.contains(x.id) } }
+            if !gone_projects.is_empty() { s.projects.retain { x => !gone_projects.contains(x.id) } }
+            s.refresh()
+            s.tend()
+        }
+        .Thread { id, items } => {
+            let .Some(i) = s.tiles.find_index { t => t.session == id } else { return }
+            for e in move items { let _ = s.tiles[i].thread.apply(move e) }
+            if s.tiles[i].thread.loaded { s.tiles[i].trouble = "" }
+            if s.tiles[i].thread.lost { s.reopen(i) }
+            let focused = s.desk.focused() == .Some(s.tiles[i].id)
+            s.tiles[i].fit(focused)
+            s.tend()
+        }
+        .ThreadLost { id, why } => { if s.tiles.find_index({ t => t.session == id }) is .Some(i) { s.tiles[i].trouble = "$why click to try again" } }
+        .NoOlder { id, .. } => { if s.tiles.find_index({ t => t.session == id }) is .Some(i) { s.tiles[i].reaching = "" } }
+        .Providers(part) => blud.start.offered(mut s, part)
+        .Reply { ticket, body } => {
+            if s.asked.remove(ticket) is .Some(want) { return s.answered(want, body) }
+            if !s.families.contains(ticket) { return }
+            s.families.retain { t => t != ticket }
+            for x in blud.agents.family(body) { if s.session(x.id) is .None { s.sessions.push(x.clone()) } }
+            for c in mut s.crews { c.sort() }
+            s.refresh()
+            s.tend()
+        }
+        .Failure { ticket, tag, why } => {
+            if s.asked.remove(ticket) is .Some(want) { return s.refused(want, tag, why) }
+            if s.families.contains(ticket) {
+                s.families.retain { t => t != ticket }
+                return
+            }
+            let .Some(t) = s.desk.focused() else { return }
+            if s.crew_at(t) is .Some(c) { s.crews[c].told(why) } else if s.tile_at(t) is .Some(i) { s.tiles[i].trouble = move why }
+        }
+    }
+}

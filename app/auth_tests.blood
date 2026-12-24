@@ -1,0 +1,90 @@
+namespace blud.auth
+
+const SAID: str = """
+    Pairing URL: http://127.0.0.1:3773/pair#token=ABCDEFGH2345
+    App link: t3code://pair?x=1
+    Token: ABCDEFGH2345
+    Expires: 2026-12-23T21:00:00.000Z
+    """
+
+layer FakeTool(move said: str): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = std.text.join(cmd.args, " ")
+        assert line == "pair --scope orchestration:read --scope orchestration:operate --scope filesystem:read --scope terminal:read --ttl 5m --label blud"
+        std.sys.Output { status: .Code { code: 0 }, stdout: said.clone(), stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0o777 }
+
+test "the state folder follows XDG_STATE_HOME when it is a full path" {
+    assert Places.of("/home/a", "").token == "/home/a/.local/state/blud/token"
+    assert Places.of("/home/a", "relative").token == "/home/a/.local/state/blud/token"
+    assert Places.of("/home/a", "/var/s").token == "/var/s/blud/token"
+    assert Places.of("/home/a", "").runtime == "/home/a/.t3/userdata/server-runtime.json"
+}
+
+test "the pairing code is read from its own line" {
+    assert read_pairing(SAID) == .Some("ABCDEFGH2345")
+    assert read_pairing("nothing here") == .None
+}
+
+test "the exchange asks for the four scopes and escapes its values" {
+    let f = form("A B&C")
+    assert f.contains("subject_token=A+B%26C&")
+    assert f.contains("scope=orchestration%3Aread+orchestration%3Aoperate+filesystem%3Aread+terminal%3Aread&")
+    assert f.contains("client_label=blud&client_device_type=desktop")
+}
+
+test "blud asks t3 for a code with only the scopes it needs" {
+    provide { FakeTool(SAID.clone()) } { assert (try request(Places.of("/nowhere", ""))).ok() == .Some("ABCDEFGH2345") }
+    provide { FakeTool("no code") } { assert (try request(Places.of("/nowhere", ""))) is .Err(_) }
+}
+
+test "a pairing code becomes an access token and a refusal is reported" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"access_token\":\"abc.def\",\"expires_in\":5}")
+        assert (try exchange(3773, "CODE")).ok() == .Some("abc.def")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/oauth/token", 401, "{\"code\":\"auth_invalid\"}")
+        assert (try exchange(3773, "CODE")) is .Err(_)
+    }
+}
+
+test "a saved sign-in is private, replaced whole and refused when others can read it" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("blud-auth")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p = Places.of(dir.path(), std.path.join(dir.path(), "state"))
+        assert token(p)? == .None
+        keep(p, "first")?
+        keep(p, "second")?
+        assert token(p)? == .Some("second")
+        assert mode(p.token)? == 0o600
+        assert std.sys.Fs.list(std.path.join(dir.path(), "state/blud"))?.len() == 1
+        std.sys.Fs.remove(p.token)?
+        std.sys.Fs.write_atomic(p.token, std.bytes.of_str("loose"))?
+        assert mode(p.token)? != 0o600
+        assert (try token(p)) is .Err(_)
+    }
+}
+
+test "the server's port comes from its address file" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("blud-auth")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p = Places { runtime: std.path.join(dir.path(), "run.json"), ..Places.of(dir.path(), "") }
+        assert (try port(p)) is .Err(_)
+        std.sys.Fs.write_atomic(p.runtime, std.bytes.of_str("{\"version\":1,\"port\":3773}"))?
+        assert port(p)? == 3773
+        std.sys.Fs.write_atomic(p.runtime, std.bytes.of_str("{\"version\":1,\"port\":99999}"))?
+        assert (try port(p)) is .Err(_)
+    }
+}

@@ -1,0 +1,212 @@
+namespace blud
+
+priv fn desk() -> State {
+    let s = State { look: blud.look.Look.of(.Dark) }
+    blud.demo.fill(mut s)
+    s
+}
+
+priv fn act(mut s: State, move m: Msg) {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    on(mut s, move m, mut cmds)
+}
+
+test "a paste lands in the draft and is remembered" {
+    let s = desk()
+    let t = s.tiles[0].id
+    s.paste(t, "hej på dig")
+    assert s.tiles[0].draft.text == "hej på dig" && s.drafts.get_view_str(s.tiles[0].session) is .Some(_)
+}
+
+test "alt a goes to the longest wait and back returns" {
+    let s = desk()
+    let before = s.open_session()
+    act(mut s, .Waiting)
+    assert s.open_session() == "s1"
+    act(mut s, .Back)
+    assert s.open_session() == before
+}
+
+test "approving sends the open request of that tile only" {
+    let s = desk()
+    let at = s.tiles.find_index({ t => t.session == "s1" }) ?? 99
+    act(mut s, .Decide { tile: s.tiles[at].id, request: "", decision: "accept" })
+    assert s.out.contains(.Decide { thread: "s1", request: "r1", decision: "accept" })
+    s.out = []
+    act(mut s, .Decide { tile: s.tiles[0].id, request: "", decision: "accept" })
+    assert s.out.is_empty()
+}
+
+test "a new result never moves a tile or the focus" {
+    let s = desk()
+    let places = s.places()
+    let open = s.open_session()
+    let fresh = s.sessions[11].clone()
+    fresh.run = .Completed
+    fresh.live = .None
+    fresh.finished = s.now
+    s.hear(.Sessions { reset: false, projects: [], sessions: [fresh], gone: [], gone_projects: [] })
+    assert s.places() == places && s.open_session() == open
+    assert s.sessions[s.lists.finished[0]].id == "s12"
+}
+
+test "results from before the first run count as read" {
+    let s = desk()
+    s.since = s.now
+    let old = blud.session.Session { id: "old", project: "api", run: .Completed, finished: s.now - 1000 }
+    s.hear(.Sessions { reset: false, projects: [], sessions: [old], gone: [], gone_projects: [] })
+    assert s.sessions[s.session("old") ?? 99].state() is .Seen
+}
+
+test "closing and undo bring a tile back" {
+    let s = desk()
+    let t = s.tiles[0].id
+    act(mut s, .Close(t))
+    assert s.places().len() == 2
+    act(mut s, .Undo)
+    assert s.places().len() == 3
+}
+
+test "ctrl enter in the palette opens a session beside the current one" {
+    let s = desk()
+    act(mut s, .Find)
+    assert s.palette.open
+    act(mut s, .Search(.Typed("draft the upgrade")))
+    act(mut s, .Search(.Key { key: .Enter, mods: ui.Mods { cmd: true } }))
+    assert !s.palette.open && s.open_session() == "s6"
+    assert s.desk.spaces.len() == 1 && s.places().len() == 4
+}
+
+test "a gap in the stream asks for a fresh copy instead of freezing" {
+    let s = desk()
+    let i = s.tiles.find_index({ t => t.session == "s12" }) ?? 99
+    let gap = """
+        {"kind":"text-delta","sequence":9,"target":"turn-item","id":"i6","offset":900,"chunk":"late","occurredAt":"2026-12-23T12:00:01.000Z"}
+        """
+    let heard = blud.thread.decode(std.json.Cursor.new(gap))?
+    let .Some(e) = move heard else { fail std.NotFound {} }
+    let items: Vec<blud.thread.Event> = []
+    items.push(move e)
+    s.hear(.Thread { id: "s12", items: move items })
+    assert s.tiles[i].thread.loaded || s.out.contains(.Watch("s12"))
+}
+
+test "a session that would not open can be tried again" {
+    let s = desk()
+    let t = s.tiles[0].id
+    s.tiles[0].thread = blud.thread.Thread.new("s4")
+    s.hear(.ThreadLost { id: "s4", why: "Not reachable." })
+    assert s.tiles[0].trouble.starts_with("Not reachable.")
+    act(mut s, .Tap { tile: t, y: 5.0 })
+    assert s.out.contains(.Watch("s4")) && s.tiles[0].trouble == ""
+}
+
+test "coming back to the window leaves the keyboard where it was" {
+    let s = desk()
+    let here = ui.WindowInfo { w: s.w, h: s.h, scale: 1.0, focused: true }
+    act(mut s, .Size(here))
+    act(mut s, .Find)
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    on(mut s, .Size(ui.WindowInfo { focused: false, ..here }), mut cmds)
+    on(mut s, .Size(here), mut cmds)
+    assert cmds.is_empty() && s.palette.open
+}
+
+test "a sideways swipe over a session moves the strip and a plain scroll does not" {
+    let s = desk()
+    s.desk.spaces[0].strip.scroll = 0.0
+    act(mut s, blud.tile.wheel(s.tiles[1].id, 120.0, 4.0, false, ui.Mods {}, 900.0, 400.0))
+    assert s.desk.spaces[0].strip.scroll == 120.0
+    act(mut s, blud.tile.wheel(s.tiles[1].id, 0.0, 60.0, false, ui.Mods {}, 900.0, 400.0))
+    assert s.desk.spaces[0].strip.scroll == 120.0
+}
+
+test "ctrl and the wheel zoom the canvas around the pointer and leave a strip alone" {
+    let s = desk()
+    let turn = blud.tile.wheel(s.tiles[0].id, 0.0, -24.0, false, ui.Mods { cmd: true }, 700.0, 300.0)
+    act(mut s, turn.clone())
+    assert s.desk.spaces[0].mode is .Strip
+    act(mut s, .Flip)
+    let before = s.desk.spaces[0].canvas.zoom
+    act(mut s, turn)
+    assert s.desk.spaces[0].canvas.zoom > before
+}
+
+test "scrolling near the top asks for older messages once" {
+    let s = desk()
+    s.tiles[0].thread = blud.thread.Thread.new("s4")
+    blud.demo.play_long(mut s.tiles[0].thread)
+    let t = s.tiles[0].id
+    act(mut s, .Roll { tile: t, by: -9999.0 })
+    act(mut s, .Roll { tile: t, by: -10.0 })
+    let asked: u64 = 0
+    for e in s.out { if e is .Older { cursor, .. } && cursor == "c1" { asked += 1 } }
+    assert asked == 1
+    s.hear(.NoOlder { id: "s4", why: "offline" })
+    act(mut s, .Roll { tile: t, by: -10.0 })
+    asked = 0
+    for e in s.out { if e is .Older { .. } { asked += 1 } }
+    assert asked == 2
+}
+
+priv fn hear(mut s: State, tile: u64, move kind: ui.InputKind) {
+    act(mut s, .Write { tile, event: ui.InputEvent { kind, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, mods: ui.Mods {}, time_ns: 0 } })
+}
+
+test "escape clears the filter and gives the keyboard back to the session" {
+    let s = desk()
+    let t = s.desk.focused() ?? 0
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    on(mut s, .Filter("web"), mut cmds)
+    assert s.filter == "web"
+    on(mut s, .Unfilter, mut cmds)
+    assert s.filter == ""
+    assert cmds.items.any({ c => c is .Focus { key } && key == blud.stage.reply_id(s, t) })
+}
+
+test "only the box with the keyboard draws a caret" {
+    let s = desk()
+    let a = s.tiles[0].id
+    let b = s.tiles[1].id
+    hear(mut s, a, .Focus)
+    assert s.typing == a
+    hear(mut s, b, .Focus)
+    hear(mut s, a, .Blur)
+    assert s.typing == b
+    hear(mut s, b, .Blur)
+    assert s.typing == 0
+}
+
+test "the theme can be switched" {
+    let s = desk()
+    act(mut s, .Dye)
+    assert s.look.theme is .Light
+    act(mut s, .Dye)
+    assert s.look.theme is .Dark
+}
+
+test "opening blud keeps the time you left and leaving sets a new one" {
+    let s = desk()
+    let here = ui.WindowInfo { w: s.w, h: s.h, scale: 1.0, focused: true }
+    s.left_at = 5
+    s.now = 90
+    act(mut s, .Size(ui.WindowInfo { focused: false, ..here }))
+    act(mut s, .Size(ui.WindowInfo { focused: true, ..here }))
+    assert s.left_at == 5
+    act(mut s, .Size(ui.WindowInfo { focused: false, ..here }))
+    assert s.left_at == 90
+}
+
+test "a trackpad zooms smoothly and keeps the point under the pointer still" {
+    let s = desk()
+    act(mut s, blud.stage.zoom(-8.0, true, 700.0, 300.0))
+    assert s.desk.spaces[0].mode is .Strip
+    act(mut s, .Flip)
+    let at = blud.canvas.Point { x: 700.0, y: 300.0 }
+    let still = s.desk.spaces[0].canvas.world(at)
+    let before = s.desk.spaces[0].canvas.zoom
+    for _ in 0..5u64 { act(mut s, blud.stage.zoom(-8.0, true, 700.0, 300.0)) }
+    let c = s.desk.spaces[0].canvas.clone()
+    assert c.zoom > before * 1.15 && c.zoom < before * 1.3
+    assert (c.world(at).x - still.x).abs() < 0.5 && (c.world(at).y - still.y).abs() < 0.5
+}

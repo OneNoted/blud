@@ -1,0 +1,953 @@
+namespace blud.commands
+
+const DISPATCH: str = "orchestration.dispatchCommand"
+
+@derive(Eq, Show)
+pub struct Call {
+    pub tag: str
+    pub payload: str
+    pub command_id: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Runtime { Ask, Edits, Auto, Full }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Build, Plan }
+
+@derive(Copy, Eq, Show)
+pub enum Delivery { Auto, Queue, Steer }
+
+@derive(Copy, Eq, Show)
+pub enum Decision { Accept, AcceptForSession, AcceptAlways, Decline, Cancel }
+
+@derive(Eq, Show)
+pub enum Value { Text(str), Flag(bool) }
+
+@derive(Eq, Show)
+pub struct Choice {
+    pub id: str
+    pub value: Value
+}
+
+@derive(Eq, Show)
+pub struct Selection {
+    pub instance: str
+    pub model: str
+    pub options: Vec<Choice> = []
+}
+
+@derive(Eq, Show)
+pub enum Place {
+    Root
+    NewTree { base: str, fetch: bool }
+    Tree { path: str, branch: str }
+}
+
+@derive(Eq, Show)
+pub struct Launch {
+    pub thread: str
+    pub message: str
+    pub project: str
+    pub prompt: str
+    pub model: Selection
+    pub runtime: Runtime
+    pub mode: Mode = .Build
+    pub place: Place = .Root
+}
+
+@derive(Eq, Show)
+pub struct Message {
+    pub thread: str
+    pub id: str
+    pub text: str
+    pub delivery: Delivery = .Auto
+    pub model: Option<Selection> = .None
+}
+
+@derive(Eq, Show)
+pub struct Answer {
+    pub question: str
+    pub picks: Vec<str>
+    pub many: bool = false
+}
+
+pub fn Runtime.parse(s: str) -> Option<Runtime> {
+    match s {
+        "approval-required" => .Some(.Ask)
+        "auto-accept-edits" => .Some(.Edits)
+        "auto" => .Some(.Auto)
+        "full-access" => .Some(.Full)
+        _ => .None
+    }
+}
+
+pub fn Runtime.wire(r: Runtime) -> str {
+    match r {
+        .Ask => "approval-required"
+        .Edits => "auto-accept-edits"
+        .Auto => "auto"
+        .Full => "full-access"
+    }
+}
+
+pub fn Mode.wire(m: Mode) -> str { if m is .Plan { "plan" } else { "default" } }
+
+pub fn Decision.parse(s: str) -> Option<Decision> {
+    match s {
+        "accept" => .Some(.Accept)
+        "acceptForSession" => .Some(.AcceptForSession)
+        "acceptAlways" => .Some(.AcceptAlways)
+        "decline" => .Some(.Decline)
+        "cancel" => .Some(.Cancel)
+        _ => .None
+    }
+}
+
+pub fn Decision.wire(d: Decision) -> str {
+    match d {
+        .Accept => "accept"
+        .AcceptForSession => "acceptForSession"
+        .AcceptAlways => "acceptAlways"
+        .Decline => "decline"
+        .Cancel => "cancel"
+    }
+}
+
+pub fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } { std.Uuid.v4()?.text() }
+
+pub fn stamp(ms: i64) -> str {
+    let at = std.num.clamp(ms, 0, 9_223_372_036_000)
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: at / 1000 * 1_000_000_000 })
+    let part = "${1000 + at % 1000}"
+    "${whole[..whole.len() - 1]}.${part[1..]}Z"
+}
+
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+priv fn slashed(text: str) -> bool {
+    if !text.starts_with("/") || text.len() < 2 { return false }
+    for i in 1..text.len() {
+        if blank(text.byte(i)) { return i > 1 }
+        if text.byte(i) == '/' { return false }
+    }
+    true
+}
+
+priv fn tidy(text: str) -> str from {} {
+    let start = std.text.skip_bytes(text, 0) { b => blank(b) }
+    let end = std.text.rskip_bytes(text, text.len()) { b => blank(b) }
+    if start >= end { return "" }
+    let body: view str = text[start..end]
+    if !body.contains("\n") || slashed(body) { return body.to_owned() }
+    let line = start
+    while line > 0 && text.byte(line - 1) != '\n' { line -= 1 }
+    let kept: view str = text[line..end]
+    kept.to_owned()
+}
+
+priv fn cut(text: str, units: u64) -> str {
+    let out = ""
+    let used: u64 = 0
+    for c in text.chars() {
+        used += if c > 0xffff { 2 } else { 1 }
+        if used > units { return out }
+        out.push_scalar(c)
+    }
+    out
+}
+
+pub fn title(prompt: str) -> str {
+    let words: Vec<str> = []
+    for w in prompt.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+        if !w.is_empty() { words.push(w.clone()) }
+    }
+    let all = std.text.join(words, " ")
+    if all.is_empty() { return "New thread" }
+    let short = cut(all, 50)
+    if short.len() == all.len() { all } else { "${short.trim()}..." }
+}
+
+priv fn read(tag: str, body: (mut std.json.Writer) -> ()) -> Call {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w => body(mut w) }
+    Call { tag: tag.clone(), payload: w.finish() }
+}
+
+priv fn command(kind: str, thread: str, body: (mut std.json.Writer) -> ()) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    let id = new_id()?
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("type", kind)
+        w.field_str("commandId", id)
+        w.field_str("threadId", thread)
+        body(mut w)
+    }
+    Call { tag: DISPATCH, payload: w.finish(), command_id: id }
+}
+
+priv fn simple(kind: str, thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command(kind, thread) { _ => () }?
+}
+
+priv fn put_model(mut w: std.json.Writer, s: Selection) {
+    w.field_object("modelSelection") { mut w =>
+        w.field_str("instanceId", s.instance)
+        w.field_str("model", s.model)
+        if !s.options.is_empty() {
+            w.field_array("options") { mut w =>
+                for o in s.options {
+                    w.object { mut w =>
+                        w.field_str("id", o.id)
+                        match o.value {
+                            .Text(t) => w.field_str("value", t)
+                            .Flag(b) => w.field_bool("value", b)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn put_place(mut w: std.json.Writer, p: Place) {
+    w.field_object("workspaceStrategy") { mut w =>
+        match p {
+            .Root => w.field_str("type", "root")
+            .NewTree { base, fetch } => {
+                w.field_str("type", "worktree")
+                if !base.trim_view().is_empty() {
+                    w.field_str("baseRef", base)
+                    w.field_bool("startFromOrigin", fetch)
+                }
+            }
+            .Tree { path, branch } => {
+                w.field_str("type", "existing_worktree")
+                w.field_str("worktreePath", path)
+                if !branch.is_empty() { w.field_str("branch", branch) }
+            }
+        }
+    }
+}
+
+priv fn put_no_files(mut w: std.json.Writer) { w.field_array("attachments") { _ => () } }
+
+priv fn put_start(mut w: std.json.Writer, how: Delivery) {
+    match how {
+        .Auto => w.field_str("deliveryIntent", "auto")
+        .Steer => w.field_str("deliveryIntent", "steer")
+        .Queue => ()
+    }
+    w.field_object("dispatchMode") { mut w =>
+        w.field_str("type", if how is .Queue { "queue_after_active" } else { "start_immediately" })
+    }
+}
+
+priv fn put_answers(mut w: std.json.Writer, answers: Vec<Answer>) {
+    w.field_object("answers") { mut w =>
+        for a in answers {
+            if a.picks.is_empty() && !a.many { continue }
+            if a.many {
+                w.field_array(a.question) { mut w =>
+                    for p in a.picks { w.str(p) }
+                }
+            } else {
+                w.field_str(a.question, a.picks[0])
+            }
+        }
+    }
+}
+
+priv fn put_edge(mut w: std.json.Writer, before: i64, after: str) {
+    w.field_object("before") { mut w =>
+        w.field_str("settledAt", stamp(before))
+        if !after.is_empty() { w.field_str("threadId", after) }
+    }
+}
+
+pub fn launch(l: Launch) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    let id = new_id()?
+    let text = tidy(l.prompt)
+    let w = std.json.Writer.with_capacity(512 + text.len())
+    w.object { mut w =>
+        w.field_str("commandId", id)
+        w.field_str("creationSource", "web")
+        w.field_str("threadId", l.thread)
+        w.field_str("projectId", l.project)
+        w.field_str("title", title(text))
+        w.field_bool("generateTitle", true)
+        put_model(mut w, l.model)
+        w.field_str("runtimeMode", l.runtime.wire())
+        w.field_str("interactionMode", l.mode.wire())
+        put_place(mut w, l.place)
+        w.field_object("initialMessage") { mut w =>
+            w.field_str("messageId", l.message)
+            w.field_str("text", text)
+            put_no_files(mut w)
+        }
+    }
+    Call { tag: "orchestration.launchThread", payload: w.finish(), command_id: id }
+}
+
+pub fn send(m: Message) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("message.dispatch", m.thread) { mut w =>
+        w.field_str("createdBy", "user")
+        w.field_str("creationSource", "web")
+        w.field_str("messageId", m.id)
+        w.field_str("text", tidy(m.text))
+        put_no_files(mut w)
+        if m.model is .Some(s) { put_model(mut w, s) }
+        put_start(mut w, m.delivery)
+    }?
+}
+
+pub fn stop(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("thread.stop", thread)? }
+
+pub fn stop_agent(thread: str, run: str, agent: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("subagent.stop", thread) { mut w =>
+        w.field_str("runId", run)
+        w.field_str("subagentId", agent)
+    }?
+}
+
+pub fn resume_queue(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("queue.resume", thread)? }
+
+pub fn decide(thread: str, request: str, decision: Decision, feedback: str = "") -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("runtime-request.respond", thread) { mut w =>
+        w.field_str("requestId", request)
+        w.field_str("decision", decision.wire())
+        let why = tidy(feedback)
+        if decision is .Decline && !why.is_empty() { w.field_str("feedback", why) }
+    }?
+}
+
+pub fn answer(thread: str, request: str, answers: Vec<Answer>) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("runtime-request.respond", thread) { mut w =>
+        w.field_str("requestId", request)
+        put_answers(mut w, answers)
+    }?
+}
+
+pub fn dismiss(thread: str, request: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.user-input.dismiss", thread) { mut w => w.field_str("requestId", request) }?
+}
+
+pub fn visit(thread: str, seen: i64, opened: bool) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.visit", thread) { mut w =>
+        w.field_str("visitedAt", stamp(seen))
+        if opened { w.field_bool("opened", true) }
+    }?
+}
+
+pub fn mark_unread(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("thread.mark-unread", thread)? }
+
+pub fn settle(thread: str, latest_run: str = "") -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.settle", thread) { mut w =>
+        if !latest_run.is_empty() { w.field_str("expectedLatestRunId", latest_run) }
+    }?
+}
+
+pub fn unsettle(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.unsettle", thread) { mut w => w.field_str("reason", "user") }?
+}
+
+pub fn snooze(thread: str, until: i64) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.snooze", thread) { mut w => w.field_str("snoozedUntil", stamp(until)) }?
+}
+
+pub fn unsnooze(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.unsnooze", thread) { mut w => w.field_str("reason", "user") }?
+}
+
+pub fn pin(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("thread.pin", thread)? }
+
+pub fn unpin(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("thread.unpin", thread)? }
+
+pub fn archive(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("thread.archive", thread)? }
+
+pub fn unarchive(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("thread.unarchive", thread)? }
+
+pub fn rename(thread: str, name: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.metadata.update", thread) { mut w => w.field_str("title", name.trim_view()) }?
+}
+
+pub fn set_model(thread: str, model: Selection) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.model-selection.set", thread) { mut w => put_model(mut w, model) }?
+}
+
+pub fn set_runtime(thread: str, runtime: Runtime) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.runtime-mode.set", thread) { mut w => w.field_str("runtimeMode", runtime.wire()) }?
+}
+
+pub fn set_mode(thread: str, mode: Mode) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.interaction-mode.set", thread) { mut w => w.field_str("interactionMode", mode.wire()) }?
+}
+
+pub fn turn_diff(thread: str, turn: u64) -> Call {
+    read("orchestration.getTurnDiff") { mut w =>
+        w.field_str("threadId", thread)
+        w.field_u64("fromTurnCount", if turn > 0 { turn - 1 } else { 0 })
+        w.field_u64("toTurnCount", turn)
+    }
+}
+
+pub fn full_diff(thread: str, last_turn: u64) -> Call {
+    read("orchestration.getFullThreadDiff") { mut w =>
+        w.field_str("threadId", thread)
+        w.field_u64("toTurnCount", last_turn)
+    }
+}
+
+pub fn family(thread: str) -> Call {
+    read("orchestration.getThreadFamily") { mut w => w.field_str("threadId", thread) }
+}
+
+pub fn turn_item(thread: str, item: str) -> Call {
+    read("orchestration.getTurnItem") { mut w =>
+        w.field_str("threadId", thread)
+        w.field_str("itemId", item)
+    }
+}
+
+pub fn history_path(thread: str, cursor: str) -> str {
+    let out = "/api/orchestration/threads/"
+    std.url.encode_component(mut out, thread)
+    out.push("/history?cursor=")
+    std.url.encode_component(mut out, cursor)
+    out
+}
+
+pub fn older_settled(before: i64, after: str, limit: u64) -> Call {
+    read("orchestration.getOlderSettledThreads") { mut w =>
+        put_edge(mut w, before, after)
+        w.field_u64("limit", std.num.min(limit, 50))
+    }
+}
+
+pub fn config() -> Call { read("server.getConfig") { _ => () } }
+
+pub fn watch_config() -> Call {
+    read("subscribeServerConfig") { mut w => w.field_bool("omitKeybindings", true) }
+}
+
+pub fn refresh_models() -> Call {
+    read("server.refreshProviders") { mut w => w.field_bool("modelCatalogOnly", true) }
+}
+
+pub fn refs(folder: str, query: str = "", cursor: u64 = 0) -> Call {
+    read("vcs.listRefs") { mut w =>
+        w.field_str("cwd", folder)
+        if !query.trim_view().is_empty() { w.field_str("query", query.trim_view()) }
+        if cursor > 0 { w.field_u64("cursor", cursor) }
+        w.field_u64("limit", 100)
+    }
+}
+
+pub fn search(query: str, limit: u64 = 20, older_before: i64 = 0) -> Option<Call> {
+    let words = cut(query.trim_view(), 200).trim()
+    if cut(words, 1).len() == words.len() { return .None }
+    .Some(read("orchestration.searchThreads") { mut w =>
+        w.field_str("query", words)
+        w.field_u64("limit", std.num.clamp(limit, 1, 50))
+        if older_before > 0 { w.field_str("olderSettledBefore", stamp(older_before)) }
+    })
+}
+
+pub fn find(thread: str, query: str, index: u64 = 0) -> Option<Call> {
+    let words = cut(query.trim_view(), 200).trim()
+    if words.is_empty() { return .None }
+    .Some(read("orchestration.searchThread") { mut w =>
+        w.field_str("threadId", thread)
+        w.field_str("query", words)
+        w.field_u64("index", index)
+    })
+}
+
+@derive(Eq, Show)
+pub struct Pick {
+    pub id: str = ""
+    pub label: str = ""
+    pub note: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Control {
+    pub id: str = ""
+    pub label: str = ""
+    pub note: str = ""
+    pub picks: Vec<Pick> = []
+    pub value: Value = .Flag(false)
+}
+
+@derive(Eq, Show)
+pub struct Model {
+    pub slug: str = ""
+    pub name: str = ""
+    pub group: str = ""
+    pub blocked: str = ""
+    pub standard: bool = false
+    pub custom: bool = false
+    pub legacy: bool = false
+    pub fresh: bool = false
+    pub controls: Vec<Control> = []
+}
+
+@derive(Eq, Show)
+pub struct Provider {
+    pub id: str = ""
+    pub driver: str = ""
+    pub name: str = ""
+    pub usable: bool = false
+    pub healthy: bool = false
+    pub ready: bool = false
+    pub why: str = ""
+    pub runtimes: Vec<Runtime> = []
+    pub models: Vec<Model> = []
+}
+
+@derive(Eq, Show)
+pub struct Defaults {
+    pub model: Option<Selection> = .None
+    pub runtime: Runtime = .Full
+    pub worktree: bool = false
+    pub fetch: bool = false
+}
+
+priv fn words(c: std.json.Cursor) -> str fails { std.json.Bad } { if c.kind()? is .Str { c.as_str()? } else { "" } }
+
+priv fn yes(c: std.json.Cursor) -> bool fails { std.json.Bad } { c.kind()? is .Bool && c.as_bool()? }
+
+priv fn section(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(found) { return .Some(found) }
+    if c.opt_field("config")? is .Some(inner) { return inner.opt_field(key)? }
+    if c.opt_field("payload")? is .Some(inner) { return inner.opt_field(key)? }
+    .None
+}
+
+pub fn Selection.read(c: std.json.Cursor) -> Selection fails { std.json.Bad } {
+    let s = Selection { instance: c.str_or("instanceId", "")?, model: c.str_or("model", "")? }
+    if c.opt_field("options")? is .Some(list) {
+        let each = list
+        while each.next_elem()? is .Some(o) {
+            let v = o.field("value")?
+            s.options.push(Choice { id: o.str_or("id", "")?, value: if v.kind()? is .Bool { .Flag(v.as_bool()?) } else { .Text(words(v)?) } })
+        }
+    }
+    s
+}
+
+pub fn Selection.option(s: Selection, id: str) -> Option<Value> {
+    for o in s.options {
+        if o.id == id { return .Some(o.value.clone()) }
+    }
+    .None
+}
+
+pub fn Selection.set(mut s: Selection, id: str, move value: Value) {
+    for i in 0..s.options.len() {
+        if s.options[i].id == id {
+            s.options[i].value = value
+            return
+        }
+    }
+    s.options.push(Choice { id: id.clone(), value })
+}
+
+pub fn Control.at(c: Control, s: Selection) -> Value {
+    let .Some(v) = s.option(c.id) else { return c.value.clone() }
+    let fits = match v {
+        .Flag(_) => c.value is .Flag(_)
+        .Text(id) => c.picks.any { p => p.id == id }
+    }
+    if fits { v } else { c.value.clone() }
+}
+
+priv fn read_control(c: std.json.Cursor) -> Option<Control> fails { std.json.Bad } {
+    let kind = c.str_or("type", "")?
+    let out = Control { id: c.str_or("id", "")?, label: c.str_or("label", "")?, note: c.str_or("description", "")? }
+    if kind == "boolean" {
+        out.value = .Flag(c.bool_or("currentValue", false)?)
+        return .Some(out)
+    }
+    if kind != "select" { return .None }
+    let typed: Vec<str> = []
+    if c.opt_field("promptInjectedValues")? is .Some(list) {
+        let each = list
+        while each.next_elem()? is .Some(v) { typed.push(words(v)?) }
+    }
+    let now = c.str_or("currentValue", "")?
+    let each = c.field("options")?
+    while each.next_elem()? is .Some(o) {
+        let p = Pick { id: o.str_or("id", "")?, label: o.str_or("label", "")?, note: o.str_or("description", "")? }
+        if typed.contains(p.id) { continue }
+        if now.is_empty() && o.bool_or("isDefault", false)? { now = p.id.clone() }
+        out.picks.push(p)
+    }
+    out.value = .Text(now)
+    .Some(out)
+}
+
+priv fn read_model(c: std.json.Cursor) -> Model fails { std.json.Bad } {
+    let m = Model {}
+    let each = c
+    while each.next_field()? is .Some(f) {
+        match f.key_str()? {
+            "slug" => m.slug = words(f.value)?
+            "name" => m.name = words(f.value)?
+            "subProvider" => m.group = words(f.value)?
+            "badge" => m.fresh = words(f.value)? == "new"
+            "isDefault" => m.standard = yes(f.value)?
+            "isCustom" => m.custom = yes(f.value)?
+            "isLegacy" => m.legacy = yes(f.value)?
+            "capabilities" => {
+                if f.value.kind()? is .Object && f.value.opt_field("optionDescriptors")? is .Some(list) {
+                    let one = list
+                    while one.next_elem()? is .Some(d) {
+                        if read_control(d)? is .Some(control) { m.controls.push(control) }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    m
+}
+
+priv fn driver_name(driver: str) -> str {
+    match driver {
+        "claudeAgent" => "Claude"
+        "codex" => "Codex"
+        "antigravity" => "Antigravity"
+        "opencode" => "OpenCode"
+        _ => driver.clone()
+    }
+}
+
+priv fn read_provider(c: std.json.Cursor) -> Provider fails { std.json.Bad } {
+    let p = Provider {}
+    let on = false
+    let here = true
+    let status = ""
+    let shut: Vec<(str, str)> = []
+    let each = c
+    while each.next_field()? is .Some(f) {
+        match f.key_str()? {
+            "instanceId" => p.id = words(f.value)?
+            "driver" => p.driver = words(f.value)?
+            "displayName" => p.name = words(f.value)?
+            "enabled" => on = yes(f.value)?
+            "availability" => here = words(f.value)? != "unavailable"
+            "status" => status = words(f.value)?
+            "unavailableReason" => p.why = words(f.value)?
+            "message" => { if p.why.is_empty() { p.why = words(f.value)? } }
+            "supportedRuntimeModes" => {
+                let one = f.value
+                while one.next_elem()? is .Some(r) {
+                    if Runtime.parse(words(r)?) is .Some(mode) { p.runtimes.push(mode) }
+                }
+            }
+            "models" => {
+                let one = f.value
+                while one.next_elem()? is .Some(m) { p.models.push(read_model(m)?) }
+            }
+            "subProviders" => {
+                let one = f.value
+                while one.next_elem()? is .Some(s) {
+                    let why = s.str_or("unavailableReason", "")?
+                    if !why.is_empty() { shut.push((s.str_or("name", "")?, why)) }
+                }
+            }
+            _ => ()
+        }
+    }
+    if p.name.is_empty() { p.name = driver_name(p.driver) }
+    if p.runtimes.is_empty() { p.runtimes = [.Ask, .Edits, .Auto, .Full] }
+    p.usable = on && here
+    p.healthy = p.usable && status != "error" && status != "disabled"
+    p.ready = p.usable && status == "ready"
+    for s in shut {
+        for m in mut p.models {
+            if m.group == s.0 { m.blocked = s.1.clone() }
+        }
+    }
+    p
+}
+
+pub fn Provider.read_all(c: std.json.Cursor) -> Option<Vec<Provider>> fails { std.json.Bad } {
+    let .Some(list) = section(c, "providers")? else { return .None }
+    let out: Vec<Provider> = []
+    let each = list
+    while each.next_elem()? is .Some(p) {
+        if (try read_provider(p)).ok() is .Some(one) { out.push(one) }
+    }
+    if out.is_empty() && c.opt_field("type")? is .None { return .None }
+    .Some(out)
+}
+
+pub fn Defaults.read(c: std.json.Cursor, project: str) -> Option<Defaults> fails { std.json.Bad } {
+    let .Some(settings) = section(c, "settings")? else { return .None }
+    let out = Defaults {}
+    out.absorb(settings)?
+    if settings.opt_field("projectSettingsOverrides")? is .Some(all) {
+        if all.opt_field(project)? is .Some(own) { out.absorb(own)? }
+    }
+    .Some(out)
+}
+
+priv fn Defaults.absorb(mut d: Defaults, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.get_field("defaultModelSelection")? is .Some(m) {
+        d.model = if m.kind()? is .Object { .Some(Selection.read(m)?) } else { .None }
+    }
+    if c.opt_field("defaultRuntimeMode")? is .Some(r) { d.runtime = Runtime.parse(words(r)?) ?? .Ask }
+    if c.get_field("defaultThreadEnvMode")? is .Some(e) { d.worktree = words(e)? == "worktree" }
+    if c.opt_field("newWorktreesStartFromOrigin")? is .Some(o) { d.fetch = yes(o)? }
+}
+
+priv fn first_model(p: Provider) -> Option<Selection> {
+    let at: Option<u64> = .None
+    let rank: u64 = 0
+    for i in 0..p.models.len() {
+        let m = p.models[i]
+        if !m.blocked.is_empty() { continue }
+        let worth: u64 = if m.custom { 1 } else if m.standard { 3 } else { 2 }
+        if worth > rank {
+            rank = worth
+            at = .Some(i)
+        }
+    }
+    let .Some(i) = at else { return .None }
+    .Some(Selection { instance: p.id.clone(), model: p.models[i].slug.clone() })
+}
+
+pub fn starting_model(providers: Vec<Provider>, wanted: Option<Selection>) -> Option<Selection> {
+    if wanted is .Some(w) {
+        for p in providers {
+            if p.usable && p.id == w.instance { return .Some(w.clone()) }
+        }
+    }
+    for p in providers {
+        if p.ready && first_model(p) is .Some(s) { return .Some(s) }
+    }
+    for p in providers {
+        if p.healthy && first_model(p) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fix { None, NewThread, Pair }
+
+@derive(Eq, Show)
+pub struct Fault {
+    pub tag: str = ""
+    pub text: str = ""
+    pub detail: str = ""
+    pub fix: Fix = .None
+}
+
+const VAGUE: str = "T3 Code could not do that. Try again."
+const REPAIR: str = "This connection to T3 Code is no longer valid. Pair blud again."
+
+priv fn generic(s: str) -> bool {
+    s.is_empty() || s.starts_with("Failed to dispatch orchestration") || s.starts_with("Provider adapter failed while") || s.starts_with("Failed to launch thread")
+        || s.starts_with("Failed to mutate project") || s.starts_with("Thread launch ") || s.starts_with("Orchestration command ")
+        || s.starts_with("Failed to load orchestration") || s.starts_with("An error has occurred")
+}
+
+priv fn said(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Str { return c.as_str()? }
+    if !(c.kind()? is .Object) { return "" }
+    if c.opt_field("message")? is .Some(m) {
+        let text = words(m)?
+        if !text.is_empty() { return text }
+    }
+    if c.opt_field("detail")? is .Some(d) { words(d)? } else { "" }
+}
+
+priv fn deepest(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let best = said(c)?
+    if !generic(best) { return best }
+    let at = c
+    while at.kind()? is .Object {
+        let .Some(next) = at.opt_field("cause")? else { break }
+        at = next
+        let text = said(at)?
+        if !generic(text) { best = text }
+    }
+    if generic(best) { "" } else { best }
+}
+
+priv fn labelled(word: str) -> bool {
+    let from = std.text.skip_bytes(word, 0) { b => b == '\'' }
+    let at = std.text.skip_bytes(word, from) { b => b != ':' }
+    if word.len() < at + 8 { return false }
+    match word[from..at] {
+        "thread" | "run" | "run-attempt" | "node" | "message" | "turn-item" | "plan" | "project" | "command" => true
+        "runtime-request" | "provider-session" | "provider-thread" | "provider-turn" | "context-handoff" | "context-transfer" => true
+        _ => false
+    }
+}
+
+priv fn is_id(word: str) -> bool {
+    if word.contains("/") || word.contains("\"") { return false }
+    if labelled(word) { return true }
+    let b: [u8] = word
+    let run: u64 = 0
+    for i in 0..b.len {
+        let dash = run == 8 || run == 13 || run == 18 || run == 23
+        let hex = std.enc.hex_nibble(b[i]) is .Some(_)
+        run = if dash && b[i] == '-' || !dash && hex { run + 1 } else if hex { 1 } else { 0 }
+        if run == 36 { return true }
+    }
+    false
+}
+
+priv fn noun(word: str) -> str {
+    let low = std.text.ascii_lower_str(word)
+    match low {
+        "thread" => "session"
+        "run" => "turn"
+        "command" | "project" | "message" | "task" | "request" | "checkpoint" | "id" => low
+        "session" | "item" | "node" | "target" | "plan" | "rollback" | "transfer" => low
+        _ => ""
+    }
+}
+
+priv fn known(told: str) -> str {
+    if told.starts_with("Runtime request ") {
+        return if told.ends_with(" is resolved.") { "That request was already answered." } else { "That request is no longer open." }
+    }
+    if told.starts_with("Run ") && told.ends_with(" is not interruptible.") { return "That turn has already ended." }
+    if told.ends_with(" is not in the future.") { return "Choose a time in the future." }
+    ""
+}
+
+priv fn plain(raw: str) -> str {
+    let parts = raw.split("was previously rejected: ")
+    let told = parts[parts.len() - 1].clone()
+    let ready = known(told)
+    if !ready.is_empty() { return ready }
+    let out: Vec<str> = []
+    for w in told.replace("\n", " ").replace("\t", " ").split(" ") {
+        if w.is_empty() { continue }
+        if !is_id(w) {
+            out.push(w.clone())
+            continue
+        }
+        let tail = w[std.text.rskip_bytes(w, w.len()) { b => b == '.' || b == ',' || b == ';' || b == ':' }..]
+        let name = if out.is_empty() { "" } else { noun(out[out.len() - 1]) }
+        if name.is_empty() {
+            out.push("it$tail")
+        } else if out.len() == 1 {
+            out[0] = "This $name$tail"
+        } else if out.len() == 2 && out[1] != "id" {
+            out = ["This ${std.text.ascii_lower_str(out[0])} $name$tail"]
+        } else {
+            out[out.len() - 1] = "this $name$tail"
+        }
+    }
+    let all = std.text.join(out, " ")
+    let short = cut(all, 240)
+    if short.len() < all.len() { "${short.trim()}..." } else { all }
+}
+
+priv fn scope_words(scope: str) -> str {
+    match scope {
+        "orchestration:operate" => "run sessions"
+        "orchestration:read" => "read sessions"
+        "settings:write" => "change settings"
+        "providers:manage" => "manage providers"
+        _ => "do this"
+    }
+}
+
+priv fn git_words(reason: str, detail: str) -> str {
+    match reason {
+        "not_a_repository" => "That folder is not a Git repository. Start in the project folder instead."
+        "authentication_failed" => "Git could not sign in to the remote. Check its credentials on the server, then try again."
+        "host_key_unverified" => "Git does not trust the remote's host key yet. Connect to it once from the server, then try again."
+        "remote_unreachable" => "Git could not reach the remote. Check the connection, then try again."
+        "ref_not_found" => "That branch no longer exists. Choose another one."
+        "config_locked" => "Another Git command is still running. Try again in a moment."
+        _ => if detail.trim_view().is_empty() { "Git could not finish on the server. Try again." } else { plain(detail) }
+    }
+}
+
+priv fn typed(tag: str, c: std.json.Cursor) -> Fault fails { std.json.Bad } {
+    let f = Fault { tag: tag.clone(), detail: said(c)? }
+    match tag {
+        "EnvironmentAuthorizationError" | "EnvironmentScopeRequiredError" => {
+            f.text = "blud may not ${scope_words(c.str_or("requiredScope", "")?)} here. Pair it again and allow that."
+            f.fix = .Pair
+        }
+        "EnvironmentAuthInvalidError" => {
+            f.text = REPAIR
+            f.fix = .Pair
+        }
+        "GitCommandError" => f.text = git_words(c.str_or("reason", "")?, f.detail)
+        "OrchestrationGetTurnDiffError" | "OrchestrationGetFullThreadDiffError" => {
+            if c.opt_field("cause")? is .Some(why) { f.detail = said(why)? }
+            f.text = if f.detail.starts_with("Checkpoint unavailable") {
+                "T3 Code has no changes saved for that turn. If it just ended, try again in a moment."
+            } else {
+                "T3 Code could not load the changes. Try again."
+            }
+        }
+        "OrchestrationV2SearchThreadError" => f.text = "T3 Code could not search this session. Try again."
+        "EnvironmentResourceNotFoundError" => f.text = "That session no longer exists on the server."
+        "ServerSettingsError" | "KeybindingsConfigParseError" => f.text = "T3 Code could not read its settings. Check the settings file on the server."
+        _ => {
+            if c.bool_or("threadIdTaken", false)? {
+                f.text = "T3 Code could not start the session. Send it again."
+                f.fix = .NewThread
+                return f
+            }
+            let best = deepest(c)?
+            f.text = if !best.is_empty() {
+                plain(best)
+            } else if tag == "OrchestrationV2ThreadLaunchError" {
+                "T3 Code could not start the session. Try again."
+            } else {
+                VAGUE
+            }
+        }
+    }
+    f
+}
+
+priv fn crashed(c: std.json.Cursor) -> Fault fails { std.json.Bad } {
+    let detail = said(c)?
+    let text = if detail.starts_with("Unknown request tag") {
+        "This T3 Code server is too old for that. Update it, then try again."
+    } else if detail.starts_with("Expected ") || detail.starts_with("Missing key") {
+        "T3 Code did not understand the request. Update blud and the server, then try again."
+    } else {
+        "T3 Code ran into an internal error. Try again."
+    }
+    Fault { tag: "Die", text, detail }
+}
+
+priv fn read_fault(c: std.json.Cursor) -> Fault fails { std.json.Bad } {
+    let kind = c.kind()?
+    if kind is .Array {
+        let each = c
+        while each.next_elem()? is .Some(e) {
+            if e.str_or("_tag", "")? == "Fail" { return read_fault(e)? }
+        }
+        return read_fault(c.index(0)?)?
+    }
+    if !(kind is .Object) { return crashed(c)? }
+    let tag = c.str_or("_tag", "")?
+    match tag {
+        "Exit" => read_fault(c.field("exit")?)?
+        "Failure" => read_fault(c.field("cause")?)?
+        "Fail" => read_fault(c.field("error")?)?
+        "Die" | "Defect" => crashed(c.field("defect")?)?
+        "Interrupt" => Fault { tag, text: "The request was cancelled. Try again." }
+        _ => typed(tag, c)?
+    }
+}
+
+pub fn Fault.read(c: std.json.Cursor) -> Fault {
+    try { read_fault(c)? } catch { std.json.Bad { .. } => Fault { text: VAGUE } }
+}
