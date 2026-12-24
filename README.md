@@ -2,6 +2,8 @@
 
 **All your coding agents, side by side.** blud is a native desktop app for [T3 Code](https://t3.codes). Every session is a tile, on a strip you slide along or a canvas you arrange, and one look tells you which of them needs you.
 
+blud is an unofficial project. It is not affiliated with, endorsed by or maintained by T3 Tools, Inc. It connects to the T3 Code you already run.
+
 blud is young. It works, and a new look, an inbox and more of T3 Code's own features are being built right now.
 
 ## What it feels like
