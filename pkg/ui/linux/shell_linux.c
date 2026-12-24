@@ -2267,6 +2267,13 @@ uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len
 uint64_t blood_ui_haptic(uint64_t host, uint64_t kind) { (void)host; (void)kind; return 0u; }
 uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (void)host; (void)hidden; return 0u; }
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 0u; }
+uint64_t blood_ui_suspended(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead) return 0;
+    if (!ui_shell_core_is_visible(&s->core)) return 1;
+    return s->kind == UI_SURFACE_WAYLAND && wayland_unseen(s);
+}
+
 uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
     BORROW_SHELL(s, host);
     return s && !s->dead && s->kind == UI_SURFACE_XCB && s->is_panel
@@ -2539,6 +2546,7 @@ uint64_t blood_linux_close(uint64_t host) {
 
 // Unified WindowHost ABI (blood_ui_*, headless build without Wayland/XCB headers).
 uint64_t blood_ui_capabilities(void) { return 0uLL; }
+uint64_t blood_ui_suspended(uint64_t host) { (void)host; return 0uLL; }
 uint64_t blood_ui_now_ns(void) { return 0uLL; }
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
     return blood_linux_open_kind(w, h, title, title_len, kind);

@@ -1,0 +1,933 @@
+namespace blud.shared
+
+const STRIP: f32 = 30.0
+const BAR: f32 = 30.0
+const LINE: f32 = 20.0
+const CELL: f32 = 7.4
+const WIDE: f32 = 980.0
+const SLIM: f32 = 480.0
+const LINGER: i64 = 400
+const IDLE: i64 = 300_000
+const AWAY: i64 = 120_000
+const MARK: i64 = 6_000
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Cold, Joining, Live, Stopped }
+
+@derive(Eq, Show)
+pub struct Tab {
+    pub id: str
+    pub title: str = ""
+    pub url: str = ""
+    pub loading: bool = false
+    pub failed: str = ""
+    pub opener: str = ""
+    pub quiet: bool = false
+    pub streams: bool = true
+    pub reveal: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Dialog {
+    pub id: str = ""
+    pub kind: str = ""
+    pub words: str = ""
+    pub value: str = ""
+    pub sign: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Chooser { pub id: str, pub many: bool = false, pub busy: bool = false }
+
+@derive(Eq, Show)
+pub struct Save { pub id: str, pub tab: str, pub name: str, pub size: u64 = 0 }
+
+pub struct Pane {
+    pub thread: str
+    pub tabs: Vec<Tab> = []
+    pub on: str = ""
+    pub shut: Vec<str> = []
+    pub stage: Stage = .Cold
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub iw: u32 = 0
+    pub ih: u32 = 0
+    pub vw: f32 = 1280.0
+    pub vh: f32 = 800.0
+    pub who: str = ""
+    pub can: bool = false
+    pub drive: bool = false
+    pub dialog: Option<Dialog> = .None
+    pub menu: Option<blud.pages.Menu> = .None
+    pub chooser: Option<Chooser> = .None
+    pub saves: Vec<Save> = []
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub marked: i64 = 0
+    pub clicked: i64 = 0
+    pub why: str = ""
+    pub answer: str = ""
+    pub secret: str = ""
+    pub path: str = ""
+    pub address: str = ""
+    priv asked: bool = false
+    priv key: str = ""
+    priv wide: u32 = 0
+    priv high: u32 = 0
+    priv used: i64 = 0
+    priv seen: i64 = 0
+    priv next: i64 = 0
+    priv misses: u64 = 0
+}
+
+pub struct Shared {
+    pub panes: Vec<Pane> = []
+    pub fresh: Vec<blud.live.Frame> = []
+    pub spent: Vec<ui.ImageId> = []
+    pub big: str = ""
+    priv held: Option<blud.live.Press> = .None
+    priv moved: bool = false
+}
+
+@derive(Eq)
+pub enum Act {
+    Touch { tile: u64, thread: str, event: ui.InputEvent }
+    Take(str)
+    Give(str)
+    Hide(str)
+    Show(str)
+    Turn { thread: str, tab: str }
+    Big(str)
+    Shut
+    Pick { thread: str, menu: str, at: Option<u64> }
+    Say { thread: str, yes: bool }
+    Answer { thread: str, text: str }
+    Hidden { thread: str, event: ui.InputEvent }
+    Choose(str)
+    Path { thread: str, text: str }
+    Send(str)
+    Refuse(str)
+    Save { thread: str, id: str }
+    Forget { thread: str, id: str }
+    Back(str)
+    Reload(str)
+    Address { thread: str, text: str }
+    Go(str)
+    Again(str)
+}
+
+pub fn Shared.new() -> Shared { Shared {} }
+
+pub fn Shared.at(p: Shared, thread: str) -> Option<u64> { p.panes.find_index { x => x.thread == thread } }
+
+priv fn text(c: std.json.Cursor, key: str) -> str { c.str_or(key, "") ?? "" }
+
+pub fn read_tab(s: std.json.Cursor) -> Tab fails { std.json.Bad } {
+    let t = Tab { id: s.field("tabId")?.as_str()?, opener: text(s, "openerTabId"), streams: text(s, "runtime") == "server", quiet: !(s.bool_or("reveal", true) ?? true) }
+    if s.opt_field("revealRequest")? is .Some(r) { t.reveal = text(r, "id") }
+    let n = s.field("navStatus")?
+    t.url = text(n, "url")
+    t.title = text(n, "title")
+    match text(n, "_tag") {
+        "Loading" => t.loading = true
+        "LoadFailed" => t.failed = text(n, "description")
+        _ => {}
+    }
+    t
+}
+
+pub fn Tab.name(t: Tab) -> str {
+    if t.title != "" { return t.title.clone() }
+    if t.url == "" || t.url == "about:blank" { "a new page" } else { place(t.url) }
+}
+
+pub fn place(url: str) -> str {
+    let from: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 }
+    let rest: view str = url[from..]
+    let end = rest.find("/") ?? rest.len()
+    if rest[end..] == "/" { rest[..end].clone() } else { rest.to_owned() }
+}
+
+pub fn Pane.current(p: Pane) -> Option<u64> { p.tabs.find_index { t => t.id == p.on && !t.quiet && t.streams } }
+
+pub fn Pane.open(p: Pane) -> bool { p.current() is .Some(_) && !p.shut.contains(p.on) }
+
+priv fn Pane.settle(mut p: Pane) {
+    if p.current() is .Some(_) { return }
+    let last: str = ""
+    for t in p.tabs { if !t.quiet && t.streams { last = t.id.clone() } }
+    p.on = last
+}
+
+pub fn Pane.put(mut p: Pane, move t: Tab, opened: bool) {
+    let was = p.tabs.find_index { x => x.id == t.id }
+    let calls = t.reveal != "" && (if was is .Some(i) { p.tabs[i].reveal != t.reveal } else { true })
+    let id = t.id.clone()
+    let child = t.opener != "" && t.opener == p.on
+    if t.quiet && (if was is .Some(i) { !p.tabs[i].quiet } else { opened && child && p.drive }) { t.quiet = false }
+    let shows = !t.quiet && t.streams
+    let from = if p.current() is .Some(i) { p.tabs[i].url.clone() } else { "" }
+    if was is .Some(i) { p.tabs[i] = move t } else { p.tabs.push(move t) }
+    if shows && (if p.drive { opened && child } else { opened || calls }) { p.on = id }
+    p.settle()
+    if p.current() is .Some(i) && p.tabs[i].url != from { p.address = p.tabs[i].url.clone() }
+}
+
+pub fn Pane.lose(mut p: Pane, id: str) {
+    let opener = if p.tabs.find_index({ t => t.id == id }) is .Some(i) { p.tabs[i].opener.clone() } else { "" }
+    p.tabs.retain { t => t.id != id }
+    p.shut.retain { x => x != id }
+    p.saves.retain { x => x.tab != id }
+    if p.on == id && p.tabs.any({ t => t.id == opener }) { p.on = opener }
+    p.settle()
+}
+
+pub fn read_list(body: str) -> Vec<Tab> fails { std.json.Bad } {
+    let out: Vec<Tab> = []
+    let each = std.json.Cursor.new(body).field("sessions")?
+    while each.next_elem()? is .Some(one) { out.push(read_tab(one)?) }
+    out
+}
+
+pub fn listed(mut s: blud.State, thread: str, body: str) {
+    let .Some(k) = s.shared.at(thread) else { return }
+    let .Ok(all) = try read_list(body) else { return }
+    let ids: Vec<str> = [t.id.clone() for t in all]
+    s.shared.panes[k].tabs.retain { t => ids.contains(t.id) }
+    for t in all { s.shared.panes[k].put(t.clone(), false) }
+    s.shared.moved = true
+}
+
+pub fn unlisted(mut s: blud.State, thread: str) { if s.shared.at(thread) is .Some(k) { s.shared.panes[k].asked = false } }
+
+pub fn anew(mut s: blud.State) { for p in mut s.shared.panes { p.asked = false } }
+
+pub fn event(mut s: blud.State, item: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(item)
+    let .Some(k) = s.shared.at(text(c, "threadId")) else { return }
+    let id = text(c, "tabId")
+    let kind = text(c, "type")
+    match kind {
+        "opened" | "navigated" | "resized" => s.shared.panes[k].put(read_tab(c.field("snapshot")?)?, kind == "opened")
+        "closed" => s.shared.panes[k].lose(id)
+        "failed" => {
+            if s.shared.panes[k].tabs.find_index({ t => t.id == id }) is .Some(i) {
+                s.shared.panes[k].tabs[i].failed = text(c, "description")
+                s.shared.panes[k].tabs[i].url = text(c, "url")
+                s.shared.panes[k].tabs[i].loading = false
+            }
+        }
+        _ => {}
+    }
+    s.shared.moved = true
+}
+
+priv fn room(s: blud.State, session: str, w: f32, h: f32) -> (f32, f32) {
+    if w < 330.0 || h < 240.0 { return (0.0, 0.0) }
+    let .Some(k) = s.shared.at(session) else { return (0.0, 0.0) }
+    let p = s.shared.panes[k]
+    if p.current() is .None { return (0.0, 0.0) }
+    if !p.open() { return (0.0, STRIP) }
+    if w >= WIDE { return ((std.num.clamp(w * 0.56, 480.0, w - 440.0)).floor(), 0.0) }
+    (0.0, (STRIP + std.num.min((w - 16.0) * p.vh / p.vw, h * 0.42)).floor() + p.extra(w - 16.0))
+}
+
+priv fn Pane.extra(p: Pane, w: f32) -> f32 { (if p.drive { BAR } else { 0.0 }) + (if w < SLIM { LINE } else { 0.0 }) + p.saves.len().to_f32() * LINE }
+
+pub fn split(mut s: blud.State, at: u64) {
+    let (beside, above) = room(s, s.tiles[at].session, s.tiles[at].w, s.tiles[at].h)
+    s.tiles[at].beside = beside
+    s.tiles[at].above = above
+    s.tiles[at].w -= beside
+}
+
+priv fn tell(mut s: blud.State, k: u64, body: str) {
+    let key = s.shared.panes[k].key.clone()
+    if key != "" { s.out.push(.View(.Say { key, body: body.clone() })) }
+}
+
+priv fn leave(mut s: blud.State, k: u64) {
+    let key = std.mem.replace(mut s.shared.panes[k].key, "")
+    if key == "" { return }
+    if s.shared.panes[k].drive { s.out.push(.View(.Say { key: key.clone(), body: "{\"type\":\"releaseControl\"}" })) }
+    s.out.push(.View(.Detach(key)))
+    s.shared.panes[k].calm()
+    s.shared.panes[k].drive = false
+}
+
+priv fn Pane.calm(mut p: Pane) {
+    p.stage = .Cold
+    p.who = ""
+    p.can = false
+    p.dialog = .None
+    p.menu = .None
+    p.chooser = .None
+    p.secret = ""
+    p.marked = 0
+}
+
+priv fn give(mut s: blud.State, k: u64) {
+    if !s.shared.panes[k].drive { return }
+    s.shared.panes[k].drive = false
+    s.shared.panes[k].menu = .None
+    s.shared.panes[k].chooser = .None
+    s.shared.panes[k].secret = ""
+    s.shared.held = .None
+    s.shared.moved = true
+    tell(mut s, k, "{\"type\":\"releaseControl\"}")
+}
+
+priv struct Sight { tile: u64, session: str, w: f32, h: f32 }
+
+priv fn sights(s: blud.State) -> Vec<Sight> {
+    let out: Vec<Sight> = []
+    if !s.here.visible || s.pages.big != "" { return out }
+    for p in s.places() {
+        if !blud.pages.shown(s, p) { continue }
+        if s.tile_at(p.tile) is .Some(i) { out.push(Sight { tile: p.tile, session: s.tiles[i].session.clone(), w: p.w, h: p.h }) }
+    }
+    out
+}
+
+priv fn cap(s: blud.State, p: Pane, w: f32, h: f32) -> (u32, u32) {
+    let (beside, above) = room(s, p.thread, w, h)
+    let wide = if s.shared.big == p.thread { s.w - 80.0 } else if beside > 0.0 { beside } else { w - 16.0 }
+    let fit = std.num.min(wide / p.vw, if s.shared.big == p.thread { (s.h - 110.0) / p.vh } else if above > 0.0 { (above - STRIP) / p.vh } else { 9.0 })
+    let by = std.num.min(fit * s.pics.scale * 2.0, 2.0)
+    ((p.vw * by).ceil().to_u32(), (p.vh * by).ceil().to_u32())
+}
+
+priv fn choosing(s: blud.State, p: Pane) -> bool { p.drive && s.now - p.used < IDLE && p.chooser is .Some(c) && c.busy && s.tiles.any({ t => t.session == p.thread }) }
+
+pub fn tend(mut s: blud.State) {
+    if !(s.net is .Open) { return }
+    let now = s.now
+    let all = sights(s)
+    for x in all {
+        if s.starting(x.session) is .Some(_) { continue }
+        let k = s.shared.at(x.session) ?? {
+            s.shared.panes.push(Pane { thread: x.session.clone() })
+            s.shared.panes.len() - 1
+        }
+        s.shared.panes[k].seen = now
+        if !s.shared.panes[k].asked {
+            s.shared.panes[k].asked = true
+            blud.pages.ask(mut s, .Tabs(x.session.clone()))
+        }
+        if !s.shared.panes[k].open() {
+            leave(mut s, k)
+            continue
+        }
+        let want = "${x.session}/${s.shared.panes[k].on}"
+        if s.shared.panes[k].key != "" && s.shared.panes[k].key != want {
+            let drove = s.shared.panes[k].drive
+            leave(mut s, k)
+            s.shared.panes[k].drive = drove
+            if !s.shared.panes[k].image.is_none() { s.shared.spent.push(s.shared.panes[k].image) }
+            s.shared.panes[k].image = ui.ImageId.none()
+        }
+        let (w, h) = cap(s, s.shared.panes[k], x.w, x.h)
+        if s.shared.panes[k].key == "" {
+            if s.shared.panes[k].stage is .Stopped || now < s.shared.panes[k].next { continue }
+            s.shared.panes[k].key = want.clone()
+            s.shared.panes[k].stage = .Joining
+            s.shared.panes[k].wide = w
+            s.shared.panes[k].high = h
+            s.out.push(.View(.Attach(blud.browser.Aim { key: want, thread: x.session.clone(), tab: s.shared.panes[k].on.clone(), w, h, drive: s.shared.panes[k].drive })))
+        } else if w > s.shared.panes[k].wide || w.to_f32() < s.shared.panes[k].wide.to_f32() * 0.8 || h > s.shared.panes[k].high {
+            s.shared.panes[k].wide = w
+            s.shared.panes[k].high = h
+            tell(mut s, k, "{\"type\":\"frameCap\",\"maxWidth\":$w,\"maxHeight\":$h}")
+        }
+        let still = now - s.shared.panes[k].used
+        let left = s.desk.focused() != .Some(x.tile) && s.shared.big != x.session
+        if s.shared.panes[k].drive && (left || still > IDLE || (!s.active && still > AWAY)) { give(mut s, k) }
+    }
+    for k in 0..s.shared.panes.len() {
+        if all.any({ x => x.session == s.shared.panes[k].thread }) || now - s.shared.panes[k].seen < LINGER || choosing(s, s.shared.panes[k]) { continue }
+        leave(mut s, k)
+    }
+    for k in 0..s.shared.panes.len() {
+        let thread = s.shared.panes[k].thread.clone()
+        if !s.tiles.any({ t => t.session == thread }) && !s.shared.panes[k].image.is_none() { s.shared.spent.push(s.shared.panes[k].image) }
+    }
+    s.shared.panes.retain { p => s.tiles.any({ t => t.session == p.thread }) }
+    if std.mem.replace(mut s.shared.moved, false) { s.arrange() }
+}
+
+pub fn due(s: blud.State) -> bool { !s.shared.fresh.is_empty() || !s.shared.spent.is_empty() }
+
+pub fn bake(mut s: blud.State, mut w: ui.Window) needs { ui.WindowHost } {
+    for f in move std.mem.take(mut s.shared.fresh) {
+        s.out.push(.View(.Took(f.key.clone())))
+        let .Some(k) = s.shared.panes.find_index({ p => p.key == f.key }) else { continue }
+        let id = w.replace_image(s.shared.panes[k].image, f.rgba, f.w.to_u64(), f.h.to_u64())
+        if id.is_none() { continue }
+        s.shared.panes[k].image = id
+        s.shared.panes[k].iw = f.w
+        s.shared.panes[k].ih = f.h
+        s.shared.panes[k].stage = .Live
+        s.shared.panes[k].misses = 0
+    }
+    for id in std.mem.take(mut s.shared.spent) { w.release_image(id) }
+}
+
+pub fn learn(mut s: blud.State, move n: blud.browser.News) {
+    match move n {
+        .Frame(f) => {
+            s.shared.fresh.retain { x => x.key != f.key }
+            s.shared.fresh.push(move f)
+        }
+        .Open(key) => {
+            let .Some(k) = s.shared.panes.find_index({ p => p.key == key }) else { return }
+            if s.shared.panes[k].drive { tell(mut s, k, "{\"type\":\"takeControl\"}") }
+        }
+        .Said { key, body } => { if s.shared.panes.find_index({ p => p.key == key }) is .Some(k) { let _ = try said(mut s, k, body) } }
+        .Over { key, code, why } => {
+            let .Some(k) = s.shared.panes.find_index({ p => p.key == key }) else { return }
+            s.shared.panes[k].key = ""
+            s.shared.panes[k].calm()
+            s.shared.panes[k].drive = false
+            s.shared.panes[k].misses += 1
+            s.shared.panes[k].next = s.now + std.num.min(400 << std.num.min(s.shared.panes[k].misses, 5), 10_000).to_i64()
+            if code == 4404 { s.shared.panes[k].asked = false }
+            if why != "" || code == 401 || code == 403 || s.shared.panes[k].misses > 6 {
+                s.shared.panes[k].stage = .Stopped
+                s.shared.panes[k].why = if why != "" { why } else if code == 401 || code == 403 { "t3 code will not show it to blud" } else { "the picture keeps breaking off" }
+            }
+            s.shared.moved = true
+        }
+        .Sent { key, why } => {
+            let .Some(k) = s.shared.panes.find_index({ p => p.key == key }) else { return }
+            if why == "" { s.shared.panes[k].chooser = .None } else {
+                if s.shared.panes[k].chooser is .Some(c) { s.shared.panes[k].chooser = .Some(Chooser { busy: false, ..c.clone() }) }
+                s.read.tell(s.desk.focused() ?? 0, why)
+            }
+        }
+        .Kept { name, why } => s.read.tell(s.desk.focused() ?? 0, if why == "" { "saved $name" } else { why })
+        .Picked { key, chooser, paths, none } => {
+            let k = s.shared.panes.find_index({ p => p.key == key && p.chooser is .Some(c) && c.id == chooser }) ?? {
+                if !paths.is_empty() { s.read.tell(s.desk.focused() ?? 0, "the page is no longer asking for a file") }
+                return
+            }
+            if none { s.read.tell(s.desk.focused() ?? 0, "install zenity to choose files, or type a path") }
+            if paths.is_empty() { return busy(mut s, k, false) }
+            upload(mut s, k, paths)
+        }
+    }
+}
+
+priv fn busy(mut s: blud.State, k: u64, on: bool) { if s.shared.panes[k].chooser is .Some(c) { s.shared.panes[k].chooser = .Some(Chooser { busy: on, ..c.clone() }) } }
+
+priv fn upload(mut s: blud.State, k: u64, paths: Vec<str>) {
+    let .Some(c) = s.shared.panes[k].chooser.clone() else { return }
+    busy(mut s, k, true)
+    let p = s.shared.panes[k]
+    let order: blud.browser.Order = .Upload { key: p.key.clone(), thread: p.thread.clone(), tab: p.on.clone(), chooser: c.id.clone(), paths: paths.clone() }
+    s.out.push(.View(order))
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> f32 { (c.f64_or(key, 0.0) ?? 0.0).to_f32() }
+
+priv fn said(mut s: blud.State, k: u64, body: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    match text(c, "type") {
+        "viewport" => {
+            let w = number(c, "width")
+            let h = number(c, "height")
+            if w > 0.0 && h > 0.0 && (w != s.shared.panes[k].vw || h != s.shared.panes[k].vh) {
+                s.shared.panes[k].vw = w
+                s.shared.panes[k].vh = h
+                s.shared.moved = true
+            }
+        }
+        "control" => {
+            s.shared.panes[k].who = text(c, "controller")
+            s.shared.panes[k].can = c.bool_or("canOperate", false)?
+            if s.shared.panes[k].drive && !s.shared.panes[k].can {
+                s.shared.panes[k].drive = false
+                s.shared.moved = true
+                s.read.tell(s.desk.focused() ?? 0, "pair blud with t3 code again to take control")
+            }
+            if s.shared.panes[k].who == "you" && !s.shared.panes[k].drive { tell(mut s, k, "{\"type\":\"releaseControl\"}") }
+            let had = if s.shared.panes[k].dialog is .Some(d) { "${d.id}${d.sign}${d.words}" } else { "" }
+            let now: Option<Dialog> = if c.opt_field("dialog")? is .Some(d) { .Some(Dialog { id: text(d, "dialogId"), kind: text(d, "type"), words: text(d, "message"), value: text(d, "defaultValue"), sign: text(d, "authChallengeId") }) } else { .None }
+            let has = if now is .Some(d) { "${d.id}${d.sign}${d.words}" } else { "" }
+            if had != has {
+                s.shared.panes[k].answer = if now is .Some(d) { d.value.clone() } else { "" }
+                s.shared.panes[k].secret = ""
+            }
+            s.shared.panes[k].dialog = now
+        }
+        "pointer" => {
+            s.shared.panes[k].x = number(c, "x")
+            s.shared.panes[k].y = number(c, "y")
+            s.shared.panes[k].marked = s.now
+            if text(c, "phase") == "click" { s.shared.panes[k].clicked = s.now }
+        }
+        "selectMenu" => s.shared.panes[k].menu = .Some(blud.pages.read_menu(c)?)
+        "selectMenuClosed" => s.shared.panes[k].menu = .None
+        "fileChooser" => s.shared.panes[k].chooser = .Some(Chooser { id: text(c, "id"), many: c.bool_or("multiple", false)? })
+        "fileChooserClosed" => s.shared.panes[k].chooser = .None
+        "clipboard" => { if s.shared.panes[k].drive { s.out.push(.Copy(text(c, "text"))) } }
+        "download" => {
+            let tab = s.shared.panes[k].on.clone()
+            s.shared.panes[k].saves.push(Save { id: text(c, "id"), tab, name: text(c, "fileName"), size: c.u64_or("sizeBytes", 0)? })
+            s.shared.moved = true
+        }
+        "popup" => {
+            let to = text(c, "tabId")
+            if s.shared.panes[k].drive && s.shared.panes[k].tabs.any({ t => t.id == to }) { s.shared.panes[k].on = to }
+        }
+        _ => {}
+    }
+}
+
+pub fn tile_of(s: blud.State, thread: str) -> u64 { if s.tiles.find_index({ t => t.session == thread }) is .Some(i) { s.tiles[i].id } else { 0 } }
+
+pub fn page_id(s: blud.State, thread: str) -> ui.Id {
+    if s.shared.big == thread { return ui.key("root").child("wide").child("place").child("panel").child("page").child("glass") }
+    let tile = tile_of(s, thread)
+    let hold = blud.stage.hold_id(tile)
+    if s.tile_at(tile) is .Some(i) && s.tiles[i].beside > 0.0 { hold.child("beside").child("panel").child("page").child("glass") } else { hold.child("tile").child("above").child("panel").child("page").child("glass") }
+}
+
+pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match move a {
+        .Touch { tile, thread, event } => { if s.shared.at(thread) is .Some(k) { touch(mut s, k, tile, event, mut cmds) } }
+        .Take(thread) => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            let tile = tile_of(s, thread)
+            if s.shared.big != thread && s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) }
+            let url = if s.shared.panes[k].current() is .Some(i) { s.shared.panes[k].tabs[i].url.clone() } else { "" }
+            leave(mut s, k)
+            s.shared.panes[k].drive = true
+            s.shared.panes[k].used = s.now
+            s.shared.panes[k].address = url
+            s.shared.panes[k].next = 0
+            s.shared.moved = true
+            cmds.focus(page_id(s, thread))
+        }
+        .Give(thread) => {
+            if s.shared.at(thread) is .Some(k) { give(mut s, k) }
+            if s.shared.big == "" { cmds.focus(blud.stage.reply_id(s, tile_of(s, thread))) }
+        }
+        .Hide(thread) => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            give(mut s, k)
+            let on = s.shared.panes[k].on.clone()
+            s.shared.panes[k].shut.push(on)
+            s.shared.moved = true
+        }
+        .Show(thread) => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            let on = s.shared.panes[k].on.clone()
+            s.shared.panes[k].shut.retain { x => x != on }
+            s.shared.moved = true
+        }
+        .Turn { thread, tab } => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            give(mut s, k)
+            s.shared.panes[k].on = tab.clone()
+            s.shared.panes[k].shut.retain { x => x != tab }
+            s.shared.moved = true
+        }
+        .Big(thread) => {
+            s.shared.big = thread.clone()
+            cmds.focus(page_id(s, thread))
+        }
+        .Shut => {
+            if s.shared.at(s.shared.big) is .Some(k) { give(mut s, k) }
+            s.shared.big = ""
+            s.settle_in(mut cmds)
+        }
+        .Pick { thread, menu, at } => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            s.shared.panes[k].menu = .None
+            s.shared.panes[k].used = s.now
+            if at is .Some(n) { tell(mut s, k, "{\"type\":\"selectMenu\",\"id\":${blud.live.quote(menu)},\"index\":$n}") }
+            cmds.focus(page_id(s, thread))
+        }
+        .Say { thread, yes } => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            let .Some(d) = s.shared.panes[k].dialog.clone() else { return }
+            tell(mut s, k, reply(d, yes, s.shared.panes[k].answer, s.shared.panes[k].secret))
+            s.shared.panes[k].secret = ""
+            s.shared.panes[k].used = s.now
+            cmds.focus(page_id(s, thread))
+        }
+        .Answer { thread, text: words } => {
+            if s.shared.at(thread) is .Some(k) {
+                s.shared.panes[k].answer = move words
+                s.shared.panes[k].used = s.now
+            }
+        }
+        .Hidden { thread, event } => { if s.shared.at(thread) is .Some(k) { hide_word(mut s, k, thread, event, mut cmds) } }
+        .Choose(thread) => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            let .Some(c) = s.shared.panes[k].chooser.clone() else { return }
+            s.shared.panes[k].used = s.now
+            busy(mut s, k, true)
+            s.out.push(.Choose(blud.browser.Pick { key: s.shared.panes[k].key.clone(), chooser: c.id, many: c.many }))
+        }
+        .Path { thread, text: words } => { if s.shared.at(thread) is .Some(k) { s.shared.panes[k].path = move words } }
+        .Send(thread) => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            let path = std.mem.replace(mut s.shared.panes[k].path, "").trim()
+            if path != "" { upload(mut s, k, [path]) }
+        }
+        .Refuse(thread) => { if s.shared.at(thread) is .Some(k) { upload(mut s, k, []) } }
+        .Save { thread, id } => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            let .Some(i) = s.shared.panes[k].saves.find_index({ x => x.id == id }) else { return }
+            let x = s.shared.panes[k].saves[i].clone()
+            s.shared.panes[k].saves.retain { y => y.id != id }
+            s.out.push(.View(.Save { thread, tab: x.tab, id, name: x.name }))
+            s.shared.moved = true
+        }
+        .Forget { thread, id } => {
+            if s.shared.at(thread) is .Some(k) { s.shared.panes[k].saves.retain { y => y.id != id } }
+            s.shared.moved = true
+        }
+        .Back(thread) => { if s.shared.at(thread) is .Some(k) { tell(mut s, k, "{\"type\":\"history\",\"delta\":-1}") } }
+        .Reload(thread) => { if s.shared.at(thread) is .Some(k) { tell(mut s, k, "{\"type\":\"reload\"}") } }
+        .Address { thread, text: words } => {
+            if s.shared.at(thread) is .Some(k) {
+                s.shared.panes[k].address = move words
+                s.shared.panes[k].used = s.now
+            }
+        }
+        .Go(thread) => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            let to = s.shared.panes[k].address.trim()
+            if to != "" { tell(mut s, k, "{\"type\":\"navigate\",\"url\":${blud.live.quote(to)}}") }
+            cmds.focus(page_id(s, thread))
+        }
+        .Again(thread) => {
+            let .Some(k) = s.shared.at(thread) else { return }
+            s.shared.panes[k].stage = .Cold
+            s.shared.panes[k].why = ""
+            s.shared.panes[k].misses = 0
+            s.shared.panes[k].next = 0
+            s.shared.panes[k].asked = false
+        }
+    }
+}
+
+pub fn reply(d: Dialog, yes: bool, answer: str, secret: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "dialog")
+        w.field_bool("accept", yes)
+        if d.sign != "" { w.field_str("authChallengeId", d.sign) }
+        if yes && d.kind == "prompt" { w.field_str("promptText", answer) }
+        if yes && d.kind == "auth" {
+            w.field_str("username", answer)
+            w.field_str("password", secret)
+        }
+    }
+    w.finish()
+}
+
+priv fn hide_word(mut s: blud.State, k: u64, thread: str, e: ui.InputEvent, mut cmds: ui.Cmds<blud.Msg>) {
+    s.shared.panes[k].used = s.now
+    match e.kind {
+        .Text { text: t } => s.shared.panes[k].secret.push(t)
+        .Key { key, .. } => match key {
+            .Backspace => {
+                let word = s.shared.panes[k].secret.clone()
+                if word != "" { s.shared.panes[k].secret = word[..std.text.prev_grapheme(word, word.len())].clone() }
+            }
+            .Space => s.shared.panes[k].secret.push(" ")
+            .Enter => cmds.send(.Shared(.Say { thread: thread.clone(), yes: true }))
+            .Escape => cmds.send(.Shared(.Say { thread: thread.clone(), yes: false }))
+            .Char { ch } => if e.mods.cmd && (ch == 'v' || ch == 'V') { s.out.push(.PasteView { thread: thread.clone(), hidden: true }) }
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+pub fn paste(mut s: blud.State, thread: str, hidden: bool, words: str) {
+    let .Some(k) = s.shared.at(thread) else { return }
+    if words == "" { return }
+    if hidden { s.shared.panes[k].secret.push(words.trim()) } else { tell(mut s, k, blud.live.Touch.wire(.Text(words.clone()))) }
+}
+
+priv fn spot(p: Pane, e: ui.InputEvent) -> (f32, f32, bool) {
+    let by = std.num.min(e.rect.w / p.vw, e.rect.h / p.vh)
+    let left = (e.rect.w - p.vw * by) * 0.5
+    let x = (e.x - left) / by
+    let y = e.y / by
+    (std.num.clamp(x, 0.0, p.vw), std.num.clamp(y, 0.0, p.vh), x >= 0.0 && y >= 0.0 && x <= p.vw && y <= p.vh)
+}
+
+priv fn touch(mut s: blud.State, k: u64, tile: u64, e: ui.InputEvent, mut cmds: ui.Cmds<blud.Msg>) {
+    let thread = s.shared.panes[k].thread.clone()
+    if !s.shared.panes[k].drive {
+        if e.kind is .Down { .. } && tile > 0 && s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) }
+        return
+    }
+    if e.kind is .Key { key, .. } {
+        if key is .Escape && e.mods.shift {
+            if s.shared.big == "" { cmds.focus(blud.stage.reply_id(s, tile)) } else { cmds.send(.Shared(.Shut)) }
+            return
+        }
+        if key is .Char { ch } && (ch == 'v' || ch == 'V') && e.mods.cmd { return s.out.push(.PasteView { thread, hidden: false }) }
+    }
+    let (x, y, inside) = spot(s.shared.panes[k], e)
+    if e.kind is .Move | .Wheel { .. } | .Down { .. } && !inside && s.shared.held is .None { return }
+    if e.kind is .Leave | .Focus | .Blur { return }
+    if !(e.kind is .Move) { s.shared.panes[k].used = s.now }
+    if e.kind is .Down { button, .. } {
+        s.shared.panes[k].menu = .None
+        s.shared.held = .Some(blud.live.press(button))
+    }
+    for t in blud.live.touches(e, s.shared.held, x, y) { tell(mut s, k, t.wire()) }
+    if e.kind is .Up { .. } | .Cancel { s.shared.held = .None }
+}
+
+priv fn say(mut v: ui.View<blud.Msg>, key: str, words: str, face: u8, color: ui.Color) { v.text(key, words, v.style(blud.look.ink(face, 13.0, color))) }
+
+priv fn word(mut v: ui.View<blud.Msg>, s: blud.State, key: str, words: str, move a: Act) { blud.pages.press_word(mut v, s, key, words, .Shared(move a)) }
+
+pub fn button(mut v: ui.View<blud.Msg>, s: blud.State, key: str, words: str, main: bool, move msg: blud.Msg) {
+    let style = v.style(ui.Style { bg: .Some(if main { s.look.text } else { s.look.selected }), hover_bg: .Some(if main { s.look.quiet } else { s.look.line }), radius: blud.look.RADIUS, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style }) { mut v => say(mut v, "t", words, blud.look.STRONG, if main { s.look.tile } else { s.look.text }) }
+    v.on_click(move msg)
+}
+
+pub fn driver(p: Pane) -> str {
+    if p.stage is .Joining && p.who == "" { return "connecting" }
+    match p.who {
+        "agent" => "agent is driving"
+        "you" => "you are driving"
+        "another-viewer" => "someone else is driving"
+        _ => if p.drive { "taking control" } else { "nobody is driving" }
+    }
+}
+
+priv fn at_work(s: blud.State, thread: str) -> bool { if s.tiles.find_index({ t => t.session == thread }) is .Some(i) { s.tiles[i].thread.live() is .Some(_) } else { false } }
+
+priv fn strip(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
+    let .Some(i) = p.current() else { return }
+    let t = p.tabs[i]
+    let open = p.open()
+    let who = if open { driver(p) } else { "" }
+    let big = s.shared.big == p.thread
+    let slim = open && w < SLIM
+    let actions = if slim { 0.0 } else if !open { 6.0 } else { who.len().to_f32() + 15.0 } + (if big || !open { 7.0 } else { 16.0 })
+    let free = std.num.max(w - 20.0 - (actions + 4.0) * CELL, 60.0)
+    let name = ui.tokens.fit(t.name(), std.num.max(free / 7.8, 4.0).floor().to_u64(), .Right)
+    let left = free - name.str_width().to_f32() * 7.8 - 10.0
+    v.row("strip", ui.Box { w: .Fixed(w), h: .Fixed(STRIP), align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 5.0 } }) { mut v =>
+        say(mut v, "name", name, blud.look.STRONG, s.look.text)
+        if left > 60.0 && t.title != "" { say(mut v, "place", ui.tokens.fit(place(t.url), (left / CELL).floor().to_u64(), .Right), blud.look.SIDE, s.look.faint) }
+        v.space()
+        if !open { return word(mut v, s, "show", "show", .Show(p.thread.clone())) }
+        if !slim { wheel(mut v, s, p, who) }
+        if big { word(mut v, s, "shut", "close", .Shut) } else {
+            word(mut v, s, "big", "full size", .Big(p.thread.clone()))
+            word(mut v, s, "hide", "hide", .Hide(p.thread.clone()))
+        }
+    }
+    if !slim { return }
+    v.row("wheel", ui.Box { w: .Fixed(w), h: .Fixed(LINE), align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 5.0 } }) { mut v =>
+        wheel(mut v, s, p, who)
+    }
+}
+
+priv fn wheel(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, who: str) {
+    say(mut v, "who", who, blud.look.SIDE, if p.who == "agent" && at_work(s, p.thread) { s.look.literal } else if p.who == "you" { s.look.text } else { s.look.quiet })
+    if p.drive { return word(mut v, s, "give", "give back", .Give(p.thread.clone())) }
+    if s.host.may("preview:operate") && p.who != "another-viewer" { word(mut v, s, "take", "take control", .Take(p.thread.clone())) }
+}
+
+priv fn others(p: Pane) -> Vec<Tab> { [t.clone() for t in p.tabs if !t.quiet && t.streams] }
+
+priv fn tabs(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
+    let all = others(p)
+    if all.len() < 2 { return }
+    let each = std.num.max((w / all.len().to_f32() / 7.8).floor() - 2.0, 4.0).to_u64()
+    v.row("tabs", ui.Box { w: .Fixed(w), h: .Fixed(LINE), gap: 6.0, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+        for i in 0..all.len() {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(LINE), pad: ui.Insets.xy(5.0, 0.0) }) { mut v => say(mut v, "t", ui.tokens.fit(all[i].name(), each, .Right), blud.look.SIDE, if all[i].id == p.on { s.look.text } else { s.look.faint }) }
+            v.on_click(.Shared(.Turn { thread: p.thread.clone(), tab: all[i].id.clone() }))
+        }
+    }
+}
+
+priv fn field_style(mut v: ui.View<blud.Msg>, s: blud.State) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(s.look.code), radius: blud.look.RADIUS, font: ui.Font.sized(13.0, blud.look.SIDE), color: .Some(s.look.text), caret_ink: .Some(s.look.text), pad: ui.Insets.xy(8.0, 2.0) })
+}
+
+priv fn steer(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
+    if !p.drive { return }
+    v.row("steer", ui.Box { w: .Fixed(w), h: .Fixed(BAR), align: .Center, gap: 4.0, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+        word(mut v, s, "back", "back", .Back(p.thread.clone()))
+        word(mut v, s, "reload", "reload", .Reload(p.thread.clone()))
+        v.field("address", "address", p.address, ui.FieldSpec { h: .Fixed(24.0), style: field_style(mut v, s) }) { move t => .Shared(.Address { thread: p.thread.clone(), text: move t }) }
+        v.on_key(.Enter, ui.Mods {}, .Shared(.Go(p.thread.clone())))
+    }
+}
+
+priv fn saves(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
+    for i in 0..p.saves.len() {
+        let x = p.saves[i]
+        v.row_ix(1000 + i, ui.Box { w: .Fixed(w), h: .Fixed(LINE), align: .Center, pad: ui.Insets { left: 10.0, right: 5.0 } }) { mut v =>
+            say(mut v, "t", ui.tokens.fit("${x.name}, ${blud.attach.size(x.size)}", ((w - 130.0) / CELL).floor().to_u64(), .Right), blud.look.SIDE, s.look.quiet)
+            v.space()
+            word(mut v, s, "save", "save", .Save { thread: p.thread.clone(), id: x.id.clone() })
+            word(mut v, s, "off", "forget", .Forget { thread: p.thread.clone(), id: x.id.clone() })
+        }
+    }
+}
+
+priv fn mark(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, left: f32, by: f32) {
+    if p.drive || p.marked == 0 || s.now - p.marked > MARK { return }
+    let x = v.spring("mx", left + p.x * by, blud.GLIDE)
+    let y = v.spring("my", p.y * by, blud.GLIDE)
+    let hit = v.spring("mr", if s.now - p.clicked < 300 { 11.0 } else { 5.0 }, blud.GLIDE)
+    let ring = v.style(ui.Style { bg: .Some(s.look.desk.with_alpha(0.6)), radius: hit + 2.0, blocks_input: false })
+    let dot = v.style(ui.Style { bg: .Some(s.look.literal), radius: 5.0, blocks_input: false })
+    v.col("ring", blud.sidebar.at(x - hit - 2.0, y - hit - 2.0, hit * 2.0 + 4.0, hit * 2.0 + 4.0)) { mut v => v.stack("r", ui.Box { w: .Fixed(hit * 2.0 + 4.0), h: .Fixed(hit * 2.0 + 4.0), style: ring }) { mut v => v.space() } }
+    v.col("dot", blud.sidebar.at(x - 5.0, y - 5.0, 10.0, 10.0)) { mut v => v.stack("d", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot }) { mut v => v.space() } }
+}
+
+priv fn hear(p: Pane, tile: u64, side: f32, e: ui.InputEvent) -> ui.Reply<blud.Msg> {
+    if !p.drive {
+        if e.kind is .Down { .. } { return .Send(.Shared(.Touch { tile, thread: p.thread.clone(), event: e.clone() })) }
+        if e.kind is .Wheel { dx, dy, precise } && tile > 0 { return .Send(blud.tile.wheel(tile, dx, dy, precise, e.mods, e.rect.x + e.x, e.rect.y + e.y, side)) }
+        return .Pass
+    }
+    match e.kind {
+        .Key { key: k, .. } => if blud.live.ours(k, e.mods) { return .Pass }
+        .KeyUp { key: k } => if blud.live.ours(k, e.mods) { return .Pass }
+        .Mods | .Composing { .. } => return .Pass
+        .Text { .. } => if e.mods.opt { return .Pass }
+        _ => {}
+    }
+    .Send(.Shared(.Touch { tile, thread: p.thread.clone(), event: e.clone() }))
+}
+
+priv fn paper(mut v: ui.View<blud.Msg>, s: blud.State, w: f32, tall: f32) -> ui.Box {
+    let style = v.style(ui.Style { bg: .Some(s.look.raised), radius: blud.look.RADIUS, border: .Some(s.look.line), border_w: 1.0, pad: ui.Insets.all(12.0) })
+    ui.Box { w: .Fixed(w - 16.0), h: .Fixed(tall), gap: 6.0, style }
+}
+
+priv fn dialog(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
+    let .Some(d) = p.dialog else { return }
+    let words = if d.words == "" { if d.kind == "auth" { "this page wants a name and a password" } else { "this page asks to go on" } } else { d.words.clone() }
+    let lines = blud.composer.wrap(words, std.num.max((w - 44.0) / 7.8, 8.0).floor().to_u64())
+    let n = std.num.min(lines.len(), 6)
+    let fields: u64 = if !p.drive { 0 } else if d.kind == "prompt" { 1 } else if d.kind == "auth" { 2 } else { 0 }
+    let thread = p.thread.clone()
+    let tall = n.to_f32() * LINE + fields.to_f32() * 32.0 + 56.0
+    v.col("dialog", blud.sidebar.at(8.0, 8.0, w - 16.0, tall)) { mut v => v.col("card", paper(mut v, s, w, tall)) { mut v =>
+        for i in 0..n { v.row_ix(i, ui.Box { h: .Fixed(LINE) }) { mut v => say(mut v, "t", words[lines[i].from..lines[i].to], blud.look.TEXT, s.look.text) } }
+        if fields > 0 {
+            v.row("one", ui.Box { h: .Fixed(26.0) }) { mut v =>
+                v.field("answer", if d.kind == "auth" { "name" } else { "answer" }, p.answer, ui.FieldSpec { h: .Fixed(26.0), style: field_style(mut v, s) }) { move t => .Shared(.Answer { thread: thread.clone(), text: move t }) }
+                v.on_key(.Enter, ui.Mods {}, .Shared(.Say { thread: thread.clone(), yes: true }))
+            }
+        }
+        if fields > 1 {
+            let on = v.style(ui.Style { bg: .Some(s.look.code), hover_bg: .Some(s.look.selected), radius: blud.look.RADIUS, pad: ui.Insets.xy(8.0, 0.0) })
+            v.row("secret", ui.Box { h: .Fixed(26.0), align: .Center, style: on }) { mut v => say(mut v, "t", if p.secret == "" { "password" } else { std.text.repeat("*", std.num.min(p.secret.str_width(), 40)) }, blud.look.SIDE, if p.secret == "" { s.look.faint } else { s.look.text }) }
+            v.on_input() { move e => if e.kind is .Down { .. } | .Text { .. } | .Key { .. } | .Up { .. } { .Send(.Shared(.Hidden { thread: thread.clone(), event: e.clone() })) } else { .Pass } }
+        }
+        v.row("words", ui.Box { h: .Fixed(26.0), gap: 8.0 }) { mut v =>
+            if !p.drive { return button(mut v, s, "take", "take control to answer", true, .Shared(.Take(thread.clone()))) }
+            button(mut v, s, "yes", if d.kind == "beforeunload" { "leave the page" } else if d.kind == "auth" { "sign in" } else { "ok" }, true, .Shared(.Say { thread: thread.clone(), yes: true }))
+            if d.kind != "alert" { button(mut v, s, "no", if d.kind == "beforeunload" { "stay" } else { "cancel" }, false, .Shared(.Say { thread: thread.clone(), yes: false })) }
+        }
+    } }
+}
+
+priv fn chooser(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
+    let .Some(c) = p.chooser else { return }
+    if !p.drive || p.dialog is .Some(_) { return }
+    let thread = p.thread.clone()
+    v.col("chooser", blud.sidebar.at(8.0, 8.0, w - 16.0, 122.0)) { mut v => v.col("card", paper(mut v, s, w, 122.0)) { mut v =>
+        v.row("ask", ui.Box { h: .Fixed(LINE) }) { mut v => say(mut v, "t", if c.busy { "waiting for the file" } else if c.many { "the page asks for files" } else { "the page asks for a file" }, blud.look.TEXT, s.look.text) }
+        v.row("path", ui.Box { h: .Fixed(26.0) }) { mut v =>
+            v.field("typed", "or type a path and press enter", p.path, ui.FieldSpec { h: .Fixed(26.0), style: field_style(mut v, s) }) { move t => .Shared(.Path { thread: thread.clone(), text: move t }) }
+            v.on_key(.Enter, ui.Mods {}, .Shared(.Send(thread.clone())))
+        }
+        v.row("words", ui.Box { h: .Fixed(26.0), gap: 8.0 }) { mut v =>
+            if !c.busy { button(mut v, s, "yes", if c.many { "choose files" } else { "choose a file" }, true, .Shared(.Choose(thread.clone()))) }
+            button(mut v, s, "no", "cancel", false, .Shared(.Refuse(thread.clone())))
+        }
+    } }
+}
+
+priv fn panel(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, tile: u64, w: f32, h: f32) {
+    let ground = v.style(ui.Style { bg: .Some(s.look.code), clip_children: true })
+    let more = others(p).len() > 1
+    let tall = std.num.max(h - STRIP - p.extra(w) - (if more { LINE } else { 0.0 }), 0.0)
+    v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        strip(mut v, s, p, w)
+        tabs(mut v, s, p, w)
+        if !p.open() { return }
+        steer(mut v, s, p, w)
+        saves(mut v, s, p, w)
+        let by = std.num.min(w / p.vw, tall / p.vh)
+        let left = ((w - p.vw * by) * 0.5).round()
+        v.stack("page", ui.Box { w: .Fixed(w), h: .Fixed(tall), style: ground }) { mut v =>
+            v.stack("glass", ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v => glass(mut v, s, p, w, left, by) }
+            v.on_input() { move e => hear(p, tile, s.side(), e) }
+            if p.stage is .Stopped { stopped(mut v, s, p, w) }
+            dialog(mut v, s, p, w)
+            chooser(mut v, s, p, w)
+            if p.drive && p.menu is .Some(m) {
+                let at = blud.pages.Menu { x: m.x * by, y: m.y * by, w: m.w * by, h: m.h * by, ..m.clone() }
+                blud.pages.choices(mut v, s, at, left, 0.0, tall) { to => .Shared(.Pick { thread: p.thread.clone(), menu: m.id.clone(), at: to }) }
+            }
+        }
+    }
+}
+
+priv fn stopped(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
+    v.col("why", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        let lines = blud.composer.wrap(p.why, std.num.max((w - 40.0) / 7.8, 8.0).floor().to_u64())
+        for i in 0..std.num.min(lines.len(), 6) { v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(LINE) }) { mut v => say(mut v, "t", p.why[lines[i].from..lines[i].to], blud.look.TEXT, s.look.quiet) } }
+        button(mut v, s, "again", "try again", false, .Shared(.Again(p.thread.clone())))
+    }
+}
+
+priv fn glass(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32, left: f32, by: f32) {
+    if p.stage is .Stopped { return }
+    if p.image.is_none() {
+        v.col("wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => say(mut v, "t", "connecting", blud.look.SIDE, s.look.faint) }
+        return
+    }
+    v.col("print", blud.sidebar.at(left, 0.0, p.vw * by, p.vh * by)) { mut v => v.image("i", ui.Size { w: p.vw * by, h: p.vh * by }, p.image) }
+    mark(mut v, s, p, left, by)
+    let .Some(i) = p.current() else { return }
+    if p.tabs[i].failed == "" { return }
+    v.col("failed", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => say(mut v, "t", ui.tokens.fit("this page did not load: ${p.tabs[i].failed}", std.num.max((w - 20.0) / CELL, 8.0).floor().to_u64(), .Right), blud.look.SIDE, s.look.red) }
+}
+
+pub fn above(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile, w: f32) {
+    if t.above <= 0.0 { return }
+    let .Some(k) = s.shared.at(t.session) else { return }
+    v.col("above", ui.Box { w: .Fixed(w), h: .Fixed(t.above), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => panel(mut v, s, s.shared.panes[k], t.id, w - 16.0, t.above) }
+}
+
+pub fn tile(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile, w: f32, h: f32, focused: bool) {
+    if t.beside <= 0.0 || w - t.beside < 200.0 { return blud.tile.draw(mut v, s, t, w, h, focused) }
+    let x = w - t.beside
+    blud.tile.draw(mut v, s, t, x, h, focused)
+    let .Some(k) = s.shared.at(t.session) else { return }
+    v.col("beside", blud.sidebar.at(x, 0.0, t.beside, h)) { mut v => panel(mut v, s, s.shared.panes[k], t.id, t.beside, h) }
+}
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
+    if s.shared.big == "" { return }
+    let .Some(k) = s.shared.at(s.shared.big) else { return }
+    let w = s.w - 80.0
+    let h = s.h - 60.0
+    v.stack("wide", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(s.look.desk) }) }) { mut v =>
+        if !s.shared.panes[k].drive { v.key(.Escape, ui.Mods {}, .Shared(.Shut)) }
+        v.col("place", blud.sidebar.at(40.0, 30.0, w, h)) { mut v => panel(mut v, s, s.shared.panes[k], 0, w, h) }
+    }
+}

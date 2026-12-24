@@ -73,6 +73,28 @@ pub struct Message {
     pub delivery: Delivery = .Auto
     pub model: Option<Selection> = .None
     pub files: Vec<File> = []
+    pub plan: str = ""
+    pub fresh: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Act {
+    Mode { thread: str, mode: Mode }
+    Branch { thread: str, branch: str }
+    Fork { from: str, to: str, run: str, title: str }
+    Side { from: str, to: str }
+    Unused(str)
+}
+
+@derive(Eq, Show)
+pub struct Report {
+    pub server: str = ""
+    pub client: str = ""
+    pub visible: bool = false
+    pub focused: bool = false
+    pub recent: bool = false
+    pub folders: Vec<str> = []
+    pub at: i64 = 0
 }
 
 @derive(Eq, Show)
@@ -156,7 +178,7 @@ priv fn tidy(text: str) -> str from {} {
     kept.to_owned()
 }
 
-priv fn cut(text: str, units: u64) -> str {
+pub fn cut(text: str, units: u64) -> str {
     let out = ""
     let used: u64 = 0
     for c in text.chars() {
@@ -176,6 +198,18 @@ pub fn title(prompt: str) -> str {
     if all.is_empty() { return "New thread" }
     let short = cut(all, 50)
     if short.len() == all.len() { all } else { "${short.trim()}..." }
+}
+
+pub const BARE: str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]"
+
+priv fn worded(text: str, files: Vec<File>) -> str {
+    let clean = tidy(text)
+    if clean.is_empty() && !files.is_empty() { BARE } else { clean }
+}
+
+priv fn seed(text: str, files: Vec<File>) -> str {
+    if !text.trim_view().is_empty() || files.is_empty() { return title(text) }
+    if files.len() == 1 { "Attached image" } else { "Attached images" }
 }
 
 priv fn read(tag: str, body: (mut std.json.Writer) -> ()) -> Call {
@@ -240,8 +274,10 @@ priv fn put_place(mut w: std.json.Writer, p: Place) {
     }
 }
 
-priv fn put_files(mut w: std.json.Writer, files: Vec<File>) {
-    w.field_array("attachments") { mut w =>
+priv fn put_files(mut w: std.json.Writer, files: Vec<File>) { put_files_as(mut w, "attachments", files) }
+
+priv fn put_files_as(mut w: std.json.Writer, name: str, files: Vec<File>) {
+    w.field_array(name) { mut w =>
         for f in files {
             w.object { mut w =>
                 w.field_str("type", "image")
@@ -289,14 +325,14 @@ priv fn put_edge(mut w: std.json.Writer, before: i64, after: str) {
 
 pub fn launch(l: Launch) -> Call needs { std.sys.Random } fails { std.os.Errno } {
     let id = new_id()?
-    let text = tidy(l.prompt)
+    let text = worded(l.prompt, l.files)
     let w = std.json.Writer.with_capacity(512 + text.len())
     w.object { mut w =>
         w.field_str("commandId", id)
         w.field_str("creationSource", "web")
         w.field_str("threadId", l.thread)
         w.field_str("projectId", l.project)
-        w.field_str("title", title(text))
+        w.field_str("title", seed(l.prompt, l.files))
         w.field_bool("generateTitle", true)
         put_model(mut w, l.model)
         w.field_str("runtimeMode", l.runtime.wire())
@@ -316,9 +352,12 @@ pub fn send(m: Message) -> Call needs { std.sys.Random } fails { std.os.Errno } 
         w.field_str("createdBy", "user")
         w.field_str("creationSource", "web")
         w.field_str("messageId", m.id)
-        w.field_str("text", tidy(m.text))
+        w.field_str("text", worded(m.text, m.files))
         put_files(mut w, m.files)
+        w.field_str("titleSeed", seed(m.text, m.files))
         if m.model is .Some(s) { put_model(mut w, s) }
+        if m.fresh { w.field_bool("freshContext", true) }
+        if m.plan != "" { put_plan(mut w, m.thread, m.plan) }
         put_start(mut w, m.delivery)
     }?
 }
@@ -343,30 +382,22 @@ pub fn decide(thread: str, request: str, decision: Decision, feedback: str = "")
     }?
 }
 
-pub fn answer(thread: str, request: str, answers: Vec<Answer>) -> Call needs { std.sys.Random } fails { std.os.Errno } {
-    command("runtime-request.respond", thread) { mut w =>
-        w.field_str("requestId", request)
-        put_answers(mut w, answers)
-    }?
-}
-
 pub fn dismiss(thread: str, request: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
     command("thread.user-input.dismiss", thread) { mut w => w.field_str("requestId", request) }?
 }
 
-pub fn visit(thread: str, seen: i64, opened: bool) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+pub fn visit(thread: str, seen: i64, opened: bool, query: str = "") -> Call needs { std.sys.Random } fails { std.os.Errno } {
     command("thread.visit", thread) { mut w =>
         w.field_str("visitedAt", stamp(seen))
         if opened { w.field_bool("opened", true) }
+        if opened && !query.is_empty() { w.field_str("searchQuery", query) }
     }?
 }
 
 pub fn mark_unread(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("thread.mark-unread", thread)? }
 
-pub fn settle(thread: str, latest_run: str = "") -> Call needs { std.sys.Random } fails { std.os.Errno } {
-    command("thread.settle", thread) { mut w =>
-        if !latest_run.is_empty() { w.field_str("expectedLatestRunId", latest_run) }
-    }?
+pub fn settle(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    simple("thread.settle", thread)?
 }
 
 pub fn unsettle(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
@@ -381,7 +412,9 @@ pub fn unsnooze(thread: str) -> Call needs { std.sys.Random } fails { std.os.Err
     command("thread.unsnooze", thread) { mut w => w.field_str("reason", "user") }?
 }
 
-pub fn pin(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("thread.pin", thread)? }
+pub fn pin(thread: str, order: str = "") -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.pin", thread) { mut w => if !order.is_empty() { w.field_str("orderKey", order) } }?
+}
 
 pub fn unpin(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("thread.unpin", thread)? }
 
@@ -403,6 +436,134 @@ pub fn set_runtime(thread: str, runtime: Runtime) -> Call needs { std.sys.Random
 
 pub fn set_mode(thread: str, mode: Mode) -> Call needs { std.sys.Random } fails { std.os.Errno } {
     command("thread.interaction-mode.set", thread) { mut w => w.field_str("interactionMode", mode.wire()) }?
+}
+
+pub fn set_branch(thread: str, branch: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.metadata.update", thread) { mut w =>
+        w.field_str("branch", branch)
+        w.field_null("worktreePath")
+    }?
+}
+
+priv fn fork(from: str, to: str, title: str, point: (mut std.json.Writer) -> ()) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    let id = new_id()?
+    let w = std.json.Writer.with_capacity(384)
+    w.object { mut w =>
+        w.field_str("type", "thread.fork")
+        w.field_str("commandId", id)
+        w.field_str("createdBy", "user")
+        w.field_str("creationSource", "web")
+        w.field_str("sourceThreadId", from)
+        w.field_str("targetThreadId", to)
+        point(mut w)
+        w.field_str("title", title)
+    }
+    Call { tag: DISPATCH, payload: w.finish(), command_id: id }
+}
+
+priv fn put_run_point(mut w: std.json.Writer, run: str) {
+    w.field_object("sourcePoint") { mut w =>
+        w.field_str("type", "run")
+        w.field_str("runId", run)
+    }
+}
+
+priv fn put_side_point(mut w: std.json.Writer) {
+    w.field_object("sourcePoint") { mut w => w.field_str("type", "latest_stable") }
+    w.field_bool("sideChat", true)
+}
+
+pub fn fork_run(from: str, to: str, run: str, title: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    fork(from, to, title) { mut w => put_run_point(mut w, run) }?
+}
+
+pub fn fork_side(from: str, to: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    fork(from, to, "Side chat") { mut w => put_side_point(mut w) }?
+}
+
+pub fn drop_unused(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.delete", thread) { mut w => w.field_bool("onlyIfUnused", true) }?
+}
+
+pub fn Act.call(a: Act) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    match a {
+        .Mode { thread, mode } => set_mode(thread, mode)?
+        .Branch { thread, branch } => set_branch(thread, branch)?
+        .Fork { from, to, run, title } => fork_run(from, to, run, title)?
+        .Side { from, to } => fork_side(from, to)?
+        .Unused(thread) => drop_unused(thread)?
+    }
+}
+
+priv fn put_scopes(mut w: std.json.Writer, folders: Vec<str>) {
+    w.field_array("scopes") { mut w =>
+        w.object { mut w => w.field_str("type", "provider-status") }
+        for f in folders {
+            w.object { mut w =>
+                w.field_str("type", "vcs-status")
+                w.field_str("cwd", f)
+            }
+        }
+    }
+}
+
+pub fn report(r: Report) -> Call {
+    read("server.reportClientActivity") { mut w =>
+        if !r.server.is_empty() { w.field_str("environmentId", r.server) }
+        w.field_str("clientId", r.client)
+        w.field_str("clientKind", "desktop-renderer")
+        w.field_bool("visible", r.visible)
+        w.field_bool("focused", r.focused)
+        w.field_bool("recentlyInteracted", r.recent)
+        w.field_str("appState", if r.visible { "active" } else { "background" })
+        put_scopes(mut w, r.folders)
+        w.field_u64("ttlMs", 120_000)
+        w.field_str("observedAt", stamp(r.at))
+    }
+}
+
+priv fn put_theme(mut w: std.json.Writer, look: str, colors: Vec<(str, str)>) {
+    w.field_object("theme") { mut w =>
+        w.field_str("appearance", look)
+        w.field_object("colors") { mut w =>
+            for c in colors { w.field_str(c.0, c.1) }
+        }
+    }
+}
+
+pub fn watch_theme(thread: str, look: str, colors: Vec<(str, str)>) -> Call {
+    read("subscribeHtmlPreviewTheme") { mut w =>
+        w.field_str("threadId", thread)
+        put_theme(mut w, look, colors)
+    }
+}
+
+pub fn watch_output(thread: str, item: str) -> Call {
+    read("orchestration.subscribeCommandOutput") { mut w =>
+        w.field_str("threadId", thread)
+        w.field_str("itemId", item)
+    }
+}
+
+pub fn watch_folder(folder: str) -> Call {
+    read("subscribeVcsStatus") { mut w =>
+        w.field_str("cwd", folder)
+        w.field_bool("omitWorkingTreeFiles", true)
+    }
+}
+
+pub fn stop_flow(thread: str, agent: str) -> Call {
+    read("orchestration.stopWorkflow") { mut w =>
+        w.field_str("threadId", thread)
+        w.field_str("subagentId", agent)
+    }
+}
+
+pub fn feedback(thread: str, reason: str) -> Call {
+    read("provider.uploadFeedback") { mut w =>
+        w.field_str("threadId", thread)
+        if !reason.is_empty() { w.field_str("reason", reason) }
+    }
 }
 
 pub fn turn_diff(thread: str, turn: u64) -> Call {
@@ -901,6 +1062,7 @@ priv fn scope_words(scope: str) -> str {
         "orchestration:read" => "read sessions"
         "settings:write" => "change settings"
         "providers:manage" => "manage providers"
+        "access:write" => "link machines"
         _ => "do this"
     }
 }
@@ -921,7 +1083,7 @@ priv fn typed(tag: str, c: std.json.Cursor) -> Fault fails { std.json.Bad } {
     let f = Fault { tag: tag.clone(), detail: said(c)? }
     match tag {
         "EnvironmentAuthorizationError" | "EnvironmentScopeRequiredError" => {
-            f.text = "blud may not ${scope_words(c.str_or("requiredScope", "")?)} here. Pair it again and allow that."
+            f.text = "blud may not ${scope_words(c.str_or("requiredPermission", c.str_or("requiredScope", "")?)?)} here. Pair it again and allow that."
             f.fix = .Pair
         }
         "EnvironmentAuthInvalidError" => {

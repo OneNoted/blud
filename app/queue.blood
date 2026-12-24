@@ -1,0 +1,143 @@
+namespace blud.queue
+
+const ROW: f32 = 24.0
+const MOST: u64 = 3
+const WIDE: f32 = 560.0
+const CELL: f32 = blud.transcript.CELL
+
+@derive(Copy, Eq, Show)
+pub enum Do { Now, Edit, Up, Down, Drop, Resume, All, Leave }
+
+@derive(Eq, Show)
+pub struct Row {
+    pub run: str = ""
+    pub mark: str = ""
+    pub words: str = ""
+    pub does: Vec<(Do, str)> = []
+}
+
+@derive(Eq, Show)
+pub struct Strip {
+    pub rows: Vec<Row> = []
+    pub held: bool = false
+    pub fold: str = ""
+    pub wide: bool = true
+    pub tall: f32 = 0.0
+}
+
+pub fn build(s: blud.State, i: u64) -> Strip {
+    let t = s.tiles[i]
+    let q = t.thread.queue
+    let out = Strip { wide: t.w >= WIDE }
+    if q.is_empty() { return out }
+    out.held = q.any { x => x.held }
+    let shown = if t.asking.all || q.len() <= MOST { q.len() } else { MOST - 1 }
+    let asked = t.asking.front.kind is .Question && t.asking.front.key != ""
+    for k in 0..shown {
+        let r = Row { run: q[k].run.clone(), mark: if k == 0 { "next" } else { "then" }, words: blud.transcript.one_line(q[k].text) }
+        if !q[k].files.is_empty() { r.words = if r.words == "" { pictures(q[k].files.len()) } else { "${r.words} (${pictures(q[k].files.len())})" } }
+        if t.asking.edit == q[k].run { r.does.push((.Leave, "stop editing")) } else {
+            r.does.push((.Now, "send now"))
+            if !q[k].fixed && !asked && t.asking.edit == "" { r.does.push((.Edit, "edit")) }
+            if k > 0 { r.does.push((.Up, "up")) }
+            if k + 1 < q.len() { r.does.push((.Down, "down")) }
+            r.does.push((.Drop, "drop"))
+        }
+        out.rows.push(r)
+    }
+    if q.len() > MOST { out.fold = if t.asking.all { "show fewer" } else { "show all ${q.len()}" } }
+    let lines = shown * (if out.wide { 1 } else { 2 }) + (if out.held { 1 } else { 0 }) + (if out.fold == "" { 0 } else { 1 })
+    out.tall = lines.to_f32() * ROW + blud.look.GAP
+    out
+}
+
+priv fn pictures(n: u64) -> str { if n == 1 { "1 file" } else { "$n files" } }
+
+pub fn call(thread: str, run: str, what: Do, other: str, text: str) -> blud.commands.Call needs { std.sys.Random } fails { std.os.Errno } {
+    match what {
+        .Now => if other == "" { blud.commands.send_next(thread, run)? } else { blud.commands.push_in(thread, run, other)? }
+        .Edit => blud.commands.edit_queued(thread, run, text)?
+        .Up | .Down => blud.commands.move_queued(thread, run, other)?
+        .Drop => blud.commands.drop_queued(thread, run)?
+        _ => blud.commands.resume_queue(thread)?
+    }
+}
+
+pub fn before(all: Vec<str>, run: str, down: bool) -> Option<str> {
+    let .Some(k) = all.find_index { x => x == run } else { return .None }
+    if !down { return if k == 0 { .None } else { .Some(all[k - 1].clone()) } }
+    if k + 1 >= all.len() { return .None }
+    .Some(if k + 2 < all.len() { all[k + 2].clone() } else { "" })
+}
+
+pub fn on(mut s: blud.State, i: u64, run: str, what: Do, mut cmds: ui.Cmds<blud.Msg>) {
+    let home = s.tiles[i].session.clone()
+    let other = ""
+    match what {
+        .All => {
+            s.tiles[i].asking.all = !s.tiles[i].asking.all
+            return
+        }
+        .Leave => {
+            s.tiles[i].asking.edit = ""
+            return
+        }
+        .Edit => {
+            if s.tiles[i].asking.edit != "" || !s.tiles[i].thread.queue.any({ x => x.run == run && !x.fixed }) { return }
+            s.tiles[i].asking.edit = run.clone()
+            cmds.focus(blud.ask.box_id(s.tiles[i].id))
+            return
+        }
+        .Now => { if s.tiles[i].thread.live() is .Some(r) { other = r.id.clone() } }
+        .Up | .Down => other = before([q.run.clone() for q in s.tiles[i].thread.queue], run, what is .Down) ?? return
+        _ => {}
+    }
+    let ticket = s.expect(.Ask(blud.ask.Due { home: home.clone(), key: "", what: .Queue }))
+    s.out.push(.Ask { ticket, job: .Queue { thread: home, run: run.clone(), what, other } })
+}
+
+priv fn word(mut v: ui.View<blud.Msg>, s: blud.State, k: u64, words: str, tile: u64, run: str, what: Do) {
+    let style = v.style(ui.Style { bg: .Some(s.look.tile), hover_bg: .Some(s.look.selected), radius: blud.look.RADIUS, pad: ui.Insets.xy(6.0, 0.0) })
+    v.row_ix(k, ui.Box { w: .Hug, h: .Fixed(ROW - 4.0), align: .Center, style }) { mut v =>
+        v.on_click(.Ask { tile, act: .Queue { run: run.clone(), what } })
+        v.text("w", words, v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.quiet)))
+    }
+}
+
+priv fn width(does: Vec<(Do, str)>) -> f32 {
+    let w: f32 = 0.0
+    for d in does { w += d.1.len().to_f32() * CELL + 14.0 }
+    w
+}
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile) {
+    let x = t.asking.strip
+    if x.rows.is_empty() { return }
+    let room = t.w - blud.look.PAD * 2.0 + 12.0
+    v.col("queue", ui.Box { h: .Fixed(x.tall - blud.look.GAP), pad: ui.Insets { left: 6.0 } }) { mut v =>
+        if x.held {
+            v.row("held", ui.Box { h: .Fixed(ROW), gap: 8.0, align: .Center }) { mut v =>
+                v.text("w", "held since you stopped", v.style(blud.look.ink(blud.look.NOTE, 13.0, s.look.text)))
+                word(mut v, s, 0, "resume", t.id, "", .Resume)
+            }
+        }
+        for k in 0..x.rows.len() {
+            let r = x.rows[k]
+            let side = if x.wide { width(r.does) } else { 0.0 }
+            v.row_at("row", k, ui.Box { h: .Fixed(ROW), gap: 8.0, align: .Center }) { mut v =>
+                v.text("m", r.mark, v.style(blud.look.ink(blud.look.TEXT, 13.0, s.look.faint)))
+                v.text("t", ui.tokens.fit(r.words, std.num.max(((room - side - 60.0) / CELL).floor(), 6.0).to_u64(), .Right), v.style(blud.look.ink(blud.look.TEXT, 13.0, if t.asking.edit == r.run { s.look.text } else { s.look.quiet })))
+                v.space()
+                if x.wide { for d in 0..r.does.len() { word(mut v, s, d, r.does[d].1, t.id, r.run, r.does[d].0) } }
+            }
+            if !x.wide { v.row_at("does", k, ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: 34.0 } }) { mut v => for d in 0..r.does.len() { word(mut v, s, d, r.does[d].1, t.id, r.run, r.does[d].0) } } }
+        }
+        if x.fold != "" { v.row("fold", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: 34.0 } }) { mut v => word(mut v, s, 0, x.fold, t.id, "", .All) } }
+    }
+}
+
+test "moving a waiting message names the one it goes before" {
+    let q: Vec<str> = ["a", "b", "c"]
+    assert before(q, "a", false) is .None && before(q, "b", false) == .Some("a") && before(q, "c", false) == .Some("b")
+    assert before(q, "a", true) == .Some("c") && before(q, "b", true) == .Some("") && before(q, "c", true) is .None && before(q, "x", true) is .None
+}

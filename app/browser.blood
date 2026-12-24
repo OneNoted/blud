@@ -1,0 +1,408 @@
+namespace blud.browser
+
+const CHUNK: u64 = 262_144
+const BIGGEST: u64 = 67_108_864
+const FIRST: u64 = 10
+const SECOND: u64 = 1_000_000_000
+const LARGEST: u64 = 100 * 1024 * 1024
+const SLOW: u64 = 20 * SECOND
+
+@derive(Eq, Show)
+pub struct Aim {
+    pub key: str
+    pub thread: str
+    pub tab: str
+    pub w: u32
+    pub h: u32
+    pub drive: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Order {
+    Attach(Aim)
+    Say { key: str, body: str }
+    Detach(str)
+    Took(str)
+    Upload { key: str, thread: str, tab: str, chooser: str, paths: Vec<str> }
+    Save { thread: str, tab: str, id: str, name: str }
+}
+
+@derive(Eq, Show)
+pub enum News {
+    Frame(blud.live.Frame)
+    Open(str)
+    Said { key: str, body: str }
+    Over { key: str, code: u64, why: str }
+    Sent { key: str, why: str }
+    Kept { name: str, why: str }
+    Picked { key: str, chooser: str, paths: Vec<str>, none: bool }
+}
+
+@derive(Eq, Show)
+pub struct Pick { pub key: str, pub chooser: str, pub many: bool }
+
+priv struct Wire {
+    id: u64
+    key: str
+    fd: i32
+    client: http.WsClient
+    began: u64
+    open: bool = false
+    armed: bool = true
+    held: bool = false
+    late: Vec<u8> = []
+    out: Vec<str> = []
+    fault: str = ""
+}
+
+priv struct Broken { why: str = "" }
+
+priv fn field(mut s: str, key: str, value: str) {
+    s.push(if s.contains("?") { "&" } else { "?" })
+    std.url.push_query(mut s, key, value)
+}
+
+pub fn address(a: Aim) -> str {
+    let out = "/api/preview-stream/ws"
+    field(mut out, "threadId", a.thread)
+    field(mut out, "tabId", a.tab)
+    field(mut out, "maxWidth", "${a.w}")
+    field(mut out, "maxHeight", "${a.h}")
+    field(mut out, "quality", "90")
+    if !a.drive { field(mut out, "interactive", "false") }
+    out
+}
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Broken } { std.sys.Random.bytes(n) ?? fail Broken {} }
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { Broken } {
+    let r = random(4)?
+    [r[0], r[1], r[2], r[3]]
+}
+
+priv fn nonce() -> [u8; 16] needs { std.sys.Random } fails { Broken } {
+    let r = random(16)?
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = r[i] }
+    out
+}
+
+priv struct Door { port: u16, token: str }
+
+priv fn door(places: blud.auth.Places) -> Door needs { std.sys.Fs } fails { Broken } {
+    let port = try { blud.auth.port(places)? } catch { blud.auth.Trouble { why } => fail Broken { why: why.clone() } }
+    let token = try { blud.auth.token(places)? } catch { blud.auth.Trouble { why } => fail Broken { why: why.clone() } }
+    let .Some(t) = token else { fail Broken { why: "blud is not paired" } }
+    Door { port, token: t }
+}
+
+priv fn dial(places: blud.auth.Places, a: Aim, id: u64, mut p: std.sys.Poller) -> Wire
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Broken } {
+    let d = door(places)?
+    let limits = http.WsClientConfig { max_frame_bytes: BIGGEST, max_message_bytes: BIGGEST }
+    let key = nonce()?
+    let client = http.WsClient.connect("127.0.0.1:${d.port}", address(a), key, [("Authorization", "Bearer ${d.token}")], .None, limits) ?? fail Broken {}
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(d.port), .Some(std.os.Timespec { sec: 3, nsec: 0 })) ?? fail Broken { why: "t3 code is not running" }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? fail Broken {}
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: FIRST + id }, std.sys.Interest.of(.Readable).with(.Writable)) ?? fail Broken {}
+    Wire { id, key: a.key.clone(), fd: std.os.into_raw(move fd), client, began: std.sys.Clock.now() }
+}
+
+priv fn Wire.drop(mut w: Wire, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister(mut p, w.fd)
+    let fd = std.os.from_raw(w.fd)
+    std.sys.Net.close_quiet(move fd)
+    w.fd = -1
+}
+
+priv fn Wire.push(mut w: Wire, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Broken } {
+    if w.open {
+        for text in std.mem.take(mut w.out) {
+            let m = mask()?
+            w.client.send_text(text, m) ?? fail Broken {}
+        }
+    }
+    while w.client.has_pending_reply() {
+        let m = mask()?
+        let _ = w.client.encode_next_reply(m)
+    }
+    let fd = std.os.from_raw(w.fd)
+    let bad = false
+    while w.client.has_tx() {
+        let n = try { std.sys.Net.send_vectored2(fd, w.client.tx_view(), [])? } catch { std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { bad = true }
+            0
+        } }
+        if n == 0 { break }
+        w.client.consume_tx(n)
+    }
+    let _ = std.os.into_raw(move fd)
+    if bad { fail Broken {} }
+    let want = w.client.has_tx()
+    if want == w.armed { return }
+    w.armed = want
+    let base = std.sys.Interest.of(.Readable)
+    std.sys.Poll.modify(mut p, w.fd, std.sys.Token { raw: FIRST + w.id }, if want { base.with(.Writable) } else { base }) ?? fail Broken {}
+}
+
+priv struct Shut { code: u64, why: str }
+
+priv fn Wire.listen(mut w: Wire, link: blud.link.Link, mut buf: std.bytes.Bytes) needs { std.sys.Net, blud.link.UiWake } fails { Shut } {
+    loop {
+        buf.clear()
+        let fd = std.os.from_raw(w.fd)
+        let got = try std.sys.Net.recv_upto(fd, mut buf, CHUNK)
+        let _ = std.os.into_raw(move fd)
+        let n = match got {
+            .Ok(n) => n
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                fail Shut { code: 0, why: "" }
+            }
+        }
+        let events: Vec<http.WsEvent> = []
+        if n == 0 { w.client.on_eof(mut events) } else {
+            try { w.client.receive(buf, mut events)? } catch {
+                http.WsError.BadUpgrade { status, .. } => fail Shut { code: status.to_u64(), why: "" }
+                _ => fail Shut { code: 0, why: "" }
+            }
+        }
+        for e in events {
+            match e {
+                .Opened { .. } => {
+                    w.open = true
+                    link.tell(.View(.Open(w.key.clone())))
+                }
+                .Message(m) => match m {
+                    .Binary(b) => {
+                        w.out.push("{\"type\":\"ack\"}")
+                        if !b.is_empty() { w.late = b.clone() }
+                    }
+                    .Text(t) => {
+                        let c = std.json.Cursor.new(t)
+                        let kind = c.str_or("type", "") ?? ""
+                        if kind == "hostSetup" { w.fault = "t3 code's browser needs this once on its computer: ${c.str_or("command", "") ?? ""}" }
+                        if kind == "unavailable" { w.fault = c.str_or("message", "") ?? "" }
+                        link.tell(.View(.Said { key: w.key.clone(), body: t.clone() }))
+                    }
+                }
+                .Closed(c) => {
+                    let code: u64 = if c is .Clean(.Status { code, .. }) { code.to_u64() } else { 0 }
+                    fail Shut { code, why: w.fault.clone() }
+                }
+                _ => {}
+            }
+        }
+        if n == 0 { fail Shut { code: 0, why: w.fault.clone() } }
+    }
+}
+
+priv fn Wire.show_late(mut w: Wire, link: blud.link.Link) needs { blud.link.UiWake } {
+    if w.held || w.late.is_empty() { return }
+    let jpeg = std.mem.take(mut w.late)
+    if blud.live.see(w.key, 0.0, jpeg) is .Some(f) {
+        w.held = true
+        link.tell(.View(.Frame(f)))
+    }
+}
+
+priv fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn kind_of(name: str) -> str {
+    let low = std.text.lower(name)
+    for k in [(".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".pdf", "application/pdf"), (".txt", "text/plain"), (".csv", "text/csv"), (".json", "application/json"), (".zip", "application/zip")] {
+        if low.ends_with(k.0) { return k.1.clone() }
+    }
+    "application/octet-stream"
+}
+
+pub fn parcel(files: Vec<(str, Vec<u8>)>, edge: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for f in files {
+        let name = f.0.replace("\\", "_").replace("\"", "_").replace("\r", " ").replace("\n", " ")
+        b.push_str("--$edge\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$name\"\r\nContent-Type: ${kind_of(f.0)}\r\n\r\n")
+        b.push_bytes(f.1)
+        b.push_str("\r\n")
+    }
+    b.push_str("--$edge--\r\n")
+    b.into_vec()
+}
+
+priv fn upload(places: blud.auth.Places, thread: str, tab: str, chooser: str, paths: Vec<str>) needs { std.sys.Fs, std.sys.Random, http.Client } fails { Broken } {
+    let d = door(places)?
+    let files: Vec<(str, Vec<u8>)> = []
+    let all: u64 = 0
+    for p in paths {
+        let st = std.sys.Fs.stat(p) ?? fail Broken { why: "${leaf(p)} could not be read" }
+        all += st.len
+        if !(st.kind is .File) { fail Broken { why: "${leaf(p)} is not a file" } }
+        if all > LARGEST { fail Broken { why: "t3 code takes up to 100 MB here" } }
+        files.push((leaf(p), std.sys.Fs.read(p) ?? fail Broken { why: "${leaf(p)} could not be read" }))
+    }
+    let edge = "blud${std.enc.hex_str(random(12)?)}"
+    let to = "/api/preview-stream/upload"
+    field(mut to, "threadId", thread)
+    field(mut to, "tabId", tab)
+    field(mut to, "chooser", chooser)
+    let options = http.RequestOptions { bearer: .Some(d.token), headers: [("Content-Type", "multipart/form-data; boundary=$edge")] }
+    let r = try { http.Client.post("http://127.0.0.1:${d.port}$to", .Bytes(parcel(files, edge)), options)? } catch { _ => fail Broken { why: "the file could not be sent" } }
+    if r.status == 409 { fail Broken { why: "the page is no longer asking for a file" } }
+    if r.status > 299 { fail Broken { why: "t3 code did not take the file (${r.status})" } }
+}
+
+pub fn clean_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() { out.push(if c < 32 || c == '/' || c == '\\' || c == ':' { "-" } else { std.text.from_scalar(c) }) }
+    while out.starts_with(".") { out = out[1..].clone() }
+    if out.trim() == "" { "download" } else { out.trim() }
+}
+
+pub fn downloads(home: str) -> str needs { std.sys.Fs } {
+    let said = std.sys.Fs.read_text(std.path.join(home, ".config/user-dirs.dirs")) ?? ""
+    for line in said.lines() {
+        if !line.starts_with("XDG_DOWNLOAD_DIR=") { continue }
+        let to = line[17..].clone().replace("\"", "").replace("$$HOME", home)
+        if to.starts_with("/") { return to }
+    }
+    std.path.join(home, "Downloads")
+}
+
+priv fn spot(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let first = std.path.join(dir, name)
+    if !(std.sys.Fs.exists(first) ?? false) { return first }
+    let dot = name.find(".") ?? name.len()
+    for n in 2..1000u64 {
+        let next = std.path.join(dir, "${name[..dot]} $n${name[dot..]}")
+        if !(std.sys.Fs.exists(next) ?? false) { return next }
+    }
+    first
+}
+
+priv fn save(places: blud.auth.Places, home: str, thread: str, tab: str, id: str, name: str) -> str needs { std.sys.Fs, http.Client } fails { Broken } {
+    let d = door(places)?
+    let from = "/api/preview-stream/download"
+    field(mut from, "threadId", thread)
+    field(mut from, "tabId", tab)
+    field(mut from, "id", id)
+    let options = http.RequestOptions { bearer: .Some(d.token), max_response_bytes: .Some(1_073_741_824) }
+    let r = try { http.Client.get("http://127.0.0.1:${d.port}$from", options)? } catch { _ => fail Broken { why: "$name could not be fetched" } }
+    if r.status != 200 { fail Broken { why: "$name is no longer there" } }
+    let dir = downloads(home)
+    std.sys.Fs.make_dir_all(dir) ?? fail Broken { why: "there is no downloads folder" }
+    let to = spot(dir, clean_name(name))
+    std.sys.Fs.write(to, r.body) ?? fail Broken { why: "$name could not be saved" }
+    to
+}
+
+pub fn choose(link: blud.link.Link, picks: std.sync.Channel<Pick>) needs { std.sys.Process, blud.link.UiWake } {
+    while (try picks.recv()).ok() is .Some(p) {
+        let cmd = std.sys.command("zenity")
+        std.sys.arg(mut cmd, "--file-selection")
+        std.sys.arg(mut cmd, "--title=choose a file for the page")
+        if p.many {
+            std.sys.arg(mut cmd, "--multiple")
+            std.sys.arg(mut cmd, "--separator=\n")
+        }
+        cmd.timeout_ns = 900 * SECOND
+        let out = try std.sys.Process.run_status(cmd)
+        let paths: Vec<str> = []
+        let none = out is .Err(_)
+        if out is .Ok(o) { for l in o.stdout.lines() { if l.starts_with("/") { paths.push(l.clone()) } } }
+        link.tell(.View(.Picked { key: p.key.clone(), chooser: p.chooser.clone(), paths, none }))
+    }
+}
+
+pub fn serve(link: blud.link.Link, line: blud.live.Line<Order>, places: blud.auth.Places, home: str)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+        blud.link.UiWake
+    } {
+    let .Some(p) = line.poller() else { return }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    provide { http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { work(link, line, places, home, mut p) }
+}
+
+priv fn cut(mut wires: Vec<Wire>, mut p: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    wires[i].drop(mut p)
+    let _ = try wires.swap_remove(i)
+}
+
+priv fn work(link: blud.link.Link, line: blud.live.Line<Order>, places: blud.auth.Places, home: str, mut p: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, blud.link.UiWake } {
+    let wires: Vec<Wire> = []
+    let ready: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(CHUNK)
+    let made: u64 = 0
+    let over = false
+    while !over {
+        loop {
+            match move line.next() {
+                .Ok(order) => match move order {
+                    .Attach(a) => {
+                        if wires.find_index({ w => w.key == a.key }) is .Some(i) { cut(mut wires, mut p, i) }
+                        made += 1
+                        let got = try dial(places, a, made, mut p)
+                        match move got {
+                            .Ok(w) => wires.push(move w)
+                            .Err(e) => link.tell(.View(.Over { key: a.key.clone(), code: 0, why: e.why.clone() }))
+                        }
+                    }
+                    .Say { key, body } => { if wires.find_index({ w => w.key == key }) is .Some(i) { wires[i].out.push(body) } }
+                    .Took(key) => { if wires.find_index({ w => w.key == key }) is .Some(i) { wires[i].held = false } }
+                    .Detach(key) => {
+                        if wires.find_index({ w => w.key == key }) is .Some(i) {
+                            let _ = try wires[i].push(mut p)
+                            cut(mut wires, mut p, i)
+                        }
+                    }
+                    .Upload { key, thread, tab, chooser, paths } => {
+                        let done = try upload(places, thread, tab, chooser, paths)
+                        link.tell(.View(.Sent { key, why: if done is .Err(e) { e.why.clone() } else { "" } }))
+                    }
+                    .Save { thread, tab, id, name } => {
+                        let done = try save(places, home, thread, tab, id, name)
+                        link.tell(.View(match done {
+                            .Ok(to) => .Kept { name: to.clone(), why: "" }
+                            .Err(e) => .Kept { name: name.clone(), why: e.why.clone() }
+                        }))
+                    }
+                }
+                .Err(q) => {
+                    if q is .Shut { over = true }
+                    break
+                }
+            }
+        }
+        if over { break }
+        let now = std.sys.Clock.now()
+        let nap: Option<u64> = .None
+        let i: u64 = 0
+        while i < wires.len() {
+            wires[i].show_late(link)
+            let late = !wires[i].open && now > wires[i].began + SLOW
+            if late || (try wires[i].push(mut p)).is_err() {
+                link.tell(.View(.Over { key: wires[i].key.clone(), code: 0, why: "" }))
+                cut(mut wires, mut p, i)
+                continue
+            }
+            if !wires[i].open { nap = .Some(SLOW) }
+            i += 1
+        }
+        let _ = std.sys.Poll.wait(mut p, mut ready, nap) ?? break
+        if std.tasks.scope_cancelled() { break }
+        for e in ready {
+            if e.token.raw < FIRST || !(e.readable || e.hangup) { continue }
+            let id = e.token.raw - FIRST
+            let .Some(k) = wires.find_index({ w => w.id == id }) else { continue }
+            if (try wires[k].listen(link, mut buf)) is .Err(x) {
+                link.tell(.View(.Over { key: wires[k].key.clone(), code: x.code, why: x.why.clone() }))
+                cut(mut wires, mut p, k)
+            }
+        }
+    }
+    while !wires.is_empty() { cut(mut wires, mut p, 0) }
+}

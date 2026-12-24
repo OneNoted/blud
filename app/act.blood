@@ -21,6 +21,7 @@ pub fn State.go(mut s: State, id: str, mark: bool) {
     let .Some(i) = s.session(id) else { return }
     let project = s.sessions[i].project.clone()
     let shut = s.desk.tile(id) is .None
+    blud.visits.opened(mut s, id)
     let tile = if mark { s.desk.jump(id, project) } else { s.desk.open(id, project) }
     if shut { s.hand.fresh = tile }
 }
@@ -31,6 +32,7 @@ priv fn State.thread_of(s: State, tile: u64) -> str {
 
 priv fn State.shut(mut s: State, tile: u64) {
     let from = blud.agents.of(s.desk.session(tile))
+    blud.slash.closed(mut s, s.desk.session(tile).to_owned())
     let _ = s.desk.close(tile)
     if from is .Some(id) && s.desk.tile(id) is .Some(t) && s.desk.space_of(t) == .Some(s.desk.at) { let _ = s.desk.focus_tile(t) }
 }
@@ -71,34 +73,47 @@ priv fn State.crew(mut s: State, tile: u64, act: blud.agents.Act, mut cmds: ui.C
     match s.crews[i].on(act) {
         .Nothing => {}
         .Open(id) => {
+            blud.visits.opened(mut s, id)
             let _ = s.desk.jump(id, s.desk.spaces[s.desk.at].project.clone())
             s.settle_in(mut cmds)
         }
         .Stop { run, agent } => {
             s.out.push(.StopAgent { thread, run: run.clone(), agent: agent.clone() })
-            let child = s.crews[i].child(agent)
+            let child = s.crews[i].owned(agent)
             if child != "" { s.out.push(.Stop(child)) }
         }
         .Halt(id) => s.out.push(.Stop(id.clone()))
+        .StopFlow(agent) => s.out.push(.StopFlow { thread, agent: agent.clone() })
     }
 }
 
 priv fn State.write(mut s: State, tile: u64, e: ui.InputEvent, mut cmds: ui.Cmds<Msg>) {
     let .Some(i) = s.tile_at(tile) else { return }
     let f = s.tiles[i].box(s.desk.focused() == .Some(tile))
-    if e.kind is .Focus { s.typing = tile }
+    if e.kind is .Focus {
+        s.typing = tile
+        if blud.ask.holds(s, tile) is .Some(id) { cmds.focus(id) }
+    }
+    if e.kind is .Down { .. } && blud.ask.holds(s, tile) is .Some(_) {
+        s.tiles[i].asking.hold = false
+        cmds.focus(blud.ask.box_id(tile))
+    }
     if e.kind is .Blur && s.typing == tile { s.typing = 0 }
     if e.kind is .Down { .. } { s.read.pick = .None }
-    let act = s.tiles[i].draft.on(e, f)
+    let act: blud.composer.Act = if blud.ask.key(mut s, i, e) { .Nothing } else { s.tiles[i].draft.on(e, f) }
     match act {
         .Enter => { if (s.desk.focused() != .Some(tile) || !(e.kind is .Focus)) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) } }
-        .Send | .SendOther => s.post(i, act is .Send)
+        .Send | .SendOther => s.post(i, s.adds(i, act is .Send))
         .Copy(text) => s.out.push(.Copy(text.clone()))
         .Paste => s.out.push(.Paste(tile))
         .Leave => { if e.kind is .Key { .. } && !(s.tiles[i].draft.is_blank() && s.back_out(mut cmds)) { cmds.focus(ui.Id.none()) } }
-        .Changed => blud.attach.hush(mut s, s.tiles[i].session.clone())
+        .Changed => {
+            blud.attach.hush(mut s, s.tiles[i].session.clone())
+            blud.ask.typed(mut s, i)
+        }
         .Nothing => s.bare_key(i, e)
     }
+    blud.ask.deal(mut s, i)
     s.tiles[i].fit(true)
     s.keep_draft(i)
 }
@@ -108,36 +123,57 @@ priv fn State.bare_key(mut s: State, i: u64, e: ui.InputEvent) {
     let home = s.tiles[i].session.clone()
     if e.kind is .Key { key, repeat } && !repeat {
         if key is .Backspace { let _ = blud.attach.drop_last(mut s, home) }
-        if key is .Enter && blud.attach.any(s, home) { s.post(i, !e.mods.cmd) }
+        if key is .Enter && blud.attach.any(s, home) { s.post(i, s.adds(i, !e.mods.cmd)) }
     }
 }
 
-pub fn State.post(mut s: State, i: u64, steer: bool) {
+pub fn State.adds(s: State, i: u64, plain: bool) -> bool {
+    if s.tiles[i].thread.live() is .None { return true }
+    if !s.tiles[i].thread.steers() || s.tiles[i].aside.fresh { return false }
+    if s.tiles[i].asking.front.key != "" && s.tiles[i].asking.front.kind is .Approval { return plain }
+    plain != s.queues
+}
+
+pub fn State.delivery(s: State, thread: str, adds: bool) -> blud.commands.Delivery {
+    if !adds { return .Queue }
+    let .Some(i) = s.tiles.find_index({ t => t.session == thread }) else { return .Auto }
+    if s.tiles[i].thread.live() is .None { .Auto } else { .Steer }
+}
+
+pub fn State.post(mut s: State, i: u64, steer: bool) { if !blud.ask.post(mut s, i, steer) { s.post_now(i, steer) } }
+
+pub fn State.post_now(mut s: State, i: u64, steer: bool) {
     let home = s.tiles[i].session.clone()
     if blud.attach.blocked(mut s, home) { return }
     if blud.attach.busy(s, home) { return blud.attach.wait(mut s, home, steer) }
+    if blud.slash.take(mut s, i) { return }
     let shots = blud.attach.lift(mut s, home)
     if s.tiles[i].draft.is_blank() && shots.is_empty() { return }
     let text = s.tiles[i].draft.take()
     s.tiles[i].flow.stuck = true
     s.tiles[i].trouble = ""
     let files = blud.attach.files(shots)
-    let ticket = s.expect(.Send(blud.attach.Parcel { home: home.clone(), text: text.clone(), shots }))
-    s.out.push(.Send { thread: home, text, steer, ticket, files })
+    s.tiles[i].aside.head = ""
+    s.tiles[i].aside.lines = []
+    let fresh = std.mem.replace(mut s.tiles[i].aside.fresh, false)
+    let ticket = s.expect(.Send(blud.attach.Parcel { home: home.clone(), text: text.clone(), shots, fresh }))
+    blud.before.send(mut s, home, .Send { thread: home.clone(), text, steer, ticket, files, fresh })
     s.keep_draft(i)
 }
 
-priv fn State.unsent(mut s: State, p: blud.attach.Parcel, tag: str, why: str) {
-    let typed = if s.tiles.find_index({ t => t.session == p.home }) is .Some(i) { s.tiles[i].draft.text.clone() } else { s.drafts.get_cloned_str(p.home) ?? "" }
+pub fn State.unsent(mut s: State, p: blud.attach.Parcel, tag: str, why: str) {
+    let at = s.tiles.find_index { t => t.session == p.home }
+    if p.fresh && at is .Some(i) { s.tiles[i].aside.fresh = true }
+    let typed = if at is .Some(i) { if s.tiles[i].asking.owner == "" { s.tiles[i].draft.text.clone() } else { s.tiles[i].asking.kept.clone() } } else { s.drafts.get_cloned_str(p.home) ?? "" }
     let text = if typed.trim() == "" { p.text.clone() } else if p.text == "" { typed } else { "${p.text}\n\n$typed" }
-    if s.tiles.find_index({ t => t.session == p.home }) is .Some(i) { s.tiles[i].draft = blud.composer.Draft.of(text) }
+    if at is .Some(i) { if s.tiles[i].asking.owner == "" { s.tiles[i].draft = blud.composer.Draft.of(text) } else { s.tiles[i].asking.kept = text.clone() } }
     if text != "" { s.drafts.insert(p.home.clone(), text) }
     let said = blud.start.first(why)
     blud.attach.put_back(mut s, p.home, p.shots, if tag == "lost" || tag == "timeout" { "$said, so check whether it arrived before you send it again" } else { said })
 }
 
-priv fn State.keep_draft(mut s: State, i: u64) {
-    let text = s.tiles[i].draft.text.clone()
+pub fn State.keep_draft(mut s: State, i: u64) {
+    let text = if s.tiles[i].asking.owner == "" { s.tiles[i].draft.text.clone() } else { s.tiles[i].asking.kept.clone() }
     let id = s.tiles[i].session.clone()
     if text.is_empty() { let _ = s.drafts.shift_remove(id) } else { s.drafts.insert(id, text) }
 }
@@ -169,48 +205,20 @@ priv fn State.reopen(mut s: State, i: u64) {
 
 pub fn State.paste(mut s: State, tile: u64, text: str) {
     if tile == 0 { return blud.start.paste(mut s, text) }
+    if blud.ask.paste(mut s, tile, text) { return }
     let .Some(i) = s.tile_at(tile) else { return }
     s.tiles[i].draft.write(text)
+    blud.ask.typed(mut s, i)
+    blud.ask.deal(mut s, i)
     s.tiles[i].fit(true)
     s.keep_draft(i)
     s.due.touch(s.now)
 }
 
-priv fn State.decide(mut s: State, tile: u64, decision: str) {
-    let .Some(i) = s.tile_at(tile) else { return }
-    if blud.ask.open(s.tiles[i]) is .Some(a) && !a.question() {
-        s.out.push(.Decide { thread: s.tiles[i].session.clone(), request: a.id.clone(), decision: decision.clone() })
-    }
-}
-
-priv fn State.submit(mut s: State, tile: u64) {
-    let .Some(i) = s.tile_at(tile) else { return }
-    let .Some(a) = blud.ask.open(s.tiles[i]) else { return }
-    let answers: Vec<blud.commands.Answer> = []
-    for q in a.questions {
-        let picks: Vec<str> = []
-        for p in s.tiles[i].picked { if p.0 == q.id { picks.push(p.1.clone()) } }
-        if picks.is_empty() && q.required { return }
-        if !picks.is_empty() { answers.push(blud.commands.Answer { question: q.id.clone(), picks, many: q.many }) }
-    }
-    s.out.push(.Answer { thread: s.tiles[i].session.clone(), request: a.id.clone(), answers })
-    s.tiles[i].picked = []
-}
-
-priv fn State.read(mut s: State) {
-    if blud.menu.left_unread(mut s) || !s.active || s.over.open { return }
-    let .Some(t) = s.desk.focused() else { return }
-    let .Some(i) = s.tile_at(t) else { return }
-    if !s.tiles[i].thread.loaded || !s.tiles[i].flow.stuck { return }
-    let .Some(n) = s.session(s.tiles[i].session) else { return }
-    if !(s.sessions[n].state() is .Fresh | .Failed) { return }
-    s.out.push(.Visit { thread: s.tiles[i].session.clone(), seen: s.sessions[n].finished })
-    s.sessions[n].visited = s.sessions[n].finished
-}
-
 pub fn quiet(m: Msg) -> bool {
     match m {
         .Tick | .Hint(_) | .Hinted(_) | .Hush => true
+        .Ask { act, .. } => act is .Wait
         .Hand(.Over(_) | .Forget(_)) => true
         .Read(.Over { .. } | .Out | .Pull | .Fade) => true
         _ => false
@@ -218,6 +226,7 @@ pub fn quiet(m: Msg) -> bool {
 }
 
 pub fn on(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
+    blud.here.touch(mut s, heard)
     if !quiet(heard) {
         s.due.touch(s.now)
         s.tip.off()
@@ -373,17 +382,7 @@ pub fn on(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) }
         }
         .Write { tile, event } => s.write(tile, event, mut cmds)
-        .Decide { tile, request: _, decision } => s.decide(tile, decision)
-        .Pick { tile, question, value, many } => {
-            let .Some(i) = s.tile_at(tile) else { return }
-            let had = s.tiles[i].picked.contains((question.clone(), value.clone()))
-            let kept: Vec<(str, str)> = []
-            for p in s.tiles[i].picked { if p.0 != question || (many && p.1 != value) { kept.push(p.clone()) } }
-            s.tiles[i].picked = kept
-            if !had { s.tiles[i].picked.push((question, value)) }
-            if !many { s.submit(tile) }
-        }
-        .Submit { tile } => s.submit(tile)
+        .Decide { tile, request, decision } => { if s.tile_at(tile) is .Some(i) { blud.ask.decide(mut s, i, request, decision) } }
         .Over(_) => {}
         .Agents => {
             s.toggle_agents()
@@ -414,7 +413,10 @@ pub fn on(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             .Settle => s.settle_in(mut cmds)
             .Stay => {}
         }
-        .Pair => s.out.push(.Pair)
+        .Pair => {
+            s.host.trouble = ""
+            s.out.push(.Pair)
+        }
         .Find => {
             blud.start.hide(mut s)
             if s.palette.open { s.palette.open = false } else {
@@ -424,12 +426,17 @@ pub fn on(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.palette.open { s.palette.hold(mut cmds, ui.key("root")) } else { s.settle_in(mut cmds) }
         }
         .Search(e) => {
+            let words = s.palette.query.clone()
             match s.palette.take(move e) {
-                .Run(id) => s.run_entry(id, mut cmds)
+                .Run(id) => {
+                    if id.starts_with("s:") { blud.visits.opened(mut s, id[2..].clone(), words) }
+                    s.run_entry(id, mut cmds)
+                }
                 .Beside(id) => {
                     if id.starts_with("s:") { let _ = blud.menu.fetch(mut s, id[2..]) }
                     if !s.desk.spaces.is_empty() && s.desk.spaces[s.desk.at].project != "" && id.starts_with("s:") {
                         let here = s.desk.spaces[s.desk.at].project.clone()
+                        blud.visits.opened(mut s, id[2..].clone(), words)
                         let _ = s.desk.open(id[2..], here)
                         s.settle_in(mut cmds)
                     } else {
@@ -442,7 +449,6 @@ pub fn on(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Tick => {
             s.hand.fresh = 0
-            s.read()
             s.refresh()
             s.tend()
         }
@@ -465,6 +471,18 @@ pub fn on(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             s.go(id, true)
             s.settle_in(mut cmds)
         }
+        .Follow => {
+            s.queues = !s.queues
+            s.arrange()
+        }
+        .Later => {
+            s.host.hushed = true
+            s.host.trouble = ""
+        }
+        .Slash(a) => blud.slash.on(mut s, a)
+        .Page(a) => blud.pages.on(mut s, move a, mut cmds)
+        .Shared(a) => blud.shared.on(mut s, move a, mut cmds)
+        .Ask { tile, act } => blud.ask.on(mut s, tile, move act, mut cmds)
     }
 }
 
@@ -555,6 +573,7 @@ pub fn State.entries(s: State) -> Vec<blud.palette.Entry> {
     for p in s.projects { if !p.archived { out.push(blud.palette.Entry { id: "p:${p.id}", group: .Project, title: p.title.clone() }) } }
     for a in ACTIONS { out.push(blud.palette.Entry { id: "a:${a.0}", group: .Action, title: a.1.clone(), hint: a.2.clone() }) }
     out.push(blud.tell.entry(s))
+    out.push(blud.palette.Entry { id: "a:follow", group: .Action, title: if s.queues { "make enter add to the running turn" } else { "make enter queue while an agent works" }, hint: "" })
     blud.menu.entries(s, mut out)
     out
 }
@@ -598,8 +617,10 @@ priv fn State.run_entry(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
         "solo" => cmds.send(.Solo)
         "seek" => cmds.send(.Read(.Seek))
         "notices" => cmds.send(.Notices)
+        "follow" => cmds.send(.Follow)
         _ => {}
     }
+    if (what == "theme" || what == "notices" || what == "follow") && !s.over.open { s.settle_in(mut cmds) }
 }
 
 pub fn State.escape(s: State) -> Option<Msg> {
@@ -653,8 +674,7 @@ pub fn keys(mut v: ui.View<Msg>, s: State) {
     if s.escape() is .Some(m) { v.key(.Escape, ui.Mods {}, m) }
     if s.desk.focused() is .Some(t) {
         v.key(.Char { ch: 'q' }, alt, .Close(t))
-        v.key(.Char { ch: 'y' }, alt, .Decide { tile: t, request: "", decision: "accept" })
-        v.key(.Char { ch: 'n' }, alt, .Decide { tile: t, request: "", decision: "decline" })
+        blud.ask.keys(mut v, s, t)
     }
 }
 
@@ -675,6 +695,14 @@ priv fn State.answered(mut s: State, move want: Want, body: str) {
         .Send(p) => blud.attach.let_go(mut s, p.shots)
         .Place(shot) => blud.attach.placed(mut s, shot, body)
         .Asset { key, big } => blud.attach.found(mut s, key, big, body)
+        .Before { thread, acts, sends } => blud.before.next(mut s, thread, acts, sends)
+        .Report => blud.here.heard(mut s)
+        .Visit { .. } => {}
+        .Fork(c) => blud.slash.forked(mut s, c.clone())
+        .Side(c) => blud.slash.sent(mut s, c.clone())
+        .Feedback(session) => blud.slash.thanked(mut s, session, body)
+        .Page(a) => blud.pages.answered(mut s, a, body)
+        .Ask(due) => blud.ask.heard(mut s, due, body)
     }
 }
 
@@ -688,16 +716,34 @@ priv fn State.refused(mut s: State, move want: Want, tag: str, why: str) {
         .Send(p) => s.unsent(p, tag, why)
         .Place(shot) => blud.attach.stick(mut s, shot, "the picture could not be uploaded: ${blud.start.first(why)}")
         .Asset { key, big } => blud.attach.lose(mut s, key, big)
+        .Before { sends, .. } => blud.before.refused(mut s, sends, tag, why)
+        .Report => blud.here.missed(mut s)
+        .Visit { session, first, query } => blud.visits.missed(mut s, session, first, query)
+        .Fork(c) => blud.slash.lost(mut s, c.clone(), tag, why)
+        .Side(c) => blud.slash.unsent(mut s, c.clone(), tag, why)
+        .Feedback(session) => blud.slash.unthanked(mut s, session, why)
+        .Page(a) => blud.pages.refused(mut s, a, tag, why)
+        .Ask(due) => blud.ask.refused(mut s, due, tag, why)
     }
 }
 
 pub fn State.hear(mut s: State, move note: blud.link.Note) {
+    s.learn(move note)
+    blud.ask.deal_all(mut s)
+}
+
+priv fn State.learn(mut s: State, move note: blud.link.Note) {
     match move note {
-        .Opened => {}
+        .Opened => {
+            s.out.push(.Rights)
+            blud.stream.anew(mut s)
+            blud.here.anew(mut s)
+        }
         .Synced => {
             s.net = .Open
             blud.tell.synced(mut s)
             blud.attach.synced(mut s)
+            blud.ask.synced(mut s)
             blud.start.synced(mut s)
             let known: Vec<str> = [x.id.clone() for x in s.sessions if !x.settled && x.archived_at == 0]
             let _ = s.desk.prune { id => known.contains(blud.agents.of(id) ?? id) }
@@ -727,7 +773,7 @@ pub fn State.hear(mut s: State, move note: blud.link.Note) {
             for x in sessions { blud.tell.notice(mut s, x.id) }
         }
         .Thread { id, items } => {
-            let .Some(i) = s.tiles.find_index { t => t.session == id } else { return }
+            let .Some(i) = s.tiles.find_index { t => t.session == id } else { return blud.kin.hear(mut s, id, move items) }
             for e in move items { let _ = s.tiles[i].thread.apply(move e) }
             if s.tiles[i].thread.loaded { s.tiles[i].trouble = "" }
             if s.tiles[i].thread.lost { s.reopen(i) }
@@ -735,9 +781,15 @@ pub fn State.hear(mut s: State, move note: blud.link.Note) {
             s.tiles[i].fit(focused)
             s.tend()
         }
-        .ThreadLost { id, why } => { if s.tiles.find_index({ t => t.session == id }) is .Some(i) { s.tiles[i].trouble = "$why click to try again" } }
+        .ThreadLost { id, why } => {
+            blud.kin.lose(mut s, id)
+            if s.tiles.find_index({ t => t.session == id }) is .Some(i) { s.tiles[i].trouble = "$why click to try again" }
+        }
         .NoOlder { id, .. } => { if s.tiles.find_index({ t => t.session == id }) is .Some(i) { s.tiles[i].reaching = "" } }
-        .Providers(part) => blud.start.offered(mut s, part)
+        .Providers(part) => {
+            s.host.hear(part)
+            blud.start.offered(mut s, part)
+        }
         .Reply { ticket, body } => {
             if s.asked.remove(ticket) is .Some(want) { return s.answered(want, body) }
             if !s.families.contains(ticket) { return }
@@ -748,6 +800,11 @@ pub fn State.hear(mut s: State, move note: blud.link.Note) {
             s.tend()
         }
         .Failure { ticket, tag, why } => {
+            if tag == "pair" {
+                s.host.hushed = false
+                s.host.trouble = move why
+                return
+            }
             if s.asked.remove(ticket) is .Some(want) { return s.refused(want, tag, why) }
             if s.families.contains(ticket) {
                 s.families.retain { t => t != ticket }
@@ -760,5 +817,10 @@ pub fn State.hear(mut s: State, move note: blud.link.Note) {
         }
         .Shot(n) => blud.attach.learn(mut s, move n)
         .Rung(id) => s.bell.wanted = move id
+        .Held { id, fresh, items } => blud.stream.heard(mut s, id, fresh, items)
+        .Over { id, why, .. } => blud.stream.over(mut s, id, why)
+        .Rights(all) => s.host.rights = .Some(move all)
+        .Page(n) => blud.pages.learn(mut s, move n)
+        .View(n) => blud.shared.learn(mut s, move n)
     }
 }

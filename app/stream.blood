@@ -1,0 +1,170 @@
+namespace blud.stream
+
+const LINGER: i64 = 10_000
+
+@derive(Eq, Show)
+pub enum What {
+    Theme { session: str, light: bool }
+    Output { session: str, item: str }
+    Folder(str)
+    Tabs
+}
+
+pub struct Held {
+    pub id: u64
+    pub what: What
+    pub over: bool = false
+    pub why: str = ""
+    priv idle: i64 = 0
+    priv screen: blud.screen.Screen = blud.screen.Screen.new()
+}
+
+pub struct Streams {
+    pub held: Vec<Held> = []
+    pub last: u64 = 0
+}
+
+pub fn What.call(w: What) -> blud.commands.Call {
+    match w {
+        .Theme { session, light } => {
+            let look = blud.look.Look.of(if light { .Light } else { .Dark })
+            blud.commands.watch_theme(session, blud.paper.appearance(look), blud.paper.colors(look))
+        }
+        .Output { session, item } => blud.commands.watch_output(session, item)
+        .Folder(folder) => blud.commands.watch_folder(folder)
+        .Tabs => blud.commands.Call { tag: "subscribePreviewEvents", payload: "{}" }
+    }
+}
+
+priv fn stays(w: What) -> i64 { if w is .Output { .. } { 0 } else { LINGER } }
+
+priv fn in_view(s: blud.State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.desk.spaces.is_empty() || s.over.open || s.here.away(s.now) { return out }
+    let f = s.frame()
+    let w = s.desk.spaces[s.desk.at]
+    let free = w.mode is .Canvas
+    for p in s.places() {
+        if s.hand.solo && s.desk.focused() != .Some(p.tile) { continue }
+        let x = if free { p.x } else { p.x - w.strip.scroll }
+        if x >= f.w || x + p.w <= 0.0 || p.y >= f.h || p.y + p.h <= 0.0 { continue }
+        if s.tile_at(p.tile) is .Some(i) { out.push(i) }
+    }
+    out
+}
+
+pub fn at_work(t: blud.Tile, focused: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !t.thread.loaded || t.w < 330.0 || t.h < 240.0 { return out }
+    let room = t.room(focused)
+    let n = t.flow.blocks.len()
+    while n > 0 {
+        n -= 1
+        let b = t.flow.blocks[n]
+        let top = b.top.to_f32() * blud.transcript.LINE - t.flow.offset
+        if top >= room { continue }
+        if top + b.lines.to_f32() * blud.transcript.LINE <= 0.0 { break }
+        let (from, to) = match b.body {
+            .Steps { from, to, .. } => (from, to)
+            .One { row } => (row, row + 1)
+            _ => (0u64, 0u64)
+        }
+        for k in from..to {
+            let r = t.thread.row(k)
+            if r.what is .Command(_) && r.state.busy() { out.push((if r.source == "" { t.session.clone() } else { r.source.clone() }, r.id.clone())) }
+        }
+    }
+    out
+}
+
+priv fn wanted(s: blud.State) -> Vec<What> {
+    let out: Vec<What> = [.Tabs]
+    for i in in_view(s) {
+        let t = s.tiles[i]
+        if s.starting(t.session) is .Some(_) { continue }
+        if s.host.does("htmlPreviewTheme") { out.push(.Theme { session: t.session.clone(), light: s.look.theme is .Light }) }
+        if s.host.does("commandOutputStreaming") {
+            for c in at_work(t, s.desk.focused() == .Some(t.id)) { out.push(.Output { session: c.0.clone(), item: c.1.clone() }) }
+        }
+    }
+    if !s.here.away(s.now) {
+        let folder = s.folder(s.open_session())
+        if folder != "" { out.push(.Folder(folder)) }
+    }
+    out
+}
+
+pub fn tend(mut s: blud.State) {
+    if !(s.net is .Open) { return }
+    let want = wanted(s)
+    let now = s.now
+    let gone: Vec<u64> = []
+    for h in mut s.streams.held {
+        if want.contains(h.what) {
+            h.idle = 0
+            continue
+        }
+        if h.idle == 0 { h.idle = now }
+        if now - h.idle >= stays(h.what) { gone.push(h.id) }
+    }
+    for id in gone { s.out.push(.Drop(id)) }
+    s.streams.held.retain { h => !gone.contains(h.id) }
+    for w in want {
+        if s.streams.held.any({ h => h.what == w }) { continue }
+        s.streams.last += 1
+        s.out.push(.Hold { id: s.streams.last, what: w.clone() })
+        s.streams.held.push(Held { id: s.streams.last, what: w.clone() })
+    }
+}
+
+pub fn anew(mut s: blud.State) { s.streams.held.retain { h => !h.over } }
+
+pub fn folders(s: blud.State) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in s.streams.held { if h.what is .Folder(f) && !h.over { out.push(f.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn show(mut s: blud.State, i: u64, session: str, item: str, fresh: bool, items: Vec<str>) {
+    if fresh { s.streams.held[i].screen = blud.screen.Screen.new() }
+    let last: Option<blud.thread.Output> = .None
+    for one in items {
+        let read = try blud.thread.read_output(std.json.Cursor.new(one))
+        let .Ok(o) = move read else { continue }
+        if o.replace { s.streams.held[i].screen = blud.screen.Screen.new() }
+        s.streams.held[i].screen.write(o.text)
+        last = .Some(blud.thread.Output { text: "", replace: true, clipped: o.clipped || s.streams.held[i].screen.cut, running: o.running })
+    }
+    let .Some(o) = move last else { return }
+    let text = s.streams.held[i].screen.text()
+    for n in 0..s.tiles.len() {
+        if s.tiles[n].session != session && s.tiles[n].thread.find(item) is .None { continue }
+        let _ = s.tiles[n].thread.hear(item, blud.thread.Output { text: text.clone(), replace: true, clipped: o.clipped, running: o.running })
+        let focused = s.desk.focused() == .Some(s.tiles[n].id)
+        s.tiles[n].fit(focused)
+    }
+}
+
+pub fn heard(mut s: blud.State, id: u64, fresh: bool, items: Vec<str>) {
+    let .Some(i) = s.streams.held.find_index({ h => h.id == id }) else { return }
+    match s.streams.held[i].what.clone() {
+        .Theme { .. } => {}
+        .Tabs => {
+            if fresh { blud.shared.anew(mut s) }
+            for one in items { let _ = try blud.shared.event(mut s, one) }
+        }
+        .Output { session, item } => show(mut s, i, session, item, fresh, items)
+        .Folder(folder) => {
+            let r = if s.repos.get_view_str(folder) is .Some(was) { was.to_owned() } else { blud.repo.Repo {} }
+            for one in items { r.hear(one) }
+            s.repos.insert(folder, r)
+        }
+    }
+}
+
+pub fn over(mut s: blud.State, id: u64, why: str) {
+    let .Some(i) = s.streams.held.find_index({ h => h.id == id }) else { return }
+    s.streams.held[i].over = true
+    s.streams.held[i].why = why.clone()
+}

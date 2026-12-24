@@ -21,6 +21,9 @@ fn draw(_w: Win, s: blud.State, mut v: ui.View<blud.Msg>) {
         blud.start.draw(mut v, s)
         blud.menu.draw(mut v, s)
         blud.attach.draw(mut v, s)
+        blud.host.draw(mut v, s)
+        blud.pages.draw(mut v, s)
+        blud.shared.draw(mut v, s)
         blud.tip.draw(mut v, s)
     }
     blud.keys(mut v, s)
@@ -30,42 +33,52 @@ fn shell(s: blud.State, mut sh: ui.app.Shell<Win, blud.Msg>) {
     sh.window(.Main, blud.tell.title(s), 1440.0, 900.0)
     sh.on_change { info => .Size(info) }
     sh.every("tick", std.time.millis(1000), .Tick)
+    if blud.ask.waking(s) { sh.every("ask", std.time.millis(100), .Ask { tile: 0, act: .Wait }) }
     if s.read.moving() { sh.every("pull", std.time.millis(16), .Read(.Pull)) }
     if s.read.fading() { sh.every("fade", std.time.millis(110), .Read(.Fade)) }
 }
 
 priv fn call(s: blud.State, e: blud.Effect) -> Option<blud.commands.Call> needs { std.sys.Random } fails { std.os.Errno } {
     match e {
-        .Send { thread, text, steer, files, .. } => .Some(blud.commands.send(blud.commands.Message {
+        .Send { thread, text, steer, files, fresh, plan, .. } => .Some(blud.commands.send(blud.commands.Message {
             thread: thread.clone()
             id: blud.commands.new_id()?
             text: text.clone()
-            delivery: if steer { .Auto } else { .Queue }
+            delivery: s.delivery(thread, steer)
             model: if steer { .None } else { blud.menu.next_model(s, thread) }
             files: files.clone()
+            fresh
+            plan: plan.clone()
         })?)
-        .Decide { thread, request, decision } => .Some(blud.commands.decide(thread, request, blud.commands.Decision.parse(decision) ?? .Decline)?)
-        .Answer { thread, request, answers } => .Some(blud.commands.answer(thread, request, answers)?)
         .Stop(thread) => .Some(blud.commands.stop(thread)?)
         .StopAgent { thread, run, agent } => .Some(blud.commands.stop_agent(thread, run, agent)?)
         .Item { session, item, .. } => .Some(blud.commands.turn_item(session, item))
         .Family(thread) => .Some(blud.commands.family(thread))
-        .Visit { thread, seen } => .Some(blud.commands.visit(thread, seen, true)?)
+        .Visit { thread, seen, first, query, .. } => .Some(blud.commands.visit(thread, seen, first, query)?)
         .Launch { launch, .. } => .Some(blud.commands.launch(blud.commands.Launch { message: blud.commands.new_id()?, ..launch.clone() })?)
         .Refs { folder, query, .. } => .Some(blud.commands.refs(folder, query))
-        .Change { session, what, .. } => .Some(blud.menu.call(session, what)?)
+        .Change { session, what, .. } => .Some(if what is .Pin { blud.commands.pin(session, blud.pins.top(s))? } else { blud.menu.call(session, what)? })
         .Past { settled, now, .. } => .Some(if settled { blud.commands.older_settled(now, "", 50) } else { blud.commands.archived() })
         .Place { mime, bytes, .. } => .Some(blud.commands.upload(blud.attach.named(mime), mime, bytes))
         .Asset { file, .. } => .Some(blud.commands.asset(file))
         .Toss(file) => .Some(blud.commands.toss(file))
+        .Act { act, .. } => .Some(act.call()?)
+        .Report { report, .. } => .Some(blud.commands.report(report))
+        .Feedback { session, reason, .. } => .Some(blud.commands.feedback(session, reason))
+        .StopFlow { thread, agent } => .Some(blud.commands.stop_flow(thread, agent))
+        .Page { ask, .. } => blud.pages.call(s, ask, blud.commands.new_id()?)
+        .Ask { job, .. } => .Some(blud.ask.call(s, job)?)
         _ => .None
     }
 }
 
-priv struct Hands { shots: std.sync.Channel<blud.attach.Job>, bells: std.sync.Channel<blud.tell.Word> }
+priv struct Hands { shots: std.sync.Channel<blud.attach.Job>, bells: std.sync.Channel<blud.tell.Word>, pages: blud.live.Line<blud.cdp.Order>, views: blud.live.Line<blud.browser.Order>, picks: std.sync.Channel<blud.browser.Pick> }
 
-priv fn Hands.release(move h: Hands) {
-    let Hands { shots, bells } = move h
+priv fn Hands.release(move h: Hands) needs { std.sys.Poll } {
+    let Hands { shots, bells, pages, views, picks } = move h
+    pages.finish()
+    views.finish()
+    std.sync.Channel.release(move picks)
     std.sync.Channel.release(move shots)
     std.sync.Channel.release(move bells)
 }
@@ -76,13 +89,14 @@ priv fn perform(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.h
             .Watch(id) => { if link is .Some(l) { l.ask(.Watch(id.clone())) } }
             .Unwatch(id) => { if link is .Some(l) { l.ask(.Unwatch(id.clone())) } }
             .Pair => { if link is .Some(l) { l.ask(.Pair) } }
-            .Older { session, cursor } => { let _ = asks.try_send(blud.history.Ask { session: session.clone(), cursor: cursor.clone() }) }
+            .Older { session, cursor } => { let _ = asks.try_send(.Older { session: session.clone(), cursor: cursor.clone() }) }
             .Copy(text) => { let _ = r.with_window(.Main, { mut w => { let _ = w.clipboard_write(text) } }) }
             .Paste(tile) => {
                 let text = ""
                 let _ = r.with_window(.Main, { mut w => text = w.clipboard_read() ?? "" })
                 if text != "" {
                     s.paste(tile, text)
+                    text.zeroize()
                     r.invalidate(.Main)
                 } else if link is .Some(_) {
                     blud.attach.look_for(mut s, tile)
@@ -90,7 +104,7 @@ priv fn perform(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.h
                 }
             }
             .Browse(address) => {
-                let trouble = blud.open.browse(address)
+                let trouble = blud.open.browse(blud.open.whole(address))
                 if trouble != "" { s.read.tell(s.desk.focused() ?? 0, trouble) }
             }
             .Show { tile, folder, path, line } => {
@@ -99,6 +113,27 @@ priv fn perform(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.h
             }
             .Shot(job) => { let _ = hands.shots.try_send(job.clone()) }
             .Tell(word) => { let _ = hands.bells.try_send(word.clone()) }
+            .Hold { id, what } => {
+                let c = what.call()
+                if link is .Some(l) { l.ask(.Hold { id, tag: c.tag.clone(), payload: c.payload.clone() }) }
+            }
+            .Drop(id) => { if link is .Some(l) { l.ask(.Drop(id)) } }
+            .Rest(id) => { if link is .Some(l) { l.ask(.Rest(id.clone())) } }
+            .Wake(id) => { if link is .Some(l) { l.ask(.Wake(id.clone())) } }
+            .Rights => { let _ = asks.try_send(.Rights) }
+            .Draw(order) => hands.pages.ask(order.clone())
+            .View(order) => hands.views.ask(order.clone())
+            .Choose(pick) => { let _ = hands.picks.try_send(pick.clone()) }
+            .PasteView { thread, hidden } => {
+                let text = ""
+                let _ = r.with_window(.Main, { mut w => text = w.clipboard_read() ?? "" })
+                blud.shared.paste(mut s, thread, hidden, text)
+            }
+            .PastePage(key) => {
+                let text = ""
+                let _ = r.with_window(.Main, { mut w => text = w.clipboard_read() ?? "" })
+                blud.pages.paste(mut s, key, text)
+            }
             _ => {
                 let ticket = match e {
                     .Launch { ticket, .. } => ticket
@@ -109,14 +144,20 @@ priv fn perform(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.h
                     .Send { ticket, .. } if ticket > 0 => ticket
                     .Place { ticket, .. } => ticket
                     .Asset { ticket, .. } => ticket
-                    .Toss(_) | .Visit { .. } => s.expect(.Quiet)
+                    .Visit { ticket, .. } => ticket
+                    .Act { ticket, .. } => ticket
+                    .Report { ticket, .. } => ticket
+                    .Feedback { ticket, .. } => ticket
+                    .Toss(_) => s.expect(.Quiet)
+                    .Page { ticket, .. } => ticket
+                    .Ask { ticket, .. } => ticket
                     _ => s.ticket()
                 }
                 let made = try call(s, e)
                 if e is .Family(_) { s.families.push(ticket) }
-                match made {
+                match move made {
                     .Ok(.Some(c)) => {
-                        if link is .Some(l) { l.ask(.Call { ticket, tag: c.tag.clone(), payload: c.payload.clone() }) } else {
+                        if link is .Some(l) { l.ask(.Call { ticket, tag: c.tag.clone(), payload: std.mem.take(mut c.payload) }) } else {
                             blud.demo.answer(mut s, e)
                             r.invalidate(.Main)
                         }
@@ -127,6 +168,15 @@ priv fn perform(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.h
             }
         }
     }
+}
+
+priv fn tend(mut s: blud.State, visible: bool) {
+    s.here.see(visible, s.now)
+    blud.slash.tend(mut s)
+    blud.watch.tend(mut s)
+    blud.stream.tend(mut s)
+    blud.visits.tend(mut s)
+    blud.here.tend(mut s)
 }
 
 priv fn wall() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
@@ -143,7 +193,7 @@ priv fn Snap.read() -> Snap needs { std.sys.Env } {
     }
 }
 
-priv fn run(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.history.Ask>, hands: Hands, jobs: std.sync.Channel<str>, move memory: blud.memory.Memory, light: bool, forced: f32, fonts: str, snap: Snap) needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+priv fn run(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.history.Ask>, hands: Hands, jobs: std.sync.Channel<str>, move memory: blud.memory.Memory, light: bool, forced: f32, fonts: str, snap: Snap) needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, blud.here.Eyes } {
     let r = ui.app.Runner.open<Win, blud.Msg>()
     defer r.close()
     for cut in blud.look.CUTS { r.font(cut.0, "$fonts/OpenMonoKinky-${cut.1}.ttf") }
@@ -170,6 +220,11 @@ priv fn run(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.histo
         }
     } else {
         s.recall(move memory)
+        s.here.touched = s.now
+        if s.here.id == "" {
+            s.here.id = blud.commands.new_id() ?? ""
+            s.due.touch(s.now)
+        }
     }
     let baked: f32 = 0.0
     let dyed = light
@@ -191,12 +246,23 @@ priv fn run(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.histo
                 r.invalidate(.Main)
             }
             blud.attach.tend(mut s)
+            tend(mut s, blud.here.Eyes.suspended(r.window_handle(.Main)) == 0)
+            blud.pages.tend(mut s)
+            blud.shared.tend(mut s)
             if blud.tell.take(mut s) is .Some(word) { s.out.push(.Tell(word)) }
             let wanted = std.mem.take(mut s.bell.wanted)
             if wanted != "" { let _ = r.send(mut s, .Main, .Raise(wanted), blud.on) }
         }
+        for m in std.mem.take(mut s.calls) { let _ = r.send(mut s, .Main, m.clone(), blud.on) }
         if !s.pics.fresh.is_empty() || !s.pics.spent.is_empty() {
             let _ = r.with_window(.Main, { mut w => blud.attach.bake(mut s, mut w) })
+            r.invalidate(.Main)
+        }
+        if blud.pages.due(s) || blud.shared.due(s) {
+            let _ = r.with_window(.Main, { mut w =>
+                blud.pages.bake(mut s, mut w)
+                blud.shared.bake(mut s, mut w)
+            })
             r.invalidate(.Main)
         }
         if snap.path != "" {
@@ -249,14 +315,14 @@ priv fn find_fonts() -> str needs { std.sys.Fs } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, blud.link.UiWake } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, blud.link.UiWake, blud.here.Eyes, blud.cdp.Pair, std.sys.ProcSys } {
         let fonts = std.sys.Env.var("BLUD_FONTS") ?? find_fonts()
         let light = std.sys.Env.var("BLUD_THEME") is .Some(t) && t == "light"
         let forced = (std.num.parse_f64(std.sys.Env.var("BLUD_SCALE") ?? "0") ?? 0.0).to_f32()
         if std.sys.Env.var("BLUD_DEMO") is .Some(_) {
             let none: std.sync.Channel<str> = std.sync.Channel.new(1)
             let asks: std.sync.Channel<blud.history.Ask> = std.sync.Channel.new(8)
-            let hands = Hands { shots: std.sync.Channel.new(1), bells: std.sync.Channel.new(1) }
+            let hands = Hands { shots: std.sync.Channel.new(1), bells: std.sync.Channel.new(1), pages: blud.live.Line.open(), views: blud.live.Line.open(), picks: std.sync.Channel.new(4) }
             run(.None, asks, hands, none, blud.memory.Memory {}, light, forced, fonts, Snap.read())
             std.sync.Channel.release(move asks)
             std.sync.Channel.release(move none)
@@ -281,7 +347,8 @@ pub fn main() -> u8 {
         let jobs: std.sync.Channel<str> = std.sync.Channel.new(8)
         let troubles: std.sync.Channel<std.sys.IoError> = std.sync.Channel.new(8)
         let asks: std.sync.Channel<blud.history.Ask> = std.sync.Channel.new(32)
-        let hands = Hands { shots: std.sync.Channel.unbounded(), bells: std.sync.Channel.new(16) }
+        let hands = Hands { shots: std.sync.Channel.unbounded(), bells: std.sync.Channel.new(16), pages: blud.live.Line.open(), views: blud.live.Line.open(), picks: std.sync.Channel.new(4) }
+        let setup = blud.cdp.Setup.read()
         let write = save_to is .Some(_)
         let wayland = (std.sys.Env.var("WAYLAND_DISPLAY") ?? "") != ""
         let desktop = blud.tell.desktop()
@@ -292,17 +359,26 @@ pub fn main() -> u8 {
             let past = fork { blud.history.serve(link, asks, places) }
             let eyes = fork { blud.attach.serve(link, hands.shots, places, wayland) }
             let voice = fork { blud.tell.serve(link, hands.bells, desktop, pid) }
+            let pen = fork { blud.cdp.serve(link, hands.pages, places, setup) }
+            let lens = fork { blud.browser.serve(link, hands.views, places, setup.home) }
+            let hand = fork { blud.browser.choose(link, hands.picks) }
             run(.Some(link), asks, hands, jobs, move memory, light, forced, fonts, snap)
             link.shut()
             jobs.close()
             asks.close()
             hands.shots.close()
             hands.bells.close()
+            hands.pages.shut()
+            hands.views.shut()
+            hands.picks.close()
             std.tasks.Task.join_ok(move net)
             std.tasks.Task.join_ok(move keeper)
             std.tasks.Task.join_ok(move past)
             std.tasks.Task.join_ok(move eyes)
             std.tasks.Task.join_ok(move voice)
+            std.tasks.Task.join_ok(move pen)
+            std.tasks.Task.join_ok(move lens)
+            std.tasks.Task.join_ok(move hand)
         }
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move asks)

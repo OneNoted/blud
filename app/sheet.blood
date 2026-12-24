@@ -1,0 +1,579 @@
+namespace blud.sheet
+
+const PAD: f32 = 12.0
+const HEAD: f32 = 18.0
+const ROW: f32 = 20.0
+const PICK: f32 = 24.0
+const FIELD: f32 = 34.0
+const BOX: f32 = 28.0
+const GAP: f32 = 8.0
+const CELL: f32 = blud.transcript.CELL
+const LEAST: f32 = 100.0
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Ink, Soft, Faint, Code, Red }
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Words, Pick, Field }
+
+@derive(Eq)
+pub struct Line {
+    pub shape: Shape = .Words
+    pub words: str = ""
+    pub mark: str = ""
+    pub tone: Tone = .Ink
+    pub face: u8 = blud.look.TEXT
+    pub x: f32 = 0.0
+    pub on: bool = false
+    pub act: Option<blud.ask.Act> = .None
+    pub n: u64 = 0
+}
+
+@derive(Eq)
+pub struct Button {
+    pub label: str
+    pub key: str = ""
+    pub act: blud.ask.Act
+    pub main: bool = false
+    pub live: bool = true
+}
+
+pub struct Sheet {
+    pub key: str = ""
+    pub stamp: u64 = 0
+    pub title: str = ""
+    pub count: str = ""
+    pub lines: Vec<Line> = []
+    pub from: u64 = 0
+    pub seen: u64 = 0
+    pub buttons: Vec<Button> = []
+    pub folds: Vec<u64> = []
+    pub said: Vec<str> = []
+    pub hint: str = ""
+    pub ghost: str = ""
+    pub back: str = ""
+    pub tall: f32 = 0.0
+}
+
+priv fn Line.h(l: Line) -> f32 {
+    match l.shape {
+        .Words => ROW
+        .Pick => PICK
+        .Field => FIELD
+    }
+}
+
+priv fn cells(t: blud.Tile) -> u64 { std.num.max((inner(t) / CELL).floor(), 8.0).to_u64() }
+
+priv fn inner(t: blud.Tile) -> f32 { t.w - blud.look.PAD * 2.0 + 12.0 - PAD * 2.0 }
+
+pub fn write(mut out: Vec<Line>, words: str, cells: u64, tone: Tone, face: u8, x: f32) {
+    let room = std.num.max(cells - std.num.min((x / CELL).ceil().to_u64(), cells - 4), 4)
+    for l in blud.composer.wrap(words, room) { out.push(Line { words: words[l.from..l.to].clone(), tone, face, x }) }
+}
+
+priv fn prose(mut out: Vec<Line>, words: str, cells: u64, tone: Tone, x: f32, most: u64) {
+    let room = std.num.max(cells - std.num.min((x / CELL).ceil().to_u64(), cells - 4), 4)
+    let p = blud.prose.layout(words, blud.prose.Want { columns: room })
+    let end = if p.lines.len() <= most + 1 { p.lines.len() } else { most }
+    for k in 0..end {
+        let code = p.lines[k].kind is .Code
+        out.push(Line { words: p.say(k), tone: if code { .Code } else { tone }, face: if p.lines[k].kind is .Heading(_) { blud.look.STRONG } else { blud.look.TEXT }, x })
+    }
+    if end < p.lines.len() { out.push(Line { words: "${p.lines.len() - end} more lines, choose it to see them", tone: .Faint, face: blud.look.NOTE, x }) }
+}
+
+priv fn hides(c: u32, before: u32) -> bool {
+    if c == '\n' || c == '\t' { return false }
+    if c < 32 || c >= 127 && c < 160 { return true }
+    if c == 0xad || c == 0x34f || c == 0x61c || c == 0x3164 || c == 0xffa0 || c == 0xfeff { return true }
+    if c == 0x200d || c == 0xfe0e || c == 0xfe0f { return before < 0x2190 && !(c == 0xfe0f && (before >= '0' && before <= '9' || before == '#' || before == '*')) }
+    c >= 0x115f && c <= 0x1160 || c >= 0x17b4 && c <= 0x17b5 || c >= 0x180b && c <= 0x180f || c >= 0x200b && c <= 0x200f || c >= 0x2028 && c <= 0x202e
+        || c >= 0x2060 && c <= 0x206f || c >= 0xfe00 && c <= 0xfe0d || c >= 0xfff0 && c <= 0xfffb || c >= 0xe0000 && c <= 0xe0fff
+}
+
+pub fn open_up(text: str) -> (str, bool) {
+    let out = std.text.with_capacity(text.len())
+    let some = false
+    let before: std.text.Char = 0
+    for c in text.chars() {
+        if hides(c, before) {
+            some = true
+            let hex = ""
+            std.text.push_hex_u64_upper(mut hex, c.to_u64(), 4)
+            out.push(if c == '\r' { "<\\r>" } else if c == 27 { "<\\e>" } else if c == 8 { "<\\b>" } else { "<U+$hex>" })
+        } else {
+            out.push_scalar(c)
+        }
+        before = c
+    }
+    (out, some)
+}
+
+const LAST: [str; 5] = ["accept", "decline", "acceptForSession", "acceptAlways", "cancel"]
+
+priv fn wish(c: blud.thread.Choice) -> (str, str) {
+    let label = std.text.lower(c.label)
+    match c.decision {
+        "accept" => (if label == "" || label == "accept" || label == "allow" { "approve" } else { label }, "alt y")
+        "decline" => (if label == "" { "decline" } else { label }, "alt n")
+        "acceptForSession" => (if label == "" || label == "always allow this session" { "allow this session" } else { label }, "")
+        "acceptAlways" => (if c.project { "always in this project" } else if label == "" { "always allow" } else { label }, "")
+        _ => (if label == "" { c.decision.clone() } else { label }, "")
+    }
+}
+
+pub fn wishes(a: blud.thread.Ask) -> Vec<blud.thread.Choice> {
+    let out: Vec<blud.thread.Choice> = []
+    for want in LAST { for c in a.choices { if c.decision == want { out.push(c.clone()) } } }
+    out
+}
+
+priv fn wants(a: blud.thread.Ask, here: str) -> str {
+    if !a.hooks.is_empty() { return "wants to run this repository's push hooks" }
+    let where = if a.folder == "" || a.folder == here { "" } else { " in ${a.folder}" }
+    match a.kind {
+        "command" => "wants to run this$where"
+        "file-change" => "wants to change files$where"
+        "file-read" => "wants to read this$where"
+        "permission" => "wants a permission$where"
+        "mcp-elicitation" => if a.app == "" { "wants to go ahead with this" } else { "wants to use ${a.app}" }
+        _ => "needs your approval$where"
+    }
+}
+
+const RULE: str = "you gave full access, but a rule in the agent's own settings asks before this. remove that rule to stop these questions"
+const CHECK: str = "you gave full access, but the agent still stops for a few safety checks of its own, such as a delete it can't be sure about"
+const DEAD: str = "the agent that asked is no longer running, so nothing can answer this. stop it, then send a message to start again"
+
+priv fn approval(s: blud.State, i: u64, a: blud.thread.Ask, mut out: Sheet) {
+    let t = s.tiles[i]
+    let n = cells(t)
+    let f = t.asking.front
+    let here = s.folder(f.thread)
+    out.title = wants(a, if here == "" { t.thread.folder } else { here })
+    if a.hooks.is_empty() {
+        let (words, hidden) = open_up(if a.text == "" { if a.reason == "" { a.kind } else { a.reason } } else { a.text })
+        write(mut out.lines, words, n, if a.kind == "command" { .Code } else { .Ink }, blud.look.TEXT, 0.0)
+        if hidden { write(mut out.lines, "what stands in < > is there but would not show", n, .Red, blud.look.NOTE, 0.0) }
+    } else {
+        for h in a.hooks { write(mut out.lines, "${h.0}: ${open_up(h.1).0}", n, .Code, blud.look.TEXT, 0.0) }
+    }
+    if a.reason != "" && a.text != "" { write(mut out.lines, open_up(a.reason).0, n, .Soft, blud.look.NOTE, 0.0) }
+    if a.full != "" { write(mut out.lines, if a.full == "ask_rule" { RULE } else { CHECK }, n, .Faint, blud.look.NOTE, 0.0) }
+    let live = a.can is .Live
+    if !live {
+        write(mut out.lines, if a.why == "" { DEAD } else { "$DEAD (${a.why})" }, n, .Red, blud.look.TEXT, 0.0)
+        out.buttons.push(Button { label: "stop it", act: .Halt(f.thread.clone()) })
+        return
+    }
+    for c in wishes(a) {
+        let w = wish(c)
+        if c.warning != "" { write(mut out.lines, "${w.0}: ${c.warning}", n, .Red, blud.look.NOTE, 0.0) }
+        out.buttons.push(Button { label: w.0.clone(), key: w.1.clone(), act: .Decide { key: f.key.clone(), decision: c.decision.clone() }, main: c.decision == "accept" })
+    }
+    let offered = a.choices.any { c => c.decision == "accept" }
+    out.ghost = "say what it should do instead"
+    out.hint = if t.draft.is_blank() { if offered { "alt y approves" } else { "" } } else if a.feedback { "enter declines and says this" } else if f.name != "" { "enter declines, then tells it this" } else { "enter declines, then sends this" }
+}
+
+priv fn asks_for(q: blud.thread.Question) -> str {
+    if !q.many { return "" }
+    if q.least > 1 { "choose at least ${q.least}" } else { "choose any" }
+}
+
+priv fn asked(s: blud.State, i: u64, a: blud.thread.Ask, mut out: Sheet) {
+    let t = s.tiles[i]
+    let n = cells(t)
+    let f = t.asking.front
+    let at = std.num.min(t.asking.at, a.questions.len() - 1)
+    let q = a.questions[at]
+    let key = blud.ask.keyed(f, q)
+    let more = asks_for(q)
+    out.stamp = 1
+    out.title = if q.head == "" || std.text.lower(q.head) == "question" { "has a question for you" } else { "asks: ${q.head}" }
+    if a.questions.len() > 1 { out.count = "question ${at + 1} of ${a.questions.len()}" }
+    prose(mut out.lines, q.text, n, .Ink, 0.0, 400)
+    if more != "" { out.lines.push(Line { words: more, tone: .Soft, face: blud.look.NOTE }) }
+    let dead = a.can is .Dead
+    let typed = q.custom && !blud.ask.text_for(t, key, q).trim_view().is_empty()
+    let picks = blud.ask.picks_for(t, key)
+    for k in 0..q.picks.len() {
+        let p = q.picks[k]
+        let on = !typed && picks.contains(p.value)
+        let mark = if q.many { if on { "[x]" } else { "[ ]" } } else { "" }
+        out.lines.push(Line { shape: .Pick, words: p.label.clone(), mark: if k < 9 { "${k + 1} $mark" } else { "  $mark" }, on, act: if dead { .None } else { .Some(.Choose { key: f.key.clone(), n: k }) } })
+        let x = 16.0 + (if q.many { 5.0 } else { 2.0 }) * CELL
+        if p.note != "" && p.note != p.label { prose(mut out.lines, p.note, n, .Soft, x, 40) }
+        if p.preview != "" { prose(mut out.lines, p.preview, n, .Soft, x, if on || t.asking.whole { 400 } else { 6 }) }
+    }
+    if dead {
+        write(mut out.lines, if a.why == "" { DEAD } else { "$DEAD (${a.why})" }, n, .Red, blud.look.TEXT, 0.0)
+        out.buttons.push(Button { label: "stop it", act: .Halt(f.thread.clone()) })
+        if a.dismissible { out.buttons.push(Button { label: "dismiss", act: .Drop(f.key.clone()) }) }
+        return
+    }
+    let last = at + 1 >= a.questions.len()
+    let given = blud.ask.given(t, q)
+    let none = given == .Many([])
+    let skips = q.must == .Some(false) && (given is .Nothing || given == .Words(""))
+    out.buttons.push(Button { label: if skips { "skip" } else if none { "none of these" } else if last { "answer" } else { "next" }, key: "enter", act: .Go(f.key.clone()), main: true, live: blud.ask.passes(t, q) })
+    if at > 0 { out.buttons.push(Button { label: "back", act: .Before(f.key.clone()) }) }
+    if q.must == .Some(false) && !skips { out.buttons.push(Button { label: "skip this one", act: .Skip(f.key.clone()) }) }
+    if a.dismissible { out.buttons.push(Button { label: "dismiss", act: .Drop(f.key.clone()) }) }
+    out.ghost = if !q.custom { "choose above" } else if q.picks.is_empty() { "your answer" } else { "or your own answer" }
+    let does = if last { "answers" } else { "goes to the next question" }
+    out.hint = if skips { "enter skips it" } else if blud.ask.passes(t, q) { "enter $does" } else if q.picks.is_empty() { "enter $does" } else { "a number picks, enter $does" }
+}
+
+priv fn fields(t: blud.Tile, n: u64, mut out: Sheet) {
+    for k in 0..t.asking.fields.len() {
+        let f = t.asking.fields[k]
+        if t.asking.fields.len() > 1 || f.key != "" { write(mut out.lines, "${f.label}${if f.optional { ", optional" } else { "" }}", n, .Soft, blud.look.TEXT, 0.0) }
+        out.lines.push(Line { shape: .Field, n: k })
+    }
+}
+
+priv fn secret(s: blud.State, i: u64, c: blud.card.Card, mut out: Sheet) {
+    let t = s.tiles[i]
+    let n = cells(t)
+    let key = t.asking.front.key
+    out.stamp = 2
+    out.title = "needs a secret: ${c.label}"
+    if c.reason != "" { write(mut out.lines, open_up(c.reason).0, n, .Ink, blud.look.TEXT, 0.0) }
+    fields(t, n, mut out)
+    write(mut out.lines, if !c.file { "kept on this machine. the agent can use it but never sees it" } else if c.named { "kept out of the chat, in private files its commands can read for 24 hours" } else { "kept out of the chat, in a private file its commands can read for 24 hours" }, n, .Faint, blud.look.NOTE, 0.0)
+    out.buttons.push(Button { label: "save", key: "enter", act: .Go(key.clone()), main: true, live: blud.card.ready(t.asking.fields) })
+    out.buttons.push(Button { label: "decline", act: .Drop(key.clone()) })
+    if blud.open.web(c.url) { out.buttons.push(Button { label: "open ${blud.card.site(c.url)}", act: .Browse(c.url.clone()) }) }
+    out.hint = if t.asking.on is .Some(_) { "enter saves the secret" } else if t.draft.is_blank() { "" } else { "enter sends this as a message, not as the secret" }
+}
+
+priv fn machine_rows(s: blud.State, i: u64, c: blud.card.Card, mut out: Sheet) {
+    let t = s.tiles[i]
+    let n = cells(t)
+    let key = t.asking.front.key
+    let .Some(all) = t.asking.machines else {
+        out.lines.push(Line { words: "asking your machines", tone: .Faint, face: blud.look.NOTE })
+        return
+    }
+    for m in all {
+        let shut = m.reason != "" && !m.asks
+        let on = t.asking.machine == m.id && !shut
+        out.lines.push(Line { shape: .Pick, words: if shut { "${m.name}: ${m.reason}" } else if c.kind is .Link { "${m.name}, linked already" } else { m.name.clone() }, mark: if on { "[x]" } else { "[ ]" }, on, tone: if shut { .Faint } else { .Ink }, act: if shut { .None } else { .Some(.Machine { key: key.clone(), id: m.id.clone() }) } })
+        if !on || !m.asks { continue }
+        if m.projects.is_empty() { write(mut out.lines, "no project there matches this one. add it on ${m.name} first, then ask again", n, .Soft, blud.look.NOTE, CELL * 4.0) }
+        for p in m.projects { out.lines.push(Line { shape: .Pick, words: "in ${p.1}", mark: if t.asking.project == p.0 { "[x]" } else { "[ ]" }, on: t.asking.project == p.0, x: CELL * 4.0, act: .Some(.Project { key: key.clone(), id: p.0.clone() }) }) }
+    }
+}
+
+priv fn link(s: blud.State, i: u64, c: blud.card.Card, mut out: Sheet) {
+    let t = s.tiles[i]
+    let n = cells(t)
+    let key = t.asking.front.key
+    out.stamp = 2
+    out.title = if c.url == "" { "wants to link another machine" } else { "wants to link ${blud.card.site(c.url)}" }
+    if c.reason != "" { write(mut out.lines, open_up(c.reason).0, n, .Ink, blud.look.TEXT, 0.0) }
+    if c.hint != "" { write(mut out.lines, "you called it \"${c.hint}\"", n, .Soft, blud.look.NOTE, 0.0) }
+    machine_rows(s, i, c, mut out)
+    let picked = t.asking.machine != "" && t.asking.machines is .Some(all) && all.any({ m => m.id == t.asking.machine })
+    if !picked {
+        fields(t, n, mut out)
+        write(mut out.lines, "make the code on that machine: settings, sharing and access, create link", n, .Faint, blud.look.NOTE, 0.0)
+        out.lines.push(Line { words: "what agents here may do there", tone: .Soft })
+        for a in blud.card.ACCESS { out.lines.push(Line { shape: .Pick, words: a.1.clone(), mark: if t.asking.access == a.0 { "[x]" } else { "[ ]" }, on: t.asking.access == a.0, act: .Some(.Access(a.0.clone())) }) }
+    }
+    if t.asking.on is .Some(_) { out.hint = "enter links it" }
+    out.buttons.push(Button { label: if picked { "use this link" } else { "link" }, act: .Go(key.clone()), main: true, live: picked || (blud.ask.link_address(s, i) != "" && t.asking.fields.any({ f => f.key == "code" && !f.empty() })) })
+    out.buttons.push(Button { label: "decline", act: .Drop(key.clone()) })
+}
+
+priv fn moving(s: blud.State, i: u64, c: blud.card.Card, mut out: Sheet) {
+    let t = s.tiles[i]
+    let n = cells(t)
+    let key = t.asking.front.key
+    out.stamp = 2
+    out.title = "wants to move this session to another machine"
+    write(mut out.lines, "it moves with its conversation and its code, uncommitted changes too. this copy becomes read-only", n, .Soft, blud.look.TEXT, 0.0)
+    if c.reason != "" { write(mut out.lines, "then: ${open_up(c.reason).0}", n, .Soft, blud.look.NOTE, 0.0) }
+    machine_rows(s, i, c, mut out)
+    if t.asking.machines is .Some(all) && all.is_empty() { write(mut out.lines, "no other machine is linked. link one first, in T3 Code or by asking the agent", n, .Ink, blud.look.TEXT, 0.0) }
+    let to = blud.ask.target(s, i)
+    out.buttons.push(Button { label: "move", act: .Go(key.clone()), main: true, live: to is .Some(m) && (!m.asks || t.asking.project != "") })
+    out.buttons.push(Button { label: "not now", act: .Drop(key.clone()) })
+}
+
+priv fn report(t: blud.Tile, c: blud.card.Card, mut out: Sheet) {
+    let n = cells(t)
+    let key = t.asking.front.key
+    out.stamp = 2
+    out.title = "wants to send this report to the T3 team"
+    write(mut out.lines, "this is everything that leaves your machine, and only if you send it", n, .Soft, blud.look.NOTE, 0.0)
+    for r in c.report { write(mut out.lines, "${r.0}: ${open_up(r.1).0}", n, .Ink, blud.look.TEXT, 0.0) }
+    if !c.talk.is_empty() { out.lines.push(Line { shape: .Pick, words: "include what you and the agent wrote", mark: if t.asking.include { "[x]" } else { "[ ]" }, on: t.asking.include, act: .Some(.Include) }) }
+    for l in if t.asking.include && !c.talk.is_empty() { c.talk } else { c.outline } { write(mut out.lines, open_up(l).0, n, .Soft, blud.look.TEXT, 0.0) }
+    out.buttons.push(Button { label: "send", act: .Go(key.clone()), main: true })
+    out.buttons.push(Button { label: "don't send", act: .Drop(key.clone()) })
+}
+
+priv fn sign(t: blud.Tile, c: blud.card.Card, mut out: Sheet) {
+    let n = cells(t)
+    let key = t.asking.front.key
+    out.stamp = 2
+    out.title = "needs you to sign in to ${c.label}"
+    if t.asking.page == "" {
+        write(mut out.lines, "the agent can't use this server before you do. you finish it in your browser", n, .Ink, blud.look.TEXT, 0.0)
+        out.buttons.push(Button { label: "sign in", act: .Go(key.clone()), main: true })
+    } else {
+        write(mut out.lines, "approve it at ${blud.card.site(t.asking.page)}. your browser then opens a page that may not load: copy that page's address and paste it here", n, .Ink, blud.look.TEXT, 0.0)
+        fields(t, n, mut out)
+        if t.asking.on is .Some(_) { out.hint = "enter finishes the sign-in" }
+        out.buttons.push(Button { label: "finish", key: "enter", act: .Go(key.clone()), main: true, live: blud.card.ready(t.asking.fields) })
+        out.buttons.push(Button { label: "open the page again", act: .Browse(t.asking.page.clone()) })
+    }
+    out.buttons.push(Button { label: "not now", act: .Later(key.clone()) })
+}
+
+priv fn plan(t: blud.Tile, mut out: Sheet) {
+    let key = t.asking.front.key
+    out.stamp = 3
+    out.title = "has a plan, just above"
+    out.buttons.push(Button { label: "build it", key: "alt y", act: .Go(key.clone()), main: true })
+    out.buttons.push(Button { label: "change it", act: .Change })
+    out.buttons.push(Button { label: "keep planning", key: "alt n", act: .Drop(key.clone()) })
+    out.ghost = "say what to change"
+    out.hint = if t.draft.is_blank() { "alt y builds it" } else { "enter asks for this change" }
+}
+
+pub fn Button.width(b: Button) -> f32 { (b.label.str_width() + b.key.len()).to_f32() * CELL + 20.0 + (if b.key == "" { 0.0 } else { 8.0 }) }
+
+priv fn fold(all: Vec<Button>, room: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let x: f32 = 0.0
+    for k in 0..all.len() {
+        let w = all[k].width()
+        if x > 0.0 && x + w > room {
+            out.push(k)
+            x = 0.0
+        }
+        x += w + GAP
+    }
+    if !all.is_empty() { out.push(all.len()) }
+    out
+}
+
+priv fn cap(t: blud.Tile) -> f32 { std.num.max(t.h * (if t.asking.whole { 0.62 } else { 0.4 }), LEAST) }
+
+pub fn build(s: blud.State, i: u64) -> Sheet {
+    let t = s.tiles[i]
+    let a = t.asking
+    let out = Sheet { key: a.front.key.clone() }
+    let folded: u64 = 0
+    for x in a.items { if x.back { folded += 1 } }
+    if a.edit != "" && a.owner.starts_with("edit ") {
+        out.hint = "enter saves the change, esc leaves it"
+        out.ghost = "the message"
+    }
+    if folded > 0 { out.back = if folded == 1 { "1 request is put aside" } else { "$folded requests are put aside" } }
+    if a.front.key == "" {
+        if folded > 0 { out.tall = ROW + GAP }
+        return out
+    }
+    let hint = out.hint.clone()
+    let ghost = out.ghost.clone()
+    if blud.ask.request(s, i) is .Some(q) { if q.question() { asked(s, i, q, mut out) } else { approval(s, i, q, mut out) } }
+    if blud.ask.card(s, i) is .Some(c) {
+        match c.kind {
+            .Secret => secret(s, i, c, mut out)
+            .Link => link(s, i, c, mut out)
+            .Move => moving(s, i, c, mut out)
+            .Report => report(t, c, mut out)
+            .Sign => sign(t, c, mut out)
+        }
+    }
+    if a.front.kind is .Plan { plan(t, mut out) }
+    if a.owner.starts_with("edit ") {
+        out.hint = hint
+        out.ghost = ghost
+    }
+    let n = cells(t)
+    if a.front.who != "" { out.title = "${a.front.who} ${out.title}" }
+    if a.front.name != "" {
+        out.buttons.push(Button { label: "later", act: .Later(a.front.key.clone()) })
+    }
+    let open: u64 = 0
+    let on: u64 = 0
+    for x in a.items {
+        if x.back { continue }
+        open += 1
+        if x.key == a.front.key { on = open }
+    }
+    if open > 1 {
+        out.count = if out.count == "" { "$on of $open" } else { "${out.count}, $on of $open" }
+        out.buttons.push(Button { label: "see the next one", act: .Step })
+    }
+    if a.ticket != 0 { for b in mut out.buttons { b.live = false } }
+    if a.pair { out.buttons.push(Button { label: "pair blud again", act: .Pair }) }
+    let all: f32 = 0.0
+    for l in out.lines { all += l.h() }
+    let most = cap(t)
+    if all > most || a.whole { out.buttons.push(Button { label: if a.whole { "show less" } else { "show more" }, act: .Whole }) }
+    out.from = std.num.min(a.top, out.lines.len())
+    let under: f32 = 0.0
+    for k in out.from..out.lines.len() { under += out.lines[k].h() }
+    while out.from > 0 && under + out.lines[out.from - 1].h() <= most {
+        out.from -= 1
+        under += out.lines[out.from].h()
+    }
+    let used: f32 = 0.0
+    while out.from + out.seen < out.lines.len() && used + out.lines[out.from + out.seen].h() <= std.num.min(all, most) {
+        used += out.lines[out.from + out.seen].h()
+        out.seen += 1
+    }
+    if a.said != "" { out.said = [l.words.clone() for l in told(a.said, n)] } else if a.ticket != 0 { out.said = ["sending"] }
+    out.folds = fold(out.buttons, inner(t))
+    let cut = out.seen < out.lines.len()
+    out.tall = PAD * 2.0 + HEAD + GAP + used + (if cut { ROW } else { 0.0 }) + out.said.len().to_f32() * ROW + out.folds.len().to_f32() * (BOX + 6.0) + 2.0 + blud.look.GAP
+    if folded > 0 { out.tall += ROW + GAP }
+    out
+}
+
+priv fn told(words: str, cells: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    write(mut out, words, cells, .Red, blud.look.TEXT, 0.0)
+    out
+}
+
+priv fn tone(look: blud.look.Look, t: Tone) -> ui.Color {
+    match t {
+        .Ink => look.text
+        .Soft => look.quiet
+        .Faint => look.faint
+        .Code => look.literal
+        .Red => look.red
+    }
+}
+
+pub fn press(mut v: ui.View<blud.Msg>, s: blud.State, i: u64, b: Button, tile: u64, faint: bool) {
+    let bg = if b.main && b.live && !faint { s.look.text } else { s.look.selected }
+    let ink = if !b.live || faint { s.look.faint } else if b.main { s.look.tile } else { s.look.text }
+    let style = v.style(ui.Style { bg: .Some(bg), hover_bg: if b.live && !faint { .Some(if b.main { s.look.quiet } else { s.look.line }) } else { .None }, radius: blud.look.RADIUS, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(BOX), align: .Center, gap: 8.0, style }) { mut v =>
+        if b.live { v.on_click(.Ask { tile, act: b.act.clone() }) }
+        v.text("l", b.label, v.style(blud.look.ink(blud.look.STRONG, 13.0, ink)))
+        if b.key != "" { v.text("k", b.key, v.style(blud.look.ink(blud.look.TEXT, 13.0, if b.main && b.live && !faint { s.look.line } else { s.look.quiet }))) }
+    }
+}
+
+const TURNS: u64 = 5
+
+priv fn letters(mut v: ui.View<blud.Msg>, f: blud.vault.Field, room: u64, color: ui.Color) { for turn in 0..TURNS { some_letters(mut v, f, room, color, turn) } }
+
+priv fn some_letters(mut v: ui.View<blud.Msg>, f: blud.vault.Field, room: u64, color: ui.Color, turn: u64) {
+    let from = f.start(room)
+    let at: u64 = 0
+    let x: u64 = 0
+    let n: u64 = 0
+    while at < f.text().len() && x < from + room {
+        let next = std.text.next_grapheme(f.text(), at)
+        let w = std.text.str_width_range(f.text(), at, next)
+        let letter: view str = f.text()[at..next]
+        if x >= from && n % TURNS == turn { let _ = v.paint_text(letter, ui.PaintText { at: ui.Rect { x: 10.0 + (x - from).to_f32() * CELL, y: 5.0, w: (w + 1).to_f32() * CELL, h: ROW }, color, font: ui.Font.sized(13.0, blud.look.TEXT) }) }
+        at = next
+        x += w
+        n += 1
+    }
+}
+
+priv fn field(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile, n: u64, w: f32) {
+    if n >= t.asking.fields.len() { return }
+    let f = t.asking.fields[n]
+    let on = t.asking.on == .Some(n)
+    let eye = if f.secret { 60.0 } else { 0.0 }
+    let room = std.num.max(((w - 20.0 - eye) / CELL).floor(), 4.0).to_u64()
+    let (words, caret) = f.drawn(room)
+    let style = v.style(ui.Style { bg: .Some(s.look.code), radius: blud.look.RADIUS, clip_children: true })
+    v.stack("field$n", ui.Box { w: .Fixed(w), h: .Fixed(FIELD - 4.0), style }) { mut v =>
+        let blank = f.text() == ""
+        if f.secret && f.shown && !blank { letters(mut v, f, room, s.look.text) } else {
+            let _ = v.paint_text(if blank { ui.tokens.fit(f.ghost, room, .Right) } else { words }, ui.PaintText { at: ui.Rect { x: 10.0, y: 5.0, w: (room + 1).to_f32() * CELL, h: ROW }, color: if blank { s.look.faint } else { s.look.text }, font: ui.Font.sized(13.0, blud.look.TEXT) })
+        }
+        if on && s.active { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 10.0 + caret.to_f32() * CELL, y: 6.0, w: 2.0, h: ROW - 2.0 }, fill: s.look.text }) }
+        if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: FIELD - 6.0, w, h: 2.0 }, fill: s.look.quiet }) }
+        if f.secret && !blank {
+            v.row("eye", ui.Box { w: .Fixed(w), h: .Fixed(FIELD - 4.0), align: .Center, justify: .End, pad: ui.Insets { right: 4.0 } }) { mut v =>
+                let word = v.style(ui.Style { hover_bg: .Some(s.look.selected), radius: blud.look.RADIUS, pad: ui.Insets.xy(8.0, 0.0) })
+                v.row("show", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: word }) { mut v =>
+                    v.on_click(.Ask { tile: t.id, act: .Reveal(n) })
+                    v.text("w", if f.shown { "hide" } else { "show" }, v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.quiet)))
+                }
+            }
+        }
+    }
+    v.on_input() { move e => if blud.vault.wants(e) { .Send(.Ask { tile: t.id, act: .Type { n, event: move e } }) } else { .Pass } }
+}
+
+priv fn line(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile, k: u64, l: Line, w: f32) {
+    if l.shape is .Field { return field(mut v, s, t, l.n, w) }
+    let pick = l.shape is .Pick
+    let style = v.style(ui.Style { bg: .Some(if l.on { s.look.selected } else { s.look.raised }), hover_bg: if l.act is .Some(_) { .Some(s.look.selected) } else { .None }, radius: blud.look.RADIUS, pad: ui.Insets { left: l.x + (if pick { 6.0 } else { 0.0 }) } })
+    v.row_ix(k, ui.Box { h: .Fixed(l.h()), gap: 10.0, align: .Center, style }) { mut v =>
+        if l.act is .Some(a) { v.on_click(.Ask { tile: t.id, act: a.clone() }) }
+        if l.mark != "" { v.text("m", l.mark, v.style(blud.look.ink(blud.look.TEXT, 13.0, if l.on { s.look.text } else { s.look.faint }))) }
+        let room = std.num.max(((w - l.x - (if pick { 16.0 + l.mark.len().to_f32() * CELL } else { 0.0 })) / CELL).floor(), 4.0).to_u64()
+        v.text("t", ui.tokens.fit(l.words, room, .Right), v.style(blud.look.ink(l.face, 13.0, tone(s.look, l.tone))))
+    }
+}
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile) {
+    let x = t.asking.sheet
+    if x.back != "" {
+        v.row("aside", ui.Box { h: .Fixed(ROW), gap: 10.0, align: .Center, pad: ui.Insets { left: 6.0 } }) { mut v =>
+            v.text("w", x.back, v.style(blud.look.ink(blud.look.NOTE, 13.0, s.look.quiet)))
+            let word = v.style(ui.Style { bg: .Some(s.look.raised), hover_bg: .Some(s.look.selected), radius: blud.look.RADIUS, pad: ui.Insets.xy(8.0, 0.0) })
+            v.row("show", ui.Box { w: .Hug, h: .Fixed(ROW), align: .Center, style: word }) { mut v =>
+                v.on_click(.Ask { tile: t.id, act: .Unfold })
+                v.text("w", "show", v.style(blud.look.ink(blud.look.TEXT, 13.0, s.look.text)))
+            }
+        }
+    }
+    if x.key == "" { return }
+    let w = inner(t)
+    let card = v.style(ui.Style { bg: .Some(s.look.raised), radius: blud.look.RADIUS, pad: ui.Insets.all(PAD), clip_children: true })
+    let clip = v.style(ui.Style { clip_children: true })
+    let used: f32 = 0.0
+    for k in x.from..x.from + x.seen { used += x.lines[k].h() }
+    let tall = x.tall - blud.look.GAP - (if x.back == "" { 0.0 } else { ROW + GAP })
+    v.col("ask", ui.Box { h: .Fixed(tall), style: card }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD), gap: 8.0, align: .Center }) { mut v =>
+            blud.sidebar.stamp(mut v, s, x.stamp)
+            let room = std.num.max(((w - blud.art.stamp_width(x.stamp) - 16.0 - x.count.len().to_f32() * CELL) / CELL).floor(), 4.0).to_u64()
+            v.text("kind", ui.tokens.fit(x.title, room, .Right), v.style(blud.look.ink(blud.look.STRONG, 13.0, s.look.text)))
+            v.space()
+            if x.count != "" { v.text("count", x.count, v.style(blud.look.ink(blud.look.TEXT, 13.0, s.look.faint))) }
+        }
+        v.spacer("gap", .Fill, .Fixed(GAP))
+        v.col("rows", ui.Box { h: .Fixed(used), style: clip }) { mut v => for k in x.from..x.from + x.seen { line(mut v, s, t, k, x.lines[k], w) } }
+        if x.seen < x.lines.len() {
+            v.row("more", ui.Box { h: .Fixed(ROW), align: .Center }) { mut v => v.text("w", "lines ${x.from + 1} to ${x.from + x.seen} of ${x.lines.len()}, scroll ${if x.from + x.seen < x.lines.len() { "" } else { "up " }}for the rest", v.style(blud.look.ink(blud.look.NOTE, 13.0, s.look.text))) }
+        }
+        for k in 0..x.said.len() { v.row_at("said", k, ui.Box { h: .Fixed(ROW), align: .Center }) { mut v => v.text("w", x.said[k], v.style(blud.look.ink(blud.look.TEXT, 13.0, if t.asking.said == "" { s.look.quiet } else { s.look.red }))) } }
+        let from: u64 = 0
+        for r in 0..x.folds.len() {
+            v.row_at("do", r, ui.Box { h: .Fixed(BOX + 6.0), gap: GAP, align: .End }) { mut v => for k in from..x.folds[r] { press(mut v, s, k, x.buttons[k], t.id, t.asking.young) } }
+            from = x.folds[r]
+        }
+    }
+    v.on_input() { move e => if e.kind is .Wheel { dy, dx, .. } && dy.abs() > dx.abs() && x.seen < x.lines.len() && !e.mods.cmd && !e.mods.opt && !e.mods.shift { .Send(.Ask { tile: t.id, act: .Roll(dy) }) } else { .Pass } }
+}
+
+test "characters that would not show are named and emoji are left alone" {
+    assert open_up("rm -rf build\n\tok") == ("rm -rf build\n\tok", false)
+    assert open_up("a\u{202e}b\rc") == ("a<U+202E>b<\\r>c", true)
+    assert open_up("fine \u{2764}\u{fe0f}") == ("fine \u{2764}\u{fe0f}", false)
+}
+
+test "buttons wrap instead of leaving choices out" {
+    let all: Vec<Button> = [Button { label: "approve", key: "alt y", act: .Yes }, Button { label: "decline", key: "alt n", act: .No }, Button { label: "always in this project", act: .Step }]
+    assert fold(all, 1000.0) == [3] && fold(all, 280.0) == [2, 3] && fold(all, 60.0) == [1, 2, 3]
+}

@@ -1,0 +1,321 @@
+namespace blud.vault
+
+pub const LONGEST: u64 = 16384
+const ROOM: u64 = 256
+
+@derive(Eq)
+pub struct Field {
+    pub key: str = ""
+    pub label: str = ""
+    pub ghost: str = ""
+    pub secret: bool = true
+    pub optional: bool = false
+    pub shown: bool = false
+    pub caret: u64 = 0
+    priv text: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Did { Nothing, Changed, Next, Before, Send, Leave, Paste }
+
+pub fn field(key: str, label: str, ghost: str, secret: bool, optional: bool) -> Field {
+    Field { key: key.clone(), label: label.clone(), ghost: ghost.clone(), secret, optional }
+}
+
+pub fn Field.text(f: Field) -> view str { f.text }
+
+pub fn Field.empty(f: Field) -> bool { f.text.trim_view().is_empty() }
+
+pub fn Field.wipe(mut f: Field) {
+    f.text.zeroize()
+    f.caret = 0
+    f.shown = false
+}
+
+priv fn Field.swap(mut f: Field, move next: str, caret: u64) {
+    f.text.zeroize()
+    f.text = move next
+    f.caret = caret
+}
+
+pub fn Field.put(mut f: Field, words: str) {
+    let next = std.text.with_capacity(std.num.max(f.text.len() + words.len() + ROOM, ROOM))
+    let head: view str = f.text[..f.caret]
+    let tail: view str = f.text[f.caret..]
+    next.push(head)
+    for c in words.chars() { if c >= ' ' && c != 127 && next.len() + tail.len() < LONGEST { next.push_scalar(c) } }
+    let caret = next.len()
+    next.push(tail)
+    f.swap(move next, caret)
+}
+
+pub fn Field.set(mut f: Field, words: str) {
+    f.wipe()
+    f.put(words)
+}
+
+priv fn Field.cut(mut f: Field, from: u64, to: u64) {
+    let next = std.text.with_capacity(f.text.len() + ROOM)
+    let head: view str = f.text[..from]
+    let tail: view str = f.text[to..]
+    next.push(head)
+    next.push(tail)
+    f.swap(move next, from)
+}
+
+priv fn Field.key(mut f: Field, key: ui.KeyIn, mods: ui.Mods) -> Did {
+    if mods.opt || mods.ctrl { return .Nothing }
+    match key {
+        .Enter => .Send
+        .Escape => .Leave
+        .Tab => if mods.shift { .Before } else { .Next }
+        .Down if !mods.cmd => .Next
+        .Up if !mods.cmd => .Before
+        .Space if !mods.cmd => {
+            f.put(" ")
+            .Changed
+        }
+        .Backspace => {
+            if f.caret > 0 { f.cut(if mods.cmd { 0 } else { std.text.prev_grapheme(f.text, f.caret) }, f.caret) }
+            .Changed
+        }
+        .Delete => {
+            if f.caret < f.text.len() { f.cut(f.caret, if mods.cmd { f.text.len() } else { std.text.next_grapheme(f.text, f.caret) }) }
+            .Changed
+        }
+        .Left => {
+            if f.caret > 0 { f.caret = if mods.cmd { 0 } else { std.text.prev_grapheme(f.text, f.caret) } }
+            .Changed
+        }
+        .Right => {
+            if f.caret < f.text.len() { f.caret = if mods.cmd { f.text.len() } else { std.text.next_grapheme(f.text, f.caret) } }
+            .Changed
+        }
+        .Home => {
+            f.caret = 0
+            .Changed
+        }
+        .End => {
+            f.caret = f.text.len()
+            .Changed
+        }
+        .Char { ch } if mods.cmd && ch == 'v' => .Paste
+        .Char { ch } if mods.cmd && ch == 'u' => {
+            f.wipe()
+            .Changed
+        }
+        .Char { ch } if !mods.cmd => {
+            f.put(std.text.from_scalar(ch))
+            .Changed
+        }
+        _ => .Nothing
+    }
+}
+
+pub fn Field.on(mut f: Field, e: ui.InputEvent) -> Did {
+    match e.kind {
+        .Text { text } => {
+            f.put(text)
+            .Changed
+        }
+        .Key { key, repeat } => if repeat && key is .Enter { .Nothing } else { f.key(key, e.mods) }
+        _ => .Nothing
+    }
+}
+
+pub fn wants(e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Text { .. } | .Focus | .Blur | .Down { .. } => true
+        .Key { key, .. } => {
+            if e.mods.opt || e.mods.ctrl { return false }
+            if e.mods.cmd { return key is .Backspace | .Delete | .Left | .Right || key is .Char { ch } && (ch == 'v' || ch == 'u') }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn Field.before(f: Field) -> u64 {
+    let upto: view str = f.text[..f.caret]
+    if f.secret && !f.shown { glyphs(upto) } else { upto.str_width() }
+}
+
+pub fn Field.start(f: Field, cells: u64) -> u64 {
+    let before = f.before()
+    if before + 1 > cells { before + 1 - cells } else { 0 }
+}
+
+pub fn Field.drawn(f: Field, cells: u64) -> (str, u64) {
+    let before = f.before()
+    let all = if f.secret && !f.shown { glyphs(f.text) } else { f.text.str_width() }
+    let from = f.start(cells)
+    let most = std.num.min(all - from, cells)
+    if f.secret && !f.shown {
+        let dots = ""
+        for _ in 0..most { dots.push("•") }
+        return (dots, before - from)
+    }
+    let out = ""
+    if f.secret { return (out, before - from) }
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < f.text.len() {
+        let next = std.text.next_grapheme(f.text, at)
+        let w = std.text.str_width_range(f.text, at, next)
+        if used >= from && used + w <= from + cells { out.push(f.text[at..next]) }
+        used += w
+        at = next
+    }
+    (out, before - from)
+}
+
+priv fn glyphs(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        at = std.text.next_grapheme(s, at)
+        n += 1
+    }
+    n
+}
+
+@derive(Copy, Eq)
+priv enum Body { Any, Alnum, Letters }
+
+priv struct Shape { start: str, least: u64, most: u64, dashes: bool, body: Body, end: str = "", inside: str = "" }
+
+const SHAPES: [Shape; 26] = [
+    Shape { start: "sk-or-v1-", least: 64, most: 64, dashes: false, body: .Any },
+    Shape { start: "sk-ant-api03-", least: 95, most: 95, dashes: true, body: .Alnum, end: "AA" },
+    Shape { start: "sk-ant-admin01-", least: 95, most: 95, dashes: true, body: .Alnum, end: "AA" },
+    Shape { start: "sk-ant-oat01-", least: 80, most: 120, dashes: true, body: .Alnum },
+    Shape { start: "sk-proj-", least: 124, most: 156, dashes: true, body: .Alnum, inside: "T3BlbkFJ" },
+    Shape { start: "sk-svcacct-", least: 124, most: 156, dashes: true, body: .Alnum, inside: "T3BlbkFJ" },
+    Shape { start: "sk-admin-", least: 124, most: 156, dashes: true, body: .Alnum, inside: "T3BlbkFJ" },
+    Shape { start: "sk-", least: 48, most: 48, dashes: false, body: .Alnum, inside: "T3BlbkFJ" },
+    Shape { start: "ghp_", least: 36, most: 36, dashes: false, body: .Alnum },
+    Shape { start: "gho_", least: 36, most: 36, dashes: false, body: .Alnum },
+    Shape { start: "ghu_", least: 36, most: 36, dashes: false, body: .Alnum },
+    Shape { start: "ghs_", least: 36, most: 36, dashes: false, body: .Alnum },
+    Shape { start: "ghr_", least: 36, most: 36, dashes: false, body: .Alnum },
+    Shape { start: "github_pat_", least: 82, most: 82, dashes: true, body: .Alnum },
+    Shape { start: "AIza", least: 35, most: 35, dashes: true, body: .Alnum },
+    Shape { start: "gsk_", least: 52, most: 52, dashes: false, body: .Alnum },
+    Shape { start: "xai-", least: 80, most: 80, dashes: false, body: .Alnum },
+    Shape { start: "hf_", least: 34, most: 34, dashes: false, body: .Letters },
+    Shape { start: "pplx-", least: 48, most: 48, dashes: false, body: .Alnum },
+    Shape { start: "r8_", least: 37, most: 37, dashes: false, body: .Alnum },
+    Shape { start: "sk_live_", least: 24, most: 247, dashes: false, body: .Alnum },
+    Shape { start: "sk_test_", least: 24, most: 247, dashes: false, body: .Alnum },
+    Shape { start: "rk_live_", least: 24, most: 247, dashes: false, body: .Alnum },
+    Shape { start: "rk_test_", least: 24, most: 247, dashes: false, body: .Alnum },
+    Shape { start: "npm_", least: 36, most: 36, dashes: false, body: .Alnum },
+    Shape { start: "lin_api_", least: 40, most: 40, dashes: false, body: .Alnum },
+]
+
+const PUBLIC: [str; 9] = ["NEXT_PUBLIC_", "NUXT_PUBLIC_", "EXPO_PUBLIC_", "PUBLIC_", "VITE_", "REACT_APP_", "VUE_APP_", "GATSBY_", "STORYBOOK_"]
+
+priv fn plain(s: str, dashes: bool) -> bool {
+    let b: [u8] = s
+    for c in b { if !std.text.is_ascii_alnum(c) && !(dashes && (c == '-' || c == '_')) { return false } }
+    true
+}
+
+priv fn random(s: str, body: Body) -> bool {
+    let b: [u8] = s
+    let low = false
+    let twice = false
+    let digit = false
+    let was = false
+    for c in b {
+        let big = c >= 'A' && c <= 'Z'
+        if big && was { twice = true }
+        was = big
+        if c >= 'a' && c <= 'z' { low = true }
+        if c >= '0' && c <= '9' { digit = true }
+    }
+    low && twice && (digit || body is .Letters)
+}
+
+priv fn figures(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c < '0' || c > '9' { return false } }
+    true
+}
+
+priv fn dotted(s: str) -> bool {
+    if s.starts_with("SG.") {
+        let parts = s.split(".")
+        return parts.len() == 3 && parts[1].len() == 22 && parts[2].len() == 43 && plain(parts[1], true) && plain(parts[2], true) && random("${parts[1]}${parts[2]}", .Alnum)
+    }
+    if !(s.starts_with("xoxb-") || s.starts_with("xoxp-")) { return false }
+    let parts = s.split("-")
+    if parts.len() < 4 || parts.len() > 5 { return false }
+    let last = parts[parts.len() - 1].clone()
+    for i in 1..parts.len() - 1 {
+        if parts[i].len() < 6 || !figures(parts[i]) { return false }
+    }
+    last.len() >= 24 && last.len() <= 64 && plain(last, false)
+}
+
+priv fn known(s: str) -> bool {
+    for k in SHAPES {
+        if !s.starts_with(k.start) { continue }
+        let rest: view str = s[k.start.len()..]
+        if rest.len() < k.least || rest.len() > k.most || !plain(rest, k.dashes) { continue }
+        if !rest.ends_with(k.end) || !rest.contains(k.inside) { continue }
+        return k.body is .Any || random(rest, k.body)
+    }
+    dotted(s)
+}
+
+pub fn key_in(said: str) -> Option<str> {
+    let words = said.trim()
+    if words.is_empty() || words.len() > 512 || words.contains("\n") { return .None }
+    let .Ok(at) = try words.find("=") else { return if known(words) { .Some(words) } else { .None } }
+    let left: view str = words[..at]
+    let name = left.trim()
+    if name.starts_with("export ") { name = name[7..].trim() }
+    if name.is_empty() || !plain(name.replace("_", ""), false) { return if known(words) { .Some(words) } else { .None } }
+    let big = std.text.upper(name)
+    for p in PUBLIC { if big.starts_with(p) { return .None } }
+    let right: view str = words[at + 1..]
+    let value = right.trim()
+    for q in ["\"", "'"] { if value.len() > 1 && value.starts_with(q) && value.ends_with(q) { value = value[1..value.len() - 1].clone() } }
+    if known(value) { .Some(value) } else { .None }
+}
+
+test "a secret is drawn as dots, one for each letter, and shown only when asked" {
+    let f = Field { key: "k" }
+    f.put("hej på dig")
+    assert f.drawn(40) == ("••••••••••", 10) && f.text() == "hej på dig"
+    assert f.drawn(5) == ("••••", 4)
+    f.shown = true
+    assert f.drawn(40) == ("", 10) && f.start(5) == 6
+    f.wipe()
+    assert f.empty() && f.drawn(40) == ("", 0) && !f.shown
+}
+
+test "typing in the middle, rubbing out and a paste with a line break" {
+    let f = Field { key: "k" }
+    f.put("abcd")
+    f.caret = 2
+    f.put("X\nY\t")
+    assert f.text() == "abXYcd" && f.caret == 4
+    assert f.key(.Backspace, ui.Mods {}) is .Changed && f.text() == "abXcd" && f.caret == 3
+    assert f.key(.Delete, ui.Mods {}) is .Changed && f.text() == "abXd"
+    assert f.key(.Char { ch: 'c' }, ui.Mods { cmd: true }) is .Nothing && f.key(.Char { ch: 'z' }, ui.Mods { cmd: true }) is .Nothing
+    assert f.key(.Char { ch: 'v' }, ui.Mods { cmd: true }) is .Paste && f.key(.Enter, ui.Mods {}) is .Send
+    assert f.key(.Tab, ui.Mods {}) is .Next && f.key(.Tab, ui.Mods { shift: true }) is .Before
+}
+
+test "a pasted key is known by its shape and ordinary words are not" {
+    let body = "aB3dEF6hIj9kLmN2pQrS5tUvW8xYz1AbCdE4"
+    assert key_in("ghp_$body") == .Some("ghp_$body")
+    assert key_in(" export GITHUB_TOKEN=\"ghp_$body\" ") == .Some("ghp_$body")
+    assert key_in("NEXT_PUBLIC_KEY=ghp_$body") is .None
+    assert key_in("ghp_short") is .None && key_in("see ghp_$body") is .None && key_in("a = b") is .None && key_in("") is .None
+    assert key_in("ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") is .None
+    assert key_in("sk_live_${"4eC39HqLyjWdarjtT1zdp7dc"}") is .None && key_in("sk_live_${"4eC39HQLyjWDarjtT1zdp7dc"}") is .Some(_)
+    assert key_in("xoxb-${"123456789-123456789-abcdefABCDEF123456789012"}") is .Some(_)
+}

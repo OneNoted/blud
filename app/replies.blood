@@ -1,0 +1,162 @@
+namespace blud.commands
+
+@derive(Eq, Show)
+pub struct Link {
+    pub urls: Vec<str> = []
+    pub access: str = "approval-required"
+    pub machine: str = ""
+    pub name: str = ""
+}
+
+priv fn put_card(mut w: std.json.Writer, thread: str, row: str) {
+    w.field_str("threadId", thread)
+    w.field_str("turnItemId", row)
+}
+
+pub fn give_secret(thread: str, row: str, fields: Vec<blud.vault.Field>, named: bool) -> Call {
+    let size: u64 = 256
+    for f in fields { size += f.key.len() * 6 + f.text().len() * 6 + 16 }
+    let w = std.json.Writer.with_capacity(size)
+    w.object { mut w =>
+        put_card(mut w, thread, row)
+        w.field_object("answer") { mut w =>
+            w.field_str("type", "save")
+            if named {
+                w.field_object("values") { mut w => for f in fields { if !f.empty() { w.field_str(f.key, f.text().trim_view()) } } }
+            } else {
+                for f in fields { w.field_str("secret", f.text().trim_view()) }
+            }
+        }
+    }
+    Call { tag: "secrets.answerRequest", payload: w.finish() }
+}
+
+priv fn put_plan(mut w: std.json.Writer, thread: str, plan: str) {
+    w.field_object("sourcePlanRef") { mut w =>
+        w.field_str("threadId", thread)
+        w.field_str("planId", plan)
+    }
+}
+
+priv fn put_machine(mut w: std.json.Writer, machine: str) {
+    w.field_object("answer") { mut w =>
+        w.field_str("type", "use-existing")
+        w.field_str("environmentId", machine)
+    }
+}
+
+priv fn put_attached(mut w: std.json.Writer, on: str, files: Vec<File>) {
+    if files.is_empty() { return }
+    w.field_object("attachmentsByQuestionId") { mut w => put_files_as(mut w, on, files) }
+}
+
+priv fn turn_down(tag: str, thread: str, row: str) -> Call {
+    read(tag) { mut w =>
+        put_card(mut w, thread, row)
+        w.field_object("answer") { mut w => w.field_str("type", "decline") }
+    }
+}
+
+pub fn keep_secret(thread: str, row: str) -> Call { turn_down("secrets.answerRequest", thread, row) }
+
+pub fn refuse_link(thread: str, row: str) -> Call { turn_down("peerLinks.answerRequest", thread, row) }
+
+pub fn use_link(thread: str, row: str, machine: str) -> Call {
+    read("peerLinks.answerRequest") { mut w =>
+        put_card(mut w, thread, row)
+        put_machine(mut w, machine)
+    }
+}
+
+pub fn make_link(thread: str, row: str, link: Link, fields: Vec<blud.vault.Field>) -> Call {
+    let size: u64 = 1024
+    for f in fields { size += f.text().len() * 6 }
+    let w = std.json.Writer.with_capacity(size)
+    w.object { mut w =>
+        put_card(mut w, thread, row)
+        w.field_object("answer") { mut w =>
+            w.field_str("type", "link")
+            if link.machine != "" { w.field_str("environmentId", link.machine) }
+            if link.name != "" { w.field_str("label", link.name) }
+            w.field_array("urls") { mut w => for u in link.urls { w.str(u) } }
+            w.field_str("access", link.access)
+            for f in fields { if f.key == "code" { w.field_str("pairingCode", f.text().trim_view()) } }
+        }
+    }
+    Call { tag: "peerLinks.answerRequest", payload: w.finish() }
+}
+
+pub fn links() -> Call { read("peerLinks.names") { _ => () } }
+
+pub fn servers() -> Call { read("mcpGateway.servers") { _ => () } }
+
+pub fn moves(thread: str) -> Call { read("threadHandoff.options") { mut w => w.field_str("threadId", thread) } }
+
+pub fn move_to(thread: str, row: str, machine: str, project: str) -> Call {
+    read("threadHandoff.start") { mut w =>
+        w.field_str("threadId", thread)
+        w.field_str("environmentId", machine)
+        if project != "" { w.field_str("projectId", project) }
+        w.field_str("turnItemId", row)
+    }
+}
+
+pub fn stay(thread: str, row: str) -> Call { read("threadHandoff.cancel") { mut w => put_card(mut w, thread, row) } }
+
+pub fn send_report(thread: str, row: str, yes: bool, whole: bool) -> Call {
+    read("agentFeedback.answerRequest") { mut w =>
+        put_card(mut w, thread, row)
+        w.field_str("answer", if yes { "send" } else { "decline" })
+        w.field_bool("includeConversation", whole)
+    }
+}
+
+priv fn put_server(mut w: std.json.Writer, thread: str, provider: str, server: str) {
+    w.field_str("threadId", thread)
+    w.field_str("providerThreadId", provider)
+    w.field_str("server", server)
+}
+
+pub fn sign_in(thread: str, provider: str, server: str) -> Call { read("provider.mcpSignIn.start") { mut w => put_server(mut w, thread, provider, server) } }
+
+pub fn signed_in(thread: str, provider: str, server: str, address: str) -> Call {
+    let w = std.json.Writer.with_capacity(512 + address.len() * 6)
+    w.object { mut w =>
+        put_server(mut w, thread, provider, server)
+        w.field_str("callbackUrl", address)
+    }
+    Call { tag: "provider.mcpSignIn.complete", payload: w.finish() }
+}
+
+pub fn answer(thread: str, request: str, answers: Vec<Answer>, on: str = "", files: Vec<File> = []) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("runtime-request.respond", thread) { mut w =>
+        w.field_str("requestId", request)
+        put_answers(mut w, answers)
+        put_attached(mut w, on, files)
+    }?
+}
+
+pub fn send_next(thread: str, run: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { command("queued-run.start", thread) { mut w => w.field_str("runId", run) }? }
+
+pub fn push_in(thread: str, run: str, into: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("queued-message.promote-to-steer", thread) { mut w =>
+        w.field_str("queuedRunId", run)
+        w.field_str("targetRunId", into)
+    }?
+}
+
+pub fn drop_queued(thread: str, run: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { command("queued-run.cancel", thread) { mut w => w.field_str("runId", run) }? }
+
+pub fn move_queued(thread: str, run: str, before: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("queued-run.reorder", thread) { mut w =>
+        w.field_str("runId", run)
+        if before == "" { w.field_null("beforeRunId") } else { w.field_str("beforeRunId", before) }
+    }?
+}
+
+pub fn edit_queued(thread: str, run: str, text: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("queued-run.edit", thread) { mut w =>
+        w.field_str("runId", run)
+        w.field_str("text", tidy(text))
+    }?
+}

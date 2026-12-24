@@ -13,6 +13,9 @@ const OPEN_WITHIN: u64 = 15 * SECOND
 const SYNC_WITHIN: u64 = 75 * SECOND
 const ANSWER_WITHIN: u64 = 60 * SECOND
 const STEADY_AFTER: u64 = 30 * SECOND
+const TRIES: u64 = 5
+const RESENDS: u64 = 2
+const LASTING: [str; 5] = ["message.dispatch", "thread.fork", "queue.resume", "queued-run.start", "queued-message.promote-to-steer"]
 
 const SHELL: str = "orchestration.subscribeShell"
 const THREAD: str = "orchestration.subscribeThread"
@@ -28,6 +31,18 @@ priv struct Watched {
     cursor: u64 = 0
     strikes: u64 = 0
     restarts: u64 = 0
+    resting: bool = false
+}
+
+priv struct Kept {
+    id: u64
+    tag: str
+    payload: str
+    request: u64 = 0
+    fresh: bool = true
+    misses: u64 = 0
+    pause: u64 = 0
+    again: u64 = 0
 }
 
 @derive(Copy)
@@ -35,6 +50,15 @@ priv struct Asked {
     request: u64
     ticket: u64
     until: u64
+}
+
+priv struct Sending {
+    ticket: u64
+    tag: str
+    payload: str
+    request: u64
+    sends: u64 = 1
+    since: u64 = 0
 }
 
 priv struct Batch {
@@ -59,6 +83,9 @@ pub struct Talk {
     config_again: bool = false
     watched: Vec<Watched> = []
     asked: Vec<Asked> = []
+    kept: Vec<Kept> = []
+    lasting: Vec<Sending> = []
+    clock: u64 = 0
     parts: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -83,7 +110,12 @@ priv fn request_id(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
 
 priv fn Talk.request(mut t: Talk, tag: str, payload: str) -> u64 {
     t.last += 1
-    t.out.push("{\"_tag\":\"Request\",\"id\":\"${t.last}\",\"tag\":${quote(tag)},\"payload\":$payload,\"headers\":[]}")
+    let head = "{\"_tag\":\"Request\",\"id\":\"${t.last}\",\"tag\":${quote(tag)},\"payload\":"
+    let all = std.text.with_capacity(head.len() + payload.len() + 32)
+    all.push(head)
+    all.push(payload)
+    all.push(",\"headers\":[]}")
+    t.out.push(move all)
     t.last
 }
 
@@ -115,6 +147,52 @@ priv fn Talk.ask_thread(mut t: Talk, i: u64) {
     t.watched[i].request = request
 }
 
+priv fn Talk.ask_kept(mut t: Talk, i: u64) {
+    let tag = t.kept[i].tag.clone()
+    let payload = t.kept[i].payload.clone()
+    let request = t.request(tag, payload)
+    t.kept[i].request = request
+    t.kept[i].fresh = true
+    t.kept[i].pause = 0
+    t.kept[i].again = 0
+}
+
+priv fn Talk.hold(mut t: Talk, id: u64, tag: str, payload: str) {
+    if !whole(payload) { return t.notes.push(.Over { id, tag: "payload", why: "blud made a request that is not valid JSON." }) }
+    t.drop_kept(id)
+    t.kept.push(Kept { id, tag: tag.clone(), payload: payload.clone() })
+    if t.open { t.ask_kept(t.kept.len() - 1) }
+}
+
+priv fn Talk.drop_kept(mut t: Talk, id: u64) {
+    let .Some(i) = t.kept.find_index({ k => k.id == id }) else { return }
+    t.interrupt(t.kept[i].request)
+    t.kept.retain { k => k.id != id }
+}
+
+priv fn Talk.kept_items(mut t: Talk, i: u64, values: std.json.Cursor) fails { std.json.Bad } {
+    let items: Vec<str> = []
+    let each = values
+    while each.next_elem()? is .Some(item) { items.push(std.bytes.to_str(item.raw()?) ?? "null") }
+    if items.is_empty() { return }
+    t.notes.push(.Held { id: t.kept[i].id, fresh: t.kept[i].fresh, items })
+    t.kept[i].fresh = false
+    t.kept[i].misses = 0
+}
+
+priv fn Talk.kept_over(mut t: Talk, i: u64, f: blud.commands.Fault, fine: bool) {
+    let again = !fine && (f.tag == "Die" || f.tag == "Interrupt") && t.kept[i].misses < TRIES
+    if again {
+        t.kept[i].request = 0
+        t.kept[i].pause = SECOND << t.kept[i].misses
+        t.kept[i].misses += 1
+        return
+    }
+    let id = t.kept[i].id
+    t.kept.retain { k => k.id != id }
+    t.notes.push(.Over { id, tag: if fine { "" } else { f.tag.clone() }, why: if fine { "" } else { f.text.clone() } })
+}
+
 priv fn Talk.find(t: Talk, id: str) -> Option<u64> { t.watched.find_index({ w => w.id == id }) }
 
 pub fn Talk.opened(mut t: Talk) {
@@ -128,22 +206,55 @@ pub fn Talk.opened(mut t: Talk) {
     t.ask_shell()
     for i in 0..t.watched.len() {
         t.watched[i].strikes = 0
-        t.ask_thread(i)
+        if !t.watched[i].resting { t.ask_thread(i) }
+    }
+    for i in 0..t.kept.len() {
+        t.kept[i].misses = 0
+        t.ask_kept(i)
+    }
+    for i in 0..t.lasting.len() {
+        let tag = t.lasting[i].tag.clone()
+        let payload = t.lasting[i].payload.clone()
+        let request = t.request(tag, payload)
+        t.lasting[i].request = request
+        t.lasting[i].sends += 1
+        t.asked.push(Asked { request, ticket: t.lasting[i].ticket, until: t.clock + ANSWER_WITHIN })
     }
 }
 
-pub fn Talk.closed(mut t: Talk) {
+priv fn lasts(tag: str, payload: str) -> bool {
+    if tag == "orchestration.launchThread" { return true }
+    if tag != "orchestration.dispatchCommand" { return false }
+    for k in LASTING { if payload.starts_with("{\"type\":\"$k\"") { return true } }
+    false
+}
+
+pub fn Talk.closed(mut t: Talk, now: u64 = 0) {
+    t.clock = std.num.max(t.clock, now)
     t.open = false
     t.synced = false
     t.shell = 0
     t.config = 0
+    for text in mut t.out { text.zeroize() }
     t.out.clear()
     t.parts.clear()
     for w in mut t.watched { w.request = 0 }
+    for k in mut t.kept {
+        k.request = 0
+        k.pause = 0
+        k.again = 0
+    }
     let asked = std.mem.take(mut t.asked)
+    for k in mut t.lasting { if k.since == 0 { k.since = t.clock + 1 } }
+    let over = t.clock
+    let worn: Vec<u64> = []
+    for k in t.lasting { if k.sends > RESENDS || over >= k.since + ANSWER_WITHIN { worn.push(k.ticket) } }
     for a in asked {
+        if t.lasting.any({ k => k.ticket == a.ticket }) { continue }
         t.notes.push(.Failure { ticket: a.ticket, tag: "lost", why: "The connection dropped before T3 Code answered." })
     }
+    for ticket in worn { t.notes.push(.Failure { ticket, tag: "lost", why: "The connection dropped before T3 Code answered." }) }
+    t.lasting.retain { k => !worn.contains(k.ticket) }
 }
 
 pub fn Talk.order(mut t: Talk, move order: blud.link.Order, now: u64) {
@@ -154,6 +265,7 @@ pub fn Talk.order(mut t: Talk, move order: blud.link.Order, now: u64) {
                 t.watched[i].cursor = 0
                 t.watched[i].strikes = 0
                 t.watched[i].restarts += 1
+                t.watched[i].resting = false
                 if t.open { t.ask_thread(i) }
             } else {
                 t.watched.push(Watched { id })
@@ -172,22 +284,54 @@ pub fn Talk.order(mut t: Talk, move order: blud.link.Order, now: u64) {
                 t.notes.push(.Failure { ticket, tag: "payload", why: "blud made a request that is not valid JSON." })
             } else {
                 let request = t.request(tag, payload)
+                if lasts(tag, payload) { t.lasting.push(Sending { ticket, tag: tag.clone(), payload: payload.clone(), request }) }
+                t.clock = std.num.max(t.clock, now)
                 t.asked.push(Asked { request, ticket, until: now + ANSWER_WITHIN })
             }
+            payload.zeroize()
         }
         .Pair | .Retry => {}
+        .Hold { id, tag, payload } => t.hold(id, tag, payload)
+        .Drop(id) => t.drop_kept(id)
+        .Rest(id) => {
+            let .Some(i) = t.find(id) else { return }
+            if t.watched[i].resting { return }
+            t.interrupt(t.watched[i].request)
+            t.watched[i].request = 0
+            t.watched[i].resting = true
+        }
+        .Wake(id) => {
+            let .Some(i) = t.find(id) else { return t.order(.Watch(id), now) }
+            if !t.watched[i].resting { return }
+            t.watched[i].resting = false
+            t.watched[i].strikes = 0
+            if t.open { t.ask_thread(i) }
+        }
     }
 }
 
 pub fn Talk.ping(mut t: Talk) { t.out.push("{\"_tag\":\"Ping\"}") }
 
 pub fn Talk.expire(mut t: Talk, now: u64) {
+    t.clock = std.num.max(t.clock, now)
     let late: u64 = 0
     while late < t.asked.len() && t.asked[late].until <= now {
         t.notes.push(.Failure { ticket: t.asked[late].ticket, tag: "timeout", why: "T3 Code did not answer in time." })
         late += 1
     }
+    for i in 0..late {
+        let ticket = t.asked[i].ticket
+        t.lasting.retain { k => k.ticket != ticket }
+    }
     if late > 0 { t.asked.drop_front(late) }
+    if !t.open { return }
+    for i in 0..t.kept.len() {
+        if t.kept[i].pause > 0 {
+            t.kept[i].again = now + t.kept[i].pause
+            t.kept[i].pause = 0
+        }
+        if t.kept[i].again > 0 && t.kept[i].again <= now { t.ask_kept(i) }
+    }
 }
 
 pub fn Talk.hear(mut t: Talk, text: str) fails { Broken, Barred } {
@@ -249,6 +393,13 @@ priv fn Talk.chunk(mut t: Talk, request: u64, values: std.json.Cursor) fails { s
         t.give_up(i, "blud cannot read this session.")
         return
     }
+    if t.kept.find_index({ k => k.request == request }) is .Some(i) {
+        let read = try t.kept_items(i, values)
+        if read is .Ok(_) { return t.ack(request) }
+        t.interrupt(request)
+        t.kept_over(i, blud.commands.Fault { tag: "unreadable", text: "blud cannot read this." }, false)
+        return
+    }
     if t.asked.find_index({ a => a.request == request }) is .Some(i) {
         t.interrupt(request)
         t.notes.push(.Failure { ticket: t.asked[i].ticket, tag: "stream", why: "This request answers with a stream." })
@@ -279,7 +430,7 @@ priv fn Talk.config_items(mut t: Talk, values: std.json.Cursor) fails { std.json
             _ => Option<std.json.Cursor>.None
         }
         let .Some(h) = holder else { continue }
-        if pick(h, ["providers", "settings"])? is .Some(part) { t.notes.push(.Providers(part)) }
+        if pick(h, ["providers", "settings", "environment"])? is .Some(part) { t.notes.push(.Providers(part)) }
     }
 }
 
@@ -435,6 +586,7 @@ priv fn Talk.exit(mut t: Talk, request: u64, exit: std.json.Cursor) fails { Brok
     if t.asked.find_index({ a => a.request == request }) is .Some(i) {
         let ticket = t.asked[i].ticket
         t.asked.retain { a => a.request != request }
+        t.lasting.retain { k => k.ticket != ticket }
         if fine {
             let read = try answer(exit)
             if move read is .Ok(body) {
@@ -467,6 +619,8 @@ priv fn Talk.exit(mut t: Talk, request: u64, exit: std.json.Cursor) fails { Brok
         if barred || t.watched[i].strikes > 1 { return t.give_up(i, f.text) }
         if f.tag == "Die" { t.watched[i].cursor = 0 }
         t.ask_thread(i)
+    } else if t.kept.find_index({ k => k.request == request }) is .Some(i) {
+        t.kept_over(i, f, fine)
     }
 }
 
@@ -523,6 +677,7 @@ priv fn push_out(fd: std.os.Fd, mut c: http.WsClient, mut t: Talk) -> bool
         let m = mask()?
         c.send_text(text, m) ?? fail Broken { why: "The connection to T3 Code closed." }
     }
+    for text in mut t.out { text.zeroize() }
     t.out.clear()
     while c.has_pending_reply() {
         let m = mask()?
@@ -594,6 +749,7 @@ priv fn next_beat(p: Pulse, t: Talk) -> u64 {
     }
     if t.open && !t.synced { at = std.num.min(at, p.began + SYNC_WITHIN) }
     if t.asked.len() > 0 { at = std.num.min(at, t.asked[0].until) }
+    for k in t.kept { if k.again > 0 { at = std.num.min(at, k.again) } }
     at
 }
 
@@ -713,7 +869,8 @@ pub fn serve(link: blud.link.Link, places: blud.auth.Places)
         let began = std.sys.Clock.now()
         let end = dial(link, mut p, mut t, places)
         let was_open = t.open
-        t.closed()
+        let good = t.synced
+        t.closed(std.sys.Clock.now())
         tell_all(link, mut t)
         let turn: Turn = match move end {
             .Stopped => return
@@ -742,6 +899,9 @@ pub fn serve(link: blud.link.Link, places: blud.auth.Places)
             while queued is .Pair { queued = take_orders(link, mut t) }
             if queued is .Stop { return }
             if trouble.is_empty() {
+                turn = .Again
+            } else if good {
+                link.tell(.Failure { ticket: 0, tag: "pair", why: "blud was not paired again, so it keeps the sign-in it has. $trouble" })
                 turn = .Again
             } else {
                 link.tell(.Refused { why: trouble })

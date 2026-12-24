@@ -1,0 +1,730 @@
+namespace blud.cdp
+
+pub shareable extern service Pair {
+    fn make(domain: i32, kind: i32, protocol: i32, mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "socketpair"
+}
+
+const PIPE: u64 = 1
+const STREAM: i32 = 524_289
+const CHUNK: u64 = 1_048_576
+const LEAVE: u64 = 2_000_000_000
+const SETTLE: u64 = 120_000_000
+const BURST: u64 = 3
+const BIGGEST: u64 = 33_554_432
+const SHELLS: str = ".t3/tools/chrome-headless-shell"
+const KNOWN: [str; 6] = ["chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "google-chrome-beta", "microsoft-edge-stable"]
+
+@derive(Eq, Show)
+pub struct View {
+    pub key: str
+    pub address: str
+    pub path: str
+    pub wrap: str = ""
+    pub mime: str = "text/html; charset=utf-8"
+    pub dark: bool = true
+    pub w: u32
+    pub h: u32
+    pub full: u32
+    pub top: u32 = 0
+    pub scale: f32 = 1.0
+}
+
+@derive(Eq, Show)
+pub enum Order {
+    Show(View)
+    Rest(str)
+    Close(str)
+    Touch { key: str, touch: blud.live.Touch }
+    Post { key: str, body: str }
+    Nudge { key: str, body: str }
+    Took(str)
+    Named { id: u64, spots: Vec<str> }
+    Quit
+}
+
+@derive(Eq, Show)
+pub enum News {
+    Frame(blud.live.Frame)
+    Said { key: str, body: str }
+    Kid { key: str, body: str }
+    Lost { key: str, why: str }
+    Up(u64)
+    None(str)
+    Gone
+}
+
+@derive(Eq, Show)
+priv enum Wait { Context(str), Target(str), Session(str), Window(str), Still { key: str, top: u32 } }
+
+priv struct Page {
+    view: View
+    html: Vec<u8>
+    context: str = ""
+    target: str = ""
+    session: str = ""
+    kid: str = ""
+    window: i64 = -1
+    resting: bool = false
+    hidden: bool = false
+    held: bool = false
+    late: Vec<u8> = []
+    late_top: f32 = 0.0
+    burst: u64 = 0
+    settle: u64 = 0
+    queue: Vec<blud.live.Touch> = []
+    posts: Vec<str> = []
+}
+
+priv struct Shell {
+    pid: i32
+    pipe: i32
+    folder: str
+    scale: f32
+    moat: blud.moat.Moat
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    seen: u64 = 0
+    last: u64 = 0
+    waits: Map<u64, Wait> = Map.new()
+    pages: Vec<Page> = []
+    armed: bool = false
+}
+
+pub fn newer(a: str, b: str) -> bool {
+    let x = a.split(".")
+    let y = b.split(".")
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let m = std.num.parse_u64(x[i]) ?? 0
+        let n = std.num.parse_u64(y[i]) ?? 0
+        if m != n { return m > n }
+    }
+    x.len() > y.len()
+}
+
+priv fn runs(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? return false
+    let st = std.sys.Fs.stat(real) ?? return false
+    st.kind is .File && (st.mode & 0o111) != 0
+}
+
+priv fn folders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(dir) ?? return []
+    [e.name.clone() for e in all if e.kind is .Dir]
+}
+
+pub fn browsers(home: str, path: str, forced: str) -> Vec<str> needs { std.sys.Fs } {
+    if forced != "" { return if runs(forced) { [forced.clone()] } else { [] } }
+    let out: Vec<str> = []
+    let root = std.path.join(home, SHELLS)
+    let found: Vec<(str, str)> = []
+    for kind in folders(root) {
+        for version in folders(std.path.join(root, kind)) {
+            let exe = std.path.join(root, "$kind/$version/chrome-headless-shell")
+            if runs(exe) { found.push((version.clone(), exe)) }
+        }
+    }
+    found.sort_by { a, b => if a.0 == b.0 { .Equal } else if newer(a.0, b.0) { .Less } else { .Greater } }
+    for f in found { out.push(f.1.clone()) }
+    for name in KNOWN {
+        for dir in path.split(":") {
+            if dir == "" { continue }
+            let exe = std.path.join(dir, name)
+            if runs(exe) {
+                out.push(exe)
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn flags(folder: str, port: u16, scale: f32) -> Vec<str> {
+    [
+        "--headless", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
+        "--hide-scrollbars", "--mute-audio", "--block-new-web-contents", "--disable-extensions", "--disable-sync",
+        "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-breakpad",
+        "--disable-domain-reliability", "--disable-client-side-phishing-detection", "--disable-quic", "--no-pings",
+        "--password-store=basic", "--use-mock-keychain", "--proxy-server=socks5://127.0.0.1:$port",
+        "--proxy-bypass-list=<-loopback>", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--force-device-scale-factor=${blud.live.number(scale)}", "--user-data-dir=$folder", "about:blank",
+    ]
+}
+
+pub struct Setup {
+    pub home: str = "/"
+    pub path: str = ""
+    pub forced: str = ""
+    pub temp: str = "/tmp"
+    pub vars: Vec<str> = []
+}
+
+pub fn Setup.read() -> Setup needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let temp = std.sys.Env.var("TMPDIR") ?? ""
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"
+    let vars: Vec<str> = ["XDG_DATA_HOME=$data"]
+    for name in ["PATH", "LANG", "LC_ALL", "XDG_DATA_DIRS", "TZ"] { if std.sys.Env.var(name) is .Some(x) { vars.push("$name=$x") } }
+    Setup { home, path: std.sys.Env.var("PATH") ?? "", forced: std.sys.Env.var("BLUD_BROWSER") ?? "", temp: if temp.starts_with("/") { temp } else { "/tmp" }, vars }
+}
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn spawn(setup: Setup, exe: str, folder: str, port: u16, scale: f32) -> (i32, i32)
+    needs { Pair, std.sys.ProcSys, std.sys.Net } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Pair.make(1, STREAM, 0, mut ends)?
+    let ours = std.os.from_raw(ends.read)
+    let theirs = std.os.from_raw(ends.write)
+    defer std.sys.Net.close_quiet(move theirs)
+    errdefer std.sys.Net.close_quiet(move ours)
+    let raw = ends.write
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let _ = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0)
+    let _ = std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", 1, 0)
+    let _ = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", 1, 0)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, raw, 3)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, raw, 4)
+    let vars: Vec<str> = ["HOME=$folder", "XDG_CONFIG_HOME=$folder", "XDG_CACHE_HOME=$folder", "TMPDIR=$folder"]
+    for x in setup.vars { vars.push(x.clone()) }
+    let words: Vec<str> = [exe.clone()]
+    words.append_move(flags(folder, port, scale))
+    let pid = std.sys.SpawnPid { value: 0 }
+    let _ = std.sys.ProcSys.spawn_attrs(mut pid, exe, .Some(actions), .None, words, vars)?
+    (pid.value, std.os.into_raw(move ours))
+}
+
+priv fn ended(pid: i32) -> bool needs { std.sys.ProcSys } {
+    let st = std.sys.SpawnStatus { value: 0 }
+    let got = std.sys.ProcSys.wait(pid, mut st, 1) ?? return true
+    got == pid
+}
+
+pub fn sweep(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    for name in folders(dir) {
+        if !name.starts_with("blud-pages-") { continue }
+        let parts = name[11..].clone().split("-")
+        let pid = std.num.parse_u64(parts[0]) ?? continue
+        if (try std.sys.Process.kill(pid, 0)).is_ok() { continue }
+        let _ = try std.sys.Fs.remove_tree(std.path.join(dir, name))
+    }
+}
+
+priv fn Shell.send(mut b: Shell, session: str, method: str, params: str) -> u64 {
+    b.last += 1
+    b.out.push_str("{\"id\":")
+    b.out.push_u64(b.last)
+    b.out.push_str(",\"method\":\"$method\",\"params\":")
+    b.out.push_str(params)
+    if session != "" { b.out.push_str(",\"sessionId\":\"$session\"") }
+    b.out.push_byte('}')
+    b.out.push_byte(0)
+    b.last
+}
+
+priv fn Shell.ask(mut b: Shell, method: str, params: str, move wait: Wait) {
+    let id = b.send("", method, params)
+    b.waits.insert(id, wait)
+}
+
+priv fn Shell.at(b: Shell, key: str) -> Option<u64> { b.pages.find_index { p => p.view.key == key } }
+
+priv fn metrics(v: View) -> str { "{\"width\":${v.w},\"height\":${v.h},\"deviceScaleFactor\":${blud.live.number(v.scale)},\"mobile\":false}" }
+
+priv fn eval(code: str) -> str { "{\"expression\":${blud.live.quote(code)}}" }
+
+const CAST: str = "{\"format\":\"jpeg\",\"quality\":90,\"maxWidth\":16000,\"maxHeight\":16000,\"everyNthFrame\":1}"
+
+priv fn Shell.begin(mut b: Shell, view: View, move html: Vec<u8>) {
+    b.pages.push(Page { view: view.clone(), html: move html })
+    b.ask("Target.createBrowserContext", "{\"disposeOnDetach\":true}", .Context(view.key.clone()))
+}
+
+priv fn Shell.dress(mut b: Shell, session: str, runs_now: bool) {
+    let now = if runs_now { ",\"runImmediately\":true" } else { "" }
+    let _ = b.send(session, "Page.enable", "{}")
+    let _ = b.send(session, "Runtime.enable", "{}")
+    let _ = b.send(session, "Runtime.addBinding", "{\"name\":\"bludKid\",\"executionContextName\":\"blud\"}")
+    let _ = b.send(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${blud.live.quote(blud.scripts.BARE)}$now}")
+    let _ = b.send(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${blud.live.quote(blud.scripts.WATCH)},\"worldName\":\"blud\"$now}")
+    let _ = b.send(session, "Page.setInterceptFileChooserDialog", "{\"enabled\":true}")
+}
+
+priv fn Shell.settle(mut b: Shell, i: u64, session: str) {
+    b.pages[i].session = session.clone()
+    let v = b.pages[i].view.clone()
+    let target = b.pages[i].target.clone()
+    let context = b.pages[i].context.clone()
+    b.dress(session, false)
+    let _ = b.send("", "Browser.setDownloadBehavior", "{\"behavior\":\"deny\",\"browserContextId\":\"$context\"}")
+    let _ = b.send(session, "Runtime.addBinding", "{\"name\":\"blud\"}")
+    let _ = b.send(session, "Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"${if v.dark { "dark" } else { "light" }}\"}]}")
+    let _ = b.send(session, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\",\"resourceType\":\"Document\"},{\"urlPattern\":${blud.live.quote(origin(v.address))}}]}")
+    let _ = b.send(session, "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}")
+    let _ = b.send(session, "Emulation.setDeviceMetricsOverride", metrics(v))
+    let _ = b.send(session, "Page.setDocumentContent", "{\"frameId\":\"$target\",\"html\":${blud.live.quote(v.wrap)}}")
+    let _ = b.send(session, "Runtime.evaluate", eval("look(${v.full},${v.top})"))
+    let _ = b.send(session, "Page.startScreencast", CAST)
+    b.ask("Browser.getWindowForTarget", "{\"targetId\":\"$target\"}", .Window(v.key.clone()))
+    for t in std.mem.take(mut b.pages[i].queue) { b.touch(i, t) }
+    for p in std.mem.take(mut b.pages[i].posts) { let _ = b.send(session, "Runtime.evaluate", eval(p)) }
+}
+
+pub fn origin(address: str) -> str {
+    let from: u64 = if address.starts_with("https://") { 8 } else { 7 }
+    let end = address.find_from("/", from) ?? address.len()
+    "${address[..end]}/*"
+}
+
+pub fn bare(address: str) -> str { address.split("#")[0].clone() }
+
+priv fn Shell.touch(mut b: Shell, i: u64, t: blud.live.Touch) {
+    let session = b.pages[i].session.clone()
+    if session == "" {
+        if b.pages[i].queue.len() < 200 { b.pages[i].queue.push(t.clone()) }
+        return
+    }
+    let down = b.pages[i].view.top.to_f32()
+    let (method, params) = t.lowered(down).cdp()
+    let _ = b.send(session, method, params)
+}
+
+priv fn blud.live.Touch.lowered(t: blud.live.Touch, by: f32) -> blud.live.Touch {
+    match t {
+        .Move { x, y, held, mods } => .Move { x, y: y - by, held, mods }
+        .Down { x, y, button, clicks, mods } => .Down { x, y: y - by, button, clicks, mods }
+        .Up { x, y, button, clicks, mods } => .Up { x, y: y - by, button, clicks, mods }
+        .Wheel { x, y, dx, dy, mods } => .Wheel { x, y: y - by, dx, dy, mods }
+        _ => t.clone()
+    }
+}
+
+priv fn Shell.run(mut b: Shell, key: str, code: str) {
+    let .Some(i) = b.at(key) else { return }
+    let session = b.pages[i].session.clone()
+    if session == "" { b.pages[i].posts.push(code.clone()) } else { let _ = b.send(session, "Runtime.evaluate", eval(code)) }
+}
+
+priv fn Shell.hide(mut b: Shell, i: u64, hidden: bool) {
+    b.pages[i].resting = hidden
+    let session = b.pages[i].session.clone()
+    let window = b.pages[i].window
+    if session == "" || window < 0 || b.pages[i].hidden == hidden { return }
+    b.pages[i].hidden = hidden
+    if hidden { let _ = b.send(session, "Page.stopScreencast", "{}") }
+    let _ = b.send("", "Browser.setWindowBounds", "{\"windowId\":$window,\"bounds\":{\"windowState\":\"${if hidden { "minimized" } else { "normal" }}\"}}")
+    if !hidden {
+        let v = b.pages[i].view.clone()
+        let _ = b.send(session, "Emulation.setDeviceMetricsOverride", metrics(v))
+        let _ = b.send(session, "Page.startScreencast", CAST)
+    }
+}
+
+priv fn Shell.adjust(mut b: Shell, i: u64, v: View) {
+    let was = b.pages[i].view.clone()
+    b.pages[i].view = View { wrap: was.wrap.clone(), ..v.clone() }
+    let session = b.pages[i].session.clone()
+    if session != "" {
+        if was.dark != v.dark { let _ = b.send(session, "Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"${if v.dark { "dark" } else { "light" }}\"}]}") }
+        if was.w != v.w || was.h != v.h { let _ = b.send(session, "Emulation.setDeviceMetricsOverride", metrics(v)) }
+        if was.full != v.full || was.top != v.top || was.h != v.h { let _ = b.send(session, "Runtime.evaluate", eval("look(${v.full},${v.top})")) }
+    }
+    if b.pages[i].resting { b.hide(i, false) }
+    b.pages[i].burst = BURST
+    b.pages[i].settle = 1
+}
+
+priv fn Shell.close(mut b: Shell, key: str) {
+    let .Some(i) = b.at(key) else { return }
+    let context = b.pages[i].context.clone()
+    let _ = try b.pages.swap_remove(i)
+    if context != "" { let _ = b.send("", "Target.disposeBrowserContext", "{\"browserContextId\":\"$context\"}") }
+}
+
+priv fn Shell.answered(mut b: Shell, wait: Wait, c: std.json.Cursor) fails { std.json.Bad } {
+    let r = c.opt_field("result")?
+    match wait {
+        .Context(key) => {
+            let id = if r is .Some(x) { x.str_or("browserContextId", "")? } else { "" }
+            let .Some(i) = b.at(key) else {
+                if id != "" { let _ = b.send("", "Target.disposeBrowserContext", "{\"browserContextId\":\"$id\"}") }
+                return
+            }
+            b.pages[i].context = id.clone()
+            let v = b.pages[i].view.clone()
+            b.ask("Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":\"$id\",\"width\":${v.w},\"height\":${v.h}}", .Target(key.clone()))
+        }
+        .Target(key) => {
+            let .Some(i) = b.at(key) else { return }
+            let id = if r is .Some(x) { x.str_or("targetId", "")? } else { "" }
+            b.pages[i].target = id.clone()
+            b.ask("Target.attachToTarget", "{\"targetId\":\"$id\",\"flatten\":true}", .Session(key.clone()))
+        }
+        .Session(key) => {
+            let .Some(i) = b.at(key) else { return }
+            let id = if r is .Some(x) { x.str_or("sessionId", "")? } else { "" }
+            if id != "" { b.settle(i, id) }
+        }
+        .Still { key, top } => {
+            let .Some(i) = b.at(key) else { return }
+            let .Some(x) = r else { return }
+            if b.pages[i].hidden || b.pages[i].view.top != top || b.pages[i].settle > 0 { return }
+            b.pages[i].late_top = top.to_f32()
+            b.pages[i].late = std.enc.base64_decode_vec(x.field("data")?.as_str_raw()?, .Standard) ?? []
+        }
+        .Window(key) => {
+            let .Some(i) = b.at(key) else { return }
+            b.pages[i].window = if r is .Some(x) { x.i64_or("windowId", -1)? } else { -1 }
+            if b.pages[i].resting { b.hide(i, true) }
+        }
+    }
+}
+
+pub fn span(wish: str, all: u64) -> (u64, u64, bool) {
+    if !wish.starts_with("bytes=") || all == 0 { return (0, all, false) }
+    let ends = wish[6..].clone().split("-")
+    if ends.len() != 2 { return (0, all, false) }
+    let from = std.num.parse_u64(ends[0]) ?? return (0, all, false)
+    let to = std.num.min((std.num.parse_u64(ends[1]) ?? all - 1) + 1, all)
+    if from >= to { (0, all, false) } else { (from, to, true) }
+}
+
+priv fn range(p: std.json.Cursor) -> str fails { std.json.Bad } {
+    let h = p.field("request")?.field("headers")?
+    h.opt_str("Range")? ?? h.opt_str("range")? ?? ""
+}
+
+priv fn Shell.paused(mut b: Shell, i: u64, session: str, p: std.json.Cursor) fails { std.json.Bad } {
+    let id = blud.live.quote(p.field("requestId")?.as_str()?)
+    let url = bare(p.field("request")?.field("url")?.as_str()?)
+    let home = b.pages[i].view.address.clone()
+    if url == bare(home) {
+        let all = b.pages[i].html.len()
+        let part = span(range(p)?, all)
+        let body = std.enc.base64_str(b.pages[i].html.view_of()[part.0..part.1], .Standard)
+        let mime = b.pages[i].view.mime.clone()
+        let extra = if part.2 { ",{\"name\":\"Content-Range\",\"value\":\"bytes ${part.0}-${part.1 - 1}/$all\"}" } else { "" }
+        let _ = b.send(session, "Fetch.fulfillRequest", "{\"requestId\":$id,\"responseCode\":${if part.2 { 206u64 } else { 200 }},\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":\"$mime\"},{\"name\":\"Accept-Ranges\",\"value\":\"bytes\"},{\"name\":\"Content-Security-Policy\",\"value\":\"sandbox allow-scripts allow-forms\"}$extra],\"body\":\"$body\"}")
+    } else if url.starts_with("http://127.0.0.1") {
+        let _ = b.send(session, "Fetch.failRequest", "{\"requestId\":$id,\"errorReason\":\"AccessDenied\"}")
+    } else {
+        let _ = b.send(session, "Fetch.continueRequest", "{\"requestId\":$id}")
+    }
+}
+
+priv fn Shell.hear(mut b: Shell, link: blud.link.Link, src: [u8]) needs { blud.link.UiWake } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(src)
+    if c.get_field("id")? is .Some(id) {
+        if b.waits.remove(id.as_u64()?) is .Some(w) { b.answered(w, c)? }
+        return
+    }
+    let method = c.str_or("method", "")?
+    let session = c.str_or("sessionId", "")?
+    if session == "" { return }
+    let .Some(i) = b.pages.find_index({ p => p.session == session || p.kid == session }) else { return }
+    let p = c.field("params")?
+    match method {
+        "Page.screencastFrame" => {
+            let n = p.field("sessionId")?.as_u64()?
+            let _ = b.send(session, "Page.screencastFrameAck", "{\"sessionId\":$n}")
+            if b.pages[i].hidden { return }
+            b.pages[i].burst += 1
+            b.pages[i].settle = 1
+            b.pages[i].late_top = (p.field("metadata")?.f64_or("scrollOffsetY", 0.0)?).to_f32()
+            b.pages[i].late = std.enc.base64_decode_vec(p.field("data")?.as_str_raw()?, .Standard) ?? []
+        }
+        "Runtime.bindingCalled" => {
+            let name = p.str_or("name", "")?
+            let body = p.field("payload")?.as_str()?
+            if body.len() > BIGGEST { return }
+            let key = b.pages[i].view.key.clone()
+            link.tell(.Page(if name == "bludKid" { .Kid { key, body } } else { .Said { key, body } }))
+        }
+        "Fetch.requestPaused" => b.paused(i, session, p)?
+        "Target.attachedToTarget" => {
+            let kid = p.field("sessionId")?.as_str()?
+            b.pages[i].kid = kid.clone()
+            b.dress(kid, true)
+            let _ = b.send(kid, "Runtime.runIfWaitingForDebugger", "{}")
+        }
+        "Inspector.targetCrashed" => {
+            let key = b.pages[i].view.key.clone()
+            b.close(key)
+            link.tell(.Page(.Lost { key, why: "this page crashed" }))
+        }
+        _ => {}
+    }
+}
+
+priv fn Shell.listen(mut b: Shell, link: blud.link.Link) needs { std.sys.Net, blud.link.UiWake } fails { Broken } {
+    let fd = std.os.from_raw(b.pipe)
+    let over = false
+    loop {
+        let more = try {
+            let n = std.sys.Net.recv_upto(fd, mut b.heard, CHUNK)?
+            if n == 0 { over = true }
+            n > 0
+        } catch { std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { over = true }
+            false
+        } }
+        if !more { break }
+        let from: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(b.heard, std.num.max(b.seen, from), b.heard.len(), 0)
+            if end >= b.heard.len() { break }
+            let one = b.heard.view_range(from, end).to_vec()
+            let _ = try b.hear(link, one)
+            from = end + 1
+        }
+        if from > 0 { b.heard.consume(from) }
+        b.seen = b.heard.len()
+    }
+    let _ = std.os.into_raw(move fd)
+    if over { fail Broken {} }
+}
+
+priv fn Shell.push(mut b: Shell) -> bool needs { std.sys.Net } fails { Broken } {
+    if b.out.is_empty() { return true }
+    let fd = std.os.from_raw(b.pipe)
+    let at: u64 = 0
+    let bad = false
+    while at < b.out.len() && !bad {
+        let n = try { std.sys.Net.send_from(fd, b.out, at)? } catch { std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { bad = true }
+            0
+        } }
+        if n == 0 { break }
+        at += n
+    }
+    let _ = std.os.into_raw(move fd)
+    if at > 0 { b.out.consume(at) }
+    if bad { fail Broken {} }
+    b.out.is_empty()
+}
+
+priv fn Shell.arm(mut b: Shell, mut p: std.sys.Poller, clear: bool) needs { std.sys.Poll } {
+    if b.armed == !clear { return }
+    b.armed = !clear
+    let base = std.sys.Interest.of(.Readable)
+    let _ = try std.sys.Poll.modify(mut p, b.pipe, std.sys.Token { raw: PIPE }, if b.armed { base.with(.Writable) } else { base })
+}
+
+priv fn Shell.show_late(mut b: Shell, link: blud.link.Link) needs { blud.link.UiWake } {
+    for p in mut b.pages {
+        if p.held || p.late.is_empty() { continue }
+        let jpeg = std.mem.take(mut p.late)
+        if blud.live.see(p.view.key, p.late_top, jpeg) is .Some(f) {
+            p.held = true
+            link.tell(.Page(.Frame(f)))
+        }
+    }
+}
+
+priv fn Shell.calm(mut b: Shell, now: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    for i in 0..b.pages.len() {
+        if b.pages[i].settle == 0 { continue }
+        if b.pages[i].settle == 1 { b.pages[i].settle = now + SETTLE }
+        if b.pages[i].settle > now {
+            let left = b.pages[i].settle - now
+            if next is .None || (next ?? 0) > left { next = .Some(left) }
+            continue
+        }
+        let still = b.pages[i].burst >= BURST && !b.pages[i].hidden
+        b.pages[i].settle = 0
+        b.pages[i].burst = 0
+        if !still { continue }
+        let session = b.pages[i].session.clone()
+        if session == "" { continue }
+        let id = b.send(session, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":90,\"optimizeForSpeed\":true}")
+        b.waits.insert(id, .Still { key: b.pages[i].view.key.clone(), top: b.pages[i].view.top })
+    }
+    next
+}
+
+priv fn fetch(places: blud.auth.Places, path: str) -> Vec<u8> needs { std.sys.Fs, http.Client } fails { Broken } {
+    let port = try { blud.auth.port(places)? } catch { _ => fail Broken {} }
+    let options = http.RequestOptions { headers: [("Sec-Fetch-Dest", "iframe"), ("Sec-Fetch-Mode", "navigate")], max_response_bytes: .Some(BIGGEST) }
+    let r = try { http.Client.get("http://127.0.0.1:$port$path", options)? } catch { _ => fail Broken {} }
+    if r.status != 200 { fail Broken {} }
+    r.body
+}
+
+priv fn start(setup: Setup, mut p: std.sys.Poller, scale: f32) -> Option<Shell>
+    needs { Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let all = browsers(setup.home, setup.path, setup.forced)
+    for exe in all {
+        let seed = std.sys.Fs.temp_seed("pages")
+        let folder = "${setup.temp}/blud-pages-${std.sys.Process.pid()}-${seed.1}"
+        if (try std.sys.Fs.create_dir_mode(folder, 0o700)).is_err() { continue }
+        let .Ok(moat) = try blud.moat.Moat.dig(mut p) else { continue }
+        let made = try spawn(setup, exe, folder, moat.port, scale)
+        if made is .Ok(x) {
+            let b = Shell { pid: x.0, pipe: x.1, folder, scale, moat }
+            let _ = try std.sys.Poll.register(mut p, b.pipe, std.sys.Token { raw: PIPE }, std.sys.Interest.of(.Readable))
+            if b.greets() { return .Some(b) }
+            b.end(mut p)
+            continue
+        }
+        moat.fill(mut p)
+        let _ = try std.sys.Fs.remove_tree(folder)
+    }
+    .None
+}
+
+priv fn Shell.greets(mut b: Shell) -> bool needs { std.sys.Net } {
+    let _ = b.send("", "Browser.getVersion", "{}")
+    let fd = std.os.from_raw(b.pipe)
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    let sent = (try std.sys.Net.send(fd, b.out)).is_ok()
+    b.out.clear()
+    let fine = false
+    if sent {
+        while !fine {
+            let n = std.sys.Net.recv_upto(fd, mut b.heard, CHUNK) ?? 0
+            if n == 0 { break }
+            fine = std.bytes.find_byte(b.heard, 0, b.heard.len(), 0) < b.heard.len()
+        }
+    }
+    b.heard.clear()
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = std.os.into_raw(move fd)
+    fine
+}
+
+priv fn Shell.end(mut b: Shell, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+    let _ = b.send("", "Browser.close", "{}")
+    let _ = try b.push()
+    let _ = try std.sys.Poll.deregister(mut p, b.pipe)
+    let until = std.sys.Clock.now() + LEAVE
+    let over = ended(b.pid)
+    while !over && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(10))
+        over = ended(b.pid)
+    }
+    if !over {
+        let _ = std.sys.ProcSys.kill(b.pid, 9)
+        let st = std.sys.SpawnStatus { value: 0 }
+        let _ = try std.sys.ProcSys.wait(b.pid, mut st, 0)
+    }
+    let fd = std.os.from_raw(b.pipe)
+    std.sys.Net.close_quiet(move fd)
+    b.moat.fill(mut p)
+    let _ = try std.sys.Fs.remove_tree(b.folder)
+}
+
+pub fn names(line: blud.live.Line<Order>, asks: std.sync.Channel<(u64, str)>) needs { std.sys.Dns } {
+    while (try asks.recv()).ok() is .Some(a) { line.ask(.Named { id: a.0, spots: blud.moat.find(a.1) }) }
+}
+
+priv fn Shell.order(mut b: Shell, mut p: std.sys.Poller, link: blud.link.Link, places: blud.auth.Places, move order: Order)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, http.Client, blud.link.UiWake } {
+    match move order {
+        .Show(v) => {
+            if b.at(v.key) is .Some(i) {
+                if b.pages[i].view.path == v.path || v.path == "" { return b.adjust(i, v) }
+                b.close(v.key)
+            }
+            let got = try fetch(places, v.path)
+            match move got {
+                .Ok(html) => b.begin(v, move html)
+                .Err(_) => link.tell(.Page(.Lost { key: v.key.clone(), why: "this page could not be loaded" }))
+            }
+        }
+        .Rest(key) => { if b.at(key) is .Some(i) { b.hide(i, true) } }
+        .Close(key) => b.close(key)
+        .Touch { key, touch } => { if b.at(key) is .Some(i) { b.touch(i, touch) } }
+        .Post { key, body } => b.run(key, "post($body)")
+        .Nudge { key, body } => b.run(key, "nudge($body)")
+        .Took(key) => { if b.at(key) is .Some(i) { b.pages[i].held = false } }
+        .Named { id, spots } => b.moat.named(mut p, id, spots)
+        .Quit => {}
+    }
+}
+
+pub fn serve(link: blud.link.Link, line: blud.live.Line<Order>, places: blud.auth.Places, setup: Setup)
+    needs {
+        Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns,
+        std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, blud.link.UiWake
+    } {
+    let .Some(p) = line.poller() else { return }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let asks: std.sync.Channel<(u64, str)> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move asks)
+    scope {
+        let one = fork { names(line, asks) }
+        let two = fork { names(line, asks) }
+        provide { http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { work(link, line, places, setup, mut p, asks) }
+        asks.close()
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+    }
+}
+
+priv fn work(link: blud.link.Link, line: blud.live.Line<Order>, places: blud.auth.Places, setup: Setup, mut p: std.sys.Poller, asks: std.sync.Channel<(u64, str)>)
+    needs {
+        Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, blud.link.UiWake
+    } {
+    sweep(setup.temp)
+    let shell: Vec<Shell> = []
+    let ready: Vec<std.sys.PollEvent> = []
+    let over = false
+    while !over {
+        let quit = false
+        loop {
+            match move line.next() {
+                .Ok(order) => {
+                    if order is .Quit { quit = true }
+                    if order is .Show(v) {
+                        quit = false
+                        if !shell.is_empty() && shell[0].scale != v.scale {
+                            finish(mut shell, mut p)
+                            link.tell(.Page(.Gone))
+                        }
+                        if shell.is_empty() {
+                            if start(setup, mut p, v.scale) is .Some(b) { shell.push(move b) }
+                            link.tell(.Page(if shell.is_empty() { .None(if browsers(setup.home, setup.path, setup.forced).is_empty() { "there is no browser here to draw it" } else { "the browser here would not start" }) } else { .Up(shell[0].pid.to_u64()) }))
+                        }
+                    }
+                    if !shell.is_empty() { shell[0].order(mut p, link, places, move order) }
+                }
+                .Err(q) => {
+                    if q is .Shut { over = true }
+                    break
+                }
+            }
+        }
+        if quit || over { finish(mut shell, mut p) }
+        if over { break }
+        let nap: Option<u64> = .None
+        for b in mut shell {
+            b.show_late(link)
+            nap = b.calm(std.sys.Clock.now())
+            let clear = b.push() ?? true
+            b.arm(mut p, clear)
+        }
+        let _ = std.sys.Poll.wait(mut p, mut ready, nap) ?? break
+        if std.tasks.scope_cancelled() { over = true }
+        if shell.is_empty() { continue }
+        let died = false
+        for e in ready {
+            if e.token.raw == PIPE {
+                if (try shell[0].listen(link)).is_err() { died = true }
+            } else if e.token.raw >= blud.moat.FIRST { shell[0].moat.turn(mut p, e) }
+        }
+        for a in std.mem.take(mut shell[0].moat.asks) { let _ = asks.try_send(a.clone()) }
+        if died {
+            finish(mut shell, mut p)
+            link.tell(.Page(.Gone))
+        }
+    }
+    finish(mut shell, mut p)
+}
+
+priv fn finish(mut shell: Vec<Shell>, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+    for b in mut shell { b.end(mut p) }
+    shell.clear()
+}

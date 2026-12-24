@@ -1,0 +1,244 @@
+namespace blud.live
+
+pub const WAKE: u64 = 2
+const CAPS: image.Caps = image.Caps { max_pixels: 80_000_000 }
+
+pub struct Line<T> {
+    priv orders: std.sync.Channel<T>
+    priv polls: std.sync.Channel<std.sys.Poller>
+    priv waker: Option<std.sys.Waker>
+}
+
+priv fn ready(polls: std.sync.Channel<std.sys.Poller>) -> std.sys.Waker needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let waker = poll.waker(std.sys.Token { raw: WAKE })?
+    let _ = polls.try_send(move poll)
+    waker
+}
+
+pub fn Line.open<T: std.Portable>() -> Line<T> needs { std.sys.Poll } {
+    let polls: std.sync.Channel<std.sys.Poller> = std.sync.Channel.unbounded()
+    let waker = (try ready(polls)).ok()
+    Line { orders: std.sync.Channel.unbounded(), polls, waker: move waker }
+}
+
+priv fn Line.stir<T: std.Portable>(l: Line<T>) { if l.waker is .Some(w) { w.wake() } }
+
+pub fn Line.ask<T: std.Portable>(l: Line<T>, move order: T) {
+    let _ = l.orders.try_send(move order)
+    l.stir()
+}
+
+pub fn Line.shut<T: std.Portable>(l: Line<T>) {
+    l.orders.close()
+    l.stir()
+}
+
+pub fn Line.next<T: std.Portable>(l: Line<T>) -> Result<T, blud.link.Quiet> {
+    match move l.orders.try_recv() {
+        .Ok(order) => .Ok(move order)
+        .Err(e) => .Err(if e is .Empty { .Empty } else { .Shut })
+    }
+}
+
+pub fn Line.poller<T: std.Portable>(l: Line<T>) -> Option<std.sys.Poller> {
+    match move l.polls.try_recv() {
+        .Ok(poll) => .Some(move poll)
+        .Err(_) => .None
+    }
+}
+
+pub fn Line.finish<T: std.Portable>(move l: Line<T>) needs { std.sys.Poll } {
+    let Line { orders, polls, waker } = move l
+    std.sync.Channel.release(move orders)
+    if polls.try_recv() is .Ok(poll) { let _ = try std.sys.Poll.close(mut poll) }
+    std.sync.Channel.release(move polls)
+    if move waker is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+@derive(Eq, Show)
+pub struct Frame {
+    pub key: str
+    pub w: u32
+    pub h: u32
+    pub top: f32 = 0.0
+    pub rgba: Vec<u8> = []
+}
+
+pub fn see(key: str, top: f32, jpeg: [u8]) -> Option<Frame> {
+    let rgba: Vec<u8> = []
+    let size = image.decode_jpeg_into(jpeg, CAPS, image.JpegOptions {}, mut rgba) ?? (0, 0)
+    if size.0 == 0 || size.1 == 0 { return .None }
+    .Some(Frame { key: key.clone(), w: size.0, h: size.1, top, rgba })
+}
+
+pub fn quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+pub fn number(n: f32) -> str {
+    let tenths = (n.to_f64() * 100.0).round().to_i64()
+    let sign = if tenths < 0 { "-" } else { "" }
+    let t = if tenths < 0 { 0 - tenths } else { tenths }
+    let part = t % 100
+    "$sign${t / 100}.${if part < 10 { "0" } else { "" }}$part"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Press { Left, Right, Middle }
+
+@derive(Eq, Show)
+pub enum Touch {
+    Move { x: f32, y: f32, held: Option<Press>, mods: u64 }
+    Down { x: f32, y: f32, button: Press, clicks: u32, mods: u64 }
+    Up { x: f32, y: f32, button: Press, clicks: u32, mods: u64 }
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: u64 }
+    Key { key: str, code: str, number: u64, text: str, mods: u64 }
+    KeyUp { key: str, code: str, number: u64, mods: u64 }
+    Text(str)
+}
+
+pub fn mods(m: ui.Mods) -> u64 { (if m.opt { 1 } else { 0 }) + (if m.cmd || m.ctrl { 2 } else { 0 }) + (if m.shift { 8 } else { 0 }) }
+
+pub fn press(b: ui.Button) -> Press {
+    match b {
+        .Left => .Left
+        .Right => .Right
+        .Middle => .Middle
+    }
+}
+
+pub fn Press.word(b: Press) -> str {
+    match b {
+        .Left => "left"
+        .Right => "right"
+        .Middle => "middle"
+    }
+}
+
+pub fn Press.bit(b: Press) -> u64 {
+    match b {
+        .Left => 1
+        .Right => 2
+        .Middle => 4
+    }
+}
+
+const MARKS: [(u32, str, u64); 11] = [
+    (';', "Semicolon", 186), ('=', "Equal", 187), (',', "Comma", 188), ('-', "Minus", 189), ('.', "Period", 190),
+    ('/', "Slash", 191), ('`', "Backquote", 192), ('[', "BracketLeft", 219), ('\\', "Backslash", 220),
+    (']', "BracketRight", 221), ('\'', "Quote", 222),
+]
+
+pub fn letter(ch: u32) -> (str, u64) {
+    let up = if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+    if up >= 'A' && up <= 'Z' { return ("Key${std.text.from_scalar(up)}", up.to_u64()) }
+    if ch >= '0' && ch <= '9' { return ("Digit${std.text.from_scalar(ch)}", ch.to_u64()) }
+    for m in MARKS { if m.0 == ch { return (m.1.clone(), m.2) } }
+    ("", 0)
+}
+
+pub fn named(k: ui.KeyIn) -> Option<(str, str, u64, str)> {
+    let out: (str, str, u64, str) = match k {
+        .Tab => ("Tab", "Tab", 9, "")
+        .Enter => ("Enter", "Enter", 13, "\r")
+        .Escape => ("Escape", "Escape", 27, "")
+        .Backspace => ("Backspace", "Backspace", 8, "")
+        .Space => (" ", "Space", 32, " ")
+        .Delete => ("Delete", "Delete", 46, "")
+        .Home => ("Home", "Home", 36, "")
+        .End => ("End", "End", 35, "")
+        .PageUp => ("PageUp", "PageUp", 33, "")
+        .PageDown => ("PageDown", "PageDown", 34, "")
+        .Left => ("ArrowLeft", "ArrowLeft", 37, "")
+        .Right => ("ArrowRight", "ArrowRight", 39, "")
+        .Up => ("ArrowUp", "ArrowUp", 38, "")
+        .Down => ("ArrowDown", "ArrowDown", 40, "")
+        .F { n } => ("F$n", "F$n", 111 + n.to_u64(), "")
+        .Char { ch } => {
+            let at = letter(ch)
+            (std.text.from_scalar(ch), at.0, at.1, "")
+        }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+pub fn typed(text: str) -> Vec<Touch> {
+    let out: Vec<Touch> = []
+    let plain = true
+    for c in text.chars() { if c < 32 || c > 126 { plain = false } }
+    if !plain || text.len() > 8 { return [.Text(text.clone())] }
+    for c in text.chars() {
+        let at = letter(c)
+        let one = std.text.from_scalar(c)
+        let shift: u64 = if c >= 'A' && c <= 'Z' { 8 } else { 0 }
+        out.push(.Key { key: one.clone(), code: at.0.clone(), number: at.1, text: one.clone(), mods: shift })
+        out.push(.KeyUp { key: one, code: at.0, number: at.1, mods: shift })
+    }
+    out
+}
+
+pub fn touches(e: ui.InputEvent, held: Option<Press>, x: f32, y: f32) -> Vec<Touch> {
+    let m = mods(e.mods)
+    match e.kind {
+        .Move => [.Move { x, y, held, mods: m }]
+        .Leave => [.Move { x: -8.0, y: -8.0, held: .None, mods: m }]
+        .Down { button, clicks } => [.Down { x, y, button: press(button), clicks, mods: m }]
+        .Up { button } => [.Up { x, y, button: press(button), clicks: 1, mods: m }]
+        .Cancel => if held is .Some(b) { [.Up { x, y, button: b, clicks: 1, mods: m }] } else { [] }
+        .Wheel { dx, dy, .. } => [.Wheel { x, y, dx, dy, mods: m }]
+        .Key { key, .. } => if named(key) is .Some(k) { [.Key { key: k.0, code: k.1, number: k.2, text: if (m & 3) == 0 { k.3 } else { "" }, mods: m }] } else { [] }
+        .KeyUp { key } => if named(key) is .Some(k) { [.KeyUp { key: k.0, code: k.1, number: k.2, mods: m }] } else { [] }
+        .Text { text } => typed(text)
+        _ => []
+    }
+}
+
+pub fn Touch.cdp(t: Touch) -> (str, str) {
+    match t {
+        .Move { x, y, held, mods } => {
+            let on: Option<Press> = held
+            let (word, bits) = if on is .Some(b) { (b.word(), b.bit()) } else { ("none", 0u64) }
+            ("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":${number(x)},\"y\":${number(y)},\"button\":\"$word\",\"buttons\":$bits,\"modifiers\":$mods}")
+        }
+        .Down { x, y, button, clicks, mods } => ("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":${number(x)},\"y\":${number(y)},\"button\":\"${button.word()}\",\"buttons\":${button.bit()},\"clickCount\":$clicks,\"modifiers\":$mods}")
+        .Up { x, y, button, clicks, mods } => ("Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":${number(x)},\"y\":${number(y)},\"button\":\"${button.word()}\",\"buttons\":0,\"clickCount\":$clicks,\"modifiers\":$mods}")
+        .Wheel { x, y, dx, dy, mods } => ("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":${number(x)},\"y\":${number(y)},\"deltaX\":${number(dx)},\"deltaY\":${number(dy)},\"modifiers\":$mods}")
+        .Key { key, code, number, text, mods } => {
+            let kind = if text == "" { "rawKeyDown" } else { "keyDown" }
+            let said = if text == "" { "" } else { ",\"text\":${quote(text)},\"unmodifiedText\":${quote(text)}" }
+            ("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"key\":${quote(key)},\"code\":${quote(code)},\"windowsVirtualKeyCode\":$number,\"modifiers\":$mods$said}")
+        }
+        .KeyUp { key, code, number, mods } => ("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":${quote(key)},\"code\":${quote(code)},\"windowsVirtualKeyCode\":$number,\"modifiers\":$mods}")
+        .Text(text) => ("Input.insertText", "{\"text\":${quote(text)}}")
+    }
+}
+
+pub fn Touch.wire(t: Touch) -> str {
+    match t {
+        .Move { x, y, held, mods } => {
+            let on: Option<Press> = held
+            let (word, bits) = if on is .Some(b) { (b.word(), b.bit()) } else { ("none", 0u64) }
+            "{\"type\":\"mouse\",\"action\":\"move\",\"x\":${number(x)},\"y\":${number(y)},\"button\":\"$word\",\"buttons\":$bits,\"clickCount\":0,\"modifiers\":$mods}"
+        }
+        .Down { x, y, button, clicks, mods } => "{\"type\":\"mouse\",\"action\":\"down\",\"x\":${number(x)},\"y\":${number(y)},\"button\":\"${button.word()}\",\"buttons\":${button.bit()},\"clickCount\":$clicks,\"modifiers\":$mods}"
+        .Up { x, y, button, clicks, mods } => "{\"type\":\"mouse\",\"action\":\"up\",\"x\":${number(x)},\"y\":${number(y)},\"button\":\"${button.word()}\",\"buttons\":0,\"clickCount\":$clicks,\"modifiers\":$mods}"
+        .Wheel { x, y, dx, dy, mods } => "{\"type\":\"wheel\",\"x\":${number(x)},\"y\":${number(y)},\"deltaX\":${number(dx)},\"deltaY\":${number(dy)},\"modifiers\":$mods}"
+        .Key { key, code, number, text, mods } => {
+            let said = if text == "" { "" } else { ",\"text\":${quote(text)}" }
+            "{\"type\":\"key\",\"action\":\"down\",\"key\":${quote(key)},\"code\":${quote(code)},\"keyCode\":$number,\"modifiers\":$mods$said}"
+        }
+        .KeyUp { key, code, number, mods } => "{\"type\":\"key\",\"action\":\"up\",\"key\":${quote(key)},\"code\":${quote(code)},\"keyCode\":$number,\"modifiers\":$mods}"
+        .Text(text) => "{\"type\":\"text\",\"text\":${quote(text)}}"
+    }
+}
+
+pub fn ours(k: ui.KeyIn, m: ui.Mods) -> bool {
+    if m.opt { return true }
+    let .Char { ch } = k else { return false }
+    if !(m.cmd || m.ctrl) { return false }
+    ch == 'n' || ch == 'N' || ch == 'k' || ch == 'b' || ch == 'f' || ch == '.'
+}

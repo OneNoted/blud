@@ -1,0 +1,361 @@
+namespace blud.moat
+
+pub const FIRST: u64 = 100
+const MOST: u64 = 96
+const ROOM: u64 = 262_144
+const EARLY: u64 = 65_536
+const PIECE: u64 = 65_536
+
+const SHUT_V4: [(u32, u32); 9] = [
+    (0x00000000, 8), (0x0a000000, 8), (0x64400000, 10), (0x7f000000, 8), (0xa9fe0000, 16),
+    (0xac100000, 12), (0xc0a80000, 16), (0xc6120000, 15), (0xe0000000, 3),
+]
+
+pub struct Home {
+    pub v4: Vec<std.sys.Ipv4Addr> = []
+    pub v6: Vec<[u8; 16]> = []
+}
+
+priv fn hex_address(word: str) -> Option<[u8; 16]> {
+    if word.len() != 32 { return .None }
+    let out: [u8; 16] = [0; 16]
+    let n = std.enc.hex_decode(word, mut out) ?? 0
+    if n == 16 { .Some(out) } else { .None }
+}
+
+pub fn read_v6(table: str) -> Vec<[u8; 16]> {
+    let out: Vec<[u8; 16]> = []
+    for line in table.lines() {
+        let word = line.split(" ")[0].clone()
+        if hex_address(word) is .Some(a) { out.push(a) }
+    }
+    out
+}
+
+pub fn Home.look() -> Home needs { std.sys.Net, std.sys.Fs } {
+    let table = std.sys.Fs.read_text("/proc/net/if_inet6") ?? ""
+    Home { v4: std.sys.Net.local_addrs() ?? [], v6: read_v6(table) }
+}
+
+priv fn within(ip: u32, net: u32, bits: u32) -> bool { (ip >> (32 - bits)) == (net >> (32 - bits)) }
+
+priv fn open_v4(ip: std.sys.Ipv4Addr, home: Home) -> bool {
+    for n in SHUT_V4 { if within(ip.bits(), n.0, n.1) { return false } }
+    !home.v4.contains(ip)
+}
+
+priv fn starts(a: [u8; 16], with: [u8]) -> bool {
+    for i in 0..with.len() { if a[i] != with[i] { return false } }
+    true
+}
+
+priv fn inner(a: [u8; 16], at: u64) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([a[at], a[at + 1], a[at + 2], a[at + 3]]) }
+
+pub fn public(ip: std.sys.IpAddr, home: Home) -> bool {
+    match ip {
+        .V4(v) => open_v4(v, home)
+        .V6(v) => {
+            let a = v.octets()
+            if starts(a, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) { return false }
+            if starts(a, [0x20, 0x01, 0, 0]) || starts(a, [0, 0x64, 0xff, 0x9b, 0, 1]) { return false }
+            if (a[0] & 0xfe) == 0xfc || a[0] == 0xff || (a[0] == 0xfe && (a[1] & 0x80) == 0x80) { return false }
+            if starts(a, [0, 0x64, 0xff, 0x9b]) { return open_v4(inner(a, 12), home) }
+            if starts(a, [0x20, 0x02]) { return open_v4(inner(a, 2), home) }
+            for h in home.v6 { if starts(a, h[0..8]) { return false } }
+            true
+        }
+    }
+}
+
+pub fn reachable(spots: [str], port: u16, home: Home) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    for s in spots {
+        let ip = std.sys.IpAddr.parse(s) ?? return []
+        if !public(ip, home) { return [] }
+        out.push(std.sys.SocketAddr.from_ip(ip, port))
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    Short
+    Bad
+    To { host: str, port: u16, used: u64 }
+}
+
+pub fn read_wish(d: [u8]) -> Wish {
+    if d.len() < 5 { return .Short }
+    if d[0] != 5 || d[2] != 0 { return .Bad }
+    let end: u64 = match d[3] {
+        1 => 10
+        3 => 7 + d[4].to_u64()
+        4 => 22
+        _ => return .Bad
+    }
+    if d.len() < end { return .Short }
+    if d[1] != 1 { return .Bad }
+    let port = d[end - 2].to_u16() * 256 + d[end - 1].to_u16()
+    if port == 0 { return .Bad }
+    let host = match d[3] {
+        1 => std.sys.Ipv4Addr.from_octets([d[4], d[5], d[6], d[7]]).text()
+        3 => std.bytes.to_str(d[5..end - 2]) ?? ""
+        _ => {
+            let a: [u8; 16] = [0; 16]
+            for i in 0..16u64 { a[i] = d[4 + i] }
+            std.sys.Ipv6Addr.from_octets(a).text()
+        }
+    }
+    if host == "" { .Bad } else { .To { host, port, used: end } }
+}
+
+@derive(Copy, Eq)
+priv enum Step { Greet, Ask, Name, Dial, Flow }
+
+priv struct Pipe {
+    id: u64
+    near: i32
+    far: i32 = -1
+    step: Step = .Greet
+    up: std.bytes.Bytes = std.bytes.Bytes.new()
+    down: std.bytes.Bytes = std.bytes.Bytes.new()
+    port: u16 = 0
+    spots: Vec<std.sys.SocketAddr> = []
+    last: bool = false
+    near_on: u8 = 0
+    far_on: u8 = 0
+}
+
+pub struct Moat {
+    pub port: u16
+    pub asks: Vec<(u64, str)> = []
+    priv ear: i32
+    priv home: Home
+    priv pipes: Vec<Pipe> = []
+    priv made: u64 = 0
+}
+
+pub fn Moat.dig(mut p: std.sys.Poller) -> Moat needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: FIRST }, std.sys.Interest.of(.Readable))?
+    Moat { port, ear: std.os.into_raw(move fd), home: Home.look() }
+}
+
+priv fn drop_fd(mut p: std.sys.Poller, raw: i32) needs { std.sys.Net, std.sys.Poll } {
+    if raw < 0 { return }
+    let _ = try std.sys.Poll.deregister(mut p, raw)
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Moat.fill(mut m: Moat, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    drop_fd(mut p, m.ear)
+    m.ear = -1
+    for x in m.pipes {
+        drop_fd(mut p, x.near)
+        drop_fd(mut p, x.far)
+    }
+    m.pipes = []
+}
+
+@derive(Copy)
+priv enum Moved { Some(u64), Later, Over }
+
+priv fn pull(raw: i32, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let got: Moved = try {
+        let n = std.sys.Net.recv_upto(fd, mut into, PIECE)?
+        if n == 0 { .Over } else { .Some(n) }
+    } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Later } else { .Over } }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+priv fn push(raw: i32, mut from: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+    if from.is_empty() { return .Later }
+    let fd = std.os.from_raw(raw)
+    let sent: Moved = try { .Some(std.sys.Net.send_vectored2(fd, from, [])?) } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Later } else { .Over } }
+    let _ = std.os.into_raw(move fd)
+    if sent is .Some(n) { from.consume(n) }
+    sent
+}
+
+priv fn interest(bits: u8) -> std.sys.Interest {
+    let i = std.sys.Interest.empty()
+    if (bits & 1) != 0 { i = i.with(.Readable) }
+    if (bits & 2) != 0 { i = i.with(.Writable) }
+    i
+}
+
+priv fn aim(mut p: std.sys.Poller, raw: i32, token: u64, had: u8, want: u8) -> u8 needs { std.sys.Poll } {
+    if raw < 0 || had == want { return had }
+    let t = std.sys.Token { raw: token }
+    let _ = if had == 0 && want != 0 { try std.sys.Poll.register(mut p, raw, t, interest(want)) } else if want == 0 { try std.sys.Poll.deregister(mut p, raw) } else { try std.sys.Poll.modify(mut p, raw, t, interest(want)) }
+    want
+}
+
+priv fn Pipe.watch(mut x: Pipe, mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let token = FIRST + 1 + x.id * 2
+    let near: u8 = (if x.step is .Greet | .Ask || (x.step is .Flow && x.up.len() < ROOM) { 1 } else { 0 }) + (if x.down.is_empty() { 0 } else { 2 })
+    let far: u8 = match x.step {
+        .Dial => 2
+        .Flow => (if x.down.len() < ROOM { 1 } else { 0 }) + (if x.up.is_empty() { 0 } else { 2 })
+        _ => 0
+    }
+    x.near_on = aim(mut p, x.near, token, x.near_on, near)
+    x.far_on = aim(mut p, x.far, token + 1, x.far_on, far)
+}
+
+priv fn Pipe.refuse(mut x: Pipe) {
+    x.down.push_bytes([5, 2, 0, 1, 0, 0, 0, 0, 0, 0])
+    x.last = true
+}
+
+priv fn Pipe.dial(mut x: Pipe) needs { std.sys.Net } {
+    while !x.spots.is_empty() {
+        let spot = x.spots[0]
+        x.spots.drop_front(1)
+        let began = try std.sys.Net.connect_start(spot)
+        match move began {
+            .Ok(start) => {
+                x.far = match move start {
+                    .Connected { fd } => std.os.into_raw(move fd)
+                    .InProgress { fd } => std.os.into_raw(move fd)
+                }
+                x.step = .Dial
+                return
+            }
+            .Err(_) => {}
+        }
+    }
+    x.refuse()
+}
+
+priv fn Pipe.met(mut x: Pipe, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(x.far)
+    let fine = (try std.sys.Net.connect_finish(fd)).is_ok()
+    let raw = std.os.into_raw(move fd)
+    if fine {
+        x.step = .Flow
+        x.down.push_bytes([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+        return
+    }
+    drop_fd(mut p, raw)
+    x.far = -1
+    x.far_on = 0
+    x.dial()
+}
+
+priv fn Pipe.talk(mut x: Pipe) -> str {
+    if x.step is .Greet {
+        if x.up.len() < 2 { return "" }
+        let end = 2 + x.up.view_of()[1].to_u64()
+        if x.up.len() < end { return "" }
+        if x.up.view_of()[0] != 5 {
+            x.last = true
+            return ""
+        }
+        x.up.consume(end)
+        x.down.push_bytes([5, 0])
+        x.step = .Ask
+    }
+    if !(x.step is .Ask) { return "" }
+    match read_wish(x.up) {
+        .Short => ""
+        .Bad => {
+            x.refuse()
+            ""
+        }
+        .To { host, port, used } => {
+            x.up.consume(used)
+            x.port = port
+            x.step = .Name
+            host
+        }
+    }
+}
+
+priv fn Moat.greet(mut m: Moat) needs { std.sys.Net } {
+    let ear = std.os.from_raw(m.ear)
+    loop {
+        let got = try std.sys.Net.accept_nonblocking(ear)
+        match move got {
+            .Ok(fd) => {
+                if m.pipes.len() >= MOST {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                m.made += 1
+                m.pipes.push(Pipe { id: m.made, near: std.os.into_raw(move fd) })
+            }
+            .Err(_) => break
+        }
+    }
+    let _ = std.os.into_raw(move ear)
+}
+
+pub fn Moat.named(mut m: Moat, mut p: std.sys.Poller, id: u64, spots: [str]) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = m.pipes.find_index({ x => x.id == id }) else { return }
+    let far = reachable(spots, m.pipes[i].port, m.home)
+    if far.is_empty() { m.pipes[i].refuse() } else {
+        m.pipes[i].spots = far
+        m.pipes[i].dial()
+    }
+    m.tidy(mut p, i)
+}
+
+priv fn Moat.tidy(mut m: Moat, mut p: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if m.pipes[i].last {
+        let _ = push(m.pipes[i].near, mut m.pipes[i].down)
+        if m.pipes[i].down.is_empty() { return m.cut(mut p, i) }
+    }
+    m.pipes[i].watch(mut p)
+}
+
+priv fn Moat.cut(mut m: Moat, mut p: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    drop_fd(mut p, m.pipes[i].near)
+    drop_fd(mut p, m.pipes[i].far)
+    let _ = try m.pipes.swap_remove(i)
+}
+
+pub fn Moat.turn(mut m: Moat, mut p: std.sys.Poller, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    if e.token.raw == FIRST {
+        let had = m.pipes.len()
+        m.greet()
+        for i in had..m.pipes.len() { m.pipes[i].watch(mut p) }
+        return
+    }
+    let id = (e.token.raw - FIRST - 1) / 2
+    let near = (e.token.raw - FIRST - 1) % 2 == 0
+    let .Some(i) = m.pipes.find_index({ x => x.id == id }) else { return }
+    if near {
+        if e.writable && push(m.pipes[i].near, mut m.pipes[i].down) is .Over { return m.cut(mut p, i) }
+        if e.readable || e.hangup {
+            if pull(m.pipes[i].near, mut m.pipes[i].up) is .Over { return m.cut(mut p, i) }
+            if !(m.pipes[i].step is .Flow) {
+                if m.pipes[i].up.len() > EARLY { return m.cut(mut p, i) }
+                let host = m.pipes[i].talk()
+                if host != "" { m.asks.push((id, host)) }
+            }
+        }
+    } else if m.pipes[i].step is .Dial {
+        m.pipes[i].met(mut p)
+    } else {
+        if e.writable && push(m.pipes[i].far, mut m.pipes[i].up) is .Over { return m.cut(mut p, i) }
+        if (e.readable || e.hangup) && !m.pipes[i].last {
+            if pull(m.pipes[i].far, mut m.pipes[i].down) is .Over { m.pipes[i].last = true }
+        }
+    }
+    if m.pipes[i].step is .Flow && !m.pipes[i].last {
+        let _ = push(m.pipes[i].far, mut m.pipes[i].up)
+        let _ = push(m.pipes[i].near, mut m.pipes[i].down)
+    }
+    m.tidy(mut p, i)
+}
+
+pub fn find(host: str) -> Vec<str> needs { std.sys.Dns } {
+    if (try std.sys.IpAddr.parse(host)).is_ok() { [host.clone()] } else { std.sys.Dns.resolve(host) ?? [] }
+}

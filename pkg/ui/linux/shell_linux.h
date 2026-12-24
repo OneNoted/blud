@@ -179,6 +179,11 @@ typedef struct LinuxShell {
     struct wl_callback   *frame_cb;
     bool                  frame_skipped;
     bool                  configured;
+    bool                  pending_suspended;
+    atomic_bool           suspended;
+    struct wl_callback   *probe_cb;
+    uint64_t              probe_ns;
+    bool                  unseen;
     int32_t               pending_w, pending_h;
     bool                  pending_full;
     bool                  acked_full; // the last acked configure was fullscreen
@@ -319,6 +324,7 @@ UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
 UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
+UI_LINUX_INTERNAL bool     wayland_unseen(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);

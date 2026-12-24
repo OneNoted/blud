@@ -1,0 +1,317 @@
+namespace blud.slash
+
+const WAIT: i64 = 15_000
+const LINE: f32 = 20.0
+
+@derive(Eq, Show)
+pub enum Slash { Clear, Fork, Side(str), Model(str), Usage, Feedback(str), Alone(str) }
+
+@derive(Copy, Eq, Show)
+pub enum Act { Shut(u64), Keep(u64) }
+
+@derive(Eq, Show)
+pub struct Aside {
+    pub fresh: bool = false
+    pub head: str = ""
+    pub lines: Vec<(str, str)> = []
+}
+
+@derive(Eq)
+pub struct Coming {
+    pub id: str
+    pub parcel: blud.attach.Parcel
+    pub prompt: str = ""
+    pub side: bool = false
+    pub ready: bool = false
+    pub until: i64 = 0
+}
+
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+priv fn split(t: str) -> (str, str) {
+    let at = std.text.skip_bytes(t, 0) { b => !blank(b) }
+    (std.text.lower(t[..at]), t[at..].trim())
+}
+
+pub fn parse(said: str) -> Option<Slash> {
+    let (word, rest) = split(said.trim())
+    match word {
+        "/clear" => .Some(if rest == "" { .Clear } else { .Alone(word) })
+        "/fork" => .Some(if rest == "" { .Fork } else { .Alone(word) })
+        "/usage" | "/usage-limits" => .Some(if rest == "" { .Usage } else { .Alone(word) })
+        "/model" => .Some(.Model(rest))
+        "/feedback" => .Some(.Feedback(rest))
+        "/side" => .Some(.Side(rest))
+        "/btw" => {
+            loop {
+                let (next, more) = split(rest)
+                if next != "/btw" { break }
+                rest = more
+            }
+            .Some(.Side(rest))
+        }
+        _ => .None
+    }
+}
+
+priv fn refuse(mut s: blud.State, i: u64, words: str) -> bool {
+    let (x, y) = blud.menu.header_at(s, s.tiles[i].id)
+    blud.menu.say_sorry(mut s, words, x, y)
+    true
+}
+
+priv fn empty(mut s: blud.State, i: u64) {
+    let _ = s.tiles[i].draft.take()
+    let _ = s.drafts.shift_remove(s.tiles[i].session)
+    s.tiles[i].trouble = ""
+}
+
+priv fn tell(mut s: blud.State, i: u64, head: str, lines: Vec<(str, str)>) {
+    s.tiles[i].aside.head = head.clone()
+    s.tiles[i].aside.lines = lines.clone()
+    s.tiles[i].fit(s.desk.focused() == .Some(s.tiles[i].id))
+}
+
+priv fn driver(s: blud.State, i: u64) -> str {
+    let .Some(n) = s.session(s.tiles[i].session) else { return "" }
+    if s.host.limits_of(s.sessions[n].instance) is .Some(l) { l.driver.clone() } else { "" }
+}
+
+priv fn last_answer(t: blud.thread.Thread) -> Option<(str, str)> {
+    let k = t.len()
+    while k > 0 {
+        k -= 1
+        let r = t.row(k)
+        if r.what is .Reply(_) && r.state is .Completed { return if r.run == "" { .None } else { .Some((r.source.clone(), r.run.clone())) } }
+    }
+    .None
+}
+
+priv fn usage(mut s: blud.State, i: u64) -> bool {
+    let .Some(n) = s.session(s.tiles[i].session) else { return false }
+    let who = s.sessions[n].instance.clone()
+    let lines: Vec<(str, str)> = []
+    if s.host.limits_of(who) is .Some(l) {
+        for w in l.windows {
+            let back = if w.resets > s.now { ", resets ${when(w.resets, s.now, s.offset)}" } else { "" }
+            lines.push((w.name.clone(), "${w.used} % used$back"))
+        }
+    }
+    if lines.is_empty() { return refuse(mut s, i, "t3 code has no usage limits for this model's provider") }
+    empty(mut s, i)
+    tell(mut s, i, "usage limits", lines)
+    true
+}
+
+priv fn when(at: i64, now: i64, offset: i64) -> str {
+    let days = blud.clock.day(at, offset) - blud.clock.day(now, offset)
+    let clock = blud.clock.time(at, offset)
+    if days <= 0 { "at $clock" } else if days == 1 { "tomorrow at $clock" } else { "in $days days" }
+}
+
+priv fn clear(mut s: blud.State, i: u64) -> bool {
+    if !s.host.does("freshContext") { return refuse(mut s, i, "this t3 code server can't start fresh inside a session, update it first") }
+    if s.tiles[i].thread.lines.is_empty() { return refuse(mut s, i, "there is nothing to clear yet") }
+    empty(mut s, i)
+    s.tiles[i].aside.fresh = true
+    s.tiles[i].fit(true)
+    true
+}
+
+priv fn branch_off(mut s: blud.State, i: u64, move c: Coming, move act: blud.commands.Act) {
+    empty(mut s, i)
+    c.until = s.now + WAIT
+    let ticket = s.expect(.Fork(move c))
+    s.out.push(.Act { ticket, act: move act })
+}
+
+priv fn fork(mut s: blud.State, i: u64) -> bool {
+    let home = s.tiles[i].session.clone()
+    let .Some(n) = s.session(home) else { return refuse(mut s, i, "this session can't be forked yet") }
+    let .Some(from) = last_answer(s.tiles[i].thread) else { return refuse(mut s, i, "there is no finished answer to fork from") }
+    let to = std.mem.take(mut s.spare)
+    if to == "" { return refuse(mut s, i, "that did not work, try again") }
+    let source = if from.0 == "" { home.clone() } else { from.0.clone() }
+    let title = "${s.sessions[n].title} fork"
+    let parcel = blud.attach.Parcel { home, text: "/fork" }
+    branch_off(mut s, i, Coming { id: to.clone(), parcel }, .Fork { from: source, to, run: from.1.clone(), title })
+    true
+}
+
+priv fn side(mut s: blud.State, i: u64, prompt: str) -> bool {
+    let home = s.tiles[i].session.clone()
+    let .Some(n) = s.session(home) else { return refuse(mut s, i, "a side chat starts after the first message") }
+    if s.sessions[n].kin is .Hidden { return refuse(mut s, i, "a side chat can't start another side chat") }
+    if s.sessions[n].kin is .Agent { return refuse(mut s, i, "an agent's session can't start a side chat") }
+    if !s.host.does("sideChats") { return refuse(mut s, i, "this t3 code server has no side chats, update it first") }
+    if s.starting(home) is .Some(_) || s.tiles[i].thread.lines.is_empty() { return refuse(mut s, i, "a side chat starts after the first message") }
+    let to = std.mem.take(mut s.spare)
+    if to == "" { return refuse(mut s, i, "that did not work, try again") }
+    let shots = blud.attach.lift(mut s, home)
+    let parcel = blud.attach.Parcel { home: home.clone(), text: s.tiles[i].draft.text.trim(), shots }
+    branch_off(mut s, i, Coming { id: to.clone(), parcel, prompt: prompt.clone(), side: true }, .Side { from: home, to })
+    true
+}
+
+priv fn feedback(mut s: blud.State, i: u64, reason: str) -> bool {
+    if driver(s, i) != "codex" { return false }
+    let session = s.tiles[i].session.clone()
+    if s.tiles[i].thread.lines.is_empty() { return refuse(mut s, i, "send a message before you send feedback") }
+    empty(mut s, i)
+    tell(mut s, i, "sending feedback to openai", [])
+    let ticket = s.expect(.Feedback(session.clone()))
+    s.out.push(.Feedback { ticket, session, reason: reason.clone() })
+    true
+}
+
+pub fn take(mut s: blud.State, i: u64) -> bool {
+    let .Some(what) = parse(s.tiles[i].draft.text) else { return false }
+    if s.tiles[i].asking.front.key != "" && !(what is .Side(_)) { return false }
+    let shots = blud.attach.any(s, s.tiles[i].session)
+    match what {
+        .Side(prompt) => side(mut s, i, prompt)
+        .Feedback(reason) => if shots { false } else { feedback(mut s, i, reason) }
+        .Alone(word) => refuse(mut s, i, "$word takes no words after it")
+        .Model(name) => {
+            empty(mut s, i)
+            let id = s.tiles[i].session.clone()
+            let (x, y) = blud.menu.header_at(s, s.tiles[i].id)
+            s.calls.push(.Menu(.Word { session: id, slot: .Model, x, y: s.h - 40.0 }))
+            if name != "" { s.calls.push(.Menu(.Tune(.Typed(name)))) }
+            let _ = y
+            true
+        }
+        _ if shots => refuse(mut s, i, "take the pictures off first, ${split(s.tiles[i].draft.text.trim()).0} goes on its own")
+        .Clear => clear(mut s, i)
+        .Fork => fork(mut s, i)
+        .Usage => usage(mut s, i)
+    }
+}
+
+pub fn too_soon(said: str) -> str {
+    let .Some(what) = parse(said) else { return "" }
+    match what {
+        .Side(_) => "a side chat starts after the first message"
+        .Feedback(_) => ""
+        .Model(_) => "choose the model below, then write your message"
+        _ => "${split(said.trim()).0} needs a session that has started"
+    }
+}
+
+pub fn forked(mut s: blud.State, move c: Coming) {
+    c.ready = true
+    c.until = s.now + WAIT
+    s.coming.push(move c)
+}
+
+pub fn lost(mut s: blud.State, move c: Coming, tag: str, why: str) { s.unsent(c.parcel, tag, why) }
+
+priv fn arrive(mut s: blud.State, move c: Coming) {
+    if !c.side || (blank_text(c.prompt) && c.parcel.shots.is_empty()) { return s.calls.push(.Open(c.id.clone())) }
+    let files = blud.attach.files(c.parcel.shots)
+    let (thread, text) = (c.id.clone(), c.prompt.clone())
+    let ticket = s.expect(.Side(move c))
+    s.out.push(.Send { thread, text, steer: true, ticket, files })
+}
+
+priv fn blank_text(t: str) -> bool { t.trim_view().is_empty() }
+
+pub fn tend(mut s: blud.State) {
+    if s.coming.is_empty() { return }
+    for c in std.mem.take(mut s.coming) {
+        if s.session(c.id) is .Some(_) { arrive(mut s, c.clone()) } else if s.now > c.until {
+            s.unsent(c.parcel, "", "it was made, but t3 code did not send it here")
+        } else {
+            s.coming.push(c.clone())
+        }
+    }
+}
+
+pub fn sent(mut s: blud.State, move c: Coming) {
+    blud.attach.let_go(mut s, c.parcel.shots)
+    s.calls.push(.Open(c.id.clone()))
+}
+
+pub fn unsent(mut s: blud.State, move c: Coming, tag: str, why: str) {
+    let ticket = s.expect(.Quiet)
+    if tag != "lost" && tag != "timeout" { s.out.push(.Act { ticket, act: .Unused(c.id.clone()) }) }
+    s.unsent(c.parcel, tag, why)
+}
+
+pub fn closed(mut s: blud.State, session: str) {
+    let .Some(n) = s.session(session) else { return }
+    if !(s.sessions[n].kin is .Hidden) || s.sessions[n].run_id != "" || s.sessions[n].busy() { return }
+    let ticket = s.expect(.Quiet)
+    s.out.push(.Act { ticket, act: .Unused(session.clone()) })
+}
+
+pub fn thanked(mut s: blud.State, session: str, body: str) {
+    let .Some(i) = s.tiles.find_index({ t => t.session == session }) else { return }
+    let read = try std.json.Cursor.new(body).str_or("feedbackId", "")
+    let id = read.ok() ?? ""
+    tell(mut s, i, "feedback sent to openai", if id == "" { [] } else { [("thread id", id)] })
+}
+
+pub fn unthanked(mut s: blud.State, session: str, why: str) {
+    let .Some(i) = s.tiles.find_index({ t => t.session == session }) else { return }
+    tell(mut s, i, "the feedback was not sent", [("why", blud.start.first(why))])
+}
+
+pub fn on(mut s: blud.State, a: Act) {
+    let tile = match a { .Shut(t) | .Keep(t) => t }
+    let .Some(i) = s.tile_at(tile) else { return }
+    match a {
+        .Shut(_) => {
+            s.tiles[i].aside.head = ""
+            s.tiles[i].aside.lines = []
+        }
+        .Keep(_) => s.tiles[i].aside.fresh = false
+    }
+    s.tiles[i].fit(s.desk.focused() == .Some(tile))
+}
+
+pub fn height(t: blud.Tile) -> f32 {
+    let n = t.aside.lines.len() + (if t.aside.head == "" { 0 } else { 1 })
+    let said = if n == 0 { 0.0 } else { n.to_f32() * LINE + 16.0 + blud.look.GAP }
+    said + (if t.aside.fresh { 36.0 + blud.look.GAP } else { 0.0 })
+}
+
+priv fn say(mut v: ui.View<blud.Msg>, key: str, words: str, face: u8, color: ui.Color) { v.text(key, words, v.style(blud.look.ink(face, 13.0, color))) }
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile) {
+    let card = v.style(ui.Style { bg: .Some(s.look.raised), hover_bg: .Some(s.look.selected), radius: blud.look.RADIUS, pad: ui.Insets.xy(12.0, 8.0) })
+    if t.aside.head != "" {
+        v.col("said", ui.Box { style: card }) { mut v =>
+            v.on_click(.Slash(.Shut(t.id)))
+            v.row("head", ui.Box { h: .Fixed(LINE), align: .Center }) { mut v =>
+                say(mut v, "h", t.aside.head, blud.look.STRONG, s.look.text)
+                v.space()
+                say(mut v, "x", "close", blud.look.SIDE, s.look.faint)
+            }
+            for k in 0..t.aside.lines.len() {
+                v.row_ix(k, ui.Box { h: .Fixed(LINE), align: .Center, gap: 16.0 }) { mut v =>
+                    say(mut v, "n", t.aside.lines[k].0, blud.look.TEXT, s.look.quiet)
+                    v.space()
+                    say(mut v, "v", t.aside.lines[k].1, blud.look.TEXT, s.look.text)
+                }
+            }
+        }
+    }
+    if t.aside.fresh {
+        v.row("fresh", ui.Box { h: .Fixed(36.0), align: .Center, gap: 12.0, style: card }) { mut v =>
+            v.on_click(.Slash(.Keep(t.id)))
+            say(mut v, "t", if t.w < 620.0 { "your next message starts fresh" } else { "your next message starts fresh, without what came before" }, blud.look.TEXT, s.look.text)
+            v.space()
+            say(mut v, "k", "keep the session", blud.look.SIDE, s.look.quiet)
+        }
+    }
+}
+
+test "t3 code's own commands are told apart from words and from a provider's" {
+    assert parse("/clear ") == .Some(.Clear) && parse("/CLEAR") == .Some(.Clear) && parse("/clear all") == .Some(.Alone("/clear"))
+    assert parse("/fork") == .Some(.Fork) && parse("/usage") == .Some(.Usage) && parse("/usage-limits") == .Some(.Usage)
+    assert parse("/side why is\nthis red?") == .Some(.Side("why is\nthis red?")) && parse("/side") == .Some(.Side(""))
+    assert parse("/btw /btw what now") == .Some(.Side("what now")) && parse("/side /btw is a route") == .Some(.Side("/btw is a route"))
+    assert parse("/model opus") == .Some(.Model("opus"))
+    assert parse("/compact") is .None && parse("/sidebar") is .None && parse("/home/me") is .None && parse("use /clear") is .None && parse("") is .None
+}

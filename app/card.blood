@@ -1,0 +1,374 @@
+namespace blud.card
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Secret, Link, Move, Report, Sign }
+
+@derive(Eq, Show)
+pub struct Slot {
+    pub name: str = ""
+    pub label: str = ""
+    pub ghost: str = ""
+    pub secret: bool = true
+    pub optional: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Card {
+    pub kind: Kind
+    pub open: bool = false
+    pub ended: str = ""
+    pub label: str = ""
+    pub reason: str = ""
+    pub url: str = ""
+    pub file: bool = false
+    pub named: bool = false
+    pub slots: Vec<Slot> = []
+    pub machine: str = ""
+    pub hint: str = ""
+    pub access: str = ""
+    pub project: str = ""
+    pub failure: str = ""
+    pub report: Vec<(str, str)> = []
+    pub outline: Vec<str> = []
+    pub talk: Vec<str> = []
+    pub provider: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Machine {
+    pub id: str = ""
+    pub name: str = ""
+    pub project: str = ""
+    pub reason: str = ""
+    pub asks: bool = false
+    pub projects: Vec<(str, str)> = []
+}
+
+priv fn word(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(f) = c.get_field(key)? else { return "" }
+    if f.kind()? is .Str { f.as_str()? } else { "" }
+}
+
+priv fn yes(c: std.json.Cursor, key: str, otherwise: bool) -> bool fails { std.json.Bad } {
+    let .Some(f) = c.get_field(key)? else { return otherwise }
+    if f.kind()? is .Bool { f.as_bool()? } else { otherwise }
+}
+
+priv fn count(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let .Some(f) = c.get_field(key)? else { return 0 }
+    if f.kind()? is .Number { f.as_f64()?.to_u64() } else { 0 }
+}
+
+priv fn list(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some(f) = c.get_field(key)? else { return .None }
+    if f.kind()? is .Array { .Some(f) } else { .None }
+}
+
+priv fn inside(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some(f) = c.get_field(key)? else { return .None }
+    if f.kind()? is .Object { .Some(f) } else { .None }
+}
+
+pub fn read(kind: str, c: std.json.Cursor) -> Vec<Card> fails { std.json.Bad } {
+    match kind {
+        "secret_request" => [read_secret(c)?]
+        "link_request" => [read_link(c)?]
+        "handoff_request" => [read_move(c)?]
+        "feedback_request" => [read_report(c)?]
+        "system_notice" => {
+            let .Some(s) = inside(c, "mcpSignIn")? else { return [] }
+            [Card { kind: .Sign, open: true, ended: "pending", label: word(s, "server")?, provider: word(c, "providerThreadId")?, reason: word(c, "message")? }]
+        }
+        _ => []
+    }
+}
+
+priv fn read_secret(c: std.json.Cursor) -> Card fails { std.json.Bad } {
+    let out = Card {
+        kind: .Secret
+        ended: word(c, "secretStatus")?
+        label: word(c, "label")?
+        reason: word(c, "reason")?.trim()
+        url: word(c, "url")?
+        file: word(c, "delivery")? == "file"
+    }
+    out.open = out.ended == "pending"
+    if out.url == "" { out.url = only_link(out.reason) }
+    if list(c, "fields")? is .Some(all) {
+        out.named = true
+        let each = all
+        while each.next_elem()? is .Some(f) {
+            out.slots.push(Slot { name: word(f, "name")?, label: word(f, "label")?, ghost: word(f, "placeholder")?, secret: yes(f, "secret", true)?, optional: yes(f, "optional", false)? })
+        }
+    } else {
+        out.slots.push(Slot { label: out.label.clone(), ghost: word(c, "placeholder")? })
+    }
+    out
+}
+
+priv fn read_link(c: std.json.Cursor) -> Card fails { std.json.Bad } {
+    let out = Card {
+        kind: .Link
+        ended: word(c, "linkStatus")?
+        label: word(c, "linkedLabel")?
+        reason: word(c, "reason")?.trim()
+        url: word(c, "url")?
+        hint: word(c, "hint")?
+        access: word(c, "requestedAccess")?
+        failure: word(c, "failure")?
+    }
+    out.open = out.ended == "pending"
+    if out.url == "" { out.machine = word(c, "environmentId")? }
+    if out.access == "" { out.access = "approval-required" }
+    out
+}
+
+priv fn read_move(c: std.json.Cursor) -> Card fails { std.json.Bad } {
+    let out = Card {
+        kind: .Move
+        ended: word(c, "handoffStatus")?
+        label: word(c, "acceptedLabel")?
+        reason: word(c, "continuationPrompt")?.trim()
+        machine: word(c, "environmentId")?
+        hint: word(c, "label")?
+        project: word(c, "projectId")?
+        failure: word(c, "failure")?
+    }
+    out.open = out.ended == "pending"
+    out
+}
+
+priv fn kind_of(s: str) -> str {
+    match s {
+        "missing_capability" => "missing capability"
+        "wrong_docs" => "wrong docs"
+        _ => s.clone()
+    }
+}
+
+priv fn trace(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let turns = count(c, "turns")?
+    let out: Vec<str> = ["outline of $turns recent ${if turns == 1 { "turn" } else { "turns" }}${if yes(c, "truncated", false)? { ", shortened to fit" } else { "" }}"]
+    let .Some(all) = list(c, "entries")? else { return out }
+    let each = all
+    while each.next_elem()? is .Some(e) {
+        let kind = word(e, "type")?
+        let what = if kind == "tool" {
+            let how = word(e, "outcome")?
+            let tool = word(e, "tool")?
+            "${if tool == "" { "tool" } else { tool }}${if how == "" { "" } else { ", $how" }}"
+        } else {
+            "${if kind == "user" { "you" } else { "agent" }}, ${count(e, "length")?} characters"
+        }
+        out.push("turn ${count(e, "turn")?}: $what")
+        let text = word(e, "text")?
+        if text != "" { out.push(text) }
+    }
+    out
+}
+
+priv fn read_report(c: std.json.Cursor) -> Card fails { std.json.Bad } {
+    let out = Card { kind: .Report, ended: word(c, "feedbackStatus")? }
+    out.open = out.ended == "pending"
+    if inside(c, "preview")? is .Some(p) {
+        for f in [("kind", "kind"), ("about", "subject"), ("expected", "expected"), ("happened", "actual"), ("did instead", "workaround")] {
+            let value = word(p, f.1)?
+            if value != "" { out.report.push((f.0.clone(), if f.1 == "kind" { kind_of(value) } else { value })) }
+        }
+        if inside(p, "trace")? is .Some(t) { out.outline = trace(t)? }
+    }
+    if inside(c, "conversationTrace")? is .Some(t) { out.talk = trace(t)? }
+    out
+}
+
+pub fn Card.says(c: Card) -> str {
+    let what = if c.label == "" { "a secret" } else { c.label.clone() }
+    match c.kind {
+        .Secret => match c.ended {
+            "saved" => "you gave it $what"
+            "declined" => "you did not give it $what"
+            "pending" => "asks for $what"
+            _ => "stopped waiting for $what"
+        }
+        .Link => match c.ended {
+            "linked" => if c.label == "" { "you linked a machine" } else { "you linked ${c.label}" }
+            "declined" => "you did not link ${c.target()}"
+            "failed" => "linking ${c.target()} failed${if c.failure == "" { "" } else { ": ${c.failure}" }}"
+            "pending" => "asks you to link ${c.target()}"
+            _ => "stopped asking to link ${c.target()}"
+        }
+        .Move => match c.ended {
+            "accepted" => "you moved this session${if c.label == "" { "" } else { " to ${c.label}" }}${if c.failure == "" { "" } else { ", which failed: ${c.failure}" }}"
+            "declined" => "you kept this session here"
+            "pending" => "asks to move this session to another machine"
+            _ => "stopped asking to move this session"
+        }
+        .Report => match c.ended {
+            "sent" => "you sent the report to the T3 team"
+            "declined" => "you did not send the report"
+            "pending" => "asks to send a report to the T3 team"
+            _ => "closed the report without sending it"
+        }
+        .Sign => "needs you to sign in to ${c.label}"
+    }
+}
+
+pub fn Card.needs(c: Card) -> str {
+    match c.kind {
+        .Secret => "needs a secret"
+        .Link => "wants a link"
+        .Move => "wants to move"
+        .Report => "has a report"
+        .Sign => "needs a sign-in"
+    }
+}
+
+pub fn Card.target(c: Card) -> str { if c.url == "" { "a machine" } else { site(c.url) } }
+
+pub fn Card.takes(c: Card) -> Vec<blud.vault.Field> {
+    match c.kind {
+        .Secret => [blud.vault.field(s.name, s.label, if s.ghost == "" && s.secret { "paste or type it" } else { s.ghost }, s.secret, s.optional) for s in c.slots]
+        .Link => {
+            let out: Vec<blud.vault.Field> = []
+            if c.url == "" { out.push(blud.vault.field("address", "address", "https://machine.tailnet.ts.net", false, false)) }
+            out.push(blud.vault.field("code", "pairing code", "paste the code", true, false))
+            out
+        }
+        .Sign => [blud.vault.field("address", "address of the page your browser opened", "http://localhost", false, false)]
+        _ => []
+    }
+}
+
+pub fn ready(all: Vec<blud.vault.Field>) -> bool {
+    let some = false
+    for f in all {
+        if !f.empty() { some = true } else if !f.optional { return false }
+    }
+    some
+}
+
+pub fn site(url: str) -> str {
+    let .Ok(at) = try url.find("://") else { return url.clone() }
+    let rest = url[at + 3..].clone()
+    let end = std.text.skip_bytes(rest, 0) { b => b != '/' && b != '?' && b != '#' && b != '\\' }
+    let host = rest[..end].clone().split("@")
+    host[host.len() - 1].clone()
+}
+
+pub fn origin(url: str) -> str {
+    let t = url.trim()
+    if !blud.open.web(t) { return "" }
+    let at = t.find("://") ?? return ""
+    "${t[..at]}://${site(t)}"
+}
+
+priv fn only_link(reason: str) -> str {
+    let found = ""
+    let at: u64 = 0
+    while at < reason.len() {
+        let next = reason.find_from("http", at) ?? break
+        let end = std.text.skip_bytes(reason, next) { b => b > 32 && b != '<' && b != '>' && b != '"' && b != '\'' && b != '`' && b != ')' && b != ']' && b != 127 }
+        at = std.num.max(end, next + 4)
+        let trimmed = std.text.rskip_bytes(reason, end) { b => b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '*' || b == '_' }
+        if trimmed <= next { continue }
+        let link = reason[next..trimmed].clone()
+        if !blud.open.web(link) || site(link) == "" { continue }
+        if found != "" && found != link { return "" }
+        found = link
+    }
+    found
+}
+
+priv fn rank(name: str, hint: str) -> u64 {
+    let n = std.text.lower(name.trim())
+    let h = std.text.lower(hint.trim())
+    for w in ["my ", "our ", "the "] { if h.starts_with(w) { h = h[w.len()..].trim() } }
+    if h == "" { return 4 }
+    if n == h { return 0 }
+    if n.starts_with(h) { return 1 }
+    if n.contains(h) { return 2 }
+    if " $h ".contains(" $n ") { 3 } else { 4 }
+}
+
+pub fn machines(body: str, hint: str) -> Vec<Machine> {
+    let all = read_machines(std.json.Cursor.new(body)) ?? []
+    if hint != "" { all.sort_by { a, b => rank(a.name, hint).cmp(rank(b.name, hint)) } }
+    all
+}
+
+pub fn first(all: Vec<Machine>, c: Card) -> str {
+    for m in all { if m.id == c.machine { return m.id.clone() } }
+    if c.kind is .Link && !all.is_empty() && rank(all[0].name, c.hint) < 4 { return all[0].id.clone() }
+    ""
+}
+
+priv fn read_machines(c: std.json.Cursor) -> Vec<Machine> fails { std.json.Bad } {
+    let out: Vec<Machine> = []
+    for key in ["links", "options"] {
+        let .Some(all) = list(c, key)? else { continue }
+        let each = all
+        while each.next_elem()? is .Some(m) {
+            let one = Machine { id: word(m, "environmentId")?, name: word(m, "label")?, project: word(m, "projectId")?, reason: word(m, "reason")?, asks: yes(m, "projectSelectionRequired", false)? }
+            if list(m, "projectChoices")? is .Some(more) {
+                let p = more
+                while p.next_elem()? is .Some(x) { one.projects.push((word(x, "id")?, word(x, "title")?)) }
+            }
+            out.push(one)
+        }
+    }
+    out
+}
+
+pub fn signed(body: str, server: str) -> bool { try { read_signed(std.json.Cursor.new(body), server)? } catch { std.json.Bad { .. } => false } }
+
+priv fn read_signed(c: std.json.Cursor, server: str) -> bool fails { std.json.Bad } {
+    if !yes(c, "enabled", false)? { return false }
+    let .Some(all) = list(c, "servers")? else { return false }
+    let each = all
+    while each.next_elem()? is .Some(s) { if word(s, "name")? == server { return word(s, "signIn")? == "signed-in" } }
+    false
+}
+
+pub fn address_of(body: str) -> Option<str> { (try word(std.json.Cursor.new(body), "authorizationUrl")).ok() }
+
+pub const ACCESS: [(str, str); 5] = [
+    ("read-only", "only read"),
+    ("approval-required", "ask first"),
+    ("auto-accept-edits", "edit freely"),
+    ("auto", "ask when unsure"),
+    ("full-access", "never ask"),
+]
+
+test "a request for a secret keeps every field and finds its page" {
+    let c = read("secret_request", std.json.Cursor.new(r#"{"label":"Mail login","reason":"To read the inbox. Make one at https://mail.test/keys.","delivery":"file","secretStatus":"pending","fields":[{"name":"user","label":"Email","secret":false},{"name":"pin","label":"PIN","optional":true,"placeholder":"six digits"}]}"#))?
+    assert c.len() == 1 && c[0].open && c[0].named && c[0].file && c[0].url == "https://mail.test/keys"
+    let f = c[0].takes()
+    assert f.len() == 2 && !f[0].secret && !f[0].optional && f[1].secret && f[1].optional && f[1].ghost == "six digits"
+    assert !ready(f) && c[0].says() == "asks for Mail login"
+    f[1].put("123")
+    assert !ready(f)
+    f[0].put("you@mail.test")
+    assert ready(f)
+}
+
+test "an address says where it really leads" {
+    assert site("https://github.com@evil.test/login?x=1") == "evil.test" && site("http://box:8080/a") == "box:8080"
+    assert origin(" https://box.test/path ") == "https://box.test" && origin("ftp://box") == "" && origin("box") == ""
+    assert only_link("Get it at (https://a.test/k), then paste it. https://a.test/k!") == "https://a.test/k"
+    assert only_link("https://a.test or https://b.test") == "" && only_link("no link, httpd is fine") == ""
+}
+
+test "machines are ordered by the words the agent used" {
+    let all = machines(r#"{"links":[{"environmentId":"a","label":"Laptop"},{"environmentId":"b","label":"Hetzner box"},{"environmentId":"c","label":"vps"}]}"#, "my vps")
+    assert all[0].id == "c" && all.len() == 3
+    assert first(all, Card { kind: .Link, hint: "my vps" }) == "c" && first(all, Card { kind: .Link, hint: "phone" }) == "" && first(all, Card { kind: .Move, machine: "b" }) == "b"
+    let to = machines(r#"{"options":[{"environmentId":"a","label":"Laptop","projectId":null,"reason":"No project matches.","projectSelectionRequired":true,"projectChoices":[{"id":"p","title":"harbour","workspaceRoot":"/x"}]}]}"#, "")
+    assert to[0].asks && to[0].reason == "No project matches." && to[0].projects[0].0 == "p"
+}
+
+test "a report shows exactly what would be sent" {
+    let c = read("feedback_request", std.json.Cursor.new(r#"{"feedbackStatus":"pending","preview":{"kind":"wrong_docs","subject":"send","expected":"a","actual":"b","workaround":"","trace":{"turns":1,"textTurns":0,"truncated":false,"entries":[{"turn":1,"type":"tool","tool":"x","outcome":"ok"},{"turn":1,"type":"user","length":12}]}},"conversationTrace":{"turns":1,"textTurns":1,"truncated":true,"entries":[{"turn":1,"type":"user","length":12,"text":"hello there"}]}}"#))?
+    assert c[0].report[0] == ("kind", "wrong docs") && c[0].report.len() == 4
+    assert c[0].outline == ["outline of 1 recent turn", "turn 1: x, ok", "turn 1: you, 12 characters"]
+    assert c[0].talk[0] == "outline of 1 recent turn, shortened to fit" && c[0].talk[2] == "hello there"
+}

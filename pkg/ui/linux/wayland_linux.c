@@ -725,16 +725,22 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
     s->pending_w = w;
     s->pending_h = h;
     s->pending_full = false;
+    s->pending_suspended = false;
     const uint32_t *st;
     wl_array_for_each(st, states) {
         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
+        if (*st == XDG_TOPLEVEL_STATE_SUSPENDED) s->pending_suspended = true;
     }
 }
+static void top_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) { (void)d; (void)t; (void)w; (void)h; }
+static void top_can(void *d, struct xdg_toplevel *t, struct wl_array *all) { (void)d; (void)t; (void)all; }
 static void top_close(void *d, struct xdg_toplevel *t) {
     (void)t;
     ui_linux_push((LinuxShell *)d, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
 }
-static const struct xdg_toplevel_listener top_l = { .configure = top_configure, .close = top_close };
+static const struct xdg_toplevel_listener top_l = {
+    .configure = top_configure, .close = top_close, .configure_bounds = top_bounds, .wm_capabilities = top_can,
+};
 
 static uint32_t wayland_points(const LinuxShell *s, uint32_t size) {
     long pt = lroundf((float)size / ui_scale_of(s));
@@ -747,6 +753,7 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     // Only a change is news: a configure sent before a fullscreen request repeats the old state.
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
     s->configured = true;
+    atomic_store_explicit(&s->suspended, s->pending_suspended, memory_order_release);
     if (s->pending_w > 0 && s->pending_h > 0) {
         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
     }
@@ -903,7 +910,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         s->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, bind_ver);
         if (s->wl_comp) s->wl_comp_ver = bind_ver;
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0 && !s->xdg_base) {
-        s->xdg_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 2u ? ver : 2u);
+        s->xdg_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 6u ? ver : 6u);
         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !s->deco_mgr) {
         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
@@ -1213,7 +1220,34 @@ UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
     if (s->frame_cb) wl_callback_add_listener(s->frame_cb, &frame_l, s);
 }
 
+static void probe_done(void *d, struct wl_callback *cb, uint32_t t) {
+    (void)t;
+    LinuxShell *s = d;
+    wl_callback_destroy(cb);
+    if (s->probe_cb == cb) s->probe_cb = NULL;
+    s->unseen = false;
+}
+static const struct wl_callback_listener probe_l = { .done = probe_done };
+
+UI_LINUX_INTERNAL bool wayland_unseen(LinuxShell *s) {
+    if (!s->xdg_top || !s->configured) return false;
+    uint64_t now = mono_ns();
+    if (s->probe_cb) {
+        if (now - s->probe_ns >= 500000000uLL) s->unseen = true;
+    } else if (now - s->probe_ns >= 900000000uLL && !s->wl_scale_pending) {
+        s->probe_cb = wl_surface_frame(s->wl_surf);
+        if (s->probe_cb) wl_callback_add_listener(s->probe_cb, &probe_l, s);
+        s->probe_ns = now;
+        wl_surface_commit(s->wl_surf);
+        (void)wl_display_flush(s->wl_dpy);
+    }
+    return s->unseen || atomic_load_explicit(&s->suspended, memory_order_acquire);
+}
+
 UI_LINUX_INTERNAL void wayland_drop_frame(LinuxShell *s) {
+    if (s->probe_cb) wl_callback_destroy(s->probe_cb);
+    s->probe_cb = NULL;
+    s->unseen = false;
     if (s->frame_cb) wl_callback_destroy(s->frame_cb);
     s->frame_cb = NULL;
     s->frame_skipped = false;

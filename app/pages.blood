@@ -1,0 +1,975 @@
+namespace blud.pages
+
+const LINE: f32 = 20.0
+const LEAST: f32 = 80.0
+const MOST: f32 = 2000.0
+const LONGEST: f32 = 20_000.0
+const COLUMN: f32 = 728.0
+const WHOLE: f32 = 1800.0
+const SPARE: f32 = 500.0
+const NEAR: f32 = 240.0
+const EDGE: f32 = 60.0
+const LEAVE: i64 = 700
+const FORGET: i64 = 180_000
+const DOZE: i64 = 180_000
+const KEEP: i64 = 300_000
+const EMPTY: i64 = 60_000
+const FRESH: i64 = 5_000
+const AGAIN: i64 = 600_000
+const GESTURE: u64 = 220_000_000
+const PRINTS: u64 = 16
+const TALLEST: f32 = 620.0
+const ROWS: u64 = 12
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Page, App, Film }
+
+@derive(Eq, Show)
+pub struct Sheet {
+    pub kind: Kind = .Page
+    pub file: str = ""
+    pub title: str = ""
+    pub tall: f32 = 320.0
+    pub heights: Vec<(u64, f32)> = []
+    pub grown: f32 = 0.0
+    pub server: str = ""
+    pub tool: str = ""
+    pub allow: str = ""
+    pub mime: str = ""
+}
+
+pub fn tool_name(raw: str) -> str {
+    let name = raw.clone()
+    if raw.starts_with("mcp__") {
+        let rest = raw[5..].clone()
+        let at = rest.find("__") ?? return name
+        let server = std.text.lower(rest[..at].clone())
+        return if server == "t3-code" || server == "t3_code" || server == "t3code" { rest[at + 2..].clone() } else { name }
+    }
+    for lead in ["t3-code.", "t3_code.", "t3code.", "t3-code/", "t3-code:", "t3-code_", "t3_code_"] {
+        if raw.starts_with(lead) { return raw[lead.len()..].clone() }
+    }
+    name
+}
+
+priv fn bounded(h: f64) -> f32 { std.num.clamp(h.round(), LEAST.to_f64(), MOST.to_f64()).to_f32() }
+
+priv fn read_heights(c: std.json.Cursor) -> Vec<(u64, f32)> fails { std.json.Bad } {
+    let out: Vec<(u64, f32)> = []
+    let .Some(list) = c.opt_field("heights")? else { return out }
+    if !(list.kind()? is .Array) { return out }
+    let each = list
+    while each.next_elem()? is .Some(pair) { out.push((pair.index(0)?.as_u64()?, bounded(pair.index(1)?.as_f64()?))) }
+    out.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    out
+}
+
+priv fn word(c: std.json.Cursor, key: str) -> str { c.str_or(key, "") ?? "" }
+
+priv fn read_page(o: std.json.Cursor) -> Option<Sheet> fails { std.json.Bad } {
+    let .Some(r) = o.opt_field("htmlRender")? else { return .None }
+    let file = word(r, "attachmentId")
+    if file == "" { return .None }
+    let title = word(r, "title").trim()
+    .Some(Sheet { file, title: if title == "" { "page" } else { title }, tall: bounded(r.f64_or("height", 320.0)?), heights: read_heights(r) ?? [] })
+}
+
+priv fn read_allow(a: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(p) = a.opt_field("permissions")? else { return "" }
+    for k in [("camera", "camera"), ("microphone", "microphone"), ("geolocation", "geolocation"), ("clipboardWrite", "clipboard-write")] {
+        if p.opt_field(k.0)? is .Some(_) { out.push(k.1.clone()) }
+    }
+    std.text.join(out, "; ")
+}
+
+priv fn plain_part(name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in name.chars() { b.push_byte(if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' { c.to_u8() } else { '_' }) }
+    b.to_str() ?? ""
+}
+
+pub fn same_tool(name: str, server: str, tool: str) -> bool {
+    if name == "$server.$tool" { return true }
+    let part = plain_part(server)
+    if server.starts_with("claude.ai ") {
+        while part.contains("__") { part = part.replace("__", "_") }
+        if part.starts_with("_") { part = part[1..].clone() }
+        if part.ends_with("_") { part = part[..part.len() - 1].clone() }
+    }
+    name == "mcp__${part}__${plain_part(tool)}"
+}
+
+priv fn read_app(o: std.json.Cursor, name: str) -> Option<Sheet> fails { std.json.Bad } {
+    let .Some(a) = o.opt_field("t3McpApp")? else { return .None }
+    let file = word(a, "attachmentId")
+    let server = word(a, "server")
+    let tool = word(a, "tool")
+    if file == "" || !word(a, "resourceUri").starts_with("ui://") || !same_tool(name, server, tool) { return .None }
+    .Some(Sheet { kind: .App, file, title: "$tool, $server", tall: 320.0, server, tool, allow: read_allow(a)? })
+}
+
+pub fn told_user(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if word(c, "status") != "completed" { return .None }
+    let name = tool_name(word(c, "toolName"))
+    if name != "send_to_user" && name != "execute" { return .None }
+    let .Some(o) = c.opt_field("output")? else { return .None }
+    if !(o.kind()? is .Object) || (o.bool_or("isError", false) ?? false) { return .None }
+    let words = word(o, "sentMessage")
+    if words.trim_view().is_empty() { .None } else { .Some(words) }
+}
+
+pub fn read(c: std.json.Cursor) -> Option<Sheet> fails { std.json.Bad } {
+    if word(c, "status") != "completed" { return .None }
+    let raw = word(c, "toolName")
+    let name = tool_name(raw)
+    if name == "preview_recording_stop" { return .Some(Sheet { kind: .Film, title: "recording", tall: 420.0 }) }
+    let .Some(o) = c.opt_field("output")? else { return .None }
+    if !(o.kind()? is .Object) || (o.bool_or("isError", false) ?? false) { return .None }
+    if name == "html_render" || name == "execute" { if read_page(o)? is .Some(p) { return .Some(p) } }
+    read_app(o, raw)?
+}
+
+priv fn measured(all: Vec<(u64, f32)>, w: f32) -> f32 {
+    let above = all.find_index({ h => h.0.to_f32() >= w }) ?? return all[all.len() - 1].1
+    let low = if all[above].0.to_f32() == w || above == 0 { above } else { above - 1 }
+    std.num.max(all[low].1, all[above].1)
+}
+
+pub fn Sheet.height(p: Sheet, w: f32) -> f32 {
+    if p.grown < 0.0 { return 0.0 }
+    if p.grown > 0.0 { return p.grown }
+    if p.heights.is_empty() { return p.tall }
+    let cap = if measured(p.heights, COLUMN) > p.tall { p.tall } else { MOST }
+    std.num.clamp(std.num.min(cap, measured(p.heights, w)), LEAST, MOST)
+}
+
+pub fn wide(columns: u64) -> f32 { (columns.to_f32() * blud.transcript.CELL).floor() }
+
+pub fn lines(p: Sheet, columns: u64) -> u64 { 2 + (p.height(wide(columns)) / LINE).ceil().to_u64() }
+
+pub fn fitted(h: f32) -> f32 { std.num.clamp(h.ceil(), LEAST, LONGEST) }
+
+@derive(Eq, Show)
+pub struct Follow {
+    priv was: f32 = 0.0
+    priv way: f32 = 0.0
+    priv flips: Vec<i64> = []
+    priv held: f32 = 0.0
+}
+
+pub fn Follow.take(mut f: Follow, told: f32, now: i64) -> f32 {
+    if f.held > 0.0 { return f.held }
+    let h = fitted(told)
+    let way: f32 = if f.was == 0.0 || h == f.was { 0.0 } else if h > f.was { 1.0 } else { -1.0 }
+    if way != 0.0 && way == 0.0 - f.way {
+        f.flips.retain { at => now - at < 1000 }
+        f.flips.push(now)
+        if f.flips.len() >= 4 { f.held = std.num.max(h, f.was) }
+    }
+    if way != 0.0 { f.way = way }
+    f.was = h
+    if f.held > 0.0 { f.held } else { h }
+}
+
+pub fn variables(l: blud.look.Look) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w => for c in blud.paper.variables(l) { w.field_str(c.0, c.1) } }
+    w.finish()
+}
+
+pub fn ground(l: blud.look.Look) -> str { blud.paper.colors(l)[0].1.clone() }
+
+pub fn fragment(l: blud.look.Look) -> str {
+    let out = "#t3-theme="
+    std.enc.push_percent(mut out, "{\"appearance\":\"${blud.paper.appearance(l)}\",\"variables\":${variables(l)}}", .Component)
+    out
+}
+
+pub fn dressed(l: blud.look.Look) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"ui/notifications/host-context-changed\",\"params\":{\"theme\":\"${blud.paper.appearance(l)}\",\"styles\":{\"variables\":${variables(l)}}}}"
+}
+
+priv fn attribute(s: str) -> str { s.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;") }
+
+pub fn wrapper(l: blud.look.Look, address: str, title: str, full: f32, bridge: str, allow: str) -> str {
+    let rights = attribute(if allow == "" { "fullscreen" } else { "fullscreen; $allow" })
+    "<!doctype html><html><head><meta charset=\"utf-8\"><style>html{overflow:hidden;background:${ground(l)}}body{margin:0}iframe{display:block;border:0;width:100%;height:${full.to_u64()}px;color-scheme:${blud.paper.appearance(l)}}</style></head><body><iframe id=\"f\" title=\"${attribute(title)}\" sandbox=\"allow-scripts allow-forms\" allow=\"$rights\" src=\"${attribute(address)}\"></iframe><script>$bridge</script></body></html>"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Cold, Asking, Live, Resting, Lost }
+
+@derive(Eq, Show)
+pub struct Over {
+    pub cursor: str = "default"
+    pub up: bool = false
+    pub down: bool = false
+    pub left: bool = false
+    pub right: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Choice { pub label: str, pub off: bool = false }
+
+@derive(Eq, Show)
+pub struct Menu {
+    pub id: str
+    pub all: Vec<Choice> = []
+    pub on: i64 = -1
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn read_menu(m: std.json.Cursor) -> Menu fails { std.json.Bad } {
+    let id = m.field("id")?
+    let out = Menu {
+        id: if id.kind()? is .Str { id.as_str()? } else { "${id.as_u64()?}" }
+        on: m.i64_or("selectedIndex", -1)?
+        x: m.f64_or("x", 0.0)?.to_f32()
+        y: m.f64_or("y", 0.0)?.to_f32()
+        w: m.f64_or("width", 0.0)?.to_f32()
+        h: m.f64_or("height", 0.0)?.to_f32()
+    }
+    let each = m.field("options")?
+    while each.next_elem()? is .Some(o) { out.all.push(Choice { label: o.str_or("label", "")?, off: o.bool_or("disabled", false)? }) }
+    out
+}
+
+pub struct Leaf {
+    pub key: str
+    pub sheet: Sheet
+    pub stage: Stage = .Cold
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub iw: u32 = 0
+    pub ih: u32 = 0
+    pub top: f32 = 0.0
+    pub over: Over = Over {}
+    pub menu: Option<Menu> = .None
+    pub why: str = ""
+    pub path: str = ""
+    pub proof: str = ""
+    pub grown: f32 = 0.0
+    pub used: i64 = 0
+    priv follow: Follow = Follow {}
+    priv view: Option<blud.cdp.View> = .None
+    priv dress: Option<blud.look.Theme> = .None
+    priv loaded: bool = false
+    priv ratio: f32 = 0.0
+    priv dozing: bool = false
+    priv seen: i64 = 0
+    priv opened: i64 = 0
+    priv framed: i64 = 0
+}
+
+@derive(Eq, Show)
+pub enum Ask {
+    Tabs(str)
+    Address(str)
+    Visit(str)
+    Film(str)
+    App { key: str, what: blud.mcp.What, call: blud.commands.Call }
+}
+
+pub struct Pages {
+    pub leaves: Vec<Leaf> = []
+    pub fresh: Vec<blud.live.Frame> = []
+    pub spent: Vec<ui.ImageId> = []
+    pub none: str = ""
+    pub up: bool = false
+    pub pid: u64 = 0
+    pub hot: str = ""
+    pub big: str = ""
+    pub held: Option<blud.live.Press> = .None
+    pub focus: str = ""
+    pub apps: blud.mcp.Apps = blud.mcp.Apps {}
+    priv rolling: u64 = 0
+    priv roller: str = ""
+    priv falls: Vec<i64> = []
+    priv bare: i64 = 0
+    priv tried: i64 = 0
+}
+
+@derive(Eq)
+pub enum Act {
+    Touch { tile: u64, key: str, event: ui.InputEvent }
+    Pick { key: str, menu: str, at: Option<u64> }
+    Visit(str)
+    Big(str)
+    Shut
+    Again(str)
+    App { key: str, act: blud.mcp.Act }
+}
+
+struct Want { key: str, sheet: Sheet, w: f32, h: f32, from: f32, to: f32 }
+
+pub fn Pages.new() -> Pages { Pages {} }
+
+pub fn Pages.at(p: Pages, key: str) -> Option<u64> { p.leaves.find_index { l => l.key == key } }
+
+pub fn shown(s: blud.State, p: blud.strip.Place) -> bool {
+    if s.over.open || s.desk.spaces.is_empty() || p.w < 330.0 || p.h < 240.0 || (s.hand.solo && s.desk.focused() != .Some(p.tile)) { return false }
+    let f = s.frame()
+    let w = s.desk.spaces[s.desk.at]
+    let x = if w.mode is .Canvas { p.x } else { p.x - w.strip.scroll }
+    x < f.w - 8.0 && x + p.w > 8.0 && p.y < f.h - 8.0 && p.y + p.h > 8.0
+}
+
+priv fn wanted(s: blud.State) -> Vec<Want> {
+    let out: Vec<Want> = []
+    if !s.here.visible { return out }
+    for p in s.places() {
+        if !shown(s, p) { continue }
+        let .Some(i) = s.tile_at(p.tile) else { continue }
+        let t = s.tiles[i]
+        let room = t.room(s.desk.focused() == .Some(p.tile))
+        for b in t.flow.blocks {
+            let .Page(row) = b.body else { continue }
+            let y = b.top.to_f32() * LINE - t.flow.offset + LINE
+            if y > room + NEAR || y + b.lines.to_f32() * LINE < 0.0 - NEAR { continue }
+            let .Page(sheet) = t.thread.row(row).what else { continue }
+            let w = wide(t.flow.columns)
+            let h = if sheet.grown < 0.0 { 0.0 } else { sheet.height(w) }
+            out.push(Want { key: b.key.clone(), sheet: sheet.clone(), w, h, from: std.num.clamp(0.0 - y, 0.0, h), to: std.num.clamp(room - y, 0.0, h) })
+        }
+    }
+    if s.pages.big != "" && s.pages.at(s.pages.big) is .Some(k) {
+        let (w, h) = stretch(s)
+        out.push(Want { key: "big ${s.pages.big}", sheet: s.pages.leaves[k].sheet.clone(), w, h, from: 0.0, to: h })
+    }
+    out
+}
+
+priv fn stretch(s: blud.State) -> (f32, f32) { ((s.w - 80.0).floor(), (s.h - 96.0).floor()) }
+
+pub fn window(h: f32, from: f32, to: f32, was: Option<(f32, f32)>) -> (f32, f32) {
+    if h <= WHOLE { return (0.0, h) }
+    if was is .Some(w) {
+        let above = w.0 <= 0.0 || from - w.0 >= EDGE
+        let below = w.0 + w.1 >= h || w.0 + w.1 - to >= EDGE
+        if above && below && w.0 + w.1 <= h { return w }
+    }
+    let tall = std.num.min(((to - from) + SPARE * 2.0).ceil(), h)
+    (std.num.clamp(((from + to - tall) * 0.5).floor(), 0.0, h - tall), tall)
+}
+
+priv fn Leaf.aim(l: Leaf, s: blud.State, w: Want) -> blud.cdp.View {
+    let was: Option<(f32, f32)> = if l.view is .Some(v) { .Some((v.top.to_f32(), v.h.to_f32())) } else { .None }
+    let cut = window(w.h, w.from, w.to, was)
+    blud.cdp.View {
+        key: l.key.clone()
+        path: l.path.clone()
+        address: ""
+        dark: s.look.theme is .Dark
+        w: w.w.to_u32()
+        h: cut.1.ceil().to_u32()
+        full: w.h.ceil().to_u32()
+        top: cut.0.to_u32()
+        scale: s.pics.scale
+    }
+}
+
+pub fn ask(mut s: blud.State, a: Ask) {
+    let ticket = s.expect(.Page(a.clone()))
+    s.out.push(.Page { ticket, ask: a.clone() })
+}
+
+pub fn call(s: blud.State, a: Ask, id: str) -> Option<blud.commands.Call> {
+    match a {
+        .Address(key) | .Visit(key) => {
+            let k = s.pages.at(key)?
+            let p = s.pages.leaves[k].sheet
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_object("resource") { mut w =>
+                    w.field_str("_tag", "attachment")
+                    w.field_str("attachmentId", p.file)
+                    w.field_str("fileName", if p.kind is .Film { "recording.${if p.mime == "video/webm" { "webm" } else { "mp4" }}" } else { "page.html" })
+                    w.field_str("mimeType", if p.kind is .Film { p.mime } else { "text/html" })
+                    w.field_str("disposition", "inline")
+                    if p.kind is .App {
+                        w.field_str("renderIntent", "mcp-app")
+                        w.field_str("mcpAppDocumentId", id)
+                    }
+                }
+            }
+            .Some(blud.commands.Call { tag: "assets.createUrl", payload: w.finish() })
+        }
+        .App { call, .. } => .Some(call.clone())
+        .Film(key) => blud.mcp.item(s, key)
+        .Tabs(thread) => .Some(blud.commands.Call { tag: "preview.list", payload: "{\"threadId\":${blud.live.quote(thread)}}" })
+    }
+}
+
+pub fn answered(mut s: blud.State, a: Ask, body: str) {
+    if a is .App { key, what, .. } { return blud.mcp.answered(mut s, key, what, body) }
+    if a is .Tabs(thread) { return blud.shared.listed(mut s, thread, body) }
+    if a is .Film(key) { return filmed(mut s, key, body) }
+    let c = std.json.Cursor.new(body)
+    let path = c.str_or("relativeUrl", "") ?? ""
+    let (key, visit) = match a {
+        .Visit(k) => (k.clone(), true)
+        .Address(k) => (k.clone(), false)
+        _ => return
+    }
+    let .Some(i) = s.pages.at(key) else { return }
+    if !path.starts_with("/") { return refused(mut s, a, "", "t3 code gave no address for it") }
+    if visit { return s.out.push(.Browse(if s.pages.leaves[i].sheet.kind is .Page { "$path${fragment(s.look)}" } else { path })) }
+    if s.pages.leaves[i].sheet.kind is .App {
+        path = "$path${if path.contains("?") { "&" } else { "?" }}t3-color-scheme=${blud.paper.appearance(s.look)}"
+        s.pages.leaves[i].proof = c.str_or("mcpAppDocumentProof", "") ?? ""
+    }
+    s.pages.leaves[i].path = path
+    s.pages.leaves[i].opened = s.now
+    s.pages.leaves[i].stage = .Live
+}
+
+priv fn filmed(mut s: blud.State, key: str, body: str) {
+    let .Some(i) = s.pages.at(key) else { return }
+    let read = try {
+        let c = std.json.Cursor.new(body)
+        let o = (c.opt_field("item")? ?? c).field("output")?
+        (o.field("id")?.as_str()?, o.str_or("mimeType", "video/mp4")?)
+    }
+    let .Ok(f) = read else { return lose(mut s, i, "there is no recording") }
+    s.pages.leaves[i].sheet = Sheet { file: f.0.clone(), mime: f.1.clone(), ..s.pages.leaves[i].sheet.clone() }
+    s.pages.leaves[i].stage = .Cold
+}
+
+pub fn refused(mut s: blud.State, a: Ask, tag: str, why: str) {
+    match a {
+        .App { key, what, .. } => blud.mcp.refused(mut s, key, what, why)
+        .Tabs(thread) => { if tag == "lost" || tag == "timeout" { blud.shared.unlisted(mut s, thread) } }
+        .Visit(_) => s.read.tell(s.desk.focused() ?? 0, "the page could not be opened: ${blud.start.first(why)}")
+        .Address(key) | .Film(key) => {
+            let .Some(i) = s.pages.at(key) else { return }
+            if tag == "lost" || tag == "offline" || tag == "timeout" { s.pages.leaves[i].stage = .Cold } else { lose(mut s, i, "it could not be loaded") }
+        }
+    }
+}
+
+priv fn lose(mut s: blud.State, i: u64, why: str) {
+    s.pages.leaves[i].stage = .Lost
+    s.pages.leaves[i].why = why.clone()
+    s.pages.leaves[i].view = .None
+}
+
+priv fn grow(mut s: blud.State, key: str, h: f32) {
+    for i in 0..s.tiles.len() {
+        if !s.tiles[i].thread.stretch(key, h) { continue }
+        let focused = s.desk.focused() == .Some(s.tiles[i].id)
+        s.tiles[i].fit(focused)
+    }
+}
+
+priv fn leaf(mut s: blud.State, w: Want) -> u64 {
+    if s.pages.at(w.key) is .Some(i) { return i }
+    s.pages.leaves.push(Leaf { key: w.key.clone(), sheet: w.sheet.clone(), seen: s.now })
+    s.pages.leaves.len() - 1
+}
+
+priv fn show(mut s: blud.State, i: u64, w: Want) {
+    let v = s.pages.leaves[i].aim(s, w)
+    let was = s.pages.leaves[i].view.clone()
+    let resting = s.pages.leaves[i].stage is .Resting
+    if !resting && was == .Some(v.clone()) { return }
+    let full = v.clone()
+    if was is .None {
+        let l = s.pages.leaves[i].sheet.clone()
+        let tail = if l.kind is .Page { "${fragment(s.look)}${if w.key.starts_with("big ") { "" } else { "&t3-contain-scroll" }}" } else { "" }
+        let bridge = if l.kind is .App { blud.mcp.bridge(s.pages.leaves[i].proof, blud.mcp.surroundings(s.look, v.w)) } else { blud.scripts.PAGE }
+        full.address = "http://127.0.0.1${v.path}$tail"
+        if l.kind is .Film { full.mime = l.mime.clone() }
+        full.wrap = if l.kind is .Film { film(s.look, full.address) } else { wrapper(s.look, full.address, l.title, w.h, bridge, l.allow) }
+        s.pages.leaves[i].dress = .Some(s.look.theme)
+        s.pages.leaves[i].loaded = false
+        s.pages.leaves[i].opened = s.now
+        s.pages.leaves[i].over = Over {}
+    }
+    s.pages.leaves[i].stage = .Live
+    s.pages.leaves[i].view = .Some(v)
+    s.out.push(.Draw(.Show(full)))
+}
+
+priv fn film(l: blud.look.Look, address: str) -> str {
+    "<!doctype html><style>html,body{margin:0;height:100%;overflow:hidden;background:#000}video{width:100%;height:100%;object-fit:contain;display:block}</style><video id=\"f\" controls controlslist=\"nodownload nofullscreen noremoteplayback\" disablepictureinpicture playsinline preload=\"auto\" src=\"${attribute(address)}\"></video><script>const post=()=>{},nudge=()=>{},look=()=>{};f.addEventListener('loadedmetadata',()=>blud(JSON.stringify({blud:'loaded',ratio:f.videoHeight/f.videoWidth})));f.addEventListener('error',()=>blud(JSON.stringify({blud:'broken'})))</script>"
+}
+
+pub fn tend(mut s: blud.State) {
+    if !(s.net is .Open) { return }
+    let now = s.now
+    if s.pages.none != "" && now - s.pages.tried > AGAIN { s.pages.none = "" }
+    let wants = wanted(s)
+    for w in wants {
+        let i = leaf(mut s, w)
+        s.pages.leaves[i].seen = now
+        if s.pages.leaves[i].ratio > 0.0 { s.pages.leaves[i].grown = fitted(std.num.min(w.w * s.pages.leaves[i].ratio, TALLEST)) }
+        let grown = s.pages.leaves[i].grown
+        if s.pages.leaves[i].sheet.kind is .Film && s.pages.leaves[i].sheet.file == "" {
+            if s.pages.leaves[i].stage is .Cold {
+                s.pages.leaves[i].stage = .Asking
+                ask(mut s, .Film(w.key.clone()))
+            }
+            continue
+        }
+        if s.pages.none != "" {
+            if w.sheet.grown >= 0.0 { grow(mut s, w.key, -1.0) }
+            continue
+        }
+        if w.sheet.grown != grown { grow(mut s, w.key, grown) }
+        if w.h <= 0.0 { continue }
+        match s.pages.leaves[i].stage {
+            .Cold => {
+                if s.pages.leaves[i].dozing && !s.pages.leaves[i].image.is_none() && s.pages.leaves[i].iw == (w.w * s.pics.scale).round().to_u32() && s.pages.leaves[i].dress == .Some(s.look.theme) { continue }
+                s.pages.leaves[i].stage = .Asking
+                s.pages.leaves[i].view = .None
+                s.pages.leaves[i].dozing = false
+                s.pages.leaves[i].opened = now
+                ask(mut s, .Address(w.key.clone()))
+            }
+            .Live => {
+                show(mut s, i, w)
+                redress(mut s, i)
+                doze(mut s, i)
+            }
+            .Resting => { if !s.pages.leaves[i].dozing { show(mut s, i, w) } }
+            _ => {}
+        }
+    }
+    clear_out(mut s)
+}
+
+priv fn redress(mut s: blud.State, i: u64) {
+    if s.pages.leaves[i].dress == .Some(s.look.theme) { return }
+    s.pages.leaves[i].dress = .Some(s.look.theme)
+    let key = s.pages.leaves[i].key.clone()
+    if s.pages.leaves[i].sheet.kind is .App { return blud.mcp.context(mut s, key) }
+    if s.pages.leaves[i].sheet.kind is .Page { s.out.push(.Draw(.Post { key, body: dressed(s.look) })) }
+}
+
+priv fn doze(mut s: blud.State, i: u64) {
+    let l = s.pages.leaves[i]
+    let last = std.num.max(l.used, l.opened)
+    if s.now - last < DOZE || l.image.is_none() || s.pages.hot == l.key || s.pages.focus == l.key || !(l.sheet.kind is .Page) { return }
+    let key = l.key.clone()
+    s.pages.leaves[i].dozing = true
+    if s.pages.leaves[i].used == 0 {
+        s.pages.leaves[i].stage = .Cold
+        s.pages.leaves[i].view = .None
+        s.out.push(.Draw(.Close(key)))
+    } else {
+        s.pages.leaves[i].stage = .Resting
+        s.out.push(.Draw(.Rest(key)))
+    }
+}
+
+priv fn wake(mut s: blud.State, i: u64) { s.pages.leaves[i].dozing = false }
+
+priv fn clear_out(mut s: blud.State) {
+    let now = s.now
+    let busy = false
+    let prints: u64 = 0
+    for i in 0..s.pages.leaves.len() {
+        let key = s.pages.leaves[i].key.clone()
+        let away = now - s.pages.leaves[i].seen
+        let limit = if s.pages.leaves[i].used > 0 { KEEP } else { FORGET }
+        if s.pages.leaves[i].stage is .Live && away > LEAVE {
+            s.pages.leaves[i].stage = .Resting
+            s.pages.leaves[i].dozing = false
+            s.out.push(.Draw(.Rest(key.clone())))
+        }
+        if s.pages.leaves[i].stage is .Resting && away > limit {
+            s.pages.leaves[i].stage = .Cold
+            s.pages.leaves[i].view = .None
+            s.pages.leaves[i].used = 0
+            s.out.push(.Draw(.Close(key)))
+        }
+        if s.pages.leaves[i].view is .Some(_) || s.pages.leaves[i].stage is .Asking { busy = true }
+        if !s.pages.leaves[i].image.is_none() { prints += 1 }
+    }
+    while prints > PRINTS {
+        let oldest: Option<u64> = .None
+        for i in 0..s.pages.leaves.len() {
+            let l = s.pages.leaves[i]
+            if l.image.is_none() || l.view is .Some(_) || now - l.seen < LEAVE { continue }
+            if oldest is .None || s.pages.leaves[oldest ?? 0].seen > l.seen { oldest = .Some(i) }
+        }
+        let .Some(i) = oldest else { break }
+        s.pages.spent.push(s.pages.leaves[i].image)
+        s.pages.leaves[i].image = ui.ImageId.none()
+        prints -= 1
+    }
+    if busy || !s.pages.up { s.pages.bare = now } else if now - s.pages.bare > EMPTY {
+        s.pages.up = false
+        s.out.push(.Draw(.Quit))
+    }
+}
+
+pub fn bake(mut s: blud.State, mut w: ui.Window) needs { ui.WindowHost } {
+    for f in move std.mem.take(mut s.pages.fresh) {
+        s.out.push(.Draw(.Took(f.key.clone())))
+        let .Some(i) = s.pages.at(f.key) else { continue }
+        if !s.pages.leaves[i].loaded && !s.pages.leaves[i].image.is_none() { continue }
+        let id = w.replace_image(s.pages.leaves[i].image, f.rgba, f.w.to_u64(), f.h.to_u64())
+        if id.is_none() { continue }
+        s.pages.leaves[i].image = id
+        s.pages.leaves[i].iw = f.w
+        s.pages.leaves[i].ih = f.h
+        s.pages.leaves[i].top = f.top
+        s.pages.leaves[i].framed = s.now
+    }
+    for id in std.mem.take(mut s.pages.spent) { w.release_image(id) }
+}
+
+pub fn due(s: blud.State) -> bool { !s.pages.fresh.is_empty() || !s.pages.spent.is_empty() }
+
+pub fn learn(mut s: blud.State, move n: blud.cdp.News) {
+    match move n {
+        .Up(pid) => {
+            s.pages.up = true
+            s.pages.pid = pid
+            s.pages.bare = s.now
+        }
+        .None(why) => {
+            s.pages.none = move why
+            s.pages.tried = s.now
+            s.pages.up = false
+        }
+        .Gone => {
+            s.pages.up = false
+            s.pages.falls.retain { at => s.now - at < 60_000 }
+            s.pages.falls.push(s.now)
+            let often = s.pages.falls.len() > 3
+            for l in mut s.pages.leaves {
+                l.view = .None
+                l.menu = .None
+                if l.stage is .Live | .Resting { l.stage = if often { .Lost } else { .Cold } }
+                if often { l.why = "the browser that draws it keeps stopping" }
+            }
+        }
+        .Lost { key, why } => { if s.pages.at(key) is .Some(i) { lose(mut s, i, why) } }
+        .Frame(f) => {
+            s.pages.fresh.retain { x => x.key != f.key }
+            s.pages.fresh.push(move f)
+        }
+        .Said { key, body } => said(mut s, key, body)
+        .Kid { key, body } => { let _ = try kid(mut s, key, body) }
+    }
+}
+
+pub fn near_touch(s: blud.State, key: str) -> bool {
+    let .Some(i) = s.pages.at(key) else { return false }
+    s.pages.leaves[i].used > 0 && s.now - s.pages.leaves[i].used < FRESH
+}
+
+pub fn measure(mut s: blud.State, key: str, h: f32) { if s.pages.at(key) is .Some(i) { s.pages.leaves[i].grown = h } }
+
+pub fn give_up(mut s: blud.State, key: str, why: str) {
+    let .Some(i) = s.pages.at(key) else { return }
+    s.out.push(.Draw(.Close(key.clone())))
+    s.pages.apps.pleas.retain { p => p.key != key }
+    lose(mut s, i, why)
+}
+
+pub fn Leaf.width(l: Leaf) -> u32 { if l.view is .Some(v) { v.w } else { 0 } }
+
+priv fn said(mut s: blud.State, key: str, body: str) {
+    let .Some(i) = s.pages.at(key) else { return }
+    let c = std.json.Cursor.new(body)
+    match c.str_or("blud", "") ?? "" {
+        "loaded" => {
+            s.pages.leaves[i].loaded = true
+            if s.pages.leaves[i].sheet.kind is .App { blud.mcp.begun(mut s, key) }
+            let ratio = c.f64_or("ratio", 0.0) ?? 0.0
+            s.pages.leaves[i].ratio = ratio.to_f32()
+            return
+        }
+        "broken" => return lose(mut s, i, "it can not be played here")
+        _ => {}
+    }
+    if s.pages.leaves[i].sheet.kind is .App { return blud.mcp.heard(mut s, key, body) }
+    if (c.str_or("jsonrpc", "") ?? "") != "2.0" { return }
+    let .Ok(.Some(p)) = try c.opt_field("params") else { return }
+    match c.str_or("method", "") ?? "" {
+        "ui/notifications/size-changed" => {
+            let h = (p.f64_or("height", 0.0) ?? 0.0).to_f32()
+            if h > 0.0 && !key.starts_with("big ") { s.pages.leaves[i].grown = s.pages.leaves[i].follow.take(h, s.now) }
+        }
+        "ui/open-link" => {
+            let url = p.str_or("url", "") ?? ""
+            if !near_touch(s, key) || !blud.open.web(url) { return }
+            s.out.push(.Browse(url))
+            let .Ok(.Some(name)) = try c.opt_field("id") else { return }
+            let id = std.bytes.to_str(name.raw() ?? []) ?? "0"
+            s.out.push(.Draw(.Post { key: key.clone(), body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" }))
+        }
+        "t3/notifications/open-image" => {
+            let src = p.str_or("src", "") ?? ""
+            if near_touch(s, key) { picture(mut s, key, src, p.str_or("name", "") ?? "") }
+        }
+        _ => {}
+    }
+}
+
+priv fn picture(mut s: blud.State, key: str, src: str, name: str) {
+    if blud.open.web(src) { return s.out.push(.Browse(src.clone())) }
+    let comma = src.find(",") ?? return
+    if !src[..comma].contains(";base64") { return }
+    let bytes = std.enc.base64_decode_vec(src[comma + 1..], .Standard) ?? return
+    let made = try image.decode(bytes, image.Caps { max_pixels: 40_000_000 })
+    let .Ok(p) = move made else { return }
+    let full = blud.attach.Fit { w: p.w, h: p.h }
+    blud.attach.shut(mut s)
+    s.pics.shown = .Some(blud.attach.Shown { key: "page $key", name: if name == "" { "image" } else { name.clone() }, full })
+    s.pics.fresh.push(blud.attach.Pixels { key: "page $key", big: true, w: p.w, h: p.h, full, rgba: p.pixels })
+}
+
+priv fn kid(mut s: blud.State, key: str, body: str) fails { std.json.Bad } {
+    let .Some(i) = s.pages.at(key) else { return }
+    let c = std.json.Cursor.new(body)
+    if c.opt_field("over")? is .Some(o) {
+        s.pages.leaves[i].over = Over {
+            cursor: o.str_or("cursor", "default")?
+            up: o.bool_or("up", false)?
+            down: o.bool_or("down", false)?
+            left: o.bool_or("left", false)?
+            right: o.bool_or("right", false)?
+        }
+    }
+    if c.opt_field("menu")? is .Some(m) && near_touch(s, key) { s.pages.leaves[i].menu = .Some(read_menu(m)?) }
+    if c.opt_str("copy")? is .Some(text) && text != "" && near_touch(s, key) { s.out.push(.Copy(text)) }
+}
+
+pub fn pointer(s: blud.State) -> Option<ui.PointerCursor> {
+    if s.pages.hot == "" { return .None }
+    let i = s.pages.at(s.pages.hot)?
+    .Some(cursor(s.pages.leaves[i].over.cursor))
+}
+
+pub fn cursor(word: str) -> ui.PointerCursor {
+    match word {
+        "pointer" => .Pointer
+        "text" | "vertical-text" => .Text
+        "ew-resize" | "col-resize" | "e-resize" | "w-resize" => .ResizeEW
+        "ns-resize" | "row-resize" | "n-resize" | "s-resize" => .ResizeNS
+        "nwse-resize" | "nw-resize" | "se-resize" => .ResizeNWSE
+        "nesw-resize" | "ne-resize" | "sw-resize" => .ResizeNESW
+        "grabbing" | "move" => .Grabbing
+        _ => .Default
+    }
+}
+
+priv fn send(mut s: blud.State, key: str, move t: blud.live.Touch) { s.out.push(.Draw(.Touch { key: key.clone(), touch: t })) }
+
+pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match move a {
+        .Touch { tile, key, event } => touch(mut s, tile, key, event, mut cmds)
+        .Pick { key, menu, at } => {
+            let .Some(i) = s.pages.at(key) else { return }
+            s.pages.leaves[i].menu = .None
+            s.pages.leaves[i].used = s.now
+            let pick = if at is .Some(n) { "[$menu,$n]" } else { "null" }
+            s.out.push(.Draw(.Nudge { key, body: "{\"blud\":{\"pick\":$pick}}" }))
+        }
+        .Visit(key) => ask(mut s, .Visit(key))
+        .Again(key) => {
+            let .Some(i) = s.pages.at(key) else { return }
+            s.pages.leaves[i].stage = .Cold
+            s.pages.leaves[i].why = ""
+            s.pages.falls = []
+        }
+        .Big(key) => {
+            s.pages.big = key
+            cmds.focus(big_id())
+        }
+        .Shut => {
+            let key = "big ${s.pages.big}"
+            s.pages.big = ""
+            s.pages.focus = ""
+            if s.pages.at(key) is .Some(i) {
+                if !s.pages.leaves[i].image.is_none() { s.pages.spent.push(s.pages.leaves[i].image) }
+                s.pages.leaves.retain { l => l.key != key }
+                s.out.push(.Draw(.Close(key)))
+            }
+            s.settle_in(mut cmds)
+        }
+        .App { key, act } => blud.mcp.on(mut s, key, act)
+    }
+}
+
+priv fn takes(o: Over, dx: f32, dy: f32) -> bool {
+    if dy.abs() >= dx.abs() { if dy > 0.0 { o.down } else { o.up } } else if dx > 0.0 { o.right } else { o.left }
+}
+
+priv fn touch(mut s: blud.State, tile: u64, key: str, e: ui.InputEvent, mut cmds: ui.Cmds<blud.Msg>) {
+    let .Some(i) = s.pages.at(key) else { return }
+    wake(mut s, i)
+    if !(e.kind is .Move | .Leave | .Blur | .Mods) { s.pages.leaves[i].used = s.now }
+    match e.kind {
+        .Move => s.pages.hot = key.clone()
+        .Leave => { if s.pages.hot == key { s.pages.hot = "" } }
+        .Focus => s.pages.focus = key.clone()
+        .Blur => { if s.pages.focus == key { s.pages.focus = "" } }
+        .Down { button, .. } => {
+            s.pages.leaves[i].menu = .None
+            s.pages.held = .Some(blud.live.press(button))
+            s.read.pick = .None
+            if tile > 0 && s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) {
+                s.settle_in(mut cmds)
+                cmds.focus(page_id(s, tile, key))
+            }
+        }
+        .Wheel { dx, dy, precise } => {
+            s.pages.leaves[i].menu = .None
+            let kept = e.time_ns < s.pages.rolling + GESTURE && s.pages.rolling > 0
+            let to = if kept { s.pages.roller.clone() } else if tile == 0 || takes(s.pages.leaves[i].over, dx, dy) { key.clone() } else { "" }
+            s.pages.rolling = e.time_ns
+            s.pages.roller = to.clone()
+            if to != key || e.mods.cmd || e.mods.opt {
+                cmds.send(blud.tile.wheel(tile, dx, dy, precise, e.mods, e.rect.x + e.x, e.rect.y + e.y, s.side()))
+                return send(mut s, key, .Move { x: e.x, y: e.y, held: .None, mods: 0 })
+            }
+        }
+        .Key { key: k, .. } => {
+            if k is .Escape {
+                send(mut s, key, .Key { key: "Escape", code: "Escape", number: 27, text: "", mods: 0 })
+                send(mut s, key, .KeyUp { key: "Escape", code: "Escape", number: 27, mods: 0 })
+                if tile > 0 { cmds.focus(blud.stage.reply_id(s, tile)) } else { cmds.send(.Page(.Shut)) }
+                return
+            }
+            if k is .Char { ch } && (ch == 'v' || ch == 'V') && e.mods.cmd { return s.out.push(.PastePage(key.clone())) }
+        }
+        _ => {}
+    }
+    for t in blud.live.touches(e, s.pages.held, e.x, e.y) { send(mut s, key, t.clone()) }
+    if e.kind is .Up { .. } | .Cancel { s.pages.held = .None }
+}
+
+pub fn paste(mut s: blud.State, key: str, text: str) { if text != "" { send(mut s, key, .Text(text.clone())) } }
+
+pub fn page_id(s: blud.State, tile: u64, key: str) -> ui.Id {
+    let at = if s.tile_at(tile) is .Some(i) { s.tiles[i].flow.find(key) ?? 0 } else { 0 }
+    blud.stage.hold_id(tile).child("tile").child("flow").child("page").index(at).child("leaf")
+}
+
+pub fn big_id() -> ui.Id { ui.key("root").child("big").child("place").child("leaf") }
+
+priv fn say(mut v: ui.View<blud.Msg>, key: str, words: str, face: u8, color: ui.Color) { v.text(key, words, v.style(blud.look.ink(face, 13.0, color))) }
+
+pub fn press_word(mut v: ui.View<blud.Msg>, s: blud.State, key: str, words: str, move msg: blud.Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(LINE), align: .Center, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+        v.text("t", words, v.style(ui.Style { hover_color: .Some(s.look.text), ..blud.look.ink(blud.look.SIDE, 13.0, s.look.faint) }))
+        v.on_click(move msg)
+    }
+}
+
+priv fn hear(s: blud.State, tile: u64, key: str, e: ui.InputEvent) -> ui.Reply<blud.Msg> {
+    match e.kind {
+        .Key { key: k, .. } => if blud.live.ours(k, e.mods) { return .Pass }
+        .KeyUp { key: k } => if blud.live.ours(k, e.mods) { return .Pass }
+        .Mods | .Composing { .. } => return .Pass
+        .Text { .. } => if e.mods.opt { return .Pass }
+        .Move => if s.read.press is .Some(_) || s.hand.hold is .Some(_) { return .Pass }
+        _ => {}
+    }
+    .Send(.Page(.Touch { tile, key: key.clone(), event: e.clone() }))
+}
+
+priv fn paper(mut v: ui.View<blud.Msg>, s: blud.State, l: Leaf, tile: u64, w: f32, h: f32) {
+    let style = v.style(ui.Style { clip_children: true })
+    let still = v.style(ui.Style { bg: .Some(s.look.code), clip_children: true, radius: blud.look.RADIUS })
+    v.stack("leaf", ui.Box { w: .Fixed(w), h: .Fixed(h), style: if l.image.is_none() { still } else { style } }) { mut v =>
+        if l.stage is .Lost {
+            v.col("lost", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.row("words", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    say(mut v, "t", l.why, blud.look.SIDE, s.look.quiet)
+                    press_word(mut v, s, "again", "try again", .Page(.Again(l.key.clone())))
+                }
+            }
+        } else if l.image.is_none() {
+            v.col("wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => say(mut v, "t", "loading", blud.look.SIDE, s.look.faint) }
+        } else {
+            let size = ui.Size { w: l.iw.to_f32() / s.pics.scale, h: l.ih.to_f32() / s.pics.scale }
+            v.col("print", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets { top: l.top } }) { mut v => v.image("i", size, l.image) }
+        }
+    }
+    v.on_input() { move e => if l.stage is .Lost { .Pass } else { hear(s, tile, l.key, e) } }
+}
+
+pub fn choices(mut v: ui.View<blud.Msg>, s: blud.State, m: Menu, x: f32, y: f32, room: f32, send: |Option<u64>| -> blud.Msg) {
+    let rows = std.num.min(m.all.len(), ROWS)
+    let tall = rows.to_f32() * 24.0 + 8.0
+    let widest: u64 = 8
+    for c in m.all { widest = std.num.max(widest, c.label.str_width()) }
+    let w = std.num.max(m.w, std.num.min(widest.to_f32() * 7.4 + 36.0, 420.0))
+    let below = y + m.y + m.h
+    let top = if below + tall <= room || y + m.y < tall { below } else { y + m.y - tall }
+    let style = v.style(ui.Style { bg: .Some(s.look.raised), radius: blud.look.RADIUS, border: .Some(s.look.line), border_w: 1.0, pad: ui.Insets.all(4.0) })
+    v.col("choices", blud.sidebar.at(x + m.x, top, w, tall)) { mut v =>
+        v.scroll("all", ui.Box { w: .Fixed(w), h: .Fixed(tall), style }) { mut v =>
+            for i in 0..m.all.len() {
+                let on = m.on == i.to_i64()
+                let line = v.style(ui.Style { bg: if on { .Some(s.look.selected) } else { .None }, hover_bg: if m.all[i].off { .None } else { .Some(s.look.selected) }, radius: blud.look.RADIUS, pad: ui.Insets.xy(8.0, 0.0) })
+                v.row_ix(i, ui.Box { h: .Fixed(24.0), align: .Center, style: line }) { mut v => say(mut v, "t", ui.tokens.fit(m.all[i].label, ((w - 24.0) / 7.4).floor().to_u64(), .Right), blud.look.SIDE, if m.all[i].off { s.look.faint } else { s.look.text }) }
+                if !m.all[i].off { v.on_click(send(.Some(i))) }
+            }
+        }
+    }
+}
+
+pub fn hung(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile, room: f32) {
+    let w = wide(t.flow.columns)
+    for i in 0..t.flow.blocks.len() {
+        let b = t.flow.blocks[i]
+        let .Page(row) = b.body else { continue }
+        let top = b.top.to_f32() * LINE - t.flow.offset
+        if top > room || top + b.lines.to_f32() * LINE < 0.0 { continue }
+        let .Page(sheet) = t.thread.row(row).what else { continue }
+        let y = (top * s.pics.scale).round() / s.pics.scale
+        if y > 0.0 - LINE {
+            v.col_at("said", i, blud.sidebar.at(blud.look.PAD, y, w, LINE)) { mut v =>
+                v.row("words", ui.Box { w: .Fixed(w), h: .Fixed(LINE), align: .Center, justify: .End }) { mut v =>
+                    if s.pages.none != "" { say(mut v, "why", s.pages.none, blud.look.SIDE, s.look.faint) }
+                    if sheet.kind is .App {
+                        blud.mcp.words(mut v, s, b.key)
+                    } else {
+                        if s.pages.none == "" && s.pages.at(b.key) is .Some(_) { press_word(mut v, s, "big", "full size", .Page(.Big(b.key.clone()))) }
+                        press_word(mut v, s, "open", if sheet.kind is .Film { "open it" } else { "open page" }, .Page(.Visit(b.key.clone())))
+                    }
+                }
+            }
+        }
+        let h = sheet.height(w)
+        if h <= 0.0 { continue }
+        let .Some(k) = s.pages.at(b.key) else { continue }
+        v.col_at("page", i, blud.sidebar.at(blud.look.PAD, y + LINE, w, h)) { mut v => paper(mut v, s, s.pages.leaves[k], t.id, w, h) }
+        if s.pages.leaves[k].menu is .Some(m) { choices(mut v, s, m, blud.look.PAD, y + LINE, room) { at => .Page(.Pick { key: b.key.clone(), menu: m.id.clone(), at }) } }
+        if sheet.kind is .App { blud.mcp.card(mut v, s, b.key, blud.look.PAD, std.num.max(y + LINE, 0.0), w) }
+    }
+}
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
+    if s.pages.big == "" { return }
+    let key = "big ${s.pages.big}"
+    let (w, h) = stretch(s)
+    let dim = v.style(ui.Style { overlay: true, bg: .Some(s.look.desk) })
+    v.stack("big", ui.Box { h: .Fill, style: dim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Page(.Shut))
+        let title = if s.pages.at(s.pages.big) is .Some(i) { s.pages.leaves[i].sheet.title.clone() } else { "" }
+        v.col("top", blud.sidebar.at(40.0, 14.0, w, LINE + 8.0)) { mut v =>
+            v.row("words", ui.Box { w: .Fixed(w), h: .Fixed(LINE + 8.0), align: .Center }) { mut v =>
+                say(mut v, "t", ui.tokens.fit(title, (w * 0.7 / 7.8).to_u64(), .Right), blud.look.STRONG, s.look.text)
+                v.space()
+                press_word(mut v, s, "open", "open page", .Page(.Visit(s.pages.big.clone())))
+                press_word(mut v, s, "shut", "close", .Page(.Shut))
+            }
+        }
+        v.col("place", blud.sidebar.at(40.0, 56.0, w, h)) { mut v =>
+            let blank = Leaf { key: key.clone(), sheet: Sheet {} }
+            if s.pages.at(key) is .Some(i) { paper(mut v, s, s.pages.leaves[i], 0, w, h) } else { paper(mut v, s, blank, 0, w, h) }
+        }
+        if s.pages.at(key) is .Some(i) && s.pages.leaves[i].menu is .Some(m) { choices(mut v, s, m, 40.0, 56.0, s.h) { at => .Page(.Pick { key: key.clone(), menu: m.id.clone(), at }) } }
+    }
+}
