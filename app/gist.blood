@@ -1,0 +1,279 @@
+namespace blud.thread
+
+const NEAR: u64 = 400
+const FAR: u64 = 900
+
+@derive(Eq, Show)
+pub struct Gist {
+    pub asks: Vec<Ask> = []
+    pub step: str = ""
+    pub ran: bool = false
+    pub first: str = ""
+    pub last: str = ""
+    pub busy: u64 = 0
+    pub done: u64 = 0
+    pub failed: u64 = 0
+    pub stopped: u64 = 0
+    pub speaks: bool = false
+    pub asked: str = ""
+}
+
+@derive(Eq, Show)
+priv struct Bit { id: str, words: str, ran: bool }
+
+@derive(Eq, Show)
+priv struct Helper { id: str, state: State }
+
+pub struct Digest {
+    pub loaded: bool = false
+    pub lost: bool = false
+    priv sequence: u64 = 0
+    priv open: Vec<Request> = []
+    priv rows: Vec<Row> = []
+    priv live: Vec<Bit> = []
+    priv now: Bit = Bit { id: "", words: "", ran: false }
+    priv helpers: Vec<Helper> = []
+    priv reply: str = ""
+    priv units: u64 = 0
+    priv first: str = ""
+    priv last: str = ""
+    priv asked: str = ""
+    priv speaks: bool = false
+}
+
+pub fn Digest.new() -> Digest { Digest {} }
+
+priv fn asks_you(r: Row) -> bool { r.what is .Approval(_) | .Question(_) }
+
+priv fn bit(r: Row) -> Option<Bit> {
+    let ran = r.what is .Command(_)
+    let words = match r.what {
+        .Command(_) => if r.text == "" { r.title.clone() } else { r.text.clone() }
+        .Edit(e) => if e.files.is_empty() { r.title.clone() } else { "edit ${e.files[0].path}" }
+        .Search(_) => "search ${r.text}"
+        .Web(_) => "look up ${r.text}"
+        .Tool(k) => if r.state.busy() { k.now.clone() } else { k.did.clone() }
+        _ => return .None
+    }
+    let line = std.text.join(std.text.split_whitespace(head_of(words, NEAR)), " ")
+    if line == "" { return .None }
+    .Some(Bit { id: r.id.clone(), words: line, ran })
+}
+
+priv fn head_of(s: str, most: u64) -> str {
+    let cut = false
+    head(s.clone(), most, mut cut)
+}
+
+priv fn Digest.hear_row(mut d: Digest, r: Row, begins: bool) {
+    if r.inherited { return }
+    if r.what is .You(sent) {
+        if d.asked == "" && sent.sender == "" && sent.by != "agent" { d.asked = head_of(r.text, NEAR) }
+        return
+    }
+    if asks_you(r) {
+        d.rows.retain { x => x.id != r.id }
+        d.rows.push(r.clone())
+        if d.rows.len() > 8 { d.rows.drop_front(d.rows.len() - 8) }
+        return
+    }
+    if r.what is .Reply(_) {
+        if r.text == "" && !r.live { return }
+        d.reply = r.id.clone()
+        d.units = utf16(r.text)
+        d.first = head_of(r.text, NEAR)
+        let cut = false
+        d.last = tail(r.text.clone(), FAR, mut cut)
+        d.speaks = true
+        return
+    }
+    let was = d.live.len()
+    d.live.retain { x => x.id != r.id }
+    let .Some(b) = bit(r) else { return }
+    if r.state.busy() {
+        d.speaks = false
+        d.live.push(b.clone())
+        d.now = move b
+    } else if begins || was == d.live.len() || d.now.id == r.id {
+        if d.now.id != r.id { d.speaks = false }
+        d.now = move b
+    }
+}
+
+priv fn Digest.hear_helper(mut d: Digest, a: Agent) {
+    if a.id == "" { return }
+    if d.helpers.find_index({ h => h.id == a.id }) is .Some(i) { d.helpers[i].state = a.state } else { d.helpers.push(Helper { id: a.id.clone(), state: a.state }) }
+}
+
+priv fn Digest.hear_request(mut d: Digest, q: Request) {
+    d.open.retain { o => o.id != q.id }
+    if q.pending { d.open.push(q.clone()) } else { d.rows.retain { r => r.link != q.id } }
+}
+
+priv fn Digest.load(mut d: Digest, move s: Snapshot) {
+    d = Digest { loaded: true, sequence: s.sequence }
+    for q in s.requests { if q.pending { d.open.push(q.clone()) } }
+    for r in s.rows {
+        if asks_you(r) && !d.open.any({ q => q.id == r.link }) { continue }
+        d.hear_row(r, false)
+    }
+    for r in s.spare { if asks_you(r) && d.open.any({ q => q.id == r.link }) && !d.rows.any({ x => x.id == r.id }) { d.rows.push(r.clone()) } }
+    for a in s.cards { d.hear_helper(a) }
+    for a in s.agents { d.hear_helper(a) }
+}
+
+priv fn Digest.stream(mut d: Digest, x: Delta) {
+    if x.item != d.reply || x.into is .Plan { return }
+    if x.offset != d.units {
+        if x.offset + utf16(x.text) > d.units { d.lost = true }
+        return
+    }
+    d.units += utf16(x.text)
+    d.speaks = true
+    if d.first.len() < NEAR {
+        d.first.push(x.text)
+        d.first = head_of(d.first, NEAR)
+    }
+    d.last.push(x.text)
+    let cut = false
+    if d.last.len() > FAR * 2 { d.last = tail(std.mem.take(mut d.last), FAR, mut cut) }
+}
+
+pub fn Digest.apply(mut d: Digest, move e: Event) {
+    let at = e.sequence() ?? 0
+    let stale = !d.loaded || at <= d.sequence
+    match move e {
+        .Snapshot(s) => {
+            let whole = move s
+            d.load(whole.take())
+        }
+        .Older(_) | .Synced => {}
+        .Passed(n) => d.sequence = std.num.max(d.sequence, n)
+        .Delta(x) => {
+            if stale { return }
+            d.sequence = at
+            d.stream(x)
+        }
+        .Change { change, .. } => {
+            if stale { return }
+            d.sequence = at
+            match move change {
+                .Item(r) => d.hear_row(r, r.id != d.now.id)
+                .Card { agent, .. } => d.hear_helper(agent)
+                .Agent(agent) => d.hear_helper(agent)
+                .Request(q) => d.hear_request(q)
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn Gist.count(mut g: Gist, s: State) {
+    match s {
+        .Failed => g.failed += 1
+        .Cancelled | .Interrupted => g.stopped += 1
+        .Idle | .Completed => g.done += 1
+        _ => g.busy += 1
+    }
+}
+
+pub fn Digest.gist(d: Digest) -> Gist {
+    let g = Gist { step: d.now.words.clone(), ran: d.now.ran, first: d.first.clone(), last: d.last.clone(), speaks: d.speaks, asked: d.asked.clone() }
+    for q in d.open {
+        let .Some(i) = d.rows.find_index({ r => r.link == q.id }) else { continue }
+        if ask_of(q, d.rows.get_view(i)) is .Some(a) { g.asks.push(a) }
+    }
+    g.asks.sort_by { a, b => a.at.cmp(b.at) }
+    for h in d.helpers { g.count(h.state) }
+    g
+}
+
+pub fn Thread.gist(t: Thread) -> Gist {
+    let g = Gist { asks: t.asks.clone() }
+    let run = if t.live() is .Some(r) { r.id.clone() } else { "" }
+    for a in t.agents {
+        if a.state.busy() || (a.state.over() && (run == "" || a.run == run)) { g.count(a.state) }
+    }
+    let i = t.shown.len()
+    let least = i.saturating_sub(60)
+    while i > least && (g.step == "" || g.first == "") {
+        i -= 1
+        let r = t.rows[t.shown[i]]
+        if r.inherited { continue }
+        if r.what is .Reply(_) {
+            if g.first != "" { continue }
+            g.first = head_of(r.text, NEAR)
+            let cut = false
+            g.last = tail(r.text.clone(), FAR, mut cut)
+            g.speaks = g.step == ""
+        } else if g.step == "" && bit(r) is .Some(b) {
+            g.step = b.words.clone()
+            g.ran = b.ran
+        }
+    }
+    g
+}
+
+priv fn Digest.size(d: Digest) -> u64 {
+    let n = d.first.len() + d.last.len() + d.now.words.len()
+    for r in d.rows { n += r.text.len() + r.id.len() + r.link.len() }
+    for b in d.live { n += b.words.len() + b.id.len() }
+    n
+}
+
+priv fn gist_row(id: str, n: u64, state: str, rest: str) -> str {
+    """
+    {"id":"$id","runId":"run-1","ordinal":$n,"status":"$state","title":null,"startedAt":"2026-12-24T09:00:00.000Z","completedAt":null,$rest}
+    """
+}
+
+priv fn gist_event(sequence: u64, kind: str, payload: str) -> str {
+    """
+    {"kind":"event","sequence":$sequence,"event":{"type":"$kind","payload":$payload}}
+    """
+}
+
+priv fn gist_hear(mut d: Digest, line: str) fails { std.json.Bad } { if decode(std.json.Cursor.new(line))? is .Some(e) { d.apply(e) } }
+
+test "a digest keeps the request, the step and the last words and forgets the rest" {
+    let d = Digest {}
+    let long = "x".repeat(4000)
+    let ran = gist_row("i1", 1, "completed", "\"type\":\"command_execution\",\"input\":\"bash -lc 'ls src'\",\"output\":\"$long\",\"exitCode\":0")
+    let said = gist_row("i2", 2, "completed", "\"type\":\"assistant_message\",\"messageId\":\"m2\",\"text\":\"Both tables match.\",\"streaming\":false")
+    let rows = "{\"visibility\":\"local\",\"item\":$ran},{\"visibility\":\"local\",\"item\":$said}"
+    gist_hear(mut d, """
+        {"kind":"snapshot","snapshotSequence":4,"projection":{"thread":{"id":"t"},"visibleTurnItems":[$rows],"runtimeRequests":[]}}
+        """)?
+    assert d.loaded && d.gist() == Gist { step: "ls src", ran: true, first: "Both tables match.", last: "Both tables match.", speaks: true }
+    assert d.size() < 200
+    gist_hear(mut d, gist_event(5, "turn-item.updated", gist_row("i3", 3, "waiting", "\"type\":\"approval_request\",\"requestId\":\"q1\",\"requestKind\":\"command\",\"prompt\":\"psql -f swap.sql\",\"reason\":\"Swaps the live table\"")))?
+    gist_hear(mut d, gist_event(6, "runtime-request.updated", "{\"id\":\"q1\",\"kind\":\"command\",\"status\":\"pending\",\"createdAt\":\"2026-12-24T09:00:00.000Z\"}"))?
+    let g = d.gist()
+    assert g.asks.len() == 1 && g.asks[0].text == "psql -f swap.sql" && g.asks[0].reason == "Swaps the live table"
+    gist_hear(mut d, gist_event(7, "runtime-request.updated", "{\"id\":\"q1\",\"kind\":\"command\",\"status\":\"resolved\"}"))?
+    assert d.gist().asks.is_empty() && d.rows.is_empty()
+}
+
+test "a digest follows a reply as it is written and asks again when a piece is missing" {
+    let d = Digest {}
+    gist_hear(mut d, """
+        {"kind":"snapshot","snapshotSequence":1,"projection":{"thread":{"id":"t"},"visibleTurnItems":[]}}
+        """)?
+    gist_hear(mut d, gist_event(2, "turn-item.updated", gist_row("i1", 1, "running", "\"type\":\"assistant_message\",\"messageId\":\"m1\",\"text\":\"I'll look. \",\"streaming\":true")))?
+    gist_hear(mut d, "{\"kind\":\"text-delta\",\"sequence\":3,\"target\":\"message\",\"id\":\"m1\",\"mirrorItemId\":\"i1\",\"offset\":11,\"chunk\":\"The cookie is read twice.\"}")?
+    assert d.gist().last == "I'll look. The cookie is read twice." && !d.lost
+    gist_hear(mut d, "{\"kind\":\"text-delta\",\"sequence\":4,\"target\":\"message\",\"id\":\"m1\",\"mirrorItemId\":\"i1\",\"offset\":90,\"chunk\":\"late\"}")?
+    assert d.lost
+}
+
+priv fn gist_agent(id: str, state: str) -> str { "{\"id\":\"$id\",\"status\":\"$state\",\"title\":\"x\"}" }
+
+test "agents at work are counted and the rest are done" {
+    let d = Digest {}
+    gist_hear(mut d, """
+        {"kind":"snapshot","snapshotSequence":1,"projection":{"thread":{"id":"t"},"subagents":[${gist_agent("a", "running")},${gist_agent("b", "completed")}],"visibleTurnItems":[]}}
+        """)?
+    gist_hear(mut d, gist_event(2, "subagent.updated", gist_agent("c", "running")))?
+    gist_hear(mut d, gist_event(3, "subagent.updated", gist_agent("a", "completed")))?
+    assert d.gist().busy == 1 && d.gist().done == 2
+}

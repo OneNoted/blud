@@ -1,0 +1,192 @@
+namespace blud.ways
+
+const SCRIPTS: [str; 17] = ["desktop", "sh", "bash", "zsh", "fish", "command", "appimage", "run", "exe", "msi", "bat", "cmd", "com", "ps1", "jar", "scr", "vbs"]
+
+@derive(Eq, Show)
+pub enum Way {
+    Missing
+    Folder
+    Reveal
+    Edit
+    Picture
+    Film
+    Page
+    Words
+}
+
+pub fn ending(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let at = name.rfind(".") ?? return ""
+    if at == 0 { "" } else { std.text.lower(name[at + 1..].clone()) }
+}
+
+pub fn runs(name: str, mode: u32, head: [u8]) -> bool {
+    if (mode & 0o111) != 0 { return true }
+    if head.len() >= 2 && head[0] == '#' && head[1] == '!' { return true }
+    if head.len() >= 4 && head[0] == 127 && head[1] == 'E' && head[2] == 'L' && head[3] == 'F' { return true }
+    let end = ending(name)
+    for x in SCRIPTS { if x == end { return true } }
+    false
+}
+
+priv fn binary(head: [u8]) -> bool {
+    for c in head { if c == 0 { return true } }
+    false
+}
+
+pub fn markdown(path: str) -> bool { ending(path) is "md" | "markdown" | "mdx" }
+
+pub fn reads(name: str, mime: str) -> bool {
+    if mime == "text/html" || ending(name) == "html" { return false }
+    mime.starts_with("text/") || mime is "application/json" | "application/xml" | "application/yaml" | "application/toml" | "application/javascript" | "application/x-sh" || markdown(name)
+}
+
+pub fn choose(path: str, folder: bool, mode: u32, head: [u8], editor: bool) -> Way {
+    if folder { return .Folder }
+    let end = ending(path)
+    if blud.prose.drawn_as(path) is .Some(what) { return if what is .Picture { .Picture } else { .Film } }
+    if end == "html" || end == "htm" { return .Page }
+    if markdown(path) { return .Words }
+    if !runs(path, mode, head) { return .Edit }
+    if editor && !binary(head) && end != "desktop" { .Edit } else { .Reveal }
+}
+
+priv fn homely(path: str) -> str needs { std.sys.Env } {
+    if path == "~" || path.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${path[1..]}" } else { path.clone() }
+}
+
+pub fn places(s: blud.State, tile: u64, folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if folder != "" { out.push(folder.clone()) }
+    let .Some(i) = s.tile_at(tile) else { return out }
+    let id = s.tiles[i].session.clone()
+    if s.session(id) is .Some(n) {
+        let project = s.sessions[n].project.clone()
+        for p in s.projects { if p.id == project && p.folder != "" && !out.contains(p.folder) { out.push(p.folder.clone()) } }
+    }
+    for a in s.tiles[i].thread.agents {
+        if a.child == "" { continue }
+        let there = s.folder(a.child)
+        if there != "" && !out.contains(there) { out.push(there) }
+    }
+    out
+}
+
+pub fn find(places: Vec<str>, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let whole = homely(path)
+    if whole.starts_with("/") {
+        let full = std.path.resolve(whole) ?? return .None
+        return if std.sys.Fs.exists(full) ?? false { .Some(full) } else { .None }
+    }
+    for p in places {
+        let full = std.path.resolve(std.path.join(p, whole)) ?? continue
+        if std.sys.Fs.exists(full) ?? false { return .Some(full) }
+    }
+    .None
+}
+
+priv fn peek(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let all = std.sys.Fs.read(path) ?? return []
+    all.view_of()[0..std.num.min(all.len(), 512)].to_vec()
+}
+
+pub fn reveal(path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(full) = find([], path) else { return "$path is not on this computer" }
+    let address = "file://"
+    std.enc.push_percent(mut address, full, .Path)
+    let shown = try std.sys.run_bytes(std.sys.Command { program: "dbus-send", args: ["--session", "--print-reply", "--reply-timeout=2000", "--dest=org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems", "array:string:$address", "string:"], cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 3_000_000_000 }, 65_536)
+    if shown is .Ok(r) && r.status is .Code(n) && n == 0 { return "" }
+    let folder = std.path.parent(full) ?? "/"
+    if (try blud.open.run(["xdg-open", folder])).is_err() { "xdg-open would not start" } else { "" }
+}
+
+pub fn show(mut s: blud.State, tile: u64, folder: str, path: str, line: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let thread = if s.tile_at(tile) is .Some(i) { s.tiles[i].session.clone() } else { "" }
+    let editor = std.sys.Env.var("BLUD_EDITOR") ?? ""
+    let found = find(places(s, tile, folder), path)
+    let here = found is .Some(_)
+    let full = if found is .Some(f) { f.clone() } else if path.starts_with("/") || path.starts_with("~") || folder == "" { path.clone() } else { std.path.normalize(std.path.join(folder, path)) }
+    let st = try std.sys.Fs.stat(full)
+    let is_folder = st is .Ok(x) && x.kind is .Dir
+    let mode: u32 = if st is .Ok(x) { x.mode.to_u32() } else { 0 }
+    let head = if here && !is_folder && st is .Ok(x) && x.len < 4_000_000 { peek(full) } else { [] }
+    let way = choose(full, is_folder, mode, head, editor != "" || blud.editor.takes(s))
+    let trouble = match way {
+        .Picture => {
+            blud.figures.show(mut s, [blud.figures.Shot { key: blud.figures.From.File { thread: thread.clone(), path: full.clone() }.key(), from: .File { thread: thread.clone(), path: full.clone() }, name: name_of(full) }], 0)
+            ""
+        }
+        .Film | .Page => {
+            blud.viewer.page(mut s, thread, full, way is .Film)
+            ""
+        }
+        .Words if here => {
+            let text = std.sys.Fs.read_text(full) ?? ""
+            blud.viewer.words(mut s, thread, full, text)
+            ""
+        }
+        _ => if !here { "$path is not there any more" } else if way is .Folder {
+            if (try blud.open.run(["xdg-open", full])).is_err() { "xdg-open would not start" } else { "" }
+        } else if way is .Reveal {
+            let said = reveal(full)
+            if said == "" { "${name_of(full)} can run, so its folder was opened instead" } else { said }
+        } else if blud.editor.takes(s) {
+            blud.editor.open(mut s, thread, full, line)
+            ""
+        } else {
+            let words = blud.open.command(full, line, editor)
+            if (try blud.open.run(words)).is_err() { "${words[0]} would not start" } else { "" }
+        }
+    }
+    if trouble != "" { s.read.tell(tile, trouble) }
+}
+
+pub fn name_of(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn talk(mut s: blud.State, tile: u64, r: blud.refs.Ref, mut cmds: ui.Cmds<blud.Msg>) {
+    let (machine, thread, text) = match r {
+        .Talk { machine, thread } => (machine.clone(), thread.clone(), "")
+        .Quote { machine, thread, text, .. } => (machine.clone(), thread.clone(), text.clone())
+        _ => return
+    }
+    if s.session(thread) is .Some(_) {
+        if text != "" { s.figures.quote = .Some((thread.clone(), text)) }
+        return cmds.send(.Open(thread))
+    }
+    let home = if machine == "" { s.host.id.clone() } else { machine }
+    if home == "" { return s.read.tell(tile, "that session is not in the list") }
+    s.out.push(.Browse(if home == s.host.id { "/$home/$thread" } else { "https://app.t3.codes/threads/$home/$thread" }))
+}
+
+pub fn go(mut s: blud.State, i: u64, key: str, l: blud.prose.Link, mut cmds: ui.Cmds<blud.Msg>) {
+    let tile = s.tiles[i].id
+    match l.sort {
+        .Talk | .Quote => {
+            if l.to.starts_with("blud-force:") { return s.out.push(.Force(s.tiles[i].session.clone())) }
+            if blud.refs.read(l.to) is .Some(r) { talk(mut s, tile, r, mut cmds) }
+        }
+        .Note | .Back => {
+            let focused = s.desk.focused() == .Some(tile)
+            let room = s.tiles[i].room(focused)
+            s.tiles[i].flow.jump(key, l, room)
+            s.rolled(tile)
+        }
+        .Sum => {}
+        _ => s.out.push(if l.file { .Show { tile, folder: s.tiles[i].thread.folder.clone(), path: l.to.clone(), line: l.line } } else { .Browse(l.to.clone()) })
+    }
+}
+
+test "files open by what they are and nothing is ever run" {
+    let none: Vec<u8> = []
+    assert reads("notes.md", "text/markdown") && reads("notes.md", "application/octet-stream") && reads("a.log", "text/plain") && !reads("a.html", "text/html") && !reads("a.zip", "application/zip")
+    assert choose("/a/shot.png", false, 0o644, none, false) is .Picture && choose("/a/clip.mp4", false, 0o644, none, false) is .Film
+    assert choose("/a/page.html", false, 0o755, none, false) is .Page && choose("/a/README.md", false, 0o644, none, false) is .Words
+    assert choose("/a/main.ts", false, 0o644, none, false) is .Edit && choose("/a", true, 0o755, none, false) is .Folder
+    assert choose("/a/x.desktop", false, 0o644, none, true) is .Reveal && choose("/a/build.sh", false, 0o644, none, false) is .Reveal
+    assert choose("/a/build", false, 0o644, b"#!/bin/sh\n", false) is .Reveal && choose("/a/build", false, 0o644, b"#!/bin/sh\n", true) is .Edit
+    assert choose("/a/tool", false, 0o755, b"\x7fELF\x00", true) is .Reveal && choose("/a/notes.txt", false, 0o755, b"hi", false) is .Reveal
+}

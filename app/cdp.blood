@@ -11,6 +11,7 @@ const LEAVE: u64 = 2_000_000_000
 const SETTLE: u64 = 120_000_000
 const BURST: u64 = 3
 const BIGGEST: u64 = 33_554_432
+const FLOW: u64 = 4_194_304
 const SHELLS: str = ".t3/tools/chrome-headless-shell"
 const KNOWN: [str; 6] = ["chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "google-chrome-beta", "microsoft-edge-stable"]
 
@@ -27,6 +28,7 @@ pub struct View {
     pub full: u32
     pub top: u32 = 0
     pub scale: f32 = 1.0
+    pub flows: bool = false
 }
 
 @derive(Eq, Show)
@@ -88,7 +90,11 @@ priv struct Shell {
     waits: Map<u64, Wait> = Map.new()
     pages: Vec<Page> = []
     armed: bool = false
+    plates: str = ""
+    parts: Vec<Part> = []
 }
+
+priv struct Part { session: str, id: str, path: str, from: u64, to: u64, mime: str }
 
 pub fn newer(a: str, b: str) -> bool {
     let x = a.split(".")
@@ -156,15 +162,16 @@ pub struct Setup {
     pub forced: str = ""
     pub temp: str = "/tmp"
     pub vars: Vec<str> = []
+    pub plates: str = ""
 }
 
-pub fn Setup.read() -> Setup needs { std.sys.Env } {
+pub fn Setup.read() -> Setup needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? "/"
     let temp = std.sys.Env.var("TMPDIR") ?? ""
     let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"
     let vars: Vec<str> = ["XDG_DATA_HOME=$data"]
     for name in ["PATH", "LANG", "LC_ALL", "XDG_DATA_DIRS", "TZ"] { if std.sys.Env.var(name) is .Some(x) { vars.push("$name=$x") } }
-    Setup { home, path: std.sys.Env.var("PATH") ?? "", forced: std.sys.Env.var("BLUD_BROWSER") ?? "", temp: if temp.starts_with("/") { temp } else { "/tmp" }, vars }
+    Setup { home, path: std.sys.Env.var("PATH") ?? "", forced: std.sys.Env.var("BLUD_BROWSER") ?? "", temp: if temp.starts_with("/") { temp } else { "/tmp" }, vars, plates: blud.plates.folder() }
 }
 
 @derive(Copy)
@@ -391,6 +398,46 @@ pub fn span(wish: str, all: u64) -> (u64, u64, bool) {
     if from >= to { (0, all, false) } else { (from, to, true) }
 }
 
+pub fn wish(range: str) -> (u64, u64) {
+    if !range.starts_with("bytes=") { return (0, FLOW) }
+    let ends = range[6..].clone().split("-")
+    let from = std.num.parse_u64(ends[0]) ?? 0
+    let to = if ends.len() > 1 { std.num.parse_u64(ends[1]) ?? std.u64.MAX - 1 } else { std.u64.MAX - 1 }
+    (from, std.num.min(to + 1, from + FLOW))
+}
+
+pub fn total(said: str, have: u64) -> u64 {
+    let at = said.rfind("/") ?? return have
+    std.num.parse_u64(said[at + 1..].clone()) ?? have
+}
+
+priv fn Shell.flow(mut b: Shell, places: blud.auth.Places) needs { std.sys.Fs, http.Client } {
+    for part in move std.mem.take(mut b.parts) {
+        if part.path.starts_with("plate:") {
+            let name = part.path[6..].clone()
+            let made = try plate(b.plates, name)
+            if made is .Ok(x) {
+                let body = std.enc.base64_str(x.0, .Standard)
+                let _ = b.send(part.session, "Fetch.fulfillRequest", "{\"requestId\":${part.id},\"responseCode\":200,\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":\"${x.1}\"},{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"*\"}],\"body\":\"$body\"}")
+            } else {
+                let _ = b.send(part.session, "Fetch.failRequest", "{\"requestId\":${part.id},\"errorReason\":\"Failed\"}")
+            }
+            continue
+        }
+        let got = try piece(places, part.path, part.from, part.to)
+        match got {
+            .Ok(x) => {
+                let end = part.from + x.0.len()
+                let all = std.num.max(x.1, end)
+                let mime = if part.mime == "" { x.2.clone() } else { part.mime.clone() }
+                let body = std.enc.base64_str(x.0, .Standard)
+                let _ = b.send(part.session, "Fetch.fulfillRequest", "{\"requestId\":${part.id},\"responseCode\":206,\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":${blud.live.quote(mime)}},{\"name\":\"Accept-Ranges\",\"value\":\"bytes\"},{\"name\":\"Content-Range\",\"value\":\"bytes ${part.from}-${std.num.max(end, 1) - 1}/$all\"}],\"body\":\"$body\"}")
+            }
+            .Err(_) => { let _ = b.send(part.session, "Fetch.failRequest", "{\"requestId\":${part.id},\"errorReason\":\"Failed\"}") }
+        }
+    }
+}
+
 priv fn range(p: std.json.Cursor) -> str fails { std.json.Bad } {
     let h = p.field("request")?.field("headers")?
     h.opt_str("Range")? ?? h.opt_str("range")? ?? ""
@@ -400,7 +447,12 @@ priv fn Shell.paused(mut b: Shell, i: u64, session: str, p: std.json.Cursor) fai
     let id = blud.live.quote(p.field("requestId")?.as_str()?)
     let url = bare(p.field("request")?.field("url")?.as_str()?)
     let home = b.pages[i].view.address.clone()
-    if url == bare(home) {
+    if url.starts_with(blud.plates.HOME) {
+        b.parts.push(Part { session: session.clone(), id, path: "plate:${url[blud.plates.HOME.len()..]}", from: 0, to: 0, mime: "" })
+    } else if url == bare(home) && b.pages[i].view.flows {
+        let ask = wish(range(p)?)
+        b.parts.push(Part { session: session.clone(), id, path: b.pages[i].view.path.clone(), from: ask.0, to: ask.1, mime: b.pages[i].view.mime.clone() })
+    } else if url == bare(home) {
         let all = b.pages[i].html.len()
         let part = span(range(p)?, all)
         let body = std.enc.base64_str(b.pages[i].html.view_of()[part.0..part.1], .Standard)
@@ -553,6 +605,21 @@ priv fn fetch(places: blud.auth.Places, path: str) -> Vec<u8> needs { std.sys.Fs
     r.body
 }
 
+priv fn piece(places: blud.auth.Places, path: str, from: u64, to: u64) -> (Vec<u8>, u64, str) needs { std.sys.Fs, http.Client } fails { Broken } {
+    let port = try { blud.auth.port(places)? } catch { _ => fail Broken {} }
+    let options = http.RequestOptions { headers: [("Range", "bytes=$from-${to - 1}")], max_response_bytes: .Some(BIGGEST) }
+    let r = try { http.Client.get("http://127.0.0.1:$port$path", options)? } catch { _ => fail Broken {} }
+    if r.status != 206 && !(r.status == 200 && from == 0) { fail Broken {} }
+    let all = if r.status == 200 { r.body.len() } else { total(r.headers.get("Content-Range") ?? "", from + r.body.len()) }
+    (r.body.clone(), all, r.headers.get("Content-Type") ?? "")
+}
+
+priv fn plate(folder: str, name: str) -> (Vec<u8>, str) needs { std.sys.Fs } fails { Broken } {
+    let .Some(f) = blud.plates.file(name) else { fail Broken {} }
+    let bytes = try { std.sys.Fs.read(std.path.join(folder, f.0))? } catch { _ => fail Broken {} }
+    (bytes, f.1.clone())
+}
+
 priv fn start(setup: Setup, mut p: std.sys.Poller, scale: f32) -> Option<Shell>
     needs { Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let all = browsers(setup.home, setup.path, setup.forced)
@@ -563,7 +630,7 @@ priv fn start(setup: Setup, mut p: std.sys.Poller, scale: f32) -> Option<Shell>
         let .Ok(moat) = try blud.moat.Moat.dig(mut p) else { continue }
         let made = try spawn(setup, exe, folder, moat.port, scale)
         if made is .Ok(x) {
-            let b = Shell { pid: x.0, pipe: x.1, folder, scale, moat }
+            let b = Shell { pid: x.0, pipe: x.1, folder, scale, moat, plates: setup.plates.clone() }
             let _ = try std.sys.Poll.register(mut p, b.pipe, std.sys.Token { raw: PIPE }, std.sys.Interest.of(.Readable))
             if b.greets() { return .Some(b) }
             b.end(mut p)
@@ -628,6 +695,7 @@ priv fn Shell.order(mut b: Shell, mut p: std.sys.Poller, link: blud.link.Link, p
                 if b.pages[i].view.path == v.path || v.path == "" { return b.adjust(i, v) }
                 b.close(v.key)
             }
+            if v.flows || v.address == "about:blank" { return b.begin(v, []) }
             let got = try fetch(places, v.path)
             match move got {
                 .Ok(html) => b.begin(v, move html)
@@ -713,6 +781,7 @@ priv fn work(link: blud.link.Link, line: blud.live.Line<Order>, places: blud.aut
         for e in ready {
             if e.token.raw == PIPE {
                 if (try shell[0].listen(link)).is_err() { died = true }
+                shell[0].flow(places)
             } else if e.token.raw >= blud.moat.FIRST { shell[0].moat.turn(mut p, e) }
         }
         for a in std.mem.take(mut shell[0].moat.asks) { let _ = asks.try_send(a.clone()) }

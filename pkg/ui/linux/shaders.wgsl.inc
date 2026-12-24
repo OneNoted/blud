@@ -62,6 +62,7 @@ struct FrameUniforms {
     viewport_pt: vec2<f32>,
     scale: f32,
     frame_ix: u32,
+    view: vec4<f32>,
 }
 
 struct ClipRect {
@@ -84,8 +85,9 @@ fn f16x4(v: vec2<u32>) -> vec4<f32> {
     return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
 }
 
-fn to_ndc(pt: vec2<f32>) -> vec4<f32> {
+fn to_ndc(at: vec2<f32>) -> vec4<f32> {
     let vp = max(u.viewport_pt, vec2<f32>(1.0));
+    let pt = at * u.view.z + u.view.xy;
     return vec4<f32>((pt.x / vp.x) * 2.0 - 1.0, 1.0 - (pt.y / vp.y) * 2.0, 0.0, 1.0);
 }
 
@@ -245,7 +247,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
     let fill = f16x4(q.fill);
     let aa = 0.5 / max(u.scale, 1.0);
-    var clip_cov = 1.0;
+    var clip_cov = u.view.w;
     if ((q.flags & 32u) != 0u) {
         let cslot = q.flags >> 16u;
         if (cslot >= arrayLength(&clips)) { discard; }
@@ -446,6 +448,15 @@ fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     let sz = unpack2x16float(g.size);
     let uvs = unpack2x16float(g.uv_size);
     var out: GlyphVOut;
+    if ((g.clip_ix & 0xFFFFu) == 0xFFFFu) {
+        out.cell = o * (sz + 1.0) - 0.5;
+        out.pt = (g.pos + out.cell) / max(u.scale, 1e-4);
+        out.pos = to_ndc(out.pt);
+        out.uv = unpack2x16float(g.uv_pos) + out.cell / 2048.0;
+        out.color = f16x4(g.color);
+        out.clip_ix = g.clip_ix;
+        return out;
+    }
     out.cell = o * sz + o * grow;
     out.pt = (px0 + out.cell) / max(u.scale, 1e-4);
     out.pos = to_ndc(out.pt);
@@ -487,7 +498,7 @@ fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
 
 @fragment
 fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
-    var coverage_scale = 1.0;
+    var coverage_scale = u.view.w;
     let pol = in.clip_ix >> 30u;
     let slot = in.clip_ix & 0xFFFFu;
     if (slot < arrayLength(&clips)) {

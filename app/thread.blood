@@ -26,6 +26,7 @@ pub struct Attached {
     pub id: str = ""
     pub name: str = ""
     pub mime: str = ""
+    pub bytes: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -33,6 +34,13 @@ pub struct Sent {
     pub intent: Intent = .Start
     pub by: str = ""
     pub sender: str = ""
+    pub sender_title: str = ""
+    pub guest: str = ""
+    pub schedule: bool = false
+    pub server: bool = false
+    pub idle: str = ""
+    pub fresh: bool = false
+    pub switched: str = ""
 }
 
 @derive(Eq, Show)
@@ -91,9 +99,12 @@ pub struct Web {
 @derive(Eq, Show)
 pub struct Tool {
     pub name: str = ""
+    pub now: str = ""
+    pub did: str = ""
     pub input: str = ""
     pub output: str = ""
     pub image: str = ""
+    pub pictures: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -175,6 +186,8 @@ pub struct Notice {
     pub thread: str = ""
     pub before: u64 = 0
     pub after: u64 = 0
+    pub from: str = ""
+    pub stuck: bool = false
 }
 
 @derive(Eq, Show)
@@ -222,6 +235,7 @@ pub struct Row {
     pub inherited: bool = false
     pub source: str = ""
     pub card: Vec<blud.card.Card> = []
+    pub sizes: Vec<(str, u32, u32)> = []
     priv order: u64 = 0
     priv units: u64 = 0
 }
@@ -395,6 +409,17 @@ pub struct Checkpoint {
 }
 
 @derive(Eq, Show)
+pub struct Point {
+    pub id: str = ""
+    pub scope: str = ""
+    pub ordinal: Option<u64> = .None
+    pub within: u64 = 0
+    pub talk: bool = false
+    pub stale: bool = false
+    pub aside: bool = false
+}
+
+@derive(Eq, Show)
 pub struct Setup {
     pub title: str = ""
     pub instance: str = ""
@@ -402,6 +427,8 @@ pub struct Setup {
     pub options: Vec<(str, str)> = []
     pub mode: str = ""
     pub plan: bool = false
+    pub slip: str = ""
+    pub why: str = ""
     priv provider: str = ""
 }
 
@@ -474,6 +501,7 @@ pub struct Snapshot {
     priv todos: Vec<Todo> = []
     priv offers: Vec<str> = []
     priv checkpoints: Vec<Checkpoint> = []
+    priv points: Vec<Point> = []
     priv rows: Vec<Row> = []
     priv spare: Vec<Row> = []
     priv cards: Vec<Agent> = []
@@ -517,7 +545,7 @@ pub enum Change {
     Todo(Todo)
     Meter(Meter)
     Provider(Provider)
-    Checkpoint(Checkpoint)
+    Checkpoint { point: Point, seen: Option<Checkpoint> }
     Setup(Setup)
     Turns(Turns)
     Gone
@@ -593,8 +621,6 @@ pub fn Row.failed(r: Row) -> bool {
 }
 
 pub fn Line.count(l: Line) -> u64 { l.to - l.from }
-
-pub fn Tally.actions(t: Tally) -> u32 { t.commands + t.edits + t.searches + t.webs + t.tools }
 
 pub fn Ask.question(a: Ask) -> bool { !a.questions.is_empty() }
 
@@ -728,10 +754,55 @@ priv fn read_files(c: std.json.Cursor) -> Vec<Attached> fails { std.json.Bad } {
     if array(c, "attachments")? is .Some(list) {
         let each = list
         while each.next_elem()? is .Some(a) {
-            out.push(Attached { id: word(a, "id")?, name: word(a, "name")?, mime: word(a, "mimeType")? })
+            out.push(Attached { id: word(a, "id")?, name: word(a, "name")?, mime: word(a, "mimeType")?, bytes: number(a, "sizeBytes")? })
         }
     }
     out
+}
+
+priv fn read_sizes(c: std.json.Cursor) -> Vec<(str, u32, u32)> fails { std.json.Bad } {
+    let out: Vec<(str, u32, u32)> = []
+    let .Some(all) = object(c, "mediaSizes")? else { return out }
+    let each = all
+    while each.next_field()? is .Some(f) { out.push((f.key_str()?, number(f.value, "width")?.to_u32(), number(f.value, "height")?.to_u32())) }
+    out
+}
+
+priv fn read_sent(c: std.json.Cursor, mut text: str) -> Sent fails { std.json.Bad } {
+    let s = Sent {
+        intent: match word(c, "inputIntent")? {
+            "queued_turn" => .Queued
+            "steer" | "promoted_queued_to_steer" => .Steer
+            _ => .Start
+        }
+        by: word(c, "createdBy")?
+        sender: word(c, "senderThreadId")?
+        schedule: word(c, "scheduledTaskId")? != ""
+        server: word(c, "creationSource")? == "server"
+        idle: word(c, "idleCompaction")?
+        fresh: flag(c, "freshContext", false)?
+    }
+    if object(c, "linkedSender")? is .Some(l) {
+        s.sender = word(l, "threadId")?
+        s.sender_title = word(l, "title")?
+    }
+    if object(c, "context")? is .Some(x) {
+        if object(x, "guest")? is .Some(g) {
+            s.guest = word(g, "name")?
+            text = word(g, "text")?
+        }
+    }
+    if object(c, "modelSwitch")? is .Some(m) {
+        if object(m, "to")? is .Some(to) { s.switched = word(to, "model")? }
+    }
+    if text.starts_with("[Triggered by schedule task: ") {
+        let end = text.find("]") ?? 0
+        if end > 0 && s.by == "agent" {
+            s.schedule = true
+            text = text[end + 1..].trim()
+        }
+    }
+    s
 }
 
 priv fn hunk(line: str) -> Option<(u64, u64)> {
@@ -965,18 +1036,34 @@ priv fn read_command(c: std.json.Cursor, whole: bool, mut more: bool) -> Command
     }
 }
 
+priv fn count_pictures(o: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let n: u64 = 0
+    let list = if o.kind()? is .Array { o } else if o.kind()? is .Object { array(o, "content")? ?? return 0 } else { return 0 }
+    let each = list
+    while each.next_elem()? is .Some(part) { if part.kind()? is .Object && word(part, "type")? == "image" { n += 1 } }
+    n
+}
+
 priv fn read_tool(c: std.json.Cursor, whole: bool, mut more: bool) -> Tool fails { std.json.Bad } {
     let input = ""
     if c.opt_field("input")? is .Some(i) {
         input = raw(i)?
         if i.kind()? is .Object && flag(i, "truncated", false)? && !word(i, "summary")?.is_empty() { more = true }
     }
-    let output = if c.opt_field("output")? is .Some(o) { spoken(o)? } else { "" }
+    let pictures: u64 = 0
+    let output = if c.opt_field("output")? is .Some(o) {
+        pictures = count_pictures(o)?
+        spoken(o)?
+    } else {
+        ""
+    }
     if !whole {
         input = head(move input, WORDS, mut more)
         output = tail(move output, OUTPUT, mut more)
     }
-    Tool { name: word(c, "toolName")?, input, output, image: word(c, "viewedImagePath")? }
+    let name = word(c, "toolName")?
+    let (now, did) = blud.tools.says(name, c.opt_field("input")?, word(c, "title")?)
+    Tool { name, now, did, input, output, image: word(c, "viewedImagePath")?, pictures }
 }
 
 priv fn Row.fill(mut r: Row, kind: str, c: std.json.Cursor, whole: bool) fails { std.json.Bad } {
@@ -988,20 +1075,13 @@ priv fn Row.fill(mut r: Row, kind: str, c: std.json.Cursor, whole: bool) fails {
             if r.text == blud.commands.BARE { r.text = "" }
             r.link = word(c, "messageId")?
             r.files = read_files(c)?
-            r.what = .You(Sent {
-                intent: match word(c, "inputIntent")? {
-                    "queued_turn" => .Queued
-                    "steer" | "promoted_queued_to_steer" => .Steer
-                    _ => .Start
-                }
-                by: word(c, "createdBy")?
-                sender: word(c, "senderThreadId")?
-            })
+            r.what = .You(read_sent(c, mut r.text)?)
         }
         "assistant_message" => {
             r.text = word(c, "text")?
             r.link = word(c, "messageId")?
             r.files = read_files(c)?
+            r.sizes = read_sizes(c)?
             r.live = flag(c, "streaming", false)?
             r.what = .Reply(match word(c, "phase")? {
                 "commentary" => .Commentary
@@ -1119,6 +1199,7 @@ priv fn Row.fill_notice(mut r: Row, kind: str, c: std.json.Cursor) fails { std.j
             n.topic = .Interrupt
             r.link = if kind == "run_interrupt_result" { word(c, "nodeId")? } else { "" }
             n.detail = kind.clone()
+            n.stuck = word(c, "unresponsiveAt")? != ""
         }
         "compaction" => {
             n.topic = .Compaction
@@ -1131,10 +1212,20 @@ priv fn Row.fill_notice(mut r: Row, kind: str, c: std.json.Cursor) fails { std.j
             n.topic = .Handoff
             r.text = word(c, "toModel")?
             n.detail = word(c, "summary")?
+            if array(c, "fromModelSelections")? is .Some(list) {
+                let each = list
+                while each.next_elem()? is .Some(m) { n.from = word(m, "model")? }
+            }
         }
         "fork" => {
             n.topic = .Fork
             n.thread = word(c, "targetThreadId")?
+            if object(c, "source")? is .Some(from) {
+                if word(from, "type")? == "run" {
+                    n.detail = "run"
+                    n.thread = word(from, "threadId")?
+                }
+            }
         }
         "thread_created" => {
             n.topic = .Opened
@@ -1420,6 +1511,17 @@ priv fn read_checkpoint(c: std.json.Cursor) -> Checkpoint fails { std.json.Bad }
     out
 }
 
+priv fn read_point(c: std.json.Cursor) -> Point fails { std.json.Bad } {
+    Point {
+        id: word(c, "id")?
+        scope: word(c, "scopeId")?
+        ordinal: count(c, "appRunOrdinal")?
+        within: number(c, "ordinalWithinScope")?
+        talk: flag(c, "conversationOnly", false)?
+        stale: word(c, "status")? == "stale"
+    }
+}
+
 priv fn read_setup(c: std.json.Cursor) -> Setup fails { std.json.Bad } {
     let s = Setup {
         title: word(c, "title")?
@@ -1427,6 +1529,10 @@ priv fn read_setup(c: std.json.Cursor) -> Setup fails { std.json.Bad } {
         mode: word(c, "runtimeMode")?
         plan: word(c, "interactionMode")? == "plan"
         provider: word(c, "activeProviderThreadId")?
+    }
+    if object(c, "rollbackFailure")? is .Some(f) {
+        s.slip = word(f, "requestId")?
+        s.why = word(f, "message")?
     }
     if object(c, "modelSelection")? is .Some(m) {
         s.model = word(m, "model")?
@@ -1495,7 +1601,16 @@ priv fn read_snapshot(c: std.json.Cursor) -> Snapshot fails { std.json.Bad } {
         let each = list
         while each.next_elem()? is .Some(e) {
             let point = read_checkpoint(e)?
+            s.points.push(read_point(e)?)
             if point.ordinal > 0 && !point.run.is_empty() { s.checkpoints.push(move point) }
+        }
+    }
+    if array(p, "checkpointScopes")? is .Some(list) {
+        let each = list
+        while each.next_elem()? is .Some(e) {
+            if word(e, "repositoryPath")? == "" { continue }
+            let id = word(e, "id")?
+            for x in mut s.points { if x.scope == id { x.aside = true } }
         }
     }
     s.read_queue(p)?
@@ -1558,8 +1673,8 @@ priv fn read_change(kind: str, c: std.json.Cursor) -> Option<Change> fails { std
         "provider-session.attached" | "provider-session.updated" => if read_turns(c)? is .Some(t) { .Some(.Turns(t)) } else { .None }
         "checkpoint.captured" => {
             let point = read_checkpoint(c)?
-            if point.ordinal == 0 || point.run.is_empty() { return .None }
-            .Some(.Checkpoint(move point))
+            let seen: Option<Checkpoint> = if point.ordinal == 0 || point.run.is_empty() { .None } else { .Some(move point) }
+            .Some(.Checkpoint { point: read_point(c)?, seen })
         }
         "thread.deleted" => .Some(.Gone)
         "thread.pull-request-link-updated" | "thread.visit-recorded" => .None
@@ -1664,9 +1779,11 @@ pub struct Thread {
     pub todo: Option<Todo> = .None
     pub usage: Option<Usage> = .None
     pub checkpoints: Vec<Checkpoint> = []
+    pub points: Vec<Point> = []
     pub turns: Turns = Turns {}
     pub cards: Vec<str> = []
     pub offers: Vec<str> = []
+    pub waits: Vec<str> = []
     priv sequence: u64 = 0
     priv edge: Option<u64> = .None
     priv rows: Vec<Row> = []
@@ -1693,7 +1810,11 @@ pub struct Thread {
 
 pub fn Thread.new(id: str) -> Thread { Thread { id: id.clone() } }
 
-pub fn Thread.resume(t: Thread) -> Option<u64> { if t.loaded && !t.lost { .Some(t.sequence) } else { .None } }
+pub fn Thread.of_text(id: str, name: str, folder: str, text: str) -> Thread {
+    let t = Thread { id: id.clone(), folder: folder.clone(), loaded: true }
+    let _ = t.put(Row { id: "text $name", state: .Completed, text: text.clone(), what: .Reply(.Plain) })
+    t
+}
 
 pub fn Thread.len(t: Thread) -> u64 { t.shown.len() }
 
@@ -1702,6 +1823,13 @@ pub fn Thread.row(t: Thread, at: u64) -> view Row { t.rows[t.shown[at]] }
 pub fn Thread.find(t: Thread, id: str) -> Option<view Row> {
     let .Some(at) = t.row_at.get_cloned_str(id) else { return .None }
     t.rows.get_view(at)
+}
+
+pub fn Thread.borrows(t: Thread, thread: str) -> bool { t.rows.any { r => r.source == thread } }
+
+pub fn Thread.said_at(t: Thread, message: str) -> Option<str> {
+    for at in t.shown { if t.rows[at].link == message && t.rows[at].what is .You(_) | .Reply(_) { return .Some(t.rows[at].id.clone()) } }
+    .None
 }
 
 pub fn Thread.line_of(t: Thread, id: str) -> Option<u64> {
@@ -1717,6 +1845,12 @@ pub fn Thread.agent(t: Thread, id: str) -> Option<view Agent> {
 pub fn Thread.run(t: Thread, id: str) -> Option<view Run> {
     let .Some(at) = t.run_at.get_cloned_str(id) else { return .None }
     t.runs.get_view(at)
+}
+
+pub fn Thread.heed(mut t: Thread, waits: Vec<str>) {
+    if t.waits == waits { return }
+    t.waits = waits.clone()
+    for at in 0..t.rows.len() { if t.rows[at].what is .Agent { t.touch(at) } }
 }
 
 pub fn Thread.live(t: Thread) -> Option<view Run> {
@@ -1745,15 +1879,6 @@ pub fn Thread.steers(t: Thread) -> bool {
     !told || squeezed
 }
 
-pub fn Thread.checkpoint(t: Thread, run: str) -> Option<view Checkpoint> {
-    let i = t.checkpoints.len()
-    while i > 0 {
-        i -= 1
-        if t.checkpoints[i].run == run && t.checkpoints[i].state != "stale" { return t.checkpoints.get_view(i) }
-    }
-    .None
-}
-
 priv fn Thread.tick(mut t: Thread) -> u64 {
     t.rev += 1
     t.rev
@@ -1767,11 +1892,72 @@ priv fn superseding(run: str, node: str) -> str { "$run $node" }
 
 priv fn asks_stop(r: Row) -> bool { r.what is .Notice(n) && n.topic is .Interrupt && n.detail == "run_interrupt_request" }
 
+priv fn has_stopped(r: Row) -> bool { r.what is .Notice(n) && n.topic is .Interrupt && n.detail == "run_interrupt_result" }
+
+priv fn Thread.told_twice(t: Thread, r: Row) -> bool {
+    if r.state is .Cancelled && r.what is .Command(_) && r.text != "" {
+        for o in t.rows { if o.run == r.run && o.order > r.order && o.text == r.text && o.what is .Approval(p) && p.decision is "decline" | "cancel" { return true } }
+        return false
+    }
+    if !asks_stop(r) || !r.state.over() || r.what is .Notice(n) && n.stuck { return false }
+    for at in 0..t.rows.len() { if has_stopped(t.rows[at]) && t.rows[at].run == r.run && t.rows[at].order > r.order && t.allowed(at) { return true } }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fate { Ran, Declined, Stopped, Failed }
+
+pub fn Thread.fate(t: Thread, r: Row) -> Fate {
+    let off = r.state is .Cancelled | .Interrupted
+    if !off && !r.failed() { return .Ran }
+    for o in t.rows { if asks_stop(o) && o.run == r.run && !(o.state is .Cancelled) && o.order > r.order && (r.ended == 0 || o.begun == 0 || r.ended + 500 >= o.begun) { return .Stopped } }
+    if r.state is .Cancelled { .Declined } else if off { .Stopped } else { .Failed }
+}
+
+@derive(Eq, Show)
+pub struct Tale { pub ran: Tally = Tally {}, pub declined: u64 = 0, pub stopped: u64 = 0, pub failed: u64 = 0 }
+
+pub fn Thread.tale(t: Thread, line: u64) -> Tale {
+    let l = t.lines[line]
+    let out = Tale { ran: l.tally, failed: l.tally.failed.to_u64() }
+    if l.count() > 200 { return out }
+    for i in l.from..l.to {
+        let r = t.row(i)
+        if !(r.state is .Cancelled | .Interrupted) && !r.failed() { continue }
+        let fate = t.fate(r)
+        if fate is .Declined {
+            out.declined += 1
+            untally(mut out.ran, r)
+        }
+        if fate is .Stopped { out.stopped += 1 }
+        if !(fate is .Failed) && r.failed() { out.failed -= 1 }
+    }
+    out
+}
+
 priv fn chore(r: Row) -> bool { r.what is .Command(_) && r.state.over() && !r.failed() && r.id.contains("native-item:workspace-preparation") }
 
 priv fn empty(r: Row) -> bool { chore(r) || (r.what is .You(_) | .Reply(_) | .Thought) && r.files.is_empty() && blank(r.text) }
 
-priv fn Thread.visible(t: Thread, at: u64) -> bool { !empty(t.rows[at]) && t.allowed(at) }
+priv fn Thread.handed(t: Thread, r: Row) -> bool {
+    let .Tool(k) = r.what else { return false }
+    if !r.state.over() || r.failed() || !k.did.starts_with("handed work to ") { return false }
+    let at = k.did.find(": ") ?? return false
+    let title: view str = k.did[at + 2..]
+    t.rows.any { o => o.what is .Agent && o.title == title && o.run == r.run }
+}
+
+priv fn Thread.visible(t: Thread, at: u64) -> bool { !empty(t.rows[at]) && !t.handed(t.rows[at]) && !t.told_twice(t.rows[at]) && t.allowed(at) && !t.asks_now(t.rows[at]) }
+
+priv fn Thread.asks_now(t: Thread, r: Row) -> bool {
+    if r.inherited { return false }
+    if !r.card.is_empty() { return r.card[0].open && !(r.card[0].kind is .Sign) }
+    match r.what {
+        .Approval(_) => t.open.contains(r.link)
+        .Question(f) => !f.questions.is_empty() && t.open.contains(r.link)
+        _ => false
+    }
+}
 
 priv fn Thread.allowed(t: Thread, at: u64) -> bool {
     let r = t.rows[at]
@@ -2062,7 +2248,7 @@ priv fn Thread.put(mut t: Thread, move row: Row) -> bool {
     r.inherited = t.rows[at].inherited
     r.source = t.rows[at].source.clone()
     r.rev = t.rows[at].rev
-    if r == t.rows[at] && (t.spots[at].placed || !t.visible(at)) { return false }
+    if r == t.rows[at] && t.spots[at].placed == t.visible(at) { return false }
     r.rev = t.tick()
     let stays = r.order == t.rows[at].order && r.run == t.rows[at].run && r.what.steps() == t.rows[at].what.steps()
     let was = t.spots[at].placed
@@ -2088,12 +2274,18 @@ priv fn Thread.put(mut t: Thread, move row: Row) -> bool {
 
 priv fn Thread.take_row(mut t: Thread, move row: Row) -> bool {
     let asks = row.what is .Approval(_) | .Question(_)
-    let stop = asks_stop(row)
+    let stop = asks_stop(row) || has_stopped(row)
     let squeezes = row.what is .Notice(n) && n.topic is .Compaction
     let waits = row.what is .You(s) && s.intent is .Queued
     let changed = t.put(move row)
-    if stop { t.sweep() }
-    if asks && t.renew_asks() { changed = true }
+    if stop {
+        t.sweep()
+        for at in 0..t.rows.len() { if !t.spots[at].placed && asks_stop(t.rows[at]) && t.visible(at) && !t.below(t.rows[at]) { t.place(at) } }
+    }
+    if asks {
+        if t.renew_asks() { changed = true }
+        t.sweep()
+    }
     if squeezes && t.gauge() { changed = true }
     if waits && t.renew_queue() { changed = true }
     changed
@@ -2275,43 +2467,45 @@ priv fn Thread.take_request(mut t: Thread, move q: Request) -> bool {
     t.renew_asks() || changed
 }
 
+fn ask_of(q: Request, row: Option<view Row>) -> Option<Ask> {
+    if q.kind == "auth_refresh" || q.kind == "dynamic_tool_call" { return .None }
+    let a = Ask { id: q.id.clone(), kind: q.kind.clone(), can: q.can, why: q.why.clone(), feedback: q.feedback, at: q.at }
+    if row is .Some(r) {
+        a.row = r.id.clone()
+        a.run = r.run.clone()
+        a.text = r.text.clone()
+        if r.what is .Approval(p) {
+            a.reason = p.reason.clone()
+            a.app = p.app.clone()
+            a.folder = p.folder.clone()
+            a.choices = p.choices.clone()
+            a.full = p.full.clone()
+            a.hooks = p.hooks.clone()
+        }
+        if r.what is .Question(f) {
+            a.questions = f.questions.clone()
+            if f.message {
+                a.dismissible = true
+                if a.can is .Live { a.can = .Message }
+            }
+        }
+    }
+    if q.kind == "user_input" {
+        if a.questions.is_empty() { return .None }
+        if a.can is .Message { a.dismissible = true }
+        return .Some(a)
+    }
+    if a.can is .Message { a.can = .Dead }
+    if a.choices.is_empty() { for c in CHOICES { a.choices.push(Choice { decision: c.0.clone(), label: c.1.clone() }) } }
+    .Some(a)
+}
+
 priv fn Thread.renew_asks(mut t: Thread) -> bool {
     let next: Vec<Ask> = []
     for id in t.open {
         let .Some(q) = t.requests.get_view(id) else { continue }
-        if q.kind == "auth_refresh" || q.kind == "dynamic_tool_call" { continue }
-        let a = Ask { id: id.clone(), kind: q.kind.clone(), can: q.can, why: q.why.clone(), feedback: q.feedback, at: q.at }
-        if t.ask_at.get_cloned(id) is .Some(at) {
-            let r = t.rows[at]
-            a.row = r.id.clone()
-            a.run = r.run.clone()
-            a.text = r.text.clone()
-            if r.what is .Approval(p) {
-                a.reason = p.reason.clone()
-                a.app = p.app.clone()
-                a.folder = p.folder.clone()
-                a.choices = p.choices.clone()
-                a.full = p.full.clone()
-                a.hooks = p.hooks.clone()
-            }
-            if r.what is .Question(f) {
-                a.questions = f.questions.clone()
-                if f.message {
-                    a.dismissible = true
-                    if a.can is .Live { a.can = .Message }
-                }
-            }
-        }
-        if q.kind == "user_input" {
-            if a.questions.is_empty() { continue }
-            if a.can is .Message { a.dismissible = true }
-        } else {
-            if a.can is .Message { a.can = .Dead }
-            if a.choices.is_empty() {
-                for c in CHOICES { a.choices.push(Choice { decision: c.0.clone(), label: c.1.clone() }) }
-            }
-        }
-        next.push(move a)
+        let row: Option<view Row> = if t.ask_at.get_cloned(id) is .Some(at) { t.rows.get_view(at) } else { .None }
+        if ask_of(q, row) is .Some(a) { next.push(a) }
     }
     next.sort_by { a, b => a.at.cmp(b.at) }
     if next == t.asks { return false }
@@ -2478,6 +2672,7 @@ priv fn Thread.load(mut t: Thread, move s: Snapshot) {
     n.offers = move s.offers
     n.said = move s.said
     n.checkpoints = move s.checkpoints
+    n.points = move s.points
     for a in move s.agents { n.adopt_agent(move a, t) }
     for a in move s.cards { n.adopt_agent(move a, t) }
     let first = s.rows.len()
@@ -2656,7 +2851,11 @@ priv fn Thread.take(mut t: Thread, move change: Change) -> bool {
             t.keep_provider(move p)
             t.gauge()
         }
-        .Checkpoint(p) => t.take_checkpoint(move p)
+        .Checkpoint { point, seen } => {
+            let known = t.points.find_index { x => x.id == point.id }
+            if known is .Some(i) { t.points[i] = Point { aside: t.points[i].aside, ..point } } else { t.points.push(point) }
+            if move seen is .Some(p) { t.take_checkpoint(move p) } else { false }
+        }
         .Setup(s) => t.take_setup(move s)
         .Turns(k) => {
             t.turns = k

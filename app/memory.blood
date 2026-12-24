@@ -27,16 +27,29 @@ pub struct Sidebar {
     pub sort: Sort = .Recent
 }
 
+@derive(Eq, Show, std.Json)
+pub struct Crew {
+    pub root: str
+    pub key: str = ""
+    pub open: bool = false
+    pub whole: bool = false
+    pub folds: Vec<str> = []
+}
+
 pub struct Memory {
+    pub crews: Vec<Crew> = []
     pub desk: blud.desk.Desk = blud.desk.Desk.new()
     pub drafts: Map<str, str> = Map.new()
+    pub flights: Vec<blud.flight.Flight> = []
     pub sidebar: Sidebar = Sidebar {}
     pub theme: blud.look.Theme = .Dark
     pub away: i64 = 0
     pub since: i64 = 0
     pub notify: bool = true
+    pub still: bool = false
     pub queues: bool = false
     pub client: str = ""
+    pub kept: blud.past.Kept = blud.past.Kept {}
 }
 
 @derive(Copy, std.Json)
@@ -61,13 +74,17 @@ priv struct Place {
     session: str
     x: f32
     y: f32
-    w: f32
-    h: f32
+    w: f32 = 0.0
+    h: f32 = 0.0
+    by: str = ""
 }
 
 @derive(std.Json)
 priv struct Canvas {
     places: Vec<Place> = []
+    left: f32 = 0.0
+    top: f32 = 0.0
+    home: str = ""
     focus: str = ""
     x: f32 = 0.0
     y: f32 = 0.0
@@ -94,10 +111,14 @@ priv struct File {
     at: u64 = 0
     workspaces: Vec<Workspace> = []
     sidebar: Sidebar = Sidebar {}
+    kept: blud.past.Kept = blud.past.Kept {}
     drafts: Map<str, str> = Map.new()
+    flights: Vec<blud.flight.Flight> = []
     notify: bool = true
+    still: bool = false
     queues: bool = false
     client: str = ""
+    crews: Vec<Crew> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -105,35 +126,41 @@ pub enum Refused { Newer, Unreadable }
 
 priv fn real(x: f32) -> f32 { if std.f32.is_finite(x) { x } else { 0.0 } }
 
-priv fn Width.of(w: blud.strip.Width) -> Width {
+const OLD_W: f32 = 560.0
+const OLD_H: f32 = 640.0
+const HAND: str = "hand"
+const AUTO: str = "auto"
+const WIDEST: f32 = 4000.0
+const AFAR: f32 = 100_000.0
+
+priv fn Width.of(wide: f32) -> Width { if real(wide) > 0.0 { .Points(real(wide)) } else { .Half } }
+
+priv fn Width.back(w: Width) -> f32 {
     match w {
-        .Third => .Third
-        .Half => .Half
-        .TwoThirds => .TwoThirds
-        .Full => .Full
-        .Points(p) => .Points(real(p))
+        .Half => 0.0
+        .Third => 480.0
+        .TwoThirds => 960.0
+        .Full => WIDEST
+        .Points(p) => p
     }
 }
 
-priv fn Width.back(w: Width) -> blud.strip.Width {
-    match w {
-        .Third => .Third
-        .Half => .Half
-        .TwoThirds => .TwoThirds
-        .Full => .Full
-        .Points(p) => .Points(p)
-    }
+priv fn Place.back(p: Place, tile: u64) -> Option<blud.plan.Place> {
+    if p.by == "" && p.w == OLD_W && p.h == OLD_H { return .None }
+    if p.x.abs() > AFAR || p.y.abs() > AFAR { return .None }
+    .Some(blud.plan.Place { tile, x: p.x, y: p.y, w: p.w, h: p.h, kept: p.by != AUTO })
 }
 
 priv fn Workspace.of(d: blud.desk.Desk, w: blud.desk.Workspace) -> Workspace {
     let columns: Vec<Column> = []
     for c in w.strip.columns {
-        columns.push(Column { tiles: [d.session(t).to_owned() for t in c.tiles], width: Width.of(c.width), focus: c.focus, shares: [real(x) for x in c.shares] })
+        columns.push(Column { tiles: [d.session(t).to_owned() for t in c.tiles], width: Width.of(c.wide), focus: c.focus, shares: [real(x) for x in c.shares] })
     }
     let places: Vec<Place> = []
-    for p in w.canvas.tiles {
-        places.push(Place { session: d.session(p.tile).to_owned(), x: real(p.x), y: real(p.y), w: real(p.w), h: real(p.h) })
+    for p in w.canvas.places {
+        places.push(Place { session: d.session(p.tile).to_owned(), x: real(p.x), y: real(p.y), w: real(p.w), h: real(p.h), by: if p.kept { HAND } else { AUTO } })
     }
+    let eye = d.eye ?? blud.desk.Eye { zoom: 0.0 }
     Workspace {
         project: w.project.clone()
         name: w.name.clone()
@@ -143,10 +170,13 @@ priv fn Workspace.of(d: blud.desk.Desk, w: blud.desk.Workspace) -> Workspace {
         scroll: real(w.strip.scroll)
         canvas: Canvas {
             places
-            focus: d.session(w.canvas.focus ?? 0).to_owned()
-            x: real(w.canvas.x)
-            y: real(w.canvas.y)
-            zoom: real(w.canvas.zoom)
+            left: real(w.canvas.x)
+            top: real(w.canvas.y)
+            home: if !w.canvas.home { "" } else if w.canvas.kept { HAND } else { AUTO }
+            focus: d.session(w.focused() ?? 0).to_owned()
+            x: real(eye.x)
+            y: real(eye.y)
+            zoom: real(eye.zoom)
         }
     }
 }
@@ -155,16 +185,16 @@ priv fn Workspace.back(w: Workspace, mut d: blud.desk.Desk) {
     let out = blud.desk.Workspace { project: w.project.clone(), name: w.name.clone(), mode: w.mode }
     for c in w.columns {
         let tiles = [d.handle(t) for t in c.tiles if !t.is_empty()]
-        out.strip.columns.push(blud.strip.Column { tiles, width: c.width.back(), focus: c.focus, shares: c.shares.clone() })
+        out.strip.columns.push(blud.plan.Column { tiles, wide: c.width.back(), focus: c.focus, shares: c.shares.clone() })
     }
     out.strip.focus = w.focus
     out.strip.scroll = w.scroll
-    out.canvas = blud.canvas.Canvas { x: w.canvas.x, y: w.canvas.y, zoom: w.canvas.zoom }
+    out.canvas = blud.plan.Board { x: w.canvas.left, y: w.canvas.top, home: w.canvas.home != "", kept: w.canvas.home == HAND }
     for p in w.canvas.places {
         if p.session.is_empty() { continue }
-        out.canvas.tiles.push(blud.strip.Place { tile: d.handle(p.session), x: p.x, y: p.y, w: p.w, h: p.h })
+        if p.back(d.handle(p.session)) is .Some(one) { out.canvas.places.push(one) }
     }
-    if !w.canvas.focus.is_empty() { out.canvas.focus = .Some(d.handle(w.canvas.focus)) }
+    if w.mode is .Canvas && !w.canvas.focus.is_empty() { let _ = out.strip.focus_tile(d.handle(w.canvas.focus)) }
     d.restore(out)
 }
 
@@ -178,9 +208,13 @@ pub fn Memory.to_json(m: Memory) -> str {
         workspaces: [Workspace.of(m.desk, w) for w in m.desk.spaces]
         sidebar: Sidebar { width: real(m.sidebar.width), ..m.sidebar.clone() }
         drafts: m.drafts.clone()
+        flights: m.flights.clone()
         notify: m.notify
+        still: m.still
         queues: m.queues
         client: m.client.clone()
+        kept: m.kept.clone()
+        crews: m.crews.clone()
     })
 }
 
@@ -192,23 +226,17 @@ pub fn Memory.from_json(text: str) -> Memory fails { Refused } {
         std.json.Bad { .. } => fail Refused.Unreadable
         r => fail r
     }
-    let m = Memory { sidebar: f.sidebar.clone(), drafts: f.drafts.clone(), away: f.away, since: f.since, notify: f.notify, queues: f.queues, client: f.client.clone() }
+    let m = Memory { sidebar: f.sidebar.clone(), drafts: f.drafts.clone(), flights: f.flights.clone(), away: f.away, since: f.since, notify: f.notify, still: f.still, queues: f.queues, client: f.client.clone(), kept: f.kept.clone(), crews: f.crews.clone() }
     if f.theme == "light" { m.theme = .Light }
+    let at = std.num.min(f.at, f.workspaces.len().saturating_sub(1))
+    if at < f.workspaces.len() {
+        let w = f.workspaces[at]
+        m.desk.mode = w.mode
+        if f.workspaces.any({ o => o.canvas.home != "" }) && w.canvas.zoom > 0.0 { m.desk.eye = .Some(blud.desk.Eye { x: w.canvas.x, y: w.canvas.y, zoom: std.num.clamp(w.canvas.zoom, blud.world.LEAST_ZOOM, blud.world.MOST_ZOOM) }) }
+    }
     for w in f.workspaces { w.back(mut m.desk) }
     m.desk.go(std.num.min(f.at, m.desk.spaces.len().saturating_sub(1)))
     m
-}
-
-pub fn Memory.draft(m: Memory, session: str) -> view str from { m } {
-    if m.drafts.get_view_str(session) is .Some(t) { t } else { "" }
-}
-
-pub fn Memory.set_draft(mut m: Memory, session: str, text: str) {
-    if text.is_empty() {
-        let _ = m.drafts.shift_remove(session)
-    } else {
-        m.drafts.insert(session.clone(), text.clone())
-    }
 }
 
 @derive(Eq, Show)
@@ -286,6 +314,11 @@ pub struct Due {
 
 pub fn Due.touch(mut d: Due, now: i64) {
     if d.first == 0 || now < d.first { d.first = now }
+    d.last = now
+}
+
+pub fn Due.rush(mut d: Due, now: i64) {
+    d.first = std.num.max(now - LONGEST, 1)
     d.last = now
 }
 

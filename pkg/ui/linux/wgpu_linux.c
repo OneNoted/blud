@@ -41,6 +41,7 @@ UI_LINUX_DEP_LIB("wgpu_native");
 // C23 embeds shaders.wgsl.inc as the NUL-terminated ui_shaders_wgsl array.
 #include "shaders_wgsl.h"
 #include "../ui_clips.h"
+#include "near_gpu.h"
 
 // Instances each buffer starts with; reserve_instances grows it for a larger frame.
 #define INITIAL_QUADS   4096u
@@ -87,7 +88,23 @@ static void on_device_lost(WGPUDevice const *d, WGPUDeviceLostReason reason, WGP
     if (dl) atomic_store_explicit(&dl->lost, true, memory_order_release);
 }
 
+#define MAX_PICTURES   1024u
+#define MAX_VIEWS      1024u
+#define VIEW_STRIDE    256u
+
+typedef struct Picture Picture;
+
+typedef struct {
+    Picture    *all[MAX_PICTURES];
+    uint8_t    *views;
+    uint32_t    view_count;
+    GlyphInst  *scratch;
+    uint32_t    scratch_cap;
+} Pictures;
+
+
 struct UiGpu {
+    Pictures            pics;
     UiLinuxPostPass     post_next;
     void               *post_ctx;
     WGPUInstance        instance;
@@ -154,7 +171,25 @@ struct UiGpu {
     StrokeInst         *strokes;
     ImageInst          *imgs;
     uint32_t            icon_run_prefix;
+    uint64_t            text_key, quads_key, images_key;
+    uint32_t            text_clips, text_glyphs[4];
+    uint32_t            bands[8][UI_MAX_DRAW_BAND + 1u];
 };
+
+static uint64_t mix_bytes(uint64_t key, const void *items, size_t size) {
+    const uint8_t *at = items;
+    key ^= (uint64_t)size * 0x9E3779B97F4A7C15uLL;
+    while (size > 0u) {
+        uint64_t word = 0u;
+        size_t n = size < sizeof(word) ? size : sizeof(word);
+        memcpy(&word, at, n);
+        key = (key ^ word) * 0xD6E8FEB86659FD93uLL;
+        key ^= key >> 32u;
+        at += n;
+        size -= n;
+    }
+    return key;
+}
 
 static WGPUStringView sv(const char *s) {
     return (WGPUStringView){ .data = s, .length = s ? strlen(s) : 0 };
@@ -310,6 +345,8 @@ static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
     bd.size = size;
     return wgpuDeviceCreateBuffer(g->device, &bd);
 }
+
+#include "pictures_linux.inc"
 
 static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
     if (f == WGPUTextureFormat_BGRA8Unorm) return WGPUTextureFormat_BGRA8UnormSrgb;
@@ -467,7 +504,9 @@ static bool configure_targets(UiGpu *g) {
     }
     if (g->surface_ok && g->px_w == pw && g->px_h == ph) return true;
     if (probe_device_lost(g)) return false;
+    WGPUSurfaceConfigurationExtras lean = { .chain = { .sType = (WGPUSType)WGPUSType_SurfaceConfigurationExtras }, .desiredMaximumFrameLatency = 1u };
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
+    cfg.nextInChain = &lean.chain;
     cfg.device = g->device;
     cfg.format = g->surface_fmt;
     cfg.usage = WGPUTextureUsage_RenderAttachment;
@@ -499,6 +538,7 @@ static bool make_pipelines(UiGpu *g) {
         fe[b].binding = b;
         fe[b].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
         fe[b].buffer.type = b == 0 ? WGPUBufferBindingType_Uniform : WGPUBufferBindingType_ReadOnlyStorage;
+        fe[b].buffer.hasDynamicOffset = b == 0;
     }
     fe[6].binding = 6; fe[6].visibility = WGPUShaderStage_Fragment;
     fe[6].texture.sampleType = WGPUTextureSampleType_Float; fe[6].texture.viewDimension = WGPUTextureViewDimension_2D;
@@ -541,20 +581,7 @@ static bool make_pipelines(UiGpu *g) {
 }
 
 static WGPUBindGroup make_frame_group(UiGpu *g) {
-    WGPUBindGroupEntry be[9];
-    memset(be, 0, sizeof(be));
-    WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
-    for (uint32_t b = 0; b < 6; b++) {
-        be[b].binding = b;
-        be[b].buffer = bufs[b];
-        be[b].size = wgpuBufferGetSize(bufs[b]);
-    }
-    be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
-    be[6].binding = 6; be[6].textureView = g->atlas_view;
-    be[7].binding = 7; be[7].sampler = g->nearest;
-    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->frame_bgl; bgd.entryCount = 9; bgd.entries = be;
-    return wgpuDeviceCreateBindGroup(g->device, &bgd);
+    return frame_group(g, g->quad_buf, g->glyph_buf, g->nearest);
 }
 
 // Doubles the storage buffer in *buf until `need` instances fit, points the frame's bind group at it
@@ -601,7 +628,7 @@ static void *reserve_instances(UiGpu *g, WGPUBuffer *buf, uint32_t *cap, uint64_
 // the first such frame says so.
 static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t strokes) {
     void *items = reserve_instances(g, &g->quad_buf, &g->quad_cap, quads, sizeof(QuadInst));
-    if (items) { free(g->quads); g->quads = items; }
+    if (items) { free(g->quads); g->quads = items; g->quads_key = 0u; }
     if (is_device_lost(g)) return;
     items = reserve_instances(g, &g->tri_buf, &g->tri_cap, tris, sizeof(TriInst));
     if (items) { free(g->tris); g->tris = items; }
@@ -675,7 +702,7 @@ static bool make_resources(UiGpu *g) {
     g->quad_cap = INITIAL_QUADS;
     g->tri_cap = INITIAL_TRIS;
     g->stroke_cap = INITIAL_STROKES;
-    g->uni_buf = make_buffer(g, WGPUBufferUsage_Uniform, sizeof(FrameUniforms));
+    g->uni_buf = make_buffer(g, WGPUBufferUsage_Uniform, (uint64_t)MAX_VIEWS * VIEW_STRIDE);
     g->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_QUADS * sizeof(QuadInst));
     g->glyph_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_GLYPHS * sizeof(GlyphInst));
     g->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_CLIPS * sizeof(ClipRect));
@@ -701,12 +728,13 @@ static bool make_resources(UiGpu *g) {
     if (!g->atlas_view || !g->nearest || !g->linear) return false;
 
     g->frame_bg = make_frame_group(g);
+    g->pics.views = calloc(MAX_VIEWS, VIEW_STRIDE);
 
     g->quads = calloc(INITIAL_QUADS, sizeof(QuadInst));
     g->glyphs = calloc(MAX_GLYPHS, sizeof(GlyphInst));
     g->clips = calloc(MAX_CLIPS, sizeof(ClipRect));
     g->imgs = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
-    return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
+    return g->frame_bg && g->pics.views && g->quads && g->glyphs && g->clips && g->imgs;
 }
 
 // Every window shares one instance, released with the last of them: NVIDIA's Vulkan driver (620.73.04)
@@ -715,11 +743,22 @@ static pthread_mutex_t g_instance_mu = PTHREAD_MUTEX_INITIALIZER;
 static WGPUInstance    g_instance;
 static uint32_t        g_instance_refs;
 
-static WGPUInstance acquire_instance(void) {
+static WGPUInstance vulkan_instance(void) {
+    WGPUInstanceExtras extras = { .chain = { .sType = (WGPUSType)WGPUSType_InstanceExtras }, .backends = WGPUInstanceBackend_Vulkan };
+    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    idesc.nextInChain = &extras.chain;
+    return wgpuCreateInstance(&idesc);
+}
+
+static WGPUInstance acquire_instance(const UiSurface *surf) {
     pthread_mutex_lock(&g_instance_mu);
     if (!g_instance) {
-        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-        g_instance = wgpuCreateInstance(&idesc);
+        near_gpu_only(surf);
+        g_instance = vulkan_instance();
+        if (g_instance && wgpuInstanceEnumerateAdapters(g_instance, NULL, NULL) == 0u && any_gpu()) {
+            wgpuInstanceRelease(g_instance);
+            g_instance = vulkan_instance();
+        }
     }
     WGPUInstance instance = g_instance;
     if (instance) g_instance_refs++;
@@ -746,7 +785,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
 
-    g->instance = acquire_instance();
+    g->instance = acquire_instance(surf);
     if (!g->instance) { free(g); return NULL; }
     if (!g->headless) {
         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
@@ -989,6 +1028,11 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
 }
 
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
+    if (g && picture_at(g, image)) {
+        drop_picture(picture_at(g, image));
+        g->pics.all[(image & ~UI_IMAGE_PICTURE) - 1u] = NULL;
+        return;
+    }
     uint32_t slot = image_index(image);
     if (g && slot != UINT32_MAX) drop_image(&g->images[slot]);
 }
@@ -997,11 +1041,16 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
 // an instance whose image is not uploaded draws nothing.
 static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
     if (count == 0) return;
-    wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
     uint32_t i = first, end = first + count;
+    PictureState st = { 0 };
     while (i < end) {
         uint32_t img = g->imgs[i].image;
+        if (img & UI_IMAGE_PICTURE) {
+            draw_picture(g, rp, &g->imgs[i++], &st);
+            continue;
+        }
+        pictures_done(g, rp, &st);
+        wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
         uint32_t j = i + 1;
         while (j < end && g->imgs[j].image == img) j++;
         uint32_t slot = image_index(img);
@@ -1011,6 +1060,7 @@ static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint
         }
         i = j;
     }
+    pictures_done(g, rp, &st);
 }
 
 static void draw(WGPURenderPassEncoder rp, WGPURenderPipeline pso, uint32_t first, uint32_t count) {
@@ -1360,14 +1410,10 @@ uint64_t ui_gpu_render_scene(
         ui_band_mask_or(ov_mask, ov_g_mask);
     }
 
-    uint32_t base_g_first[UI_MAX_DRAW_BAND + 1u];
-    uint32_t base_g_count[UI_MAX_DRAW_BAND + 1u];
-    uint32_t ov_g_first[UI_MAX_DRAW_BAND + 1u];
-    uint32_t ov_g_count[UI_MAX_DRAW_BAND + 1u];
-    uint32_t base_ig_first[UI_MAX_DRAW_BAND + 1u];
-    uint32_t base_ig_count[UI_MAX_DRAW_BAND + 1u];
-    uint32_t ov_ig_first[UI_MAX_DRAW_BAND + 1u];
-    uint32_t ov_ig_count[UI_MAX_DRAW_BAND + 1u];
+    uint32_t *base_g_first = g->bands[0], *base_g_count = g->bands[1];
+    uint32_t *ov_g_first = g->bands[2], *ov_g_count = g->bands[3];
+    uint32_t *base_ig_first = g->bands[4], *base_ig_count = g->bands[5];
+    uint32_t *ov_ig_first = g->bands[6], *ov_ig_count = g->bands[7];
     // Shape caller TextRuns before lowered icon runs so caller text always keeps MAX_GLYPHS
     // priority; draw_layer emits the icon glyph ranges ahead of caller glyphs in each band.
     const TextRun *caller_runs = runs ? (runs + ic_prefix) : NULL;
@@ -1376,7 +1422,22 @@ uint64_t ui_gpu_render_scene(
     // When earlier frames' glyphs leave no room for this one's, start the atlas over and shape the
     // whole frame again: nothing of it is uploaded yet. A frame too big for an empty atlas draws
     // what fits, since another try would end the same way.
-    do {
+    uint32_t shape[6] = { run_count, ic_prefix, fb_cn, base_max_band, ov_max_band, 1u };
+    uint64_t text_key = mix_bytes(1u, shape, sizeof(shape));
+    if (runs && text_bytes) {
+        text_key = mix_bytes(text_key, runs, (size_t)run_count * sizeof(TextRun));
+        text_key = mix_bytes(text_key, text_bytes, (size_t)text_len);
+    }
+    if (fb_cn) text_key = mix_bytes(text_key, clips, (size_t)fb_cn * sizeof(ClipRect));
+    bool same_text = !fresh && text_key == g->text_key;
+    g->text_key = 0u;
+    if (same_text) {
+        cn = g->text_clips;
+        base_g = g->text_glyphs[0];
+        ov_g = g->text_glyphs[1];
+        base_ig = g->text_glyphs[2];
+        ov_ig = g->text_glyphs[3];
+    } else do {
         cn = fb_cn;
         base_g = shape_layer_glyphs(g->text, caller_runs, caller_rn, text_bytes, text_len, false,
             g->glyphs, 0u, g->clips, &cn, fb_cn, base_max_band, base_g_mask,
@@ -1395,11 +1456,21 @@ uint64_t ui_gpu_render_scene(
         }
     } while (!fresh && (fresh = ui_text_begin_frame(g->text)));
     uint32_t gn = base_g + ov_g + base_ig + ov_ig;
+    g->text_clips = cn;
+    g->text_glyphs[0] = base_g;
+    g->text_glyphs[1] = ov_g;
+    g->text_glyphs[2] = base_ig;
+    g->text_glyphs[3] = ov_ig;
+    prepare_pictures(g, in_n);
     uint32_t upload_cn = cn;
     if (cn < g->prev_clip_count) {
         memset(g->clips + cn, 0, (size_t)(g->prev_clip_count - cn) * sizeof(ClipRect));
         upload_cn = g->prev_clip_count;
     }
+    uint64_t images_key = mix_bytes(1u, g->imgs, (size_t)in_n * sizeof(ImageInst));
+    uint64_t quads_key = mix_bytes(1u, g->quads, (size_t)qn * sizeof(QuadInst));
+    bool same_images = images_key == g->images_key, same_quads = quads_key == g->quads_key;
+    g->images_key = g->quads_key = 0u;
 
     if (is_device_lost(g) || (!g->headless && probe_device_lost(g))) return 0;
     uint64_t t0 = now_ns();
@@ -1426,11 +1497,9 @@ uint64_t ui_gpu_render_scene(
         WGPUExtent3D ext = { UI_ATLAS_DIM, dy1 - dy0, 1 };
         wgpuQueueWriteTexture(g->queue, &dst, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM, (size_t)(dy1 - dy0) * UI_ATLAS_DIM, &lay, &ext);
     }
-    FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
-    wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
-    if (in_n) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
-    if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
-    if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
+    if (in_n && !same_images) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
+    if (gn && !same_text) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
+    if (upload_cn && !same_text) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     pop_scopes(g, &failed);
     if (failed) {
         release_unpresented_frame(g, view, frame_tex);
@@ -1438,6 +1507,8 @@ uint64_t ui_gpu_render_scene(
         return 0;
     }
     g->prev_clip_count = cn;
+    g->text_key = text_key;
+    g->images_key = images_key;
 
     WGPUCommandEncoder enc = create_encoder_checked(g);
     if (!enc) {
@@ -1448,7 +1519,8 @@ uint64_t ui_gpu_render_scene(
     push_scopes(g);
     // After the small fixed-size writes above, which cannot fail safely, so these never starve them.
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
-    if (qn && !upload_instances(g, enc, g->quad_buf, g->quads, (size_t)qn * sizeof(QuadInst), "quads")) base_q = ov_q = 0u;
+    bool have_quads = !qn || same_quads || upload_instances(g, enc, g->quad_buf, g->quads, (size_t)qn * sizeof(QuadInst), "quads");
+    if (!have_quads) base_q = ov_q = 0u;
     if (tn && !upload_instances(g, enc, g->tri_buf, g->tris, (size_t)tn * sizeof(TriInst), "triangles")) base_t = ov_t = 0u;
     if (sn && !upload_instances(g, enc, g->stroke_buf, s_src, (size_t)sn * sizeof(StrokeInst), "strokes")) base_s = ov_s = 0u;
     if (is_device_lost(g)) {
@@ -1476,7 +1548,8 @@ uint64_t ui_gpu_render_scene(
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
+    uint32_t whole = 0;
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 1, &whole);
     draw_layer(g, rp, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s,
         base_g + ov_g, base_ig, 0u, base_g,
         base_max_band, base_mask, base_ig_mask,
@@ -1508,6 +1581,7 @@ uint64_t ui_gpu_render_scene(
     }
     wgpuQueueSubmit(g->queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
+    if (have_quads) g->quads_key = quads_key;
     bool presented = true;
     if (!g->headless) {
         if (is_device_lost(g)) {
@@ -1941,6 +2015,7 @@ void ui_gpu_destroy(UiGpu *g) {
 #if UI_LINUX_MEASURE_DIRECT_HB
     ui_measure_forget_text(g->text);
 #endif
+    drop_pictures(g);
     ui_text_destroy(g->text);
     free(g->tris);
     if (g->tri_buf) wgpuBufferRelease(g->tri_buf);
@@ -2028,6 +2103,15 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
 
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     (void)g; (void)image;
+}
+
+uint32_t ui_gpu_picture(
+    UiGpu *g, uint32_t id, const QuadInst *quads, uint32_t quad_count,
+    const TextRun *runs, uint32_t run_count, const uint8_t *bytes, uint64_t byte_len
+) {
+    (void)g; (void)id; (void)quads; (void)quad_count; (void)runs; (void)run_count; (void)bytes; (void)byte_len;
+    errno = ENOSYS;
+    return 0;
 }
 
 void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) {
@@ -2548,7 +2632,14 @@ float ui_text_measure(
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
     double w_px = 0.0;
-    for (unsigned int i = 0; i < count; i++) {
+    hb_position_t cell = hb_font_get_glyph_h_advance(f->hb, FT_Get_Char_Index(f->ft, '0'));
+    bool even = cell == hb_font_get_glyph_h_advance(f->hb, FT_Get_Char_Index(f->ft, 'i'));
+    bool spare = false;
+    for (unsigned int i = 0; even && i < count; i++) {
+        if (text[info[i].cluster] >= 0x80u && (info[i].codepoint == 0u || pos[i].x_advance > cell + cell / 2)) spare = true;
+    }
+    if (spare) w_px = (double)ui_text_cells(text, (uint32_t)text_len) * (double)cell / 64.0;
+    for (unsigned int i = 0; !spare && i < count; i++) {
         if (info[i].codepoint == 0u && fb && fb->used) {
             FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
             if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {

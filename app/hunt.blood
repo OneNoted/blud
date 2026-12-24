@@ -1,0 +1,157 @@
+namespace blud.hunt
+
+const PAGES: u64 = 60
+const LEAD: u64 = 28
+
+@derive(Eq, Show)
+pub struct Aim { pub session: str, pub message: str, pub query: str, pub tries: u64 = 0, pub cursor: str = "" }
+
+pub struct Hunt {
+    pub asked: str = ""
+    pub done: str = ""
+    pub aim: Option<Aim> = .None
+}
+
+@derive(Eq, Show)
+pub struct Found { pub thread: str, pub message: str = "", pub snippet: str = "" }
+
+pub fn tend(mut s: blud.State) {
+    aim(mut s)
+    if !s.palette.open {
+        if s.work.hunt.done != "" { s.work.hunt.done = "" }
+        return
+    }
+    if s.work.hunt.asked != "" || !(s.net is .Open) { return }
+    let query = s.palette.asks().trim()
+    if query == s.work.hunt.done || blud.commands.cut(query, 1).len() == query.len() { return }
+    s.work.hunt.asked = query.clone()
+    blud.work.ask(mut s, .Hunt(query))
+}
+
+pub fn call(query: str) -> blud.commands.Call { blud.commands.search(query, 30, 0) ?? blud.commands.config() }
+
+priv fn read(body: str) -> (Vec<Found>, Vec<blud.session.Session>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let out: Vec<Found> = []
+    let more: Vec<blud.session.Session> = []
+    let each = c.field("matches")?
+    while each.next_elem()? is .Some(m) { out.push(Found { thread: m.str_or("threadId", "")?, message: m.str_or("messageId", "")?, snippet: m.str_or("snippet", "")? }) }
+    if c.opt_field("threads")? is .Some(list) {
+        let one = list
+        while one.next_elem()? is .Some(t) {
+            let x = blud.session.Session {}
+            x.absorb(t)?
+            if x.id != "" { more.push(move x) }
+        }
+    }
+    (out, more)
+}
+
+pub fn lit(text: str, query: str) -> Vec<u64> {
+    let low = std.text.lower(text)
+    let out: Vec<u64> = []
+    if low.len() != text.len() { return out }
+    for w in std.text.split_whitespace(std.text.lower(query)) {
+        let from: u64 = 0
+        while from < low.len() {
+            let at = low.find_from(w, from) ?? break
+            for k in at..at + w.len() { if !out.contains(k) { out.push(k) } }
+            from = at + w.len()
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn around(snippet: str, query: str) -> str {
+    let line = blud.transcript.one_line(snippet).replace("…", "...")
+    let hits = lit(line, query)
+    if hits.is_empty() || hits[0] <= LEAD { return line }
+    let from = line.floor_char_boundary(hits[0] - LEAD / 2)
+    let start = std.text.skip_bytes(line, from) { b => b != ' ' }
+    "...${line[std.num.min(start + 1, hits[0])..]}"
+}
+
+priv fn known(s: blud.State, id: str) -> Option<blud.session.Session> {
+    if s.session(id) is .Some(i) { return .Some(s.sessions[i].clone()) }
+    if s.menu.shelf.find_index({ x => x.id == id }) is .Some(i) { .Some(s.menu.shelf[i].clone()) } else { .None }
+}
+
+pub fn heard(mut s: blud.State, query: str, body: str) {
+    s.work.hunt.asked = ""
+    s.work.hunt.done = query.clone()
+    let got = read(body) ?? ([], [])
+    let (found, more) = got
+    for x in more { if s.session(x.id) is .None && !s.menu.shelf.any({ o => o.id == x.id }) { s.menu.shelf.push(x.clone()) } }
+    let late: Vec<blud.palette.Entry> = []
+    for f in found {
+        let .Some(x) = known(s, f.thread) else { continue }
+        late.push(blud.palette.Entry { id: "h:${f.thread} ${f.message} $query", group: .Recent, title: around(f.snippet, query), place: x.title.clone(), state: .Some(x.state()) })
+    }
+    let _ = s.palette.found(query, late)
+}
+
+pub fn refused(mut s: blud.State, query: str) {
+    s.work.hunt.asked = ""
+    s.work.hunt.done = query.clone()
+}
+
+pub fn open(mut s: blud.State, id: str) -> str {
+    let one = id.find(" ") ?? return id.clone()
+    let two = id.find_from(" ", one + 1) ?? return id.clone()
+    let session = id[..one].clone()
+    let (message, query) = (id[one + 1..two].clone(), id[two + 1..].clone())
+    let _ = blud.menu.fetch(mut s, session)
+    blud.visits.opened(mut s, session, query)
+    s.work.hunt.aim = if message == "" { .None } else { .Some(Aim { session: session.clone(), message, query }) }
+    session
+}
+
+priv fn best(text: str, query: str) -> str {
+    let low = std.text.lower(text)
+    if low.contains(std.text.lower(query.trim())) { return query.trim() }
+    let out = ""
+    for w in std.text.split_whitespace(query) { if w.len() > out.len() && low.contains(std.text.lower(w)) { out = w.clone() } }
+    out
+}
+
+priv fn aim(mut s: blud.State) {
+    let .Some(a) = s.work.hunt.aim.clone() else { return }
+    let .Some(i) = s.tiles.find_index { t => t.session == a.session } else {
+        if s.desk.tile(a.session) is .None { s.work.hunt.aim = .None }
+        return
+    }
+    if !s.tiles[i].thread.loaded { return }
+    let tile = s.tiles[i].id
+    let focused = s.desk.focused() == .Some(tile)
+    if s.tiles[i].thread.said_at(a.message) is .Some(key) {
+        s.work.hunt.aim = .None
+        s.tiles[i].fit(focused)
+        let room = s.tiles[i].room(focused)
+        let .Some(b) = s.tiles[i].flow.find(key) else { return }
+        let text = if s.tiles[i].thread.find(key) is .Some(r) { r.text.clone() } else { "" }
+        s.tiles[i].flow.stuck = false
+        s.tiles[i].flow.offset = std.num.max(s.tiles[i].flow.blocks[b].top.to_f32() * blud.transcript.LINE - room * 0.25, 0.0)
+        s.tiles[i].flow.settle(room)
+        let want = best(text, a.query)
+        if want != "" { s.seek_at(tile, want, key) }
+        return
+    }
+    if a.tries > PAGES || !s.tiles[i].thread.older || s.tiles[i].thread.cursor == "" {
+        s.work.hunt.aim = .None
+        return s.read.tell(tile, "that message is not in this session any more")
+    }
+    let cursor = s.tiles[i].thread.cursor.clone()
+    if cursor == a.cursor { return }
+    a.cursor = cursor.clone()
+    a.tries += 1
+    s.tiles[i].reaching = cursor.clone()
+    s.out.push(.Older { session: a.session.clone(), cursor })
+    s.work.hunt.aim = .Some(a)
+}
+
+test "a match is cut to where it is and its letters are marked" {
+    assert lit("Retry the upload, retry", "retry up") == [0, 1, 2, 3, 4, 10, 11, 18, 19, 20, 21, 22]
+    assert around("The wait starts at a quarter of a second and doubles, with some randomness", "doubles") == "...a second and doubles, with some randomness"
+    assert around("short retry", "retry") == "short retry" && best("We retry the upload", "upload retry") == "upload" && best("Retry Upload now", "retry upload") == "retry upload"
+}

@@ -51,6 +51,7 @@
 #ifndef UI_PRESENT_SYNC_TX
 #define UI_PRESENT_SYNC_TX        0x10u
 #endif
+#define UI_PRESENT_CALM           0x20u
 #ifndef UI_PRESENT_OFFSCREEN
 #define UI_PRESENT_OFFSCREEN      0x8u
 #endif
@@ -194,6 +195,7 @@
 // (image & ~UI_IMAGE_EXTERNAL), 1..UI_MAX_EXTERNAL, rather than an uploaded image.
 #define UI_IMAGE_EXTERNAL 0x80000000u
 #define UI_MAX_EXTERNAL   64u
+#define UI_IMAGE_PICTURE  0x40000000u
 
 // UiDisplayMetrics.flags bits (pkg/ui/display.blood's DISPLAY_*).
 #define UI_DISPLAY_HAS_NOTCH       1u

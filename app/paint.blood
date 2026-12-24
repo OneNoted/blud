@@ -1,0 +1,1380 @@
+namespace blud.scene
+
+pub struct Inks {
+    pub scale: f32 = 0.0
+    pub pale: bool = false
+    words: Vec<Print> = []
+    leans: Vec<Print> = []
+    tags: Vec<Print> = []
+    wires: Vec<Wire> = []
+    notes: Vec<Note> = []
+}
+
+struct Note { words: str, print: Print, seen: bool = true }
+
+@derive(Copy)
+struct Wire { id: u64, dx: f32, dy: f32, over: bool, pale: bool, coarse: f32 = 1.0, print: Print = Print {}, seen: bool = true }
+
+struct Curve { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+struct Marks { all: Vec<ui.PaintRect> = [], ox: f32, oy: f32, w: f32, h: f32 }
+
+struct Tail { id: u64, x: f32, y: f32, w: f32, head: f32, zoom: f32, alpha: f32, hue: blud.ink.Hue, clip: ui.Rect, tall: f32 }
+
+const LINE: f32 = blud.transcript.LINE
+const FAINT: f32 = 0.44
+const SPARE: u64 = 2_500_000
+const BURST_NS: u64 = 520_000_000
+const STRIKE_NS: u64 = 110_000_000
+const HOLD_NS: u64 = 620_000_000
+const NEW_NS: u64 = 220_000_000
+const CARRY_NS: u64 = 320_000_000
+const WIPE_NS: u64 = 240_000_000
+pub const CALM: u64 = 50_000_000
+const HEED: u64 = 90_000_000
+const UNSAID: str = "\n"
+const TAGS: [str; 4] = ["copy", "copied", "latest", "new below"]
+
+pub fn view_id() -> ui.Id { ui.key("root").child("main").child("stage").child("world") }
+
+pub fn feet_id(sheet: u64) -> ui.Id { view_id().child("feet").index(sheet).child("in") }
+
+pub fn reply_id(sheet: u64) -> ui.Id { feet_id(sheet).child("box").child("reply") }
+
+pub fn name_id(sheet: u64) -> ui.Id { view_id().child("names").index(sheet).child("in").child("rename") }
+
+pub fn flow_id(sheet: u64) -> ui.Id { view_id().child("flows").index(sheet) }
+
+pub fn small_says(s: blud.State, i: u64) -> str {
+    let x = blud.forms.session_of(s, i)
+    let t = s.tiles[i]
+    let w = blud.forms.says(s, x)
+    let stamp = if w.stamp is .Some(k) { "$k" } else { "" }
+    "${t.id}|${x.title}|${w.words}|$stamp|${x.error}|${blud.lanes.crowd(s, blud.lanes.sheet_of(s, t.id), t.thread)}|${t.thread.rev}|${t.thread.loaded}|${t.trouble}|${t.asking.front.key}|${t.asking.sheet.lines.len()}|${t.asking.leaves > s.scene.now}|${s.look.theme is .Dark}"
+}
+
+pub fn Scene.card_of(c: Scene, sheet: u64, kind: blud.world.Kind) -> Option<u64> {
+    let .Some(i) = c.world.find(sheet) else { return .None }
+    for f in c.world.sheets[i].faces { if f.kind == kind && f.shown.target() > 0.0 { return c.cards.find_index({ a => a.sheet == sheet && a.kind == kind && a.w == f.w }) } }
+    .None
+}
+
+priv fn Scene.wears(c: Scene, sheet: u64, kind: blud.world.Kind, w: f32) -> bool { c.world.find(sheet) is .Some(i) && c.world.sheets[i].faces.any({ f => f.kind == kind && f.w == w }) }
+
+fn Scene.print_of(c: Scene, sheet: u64, kind: blud.world.Kind, w: f32) -> Option<u64> {
+    let near: Option<u64> = .None
+    for i in 0..c.cards.len() {
+        let a = c.cards[i]
+        if a.sheet != sheet || a.kind != kind || a.dead { continue }
+        if a.w == w && !a.head.id.is_none() { return .Some(i) }
+        if !a.head.id.is_none() && !c.wears(sheet, kind, a.w) { near = .Some(i) }
+    }
+    near
+}
+
+fn Scene.card(mut c: Scene, sheet: u64, kind: blud.world.Kind, w: f32) -> u64 {
+    if c.cards.find_index({ a => a.sheet == sheet && a.kind == kind && a.w == w }) is .Some(i) { return i }
+    if c.cards.find_index({ a => a.sheet == sheet && a.kind == kind && !a.dead && !c.wears(sheet, kind, a.w) }) is .Some(i) {
+        c.cards[i].w = w
+        c.cards[i].says = UNSAID
+        c.cards[i].foots = UNSAID
+        c.cards[i].panes = UNSAID
+        c.cards[i].dressed = UNSAID
+        c.cards[i].rev = std.u64.MAX
+        c.cards[i].live = false
+        return i
+    }
+    c.cards.push(Card { sheet, kind, w })
+    c.cards.len() - 1
+}
+
+priv fn Scene.has(c: Scene, sheet: u64, kind: blud.world.Kind, w: f32) -> bool { c.cards.any({ a => a.sheet == sheet && a.kind == kind && a.w == w }) }
+
+priv fn blud.State.settled(s: blud.State, now: u64) -> bool { now >= s.scene.world.until() && now >= s.scene.slip.end_ns() && !s.scene.moving() && s.scene.world.eye(now).zoom == 1.0 && s.turned() == 1.0 }
+
+pub fn blud.State.wakes(s: blud.State, i: u64) -> bool { s.desk.focused() == .Some(s.tiles[i].id) || blud.ask.height(s.tiles[i]) > 0.0 || blud.shared.pane_of(s, s.tiles[i]) is .Some(_) }
+
+priv fn blud.State.seen(s: blud.State, now: u64) -> Vec<blud.world.Seen> { s.scene.world.look(now, s.spare_room()) }
+
+priv fn blud.State.live(s: blud.State, now: u64) -> Vec<blud.world.Seen> { if s.over.open || !s.settled(now) { [] } else { s.live_in(s.seen(now), now) } }
+
+priv fn blud.State.live_in(s: blud.State, seen: Vec<blud.world.Seen>, now: u64) -> Vec<blud.world.Seen> {
+    let out: Vec<blud.world.Seen> = []
+    if s.over.open || !s.settled(now) { return out }
+    for one in seen {
+        let faces = s.scene.world.sheets[one.sheet].faces
+        if one.alpha < 1.0 || faces.len() != 1 || !(faces[0].kind is .Full) || !(s.scene.has(one.id, .Full, faces[0].w) || s.scene.world.calm) { continue }
+        if blud.changes.at(s, one.id) is .Some(k) {
+            if blud.changes.writes(s, k) { out.push(one) }
+            continue
+        }
+        let i = s.tile_at(one.id) ?? continue
+        if blud.shared.pane_of(s, s.tiles[i]) is .Some(_) && blud.lanes.shifts(s, one.id, now) { continue }
+        if s.wakes(i) { out.push(one) }
+    }
+    out
+}
+
+pub fn blud.State.lives(s: blud.State) -> u64 {
+    let h: u64 = 7
+    for one in s.live(s.scene.now) {
+        h = std.hash.mix64(h ^ one.id ^ (one.at.x.to_i64().to_u64() << 16) ^ (one.at.y.to_i64().to_u64() << 32) ^ (one.at.w.to_u64() << 48))
+        if blud.changes.at(s, one.id) is .Some(k) && s.work.changes[k].note is .Some(_) { h = std.hash.mix64(h ^ s.glance(k).to_i64().to_u64()) }
+    }
+    if s.slender() { h = std.hash.mix64(h ^ (s.turned() * 100000.0).to_u64()) }
+    if s.slips() { h = std.hash.mix64(h ^ (s.slipped() + 10000.0).to_u64()) }
+    let grown = blud.grown.part(s)
+    if grown < 1.0 { h = std.hash.mix64(h ^ (grown * 10000.0).to_u64()) }
+    h
+}
+
+pub fn blud.State.is_live(s: blud.State, id: u64) -> bool { s.live(s.scene.now).any({ o => o.id == id }) }
+
+pub fn live_id(s: blud.State, tile: u64) -> ui.Id {
+    if blud.changes.at(s, tile) is .Some(_) { return blud.changes.focus(s, tile) ?? view_id() }
+    if s.tile_at(tile) is .Some(i) && blud.shared.keys_on(s, tile) { return blud.shared.page_id(s, s.tiles[i].session) }
+    if blud.ask.holds(s, tile) is .Some(id) { id } else { reply_id(tile) }
+}
+
+pub fn blud.State.body_rect(s: blud.State, i: u64) -> Option<ui.Rect> {
+    let id = s.tiles[i].id
+    let now = s.scene.now
+    let .Some(k) = s.scene.world.find(id) else { return .None }
+    let e = s.scene.world.eye(now)
+    if !(s.scene.world.kind(k) is .Full) || e.zoom != 1.0 { return .None }
+    let at = e.screen(s.scene.world.rect(k, now))
+    let brow = s.scene.world.sheets[k].brow
+    .Some(ui.Rect { x: at.x, y: at.y + brow, w: s.tiles[i].w, h: std.num.max(at.h - brow - s.tiles[i].foot(), 0.0) })
+}
+
+priv fn blud.State.bake_small(mut s: blud.State, mut w: ui.Window, id: u64, kind: blud.world.Kind, wide: f32, tall: f32) -> bool needs { ui.WindowHost } {
+    let tile = blud.lanes.own(s, id)
+    let leaf = s.scene.leaf(id)
+    let patch = blud.changes.at(s, id)
+    let title = ""
+    if kind is .Name { for p in s.desk.spaces { if blud.board.NAMES + p.id == id { title = if p.project == "" { p.name.clone() } else { s.project_name(p.project) } } } }
+    let says = if kind is .Name { "$title|${s.look.theme is .Dark}" } else if leaf is .Some(l) { "${s.scene.leaves[l].title}|${s.scene.leaves[l].says}|${blud.leaves.tone(s.scene.leaves[l].state)}|${s.look.theme is .Dark}" } else if patch is .Some(k) { "${blud.changes.says(s, k)}|${s.work.changes[k].rev}|$tall" } else if tile is .Some(i) { small_says(s, i) } else { return false }
+    let c = s.scene.card(id, kind, wide)
+    if !s.scene.cards[c].head.id.is_none() && s.scene.cards[c].says == says { return false }
+    let paper = std.mem.replace(mut s.scene.paper, ui.Picture.new())
+    let title_paper = std.mem.replace(mut s.scene.trace, ui.Picture.new())
+    paper.clear()
+    title_paper.clear()
+    paper.under = s.look.desk
+    title_paper.under = s.look.desk
+    let d = if kind is .Name { blud.forms.name(mut title_paper, s, title) }
+        else if leaf is .Some(l) { blud.forms.leaf(mut paper, mut title_paper, s, s.scene.leaves[l], wide) }
+        else if patch is .Some(k) { blud.changes.small(mut paper, mut title_paper, s, k, wide, if kind is .Slim { 0.0 } else { tall }, if kind is .Card { 15.0 } else if kind is .Slim { 13.0 } else { 17.0 }) }
+        else if tile is .Some(i) { match kind {
+            .Slim => blud.forms.slim(mut paper, mut title_paper, s, i, wide)
+            .Card => blud.forms.card(mut paper, mut title_paper, s, i, wide)
+            _ => blud.forms.near(mut paper, mut title_paper, s, i, wide, tall)
+        } }
+        else { blud.forms.Drawn {} }
+    s.scene.cards[c].head = Print { id: w.keep_picture(s.scene.cards[c].head.id, paper), tall: d.tall }
+    s.scene.cards[c].title = Print { id: w.keep_picture(s.scene.cards[c].title.id, title_paper), tall: d.tall }
+    s.scene.cards[c].size = d.size
+    s.scene.cards[c].rows = d.rows
+    s.scene.cards[c].dots = d.dots
+    if d.label is .Some(_) || !s.scene.cards[c].body.id.is_none() {
+        title_paper.clear()
+        blud.forms.label(mut title_paper, s.look, d)
+        s.scene.cards[c].body = Print { id: w.keep_picture(s.scene.cards[c].body.id, title_paper), tall: d.tall }
+    }
+    s.scene.trace = move title_paper
+    s.scene.stamped(c, d.stamp)
+    s.scene.cards[c].run = d.run
+    s.scene.cards[c].hots = d.hots.clone()
+    s.scene.cards[c].says = says
+    s.scene.paper = move paper
+    true
+}
+
+priv fn Scene.stamped(mut c: Scene, k: u64, stamp: Option<blud.forms.Stamped>) {
+    let id = c.cards[k].sheet
+    let was = false
+    for a in c.cards { if a.sheet == id && a.stamp is .Some(_) { was = true } }
+    if stamp is .Some(_) && !was && c.marked {
+        c.struck.retain { o => o.id != id }
+        c.struck.push(Struck { id, at: c.now })
+    }
+    c.cards[k].stamp = stamp
+}
+
+priv fn full_says(s: blud.State, i: u64) -> str {
+    let x = blud.forms.session_of(s, i)
+    let w = blud.forms.head_says(s, i, x)
+    let t = s.tiles[i]
+    let lit = if s.scene.over.id == t.id && s.scene.over.hot is .Some(k) { "$k" } else { "" }
+    "${x.title}|${w.words}|${w.stamp is .Some(_)}|${blud.under.says(s, i)}|${blud.menu.names(s, t.session, .Header, t.id)}|$lit|${s.look.theme is .Dark}"
+}
+
+priv fn blud.State.bake_full(mut s: blud.State, mut w: ui.Window, i: u64, face: f32, rect_h: f32) -> bool needs { ui.WindowHost } {
+    let id = s.tiles[i].id
+    let c = s.scene.card(id, .Full, face)
+    let wide = face - s.tiles[i].beside
+    let worked = false
+    let paper = std.mem.replace(mut s.scene.paper, ui.Picture.new())
+    paper.under = s.look.desk
+    let foot = s.tiles[i].foot()
+    let crew = blud.lanes.on(s, id)
+    let held = s.hold_page(c, i)
+    let says = if crew is .Some(k) { head_says(s, k) } else { full_says(s, i) }
+    let new = s.scene.cards[c].head.id.is_none()
+    if new || s.scene.cards[c].says != says {
+        paper.clear()
+        let title = std.mem.replace(mut s.scene.trace, ui.Picture.new())
+        title.clear()
+        title.under = s.look.desk
+        let lit: Option<u64> = if s.scene.over.id == id { s.scene.over.hot } else { .None }
+        let d = if crew is .Some(k) { blud.forms.way(mut paper, mut title, s, k) } else { blud.forms.head(mut paper, mut title, s, i, wide, lit) }
+        s.scene.cards[c].head = Print { id: w.keep_picture(s.scene.cards[c].head.id, paper), tall: d.tall }
+        s.scene.cards[c].title = Print { id: w.keep_picture(s.scene.cards[c].title.id, title), tall: d.tall }
+        s.scene.cards[c].size = d.size
+        s.scene.cards[c].rows = d.rows
+        s.scene.trace = move title
+        s.scene.stamped(c, d.stamp)
+        s.scene.cards[c].hots = d.hots.clone()
+        if crew is .Some(k) {
+            s.crews[k].tops = d.hots.clone()
+            s.crews[k].stale = true
+        }
+        s.scene.cards[c].says = says
+        worked = true
+    }
+    let foots = "${s.tiles[i].draft.rev}|${s.tiles[i].session}|${s.tiles[i].says}|$foot|${blud.menu.told(s, s.tiles[i])}|${s.tiles[i].asking.front.key}|${s.look.theme is .Dark}"
+    let dressed = "${s.tiles[i].session}|${s.tiles[i].says}|${s.tiles[i].keys}"
+    if s.scene.cards[c].dressed != dressed {
+        s.scene.cards[c].dressed = dressed
+        s.scene.cards[c].live = false
+    }
+    if !s.wakes(i) { s.scene.cards[c].live = false }
+    if s.scene.cards[c].foot.id.is_none() || (!s.scene.cards[c].live && s.scene.cards[c].foots != foots) {
+        paper.clear()
+        blud.forms.foot(mut paper, s, i, wide, foot)
+        s.scene.cards[c].foot = Print { id: w.keep_picture(s.scene.cards[c].foot.id, paper), tall: foot }
+        s.scene.cards[c].foots = foots
+        s.scene.cards[c].art = []
+        worked = true
+    }
+    let brow = if crew is .Some(k) { s.crews[k].brow.target() } else { blud.forms.brow(s, i, wide) }
+    s.scene.cards[c].brow = brow
+    let tall = std.num.max(rect_h - brow - foot, 0.0)
+    let f = s.tiles[i].flow
+    let at = s.shown_at(i)
+    let b = s.scene.cards[c].body
+    let whole = f.lines.to_f32() * LINE
+    let short = at < b.from - 0.5 || std.num.min(at + tall, whole) > b.from + b.tall + 0.5
+    let rev = s.tiles[i].thread.rev * 2 + (if s.tiles[i].thread.loaded { 1 } else { 0 })
+    let pale = s.look.theme is .Light
+    if !held && (b.id.is_none() || short || s.scene.cards[c].rev != rev || s.scene.cards[c].version != f.version || s.scene.cards[c].pale != pale) {
+        let sizing = s.scene.world.hold is .Some(h) && h.part is .Edge(_)
+        let spare = if sizing { 44.0 } else { std.num.max(tall * 0.75, 480.0) }
+        let from = std.num.max(((at - spare) / LINE).floor() * LINE, 0.0)
+        let span = std.num.min(((tall + spare * 2.0) / LINE).ceil() * LINE, std.num.max(whole - from, LINE) + LINE)
+        paper.clear()
+        s.tiles[i].flow.print(mut paper, s.tiles[i].thread, s.look, wide, from, span, true)
+        s.scene.cards[c].under = Print { id: w.keep_picture(s.scene.cards[c].under.id, paper), from, tall: span }
+        paper.clear()
+        if s.tiles[i].thread.loaded {
+            s.tiles[i].flow.print(mut paper, s.tiles[i].thread, s.look, wide, from, span, false)
+        } else {
+            let words = if s.tiles[i].trouble == "" { "loading" } else { s.tiles[i].trouble.clone() }
+            let _ = paper.paint_text(words, ui.PaintText { at: ui.Rect { x: blud.look.PAD, y: 0.0, w: wide, h: LINE }, color: s.look.faint, font: ui.Font.sized(14.0, blud.look.NOTE) })
+        }
+        s.scene.cards[c].body = Print { id: w.keep_picture(b.id, paper), from, tall: span }
+        s.scene.cards[c].rev = rev
+        s.scene.cards[c].version = s.tiles[i].flow.version
+        s.scene.cards[c].pale = pale
+        worked = true
+    }
+    s.scene.paper = move paper
+    if blud.lanes.find(s, id) is .Some(k) && s.crews[k].wants_ink(s.scene.now) { worked = s.bake_crew(mut w, k, c) || worked }
+    worked
+}
+
+pub fn blud.State.bake(mut s: blud.State, mut w: ui.Window, scale: f32) -> bool needs { ui.WindowHost } {
+    let now = s.scene.now
+    let began = ui.WindowHost.now_ns()
+    let fresh = s.ink_up(mut w, scale)
+    let heeds = std.mem.replace(mut s.scene.told_of, false) || s.scene.stale || !(s.scene.gliding || s.scene.sparks) || now >= s.scene.heeded + HEED
+    if heeds { s.scene.heeded = now }
+    for id in s.scene.world.sweep(now) { for c in mut s.scene.cards { if c.sheet == id { c.dead = true } } }
+    s.scene.stale = false
+    s.scene.behind = false
+    let zoom = s.scene.world.eye(now).zoom
+    let small = zoom < FAINT + 0.15
+    let afar: f32 = if zoom < (if s.scene.afar.target() > 0.5 { FAINT + 0.02 } else { FAINT }) { 1.0 } else { 0.0 }
+    if afar != s.scene.afar.target() { if s.scene.world.calm { s.scene.afar.snap(afar) } else { s.scene.afar.retarget(afar, .Spring(blud.world.INK), now, 0.004) } }
+    let seen = s.scene.world.look(now, s.spare_room())
+    let k = seen.len()
+    while k > 0 {
+        k -= 1
+        let one = seen[k]
+        let faces = [f for f in s.scene.world.sheets[one.sheet].faces if f.shown.target() > 0.0]
+        if small && faces.any({ f => f.kind is .Card | .Full }) { faces.push(blud.world.Face { kind: .Slim, w: blud.world.SLIM, shown: ui.motion.Track.rest(1.0) }) }
+        for f in faces {
+            if !s.scene.has(one.id, f.kind, f.w) && ui.WindowHost.now_ns() > began + SPARE {
+                s.scene.behind = true
+                continue
+            }
+            let tall = one.at.h / one.zoom
+            if !heeds && s.keeps(one.id, f, tall) { continue }
+            if f.kind is .Full && blud.changes.at(s, one.id) is .Some(k) {
+                fresh = s.bake_changes(mut w, k, f.w, tall) || fresh
+            } else if f.kind is .Full && s.tile_at(one.id) is .Some(i) {
+                fresh = s.bake_full(mut w, i, f.w, tall) || fresh
+            } else {
+                fresh = s.bake_small(mut w, one.id, f.kind, f.w, s.scene.world.sheets[one.sheet].target().h) || fresh
+            }
+        }
+    }
+    fresh = s.bake_wires(mut w) || fresh
+    fresh = s.bake_notes(mut w) || fresh
+    if !fresh && !s.scene.behind && !s.scene.gliding { s.warm(mut w) }
+    s.trim(mut w)
+    s.scene.marked = true
+    fresh
+}
+
+priv fn blud.State.keeps(s: blud.State, id: u64, f: blud.world.Face, tall: f32) -> bool {
+    let .Some(k) = s.scene.cards.find_index({ a => a.sheet == id && a.kind == f.kind && a.w == f.w }) else { return false }
+    let c = s.scene.cards[k]
+    if c.dead || c.head.id.is_none() || blud.lanes.find(s, id) is .Some(_) { return false }
+    if !(f.kind is .Full) { return true }
+    let .Some(i) = s.tile_at(id) else { return false }
+    let flow = s.tiles[i].flow
+    if c.body.id.is_none() || c.version != flow.version || flow.rough { return false }
+    let room = std.num.max(tall - c.brow - c.foot.tall, 0.0)
+    let at = s.shown_at(i)
+    at >= c.body.from - 0.5 && std.num.min(at + room, flow.lines.to_f32() * LINE) <= c.body.from + c.body.tall + 0.5
+}
+
+priv fn blud.State.warm(mut s: blud.State, mut w: ui.Window) needs { ui.WindowHost } {
+    for t in 0..s.tiles.len() {
+        if !s.tiles[t].flow.rough || !(s.scene.world.want(s.tiles[t].id) is .Some(a) && a.kind is .Full) { continue }
+        let room = s.tiles[t].room(true)
+        s.tiles[t].mend(room)
+        s.scene.behind = true
+        s.scene.moved = true
+        return
+    }
+    if s.scene.world.free || s.scene.solo || s.slender() { return }
+    let e = s.scene.world.goal()
+    let view = blud.world.Spot { x: 0.0, y: 0.0, w: s.scene.world.w, h: s.scene.world.h }
+    let on = s.desk.focused() ?? 0
+    for a in s.scene.world.wants {
+        let i = s.tile_at(a.id) ?? continue
+        if a.kind is .Full || !s.tiles[i].thread.loaded || e.screen(a.at).apart(view) > 0.0 { continue }
+        let c = s.desk.spaces[s.desk.at].strip.find(a.id) ?? continue
+        let far = if c.0 > s.desk.spaces[s.desk.at].strip.focus { c.0 - s.desk.spaces[s.desk.at].strip.focus } else { s.desk.spaces[s.desk.at].strip.focus - c.0 }
+        let own = s.desk.spaces[s.desk.at].strip.columns[c.0].wide
+        let wide = if own > 0.0 { own } else { s.plain_width() }
+        if far != 1 || a.id == on || s.scene.has(a.id, .Full, wide) { continue }
+        let was = (s.tiles[i].w, s.tiles[i].h)
+        s.tiles[i].w = wide
+        s.tiles[i].h = a.at.h
+        s.tiles[i].fit(true)
+        let _ = s.bake_full(mut w, i, wide, a.at.h)
+        s.tiles[i].w = was.0
+        s.tiles[i].h = was.1
+        s.scene.behind = true
+        return
+    }
+}
+
+priv fn blud.State.trim(mut s: blud.State, mut w: ui.Window) needs { ui.WindowHost } {
+    let kept: Vec<Card> = []
+    let full: u64 = 0
+    for c in s.scene.cards { if c.kind is .Full { full += 1 } }
+    for c in move std.mem.take(mut s.scene.cards) {
+        let used = !c.dead && s.scene.world.find(c.sheet) is .Some(i) && (s.scene.world.sheets[i].faces.any({ f => f.kind == c.kind && f.w == c.w }) || c.kind is .Slim)
+        if used || (!c.dead && c.kind is .Full && full <= 6 && s.scene.world.find(c.sheet) is .Some(_)) {
+            kept.push(move c)
+            continue
+        }
+        if c.kind is .Full { full -= 1 }
+        for id in [c.title.id, c.head.id, c.under.id, c.body.id, c.foot.id, c.pane.id] { w.release_image(id) }
+    }
+    s.scene.cards = move kept
+}
+
+priv fn word_print(mut w: ui.Window, words: str, wide: f32, tall: f32, face: u8, size: f32, ink: ui.Color, under: ui.Color) -> Print needs { ui.WindowHost } {
+    let p = ui.Picture.new()
+    p.under = under
+    let _ = p.paint_text(words, ui.PaintText { at: ui.Rect { x: 0.0, y: 0.0, w: wide, h: tall }, color: ink, font: ui.Font { size_pt: size, face, align: .Center } })
+    Print { id: w.keep_picture(ui.ImageId.none(), p), from: wide, tall }
+}
+
+priv fn notice_print(mut w: ui.Window, all: Vec<str>, look: blud.look.Look) -> Print needs { ui.WindowHost } {
+    let p = ui.Picture.new()
+    p.under = look.panel
+    let most: u64 = 0
+    for l in all { most = std.num.max(most, l.str_width()) }
+    let wide = most.to_f32() * blud.transcript.NOTED + 4.0
+    for i in 0..all.len() { let _ = p.paint_text(all[i], ui.PaintText { at: ui.Rect { x: if all.len() == 1 { 0.0 } else { 2.0 }, y: i.to_f32() * 18.0, w: wide, h: 18.0 }, color: look.text, font: ui.Font { size_pt: 13.0, face: blud.look.SIDE, align: if all.len() == 1 { .Center } else { .Left } } }) }
+    Print { id: w.keep_picture(ui.ImageId.none(), p), from: wide, tall: all.len().to_f32() * 18.0 }
+}
+
+priv fn letters(mut w: ui.Window, words: str, ink: ui.Color, under: ui.Color, lean: f32) -> Print needs { ui.WindowHost } {
+    let p = ui.Picture.new()
+    p.under = under
+    let wide = blud.art.width_of(words)
+    let tall = blud.art.BIG
+    let room = if lean > 0.0 { LEAN_ROOM } else { 0.0 }
+    let from = (wide - 7.56 * words.len().to_f32()) * 0.5 + 0.18
+    for i in 0..words.len() {
+        let x = from + i.to_f32() * 7.56
+        for heavy in [0.0f32, 0.35] { let _ = p.paint_text(words[i..i + 1], ui.PaintText { at: ui.Rect { x: x + heavy, y: room - (x + 3.78 - wide * 0.5) * lean, w: 11.56, h: tall }, color: ink, font: ui.Font.sized(12.0, blud.look.BOLD) }) }
+    }
+    Print { id: w.keep_picture(ui.ImageId.none(), p), from: wide, tall: tall + room * 2.0 }
+}
+
+const LEAN_ROOM: f32 = 5.0
+const LEAN: f32 = 0.075
+
+priv fn blud.State.ink_up(mut s: blud.State, mut w: ui.Window, scale: f32) -> bool needs { ui.WindowHost } {
+    let pale = s.look.theme is .Light
+    let room = if s.scene.world.want(s.read.told) is .Some(a) { a.text() } else { 560.0 }
+    let told = if s.read.notice == "" { "" } else { "${room.to_u64()}|${s.read.notice}" }
+    if scale <= 0.0 { return false }
+    if s.scene.inks.scale == scale && s.scene.inks.pale == pale {
+        if told == s.scene.told { return false }
+        s.scene.told = told.clone()
+        if s.scene.inks.tags.len() == TAGS.len() + 1 {
+            w.release_image(s.scene.inks.tags[TAGS.len()].id)
+            s.scene.inks.tags.truncate(TAGS.len())
+        }
+        if told != "" { s.scene.inks.tags.push(notice_print(mut w, blud.reading.notice_lines(s.read.notice, room), s.look)) }
+        return true
+    }
+    let old = std.mem.replace(mut s.scene.inks, Inks { scale, pale })
+    for p in old.words { w.release_image(p.id) }
+    for p in old.leans { w.release_image(p.id) }
+    for p in old.tags { w.release_image(p.id) }
+    for p in old.wires { w.release_image(p.print.id) }
+    for p in old.notes { w.release_image(p.print.id) }
+    s.scene.told = ""
+    for i in 0..blud.art.WORDS.len() {
+        s.scene.inks.words.push(letters(mut w, blud.art.WORDS[i], s.look.stamp_ink, s.look.stamp, 0.0))
+        s.scene.inks.leans.push(letters(mut w, blud.art.WORDS[i], s.look.stamp_ink, s.look.stamp, LEAN))
+    }
+    for i in 0..blud.art.DONE.len() { s.scene.inks.words.push(letters(mut w, blud.art.DONE[i], s.look.go_ink, s.look.go, 0.0)) }
+    for i in 0..TAGS.len() { s.scene.inks.tags.push(word_print(mut w, TAGS[i], TAGS[i].len().to_f32() * blud.transcript.NOTED + 4.0, 20.0, blud.look.SIDE, 13.0, if i == 3 { s.look.red } else { s.look.text }, s.look.panel)) }
+    true
+}
+
+priv fn blud.State.bake_notes(mut s: blud.State, mut w: ui.Window) -> bool needs { ui.WindowHost } {
+    let want: Vec<str> = []
+    for p in blud.pages.sights(s) {
+        let i = s.tile_at(p.tile) ?? continue
+        let room = s.tiles[i].room()
+        for c in blud.pages.laid(s, s.tiles[i], s.shown_at(i), room).chips { if !want.contains(c.words) { want.push(c.words.clone()) } }
+    }
+    if s.back_tag() is .Some(b) { want.push(b.words.clone()) }
+    s.changes_words(mut want)
+    if want.is_empty() && s.scene.inks.notes.is_empty() { return false }
+    let fresh = false
+    for n in 0..s.scene.inks.notes.len() {
+        s.scene.inks.notes[n].seen = want.contains(s.scene.inks.notes[n].words)
+        if !s.scene.inks.notes[n].seen { w.release_image(s.scene.inks.notes[n].print.id) }
+    }
+    s.scene.inks.notes.retain { n => n.seen }
+    for words in want {
+        if s.scene.inks.notes.any({ n => n.words == words }) { continue }
+        let print = word_print(mut w, words, words.str_width().to_f32() * blud.transcript.NOTED + 4.0, blud.transcript.LINE, blud.look.SIDE, 13.0, s.look.text, s.look.desk)
+        s.scene.inks.notes.push(Note { words: words.clone(), print })
+        fresh = true
+    }
+    fresh
+}
+
+pub fn Marks.put(mut m: Marks, r: ui.PaintRect, cut: Option<ui.Rect> = .None) {
+    let at = ui.Rect { x: r.at.x + m.ox, y: r.at.y + m.oy, ..r.at }
+    let x0 = m.ox
+    let y0 = m.oy
+    let x1 = m.ox + m.w
+    let y1 = m.oy + m.h
+    if cut is .Some(c) {
+        x0 = std.num.max(x0, c.x + m.ox)
+        y0 = std.num.max(y0, c.y + m.oy)
+        x1 = std.num.min(x1, c.x + c.w + m.ox)
+        y1 = std.num.min(y1, c.y + c.h + m.oy)
+    }
+    if x1 <= x0 || y1 <= y0 || at.x >= x1 || at.y >= y1 || at.x + at.w <= x0 || at.y + at.h <= y0 { return }
+    if !r.image.is_none() {
+        m.all.push(ui.PaintRect { at, within: ui.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, ..r })
+        return
+    }
+    let a = std.num.max(at.x, x0)
+    let b = std.num.max(at.y, y0)
+    m.all.push(ui.PaintRect { at: ui.Rect { x: a, y: b, w: std.num.min(at.x + at.w, x1) - a, h: std.num.min(at.y + at.h, y1) - b }, ..r })
+}
+
+priv fn white(alpha: f32) -> ui.Color { ui.Color.from_rgb(0xffffff, std.num.clamp(alpha, 0.0, 1.0)) }
+
+pub fn Marks.show(mut m: Marks, p: Print, x: f32, y: f32, wide: f32, zoom: f32, alpha: f32, cut: ui.Rect) {
+    if p.id.is_none() || !(alpha > 0.003) || !(cut.w > 0.0 && cut.h > 0.0) { return }
+    m.put(ui.PaintRect { at: ui.Rect { x, y, w: wide * zoom, h: p.tall * zoom }, fill: white(alpha), image: p.id, from: ui.Rect { x: 0.0, y: 0.0, w: wide, h: p.tall } }, .Some(cut))
+}
+
+pub fn Marks.fill(mut m: Marks, at: ui.Rect, ink: ui.Color, radius: f32 = 0.0, cut: Option<ui.Rect> = .None) { m.put(ui.PaintRect { at, fill: ink, radius }, cut) }
+
+fn rect(s: blud.world.Spot) -> ui.Rect { ui.Rect { x: s.x, y: s.y, w: s.w, h: s.h } }
+
+fn eased(t: f32) -> f32 {
+    let c = std.num.clamp(t, 0.0, 1.0)
+    1.0 - (1.0 - c) * (1.0 - c)
+}
+
+priv fn pressed(from: u64, now: u64) -> f32 { 1.0 - eased((now - std.num.min(from, now)).to_f32() / STRIKE_NS.to_f32()) }
+
+priv fn Scene.strike(c: Scene, id: u64) -> f32 {
+    for k in c.struck { if k.id == id { return pressed(k.at, c.now) } }
+    0.0
+}
+
+pub fn Scene.plays_until(c: Scene) -> u64 {
+    let end: u64 = 0
+    for k in c.struck { end = std.num.max(end, k.at + STRIKE_NS + 30_000_000) }
+    for a in c.answered { end = std.num.max(end, a.at + HOLD_NS + WIPE_NS) }
+    for l in c.landed { end = std.num.max(end, l.at + BURST_NS) }
+    end = std.num.max(end, c.afar.end_ns())
+    for g in c.grown { end = std.num.max(end, g.at + NEW_NS) }
+    if c.carried is .Some(o) { end = std.num.max(end, o.at + CARRY_NS) }
+    end
+}
+
+priv fn Scene.forget_plays(mut c: Scene) {
+    let now = c.now
+    c.struck.retain { k => now < k.at + STRIKE_NS + 30_000_000 }
+    c.answered.retain { a => now < a.at + HOLD_NS + WIPE_NS }
+    c.landed.retain { l => now < l.at + BURST_NS }
+    c.grown.retain { g => now < g.at + NEW_NS }
+    if c.carried is .Some(o) && now >= o.at + CARRY_NS { c.carried = .None }
+}
+
+pub fn blud.State.stamp_at(s: blud.State, mut m: Marks, word: u64, x: f32, y: f32, zoom: f32, press: f32, alpha: f32, cut: ui.Rect) {
+    if word >= s.scene.inks.leans.len() { return }
+    let k = (1.0 + 0.24 * press) * zoom
+    let leans = press > 0.35
+    let wide = blud.art.stamp_width(word)
+    let tall = blud.art.BIG
+    let (cx, cy) = (x + wide * zoom * 0.5, y + tall * zoom * 0.5)
+    let image = if leans { s.art.struck.get_cloned(word) ?? ui.ImageId.none() } else { s.art.stamp(word) }
+    let (w, h) = if leans { (wide * 1.12 * k, tall * 1.5 * k) } else { ((wide + 2.0) * k, (tall + 3.0) * k) }
+    if image.is_none() { return }
+    m.put(ui.PaintRect { at: ui.Rect { x: cx - w * 0.5, y: cy - h * 0.5, w, h }, fill: white(alpha * (1.0 - 0.3 * press)), image }, .Some(cut))
+    let p = if leans { s.scene.inks.leans[word] } else { s.scene.inks.words[word] }
+    m.show(p, cx - wide * k * 0.5, cy - p.tall * k * 0.5, wide, k, alpha, cut)
+}
+
+pub fn blud.State.paper_at(s: blud.State, mut m: Marks, word: u64, x: f32, y: f32, zoom: f32, press: f32, gone: f32) {
+    let at = blud.art.WORDS.len() + word
+    if at >= s.scene.inks.words.len() { return }
+    let p = s.scene.inks.words[at]
+    let k = (1.0 + 0.24 * press) * zoom
+    let (cx, cy) = (x + p.from * zoom * 0.5, y + p.tall * zoom * 0.5)
+    let (w, h) = ((p.from + 2.0) * k, (p.tall + 3.0) * k)
+    let left = cx - w * 0.5 + w * gone
+    let cut = ui.Rect { x: left, y: cy - h * 0.5, w: w * (1.0 - gone), h }
+    m.put(ui.PaintRect { at: ui.Rect { x: cx - w * 0.5, y: cy - h * 0.5, w, h }, fill: white(1.0), image: s.art.paper(word) }, .Some(cut))
+    m.show(p, cx - p.from * k * 0.5, cy - p.tall * k * 0.5, p.from, k, 1.0, cut)
+}
+
+priv fn soft(ink: f32, pale: bool) -> f32 {
+    let o = std.num.clamp(ink, 0.0, 1.0)
+    if pale { 1.0 - std.f32.pow(1.0 - o, 3.4) } else { std.f32.pow(o, 2.0) }
+}
+
+priv fn crossing(part: f32, coming: bool) -> f32 {
+    if coming { std.num.clamp((part - 0.18) / 0.32, 0.0, 1.0) } else { std.num.clamp((part - 0.66) / 0.26, 0.0, 1.0) }
+}
+
+priv fn blud.State.sheet(s: blud.State, mut m: Marks, one: blud.world.Seen, live: bool, now: u64) {
+    let at = rect(one.at)
+    let z = one.zoom
+    let tile = s.tile_at(one.id)
+    let shown = soft(one.alpha * one.ink, s.look.theme is .Light)
+    let away = s.scene.afar.sample(now).x
+    let small = std.num.clamp(away * 2.0, 0.0, 1.0)
+    let tiny = std.num.clamp(away * 2.0 - 1.0, 0.0, 1.0)
+    let sheet = s.scene.world.sheets[one.sheet]
+    let held = s.scene.world.hold is .Some(h) && h.moved && h.id == one.id && h.part is .Head && one.id < blud.board.NAMES
+    if held {
+        let pad = 10.0 * z
+        m.fill(ui.Rect { x: at.x - pad, y: at.y - pad, w: at.w + pad * 2.0, h: at.h + pad * 2.0 }, s.look.panel.with_alpha(0.97), blud.look.RADIUS)
+    }
+    let turning = sheet.faces.len() > 1
+    let old: f32 = 0.0
+    let rows: u64 = 0
+    let same = true
+    for f in sheet.faces {
+        let .Some(k) = s.scene.print_of(one.id, f.kind, f.w) else { continue }
+        if f.shown.target() == 0.0 { old = s.scene.cards[k].size }
+        if rows > 0 && rows != s.scene.cards[k].rows { same = false }
+        rows = s.scene.cards[k].rows
+    }
+    for f in sheet.faces {
+        let part = std.num.clamp(f.shown.sample(now).x, 0.0, 1.0)
+        let coming = f.shown.target() > 0.0
+        let through = if turning { crossing(part, coming) } else { part }
+        let far = if f.kind is .Card | .Full { 1.0 - small } else { 1.0 }
+        let alpha = through * shown * far
+        let .Some(k) = s.scene.print_of(one.id, f.kind, f.w) else { continue }
+        let c = s.scene.cards[k]
+        if coming && !(s.scene.carried is .Some(o) && o.id == one.id && now < o.at + CARRY_NS) {
+            let grow = if turning && old > 0.0 && c.size > 0.0 { old / c.size + (1.0 - old / c.size) * part } else { 1.0 }
+            m.show(c.title, at.x + blud.look.PAD * z * (1.0 - grow), at.y, f.w, z * grow, (if same { shown } else { shown * through }) * far, if f.kind is .Name { ui.Rect { h: at.h + 30.0 * z, ..at } } else { at })
+        }
+        if !coming && !same { m.show(c.title, at.x, at.y, f.w, z, shown * through * far, at) }
+        if f.kind is .Full && blud.changes.at(s, one.id) is .Some(n) {
+            s.changes_full(mut m, one, c, n, f.w, alpha, live, now)
+            continue
+        }
+        if !(f.kind is .Full) || tile is .None {
+            if live { continue }
+            for n in 0..c.hots.len() {
+                let r = c.hots[n].at
+                let on = s.scene.over.id == one.id && s.scene.over.hot == .Some(n)
+                if c.hots[n].quiet && !on { continue }
+                let fill = if c.hots[n].main { if on { s.look.go_lit } else { s.look.go } } else if on || held { s.look.selected } else { s.look.panel }
+                m.fill(ui.Rect { x: at.x + r.x * z, y: at.y + r.y * z, w: r.w * z, h: r.h * z }, fill.with_alpha(alpha), blud.look.RADIUS * z, .Some(at))
+            }
+            m.show(c.head, at.x, at.y, f.w, z, alpha, at)
+            m.show(c.body, at.x, at.y, f.w, z, std.num.min(alpha * 2.0, 1.0), at)
+            if c.stamp is .Some(p) { s.stamp_at(mut m, p.word, at.x + p.x * z, at.y + p.y * z, z, s.scene.strike(one.id), through * one.alpha * far, ui.Rect { x: at.x - 12.0, y: at.y - 12.0, w: at.w + 24.0, h: at.h + 24.0 }) }
+            continue
+        }
+        let .Some(i) = tile else { continue }
+        s.full(mut m, one, c, i, f.w, alpha, live, now)
+    }
+    if tiny > 0.0 && s.scene.cards.find_index({ c => c.sheet == one.id && c.kind == blud.world.Kind.Slim }) is .Some(k) && sheet.faces.any({ f => f.kind is .Card | .Full }) {
+        let zoomed = std.num.min(at.w / blud.world.SLIM, 0.9)
+        let c = s.scene.cards[k]
+        for p in [c.title, c.head] { m.show(p, at.x, at.y, blud.world.SLIM, zoomed, tiny * shown, ui.Rect { h: std.num.max(at.h, c.head.tall * zoomed), ..at }) }
+        if c.stamp is .Some(p) { s.stamp_at(mut m, p.word, at.x + p.x * zoomed, at.y + p.y * zoomed, zoomed, 0.0, tiny * shown, ui.Rect { h: at.h + 40.0, ..at }) }
+    }
+    if s.scene.over.id == one.id && z == 1.0 && s.scene.hand is .None | .Dots && tile is .Some(_) && !(sheet.faces.any({ f => f.kind is .Slim })) {
+        let ink = if s.scene.over.dots { s.look.text } else { s.look.faint }
+        let row = at.y + (if s.scene.card_of(one.id, s.scene.world.kind(one.sheet)) is .Some(k) { s.scene.cards[k].dots } else { 0.0 })
+        let right = at.x + at.w - (if tile is .Some(i) { s.tiles[i].beside } else { 0.0 })
+        if s.scene.over.dots { m.fill(ui.Rect { x: right - 36.0, y: row + 3.0, w: 26.0, h: 20.0 }, s.look.panel, blud.look.RADIUS) }
+        for n in 0..3u64 { m.fill(ui.Rect { x: right - 30.0 + n.to_f32() * 6.0, y: row + 12.0, w: 2.0, h: 2.0 }, ink) }
+    }
+    s.grip(mut m, one, at)
+}
+
+priv fn blud.State.grip(s: blud.State, mut m: Marks, one: blud.world.Seen, at: ui.Rect) {
+    let pull = s.scene.world.hold is .Some(h) && h.id == one.id && h.part is .Edge(_)
+    if s.scene.over.id != one.id && !pull { return }
+    let part = if s.scene.world.hold is .Some(h) && pull { h.part } else if s.scene.world.hold is .None { s.scene.over.part } else { return }
+    let .Edge(e) = part else { return }
+    let ink = if pull { s.look.quiet } else { s.look.line }
+    let off: f32 = 4.0
+    if e.left { m.fill(ui.Rect { x: at.x - off, y: at.y, w: 2.0, h: at.h }, ink, 1.0) }
+    if e.right { m.fill(ui.Rect { x: at.x + at.w + off - 2.0, y: at.y, w: 2.0, h: at.h }, ink, 1.0) }
+    if e.top { m.fill(ui.Rect { x: at.x, y: at.y - off, w: at.w, h: 2.0 }, ink, 1.0) }
+    if e.bottom { m.fill(ui.Rect { x: at.x, y: at.y + at.h + off - 2.0, w: at.w, h: 2.0 }, ink, 1.0) }
+}
+
+priv fn blud.State.pane(s: blud.State, mut m: Marks, at: ui.Rect, z: f32, c: Card, i: u64, alpha: f32, live: bool, now: u64) {
+    let .Some(k) = blud.shared.pane_of(s, s.tiles[i]) else { return }
+    let p = s.shared.panes[k]
+    let r = blud.shared.place_in(s.tiles[i], at.h / z)
+    let (x, y) = (at.x + r.x * z, at.y + r.y * z)
+    if !live {
+        m.show(c.pane, x, y, r.w, z, alpha, at)
+        for a in c.pane_art { if a.image != p.image { m.put(ui.PaintRect { at: ui.Rect { x: x + a.at.x * z, y: y + a.at.y * z, w: a.at.w * z, h: a.at.h * z }, fill: white(alpha), ..a }, .Some(at)) } }
+    }
+    if !p.shows() || s.shared.big == p.thread { return }
+    let g = blud.shared.glass(p, r.w, r.h)
+    let glass = ui.Rect { x: x + g.x * z, y: y + g.y * z, w: g.w * z, h: g.h * z }
+    m.put(ui.PaintRect { at: glass, fill: white(alpha), image: p.image }, .Some(at))
+    if !p.led(s.now) { return }
+    let by = glass.w / p.vw
+    let (px, py) = (glass.x + p.px.sample(now).x * by, glass.y + p.py.sample(now).x * by)
+    let hit: f32 = if p.clicks(s.now) { 9.0 } else { 7.0 }
+    m.fill(ui.Rect { x: px - hit, y: py - hit, w: hit * 2.0, h: hit * 2.0 }, s.look.desk.with_alpha(0.6 * alpha), hit, .Some(glass))
+    m.fill(ui.Rect { x: px - 5.0, y: py - 5.0, w: 10.0, h: 10.0 }, s.look.amber.with_alpha(alpha), 5.0, .Some(glass))
+}
+
+priv fn blud.State.sheets_of(s: blud.State, mut m: Marks, body: ui.Rect, x: f32, top: f32, z: f32, i: u64, from: f32, tall: f32, alpha: f32) {
+    let l = blud.pages.laid(s, s.tiles[i], from, tall)
+    for p in l.pages {
+        let box = ui.Rect { x: x + p.at.x * z, y: top + p.at.y * z, w: p.at.w * z, h: p.at.h * z }
+        if p.image.is_none() {
+            m.fill(box, s.look.raised.with_alpha(alpha), blud.look.RADIUS * z, .Some(body))
+            continue
+        }
+        let y0 = std.num.max(box.y, body.y)
+        let cut = ui.Rect { x: box.x, y: y0, w: std.num.min(box.w, body.x + body.w - box.x), h: std.num.min(box.y + box.h, body.y + body.h) - y0 }
+        if cut.h <= 0.0 || cut.w <= 0.0 { continue }
+        m.put(ui.PaintRect { at: ui.Rect { x: x + p.print.x * z, y: top + p.print.y * z, w: p.print.w * z, h: p.print.h * z }, fill: white(alpha), image: p.image }, .Some(cut))
+    }
+    for c in l.chips {
+        let .Some(n) = s.scene.inks.notes.find_index({ n => n.words == c.words }) else { continue }
+        let p = s.scene.inks.notes[n].print
+        m.show(p, x + (c.at.x - 2.0) * z, top + c.at.y * z, p.from, z, alpha * (if c.does is .None { 0.42 } else if s.pages.warm == c.name() { 1.0 } else { 0.62 }), body)
+    }
+}
+
+priv fn blud.State.full(s: blud.State, mut m: Marks, one: blud.world.Seen, c: Card, i: u64, face: f32, alpha: f32, live: bool, now: u64) {
+    let at = rect(one.at)
+    let z = one.zoom
+    let beside = s.tiles[i].beside
+    let wide = face - beside
+    let brow = blud.lanes.brow(s, one.id, c.brow, now)
+    let foot = s.tiles[i].foot()
+    let tall = std.num.max(at.h / z - brow - foot, 0.0)
+    let from = blud.lanes.from(s, i, tall)
+    let top = at.y + brow * z
+    let crew = blud.lanes.find(s, one.id)
+    if crew is .Some(k) { s.show_turn(mut m, one, k, wide, brow, alpha, now) }
+    let body = ui.Rect { x: at.x, y: top, w: std.num.min(at.w - beside * z, wide * z) * blud.lanes.turned(s, one.id, now), h: tall * z }
+    let t = s.tiles[i]
+    m.show(c.under, at.x, top - (from - c.under.from) * z, wide, z, alpha, body)
+    if t.thread.loaded {
+        for g in t.flow.tinted(t.thread, s.look, wide, from, tall, s.read, one.id) {
+            m.fill(ui.Rect { x: at.x + g.at.x * z, y: top + (g.at.y - from) * z, w: g.at.w * z, h: g.at.h * z }, g.ink.with_alpha(alpha), g.radius, .Some(body))
+        }
+    }
+    m.show(c.body, at.x, top - (from - c.body.from) * z, wide, z, alpha, body)
+    if t.thread.loaded {
+        for p in blud.attach.hung_at(s, t, from, tall) {
+            let r = ui.Rect { x: at.x + p.at.x * z, y: top + p.at.y * z, w: p.at.w * z, h: p.at.h * z }
+            if p.image.is_none() { m.fill(r, s.look.raised.with_alpha(alpha), blud.look.RADIUS, .Some(body)) } else { m.put(ui.PaintRect { at: r, fill: white(alpha), image: p.image }, .Some(body)) }
+        }
+        s.sheets_of(mut m, body, at.x, top, z, i, from, tall, alpha)
+    }
+    for g in s.scene.grown {
+        if g.id != one.id || now >= g.at + NEW_NS { continue }
+        let gone = eased((now - std.num.min(g.at, now)).to_f32() / NEW_NS.to_f32())
+        m.fill(ui.Rect { x: at.x + at.w * gone, y: top + (g.y - from) * z, w: at.w * (1.0 - gone) + 10.0, h: at.h }, s.look.desk.with_alpha(alpha), 0.0, .Some(body))
+    }
+    if from > 1.0 { for n in 0..5u64 { m.fill(ui.Rect { x: at.x, y: top + n.to_f32() * 3.0 * z, w: std.num.min(at.w, wide * z), h: 3.0 * z }, s.look.desk.with_alpha(0.85 - n.to_f32() * 0.16)) } }
+    s.pane(mut m, ui.Rect { y: at.y + (brow - t.brow) * z, ..at }, z, c, i, alpha, live, now)
+    m.show(c.head, at.x, at.y, wide, z, alpha, at)
+    if c.stamp is .Some(p) { s.stamp_at(mut m, p.word, at.x + p.x * z, at.y + p.y * z, z, s.scene.strike(one.id), std.num.min(alpha * 1.3, 1.0), ui.Rect { x: at.x - 12.0, y: at.y, w: at.w + 24.0, h: at.h }) }
+    if crew is .Some(k) && s.crews[k].moves(now) { s.show_crew(mut m, one, k, alpha, now) }
+    if !live {
+        let y = at.y + at.h - foot * z
+        m.show(c.foot, at.x, y, wide, z, alpha, at)
+        for a in c.art { if !s.art.stamps.contains(a.image) { m.put(ui.PaintRect { at: ui.Rect { x: at.x + a.at.x * z, y: y + a.at.y * z, w: a.at.w * z, h: a.at.h * z }, fill: white(alpha), ..a }, .Some(at)) } }
+        if s.typing == one.id && z == 1.0 && s.desk.focused() == .Some(one.id) && s.active && !(s.sheet.open || s.palette.open) && blud.ask.holds(s, one.id) is .None {
+            let f = t.box(true)
+            let c = t.draft.caret_box(f)
+            m.fill(ui.Rect { x: at.x + blud.look.PAD - 6.0 + c.x - (if t.draft.text == "" { 1.0 } else { 0.0 }), y: at.y + at.h - blud.menu.foot(t) - t.draft.height(f) + c.y + 1.0, w: 2.0, h: c.h - 2.0 }, s.look.text.with_alpha(alpha), 0.0, .Some(at))
+        }
+        if t.asking.sheet.key != "" && t.asking.leaves <= now { s.stamp_at(mut m, t.asking.sheet.stamp, at.x + blud.look.PAD * z, y + (blud.look.GAP + blud.sheet.stamp_y(t)) * z, z, 0.0, alpha, at) }
+    }
+    if z != 1.0 || !t.thread.loaded || s.scene.world.sheets[one.sheet].faces.len() > 1 { return }
+    for g in t.flow.tags(t.thread, s.look, wide, tall, s.read, one.id) {
+        let r = ui.Rect { x: at.x + g.at.x, y: top + g.at.y, w: g.at.w, h: g.at.h }
+        m.fill(r, g.ground, blud.look.RADIUS, .Some(body))
+        let n: u64 = match g.word {
+            .Copy => 0
+            .Copied => 1
+            .Latest => 2
+            .News => 3
+            .Notice => 4
+        }
+        if n >= s.scene.inks.tags.len() { continue }
+        let p = s.scene.inks.tags[n]
+        m.show(p, r.x + ((r.w - p.from) * 0.5).round(), r.y + ((r.h - p.tall) * 0.5).round(), p.from, 1.0, if g.on { 1.0 } else { 0.55 }, body)
+    }
+    if s.back_tag() is .Some(b) && b.tile == one.id {
+        let r = ui.Rect { x: at.x + b.at.x, y: top + b.at.y, w: b.at.w, h: b.at.h }
+        let p = s.note_print(b.words)
+        let on = s.pages.warm == "tag"
+        m.fill(r, if on { s.look.selected } else if b.fork { s.look.desk } else { s.look.panel }, blud.look.RADIUS, .Some(body))
+        m.show(p, r.x + ((r.w - p.from) * 0.5).round(), r.y - 1.0, p.from, 1.0, if on { 1.0 } else { 0.62 }, body)
+    }
+    let bar = (s.read.over is .Some(o) && o.tile == one.id && o.under.part is .Bar) || s.read.on_bar(one.id)
+    if bar || (s.read.glow > 0 && s.read.glow_on == one.id) {
+        let f = t.flow
+        let most = f.most(tall)
+        if f.thumb(wide, tall) is .Some(b) && most > 0.0 {
+            let y = 2.0 + (tall - 4.0 - b.h) * std.num.clamp(from / most, 0.0, 1.0)
+            m.fill(ui.Rect { x: at.x + b.x, y: top + y, w: b.w, h: b.h }, if bar { s.look.quiet } else { s.look.line.with_alpha(std.num.min(s.read.glow.to_f32() / 4.0, 1.0)) }, 2.0)
+        }
+    }
+}
+
+priv fn blud.State.tails(s: blud.State, seen: Vec<blud.world.Seen>, now: u64) -> Vec<Tail> {
+    let out: Vec<Tail> = []
+    for one in seen {
+        if one.zoom < FAINT { continue }
+        let at = rect(one.at)
+        let z = one.zoom
+        for f in s.scene.world.sheets[one.sheet].faces {
+            let .Some(k) = s.scene.print_of(one.id, f.kind, f.w) else { continue }
+            let part = std.num.clamp(f.shown.sample(now).x, 0.0, 1.0)
+            let alpha = (if s.scene.world.sheets[one.sheet].faces.len() > 1 { crossing(part, f.shown.target() > 0.0) } else { part }) * one.alpha * soft(std.num.max(one.ink, 0.75), s.look.theme is .Light)
+            if alpha < 0.01 { continue }
+            if f.kind is .Full {
+                let .Some(i) = s.tile_at(one.id) else { continue }
+                let .Some(y) = s.tiles[i].flow.run_at() else { continue }
+                if !s.tiles[i].thread.loaded { continue }
+                let brow = blud.lanes.brow(s, one.id, s.scene.cards[k].brow, now)
+                let tall = std.num.max(at.h / z - brow - s.tiles[i].foot(), 0.0)
+                let beside = s.tiles[i].beside
+                let body = ui.Rect { x: at.x, y: at.y + brow * z, w: std.num.min(at.w - beside * z, (f.w - beside) * z) * blud.lanes.turned(s, one.id, now), h: tall * z }
+                let waits = blud.lanes.waits(s, one.id)
+                out.push(Tail { id: one.id, x: at.x + blud.look.PAD * z, y: body.y + (y - blud.lanes.from(s, i, tall)) * z, w: std.num.min(f.w - beside - blud.look.PAD * 2.0 - blud.ink.lead(blud.art.HIGH), 640.0), head: 0.0, zoom: z, alpha, hue: if waits { .Blood } else { .Amber }, clip: body, tall: blud.art.HIGH })
+            } else if s.scene.cards[k].run is .Some(r) {
+                out.push(Tail { id: one.id, x: at.x + r.x * z, y: at.y + r.y * z, w: r.w, head: 0.0, zoom: z, alpha, hue: r.hue, clip: at, tall: blud.art.LOW })
+            }
+        }
+    }
+    for t in mut out {
+        t.head = t.w * 0.7
+        if t.hue is .Blood || s.scene.world.calm { continue }
+        let (x, alpha) = blud.ink.head(t.w, t.id, now / 1_000_000)
+        let step = blud.ink.pitch(s.scene.inks.scale).to_f32() / std.num.max(s.scene.inks.scale, 1.0)
+        t.head = (x / step).round() * step
+        t.alpha *= alpha
+    }
+    out
+}
+
+priv fn blud.State.comets(s: blud.State, mut m: Marks, tails: Vec<Tail>, id: u64) {
+    for t in tails {
+        if t.id != id { continue }
+        let image = s.art.comet(t.hue, t.tall)
+        if image.is_none() { continue }
+        let long = blud.art.long_of(t.tall)
+        let lead = blud.ink.lead(t.tall)
+        let track = ui.Rect { x: t.x, y: t.y - t.tall * t.zoom, w: (t.w + lead) * t.zoom, h: t.tall * t.zoom * 2.0 }
+        let x0 = std.num.max(track.x, t.clip.x)
+        let y0 = std.num.max(track.y, t.clip.y)
+        let cut = ui.Rect { x: x0, y: y0, w: std.num.min(track.x + track.w, t.clip.x + t.clip.w) - x0, h: std.num.min(track.y + track.h, t.clip.y + t.clip.h) - y0 }
+        if cut.w <= 0.0 || cut.h <= 0.0 { continue }
+        let fine = std.num.max(s.scene.inks.scale, 1.0)
+        let x = ((t.x + (t.head - long + lead) * t.zoom) * fine).round() / fine
+        let one = ui.PaintRect { at: ui.Rect { x, y: ((t.y - t.tall * 0.5 * t.zoom) * fine).round() / fine, w: long * t.zoom, h: t.tall * t.zoom }, fill: white(t.alpha), image, within: cut }
+        let parts: Vec<ui.PaintRect> = []
+        blud.ink.grown(one, t.x, t.x + t.head * t.zoom, mut parts)
+        for p in parts { m.put(p, .Some(p.within)) }
+    }
+}
+
+priv fn blud.State.bursts(s: blud.State, mut m: Marks, now: u64) {
+    for l in s.scene.landed {
+        let age = now - std.num.min(l.at, now)
+        if age >= BURST_NS { continue }
+        let f = std.num.min(age * blud.ink.FRAMES / BURST_NS, blud.ink.FRAMES - 1)
+        let e = s.scene.world.eye(now)
+        let at = e.screen(blud.world.Spot { x: l.x, y: l.y, w: 0.0, h: 0.0 })
+        let side = blud.art.BURST * e.zoom
+        let image = s.art.burst(if l.green { .Green } else { .Amber })
+        if image.is_none() { continue }
+        m.put(ui.PaintRect { at: ui.Rect { x: at.x - side * 0.5, y: at.y - side * 0.5, w: side, h: side }, fill: white(1.0), image, from: ui.Rect { x: f.to_f32() / blud.ink.FRAMES.to_f32(), y: 0.0, w: 1.0 / blud.ink.FRAMES.to_f32(), h: 1.0 } })
+    }
+}
+
+priv fn blud.State.curve(s: blud.State, l: blud.leaves.Leaf, now: u64) -> Option<(Curve, f32)> {
+    let up = if l.up == 0 { l.home } else { l.up }
+    let .Some(a) = s.scene.world.find(up) else { return .None }
+    let .Some(b) = s.scene.world.find(l.id) else { return .None }
+    let p = s.scene.world.rect(a, now)
+    let q = s.scene.world.rect(b, now)
+    let from = p.w
+    if s.scene.leaf(up) is .Some(k) { from = std.num.min(blud.look.PAD + blud.forms.caps_width(first_line(s.scene.leaves[k].title, p.w - blud.look.PAD * 2.0, 13.0), 13.0) + 12.0, p.w) }
+    let there = s.scene.world.sheets[b].there_at(now)
+    let down: f32 = if s.scene.world.kind(a) is .Full { 15.0 } else { 11.0 }
+    if s.scene.leaf(up) is .None {
+        let away = s.scene.afar.sample(now).x
+        down += (std.num.min(p.w / blud.world.SLIM, 0.9 / std.num.max(s.scene.world.eye(now).zoom, 0.1)) * 10.0 - down) * away
+    }
+    .Some((Curve { x0: p.x + from, y0: p.y + down, x1: q.x + 6.0, y1: q.y + 11.0 }, there * std.num.max(s.scene.world.sheets[b].ink_at(now), 0.6)))
+}
+
+priv fn first_line(title: str, room: f32, size: f32) -> u64 {
+    let all = blud.forms.caps_lines(title, room, size, 2)
+    if all.is_empty() { 0 } else { all[0].str_width() }
+}
+
+priv fn Curve.at(c: Curve, t: f32) -> (f32, f32) {
+    let u = 1.0 - t
+    let m = (c.x0 + c.x1) * 0.5
+    let (a, b, d, e) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+    (a * c.x0 + (b + d) * m + e * c.x1, (a + b) * c.y0 + (d + e) * c.y1)
+}
+
+priv fn blud.State.bake_wires(mut s: blud.State, mut w: ui.Window) -> bool needs { ui.WindowHost } {
+    if s.scene.leaves.is_empty() && s.scene.inks.wires.is_empty() { return false }
+    let now = s.scene.now
+    let fresh = false
+    for o in mut s.scene.inks.wires { o.seen = false }
+    let pale = s.look.theme is .Light
+    if now >= s.scene.world.until() || s.scene.coarse == 0.0 {
+        let want = std.num.max(1.0 / std.num.max(s.scene.world.goal().zoom * s.scene.inks.scale, 0.1), 1.0)
+        s.scene.coarse = std.num.min((want * 5.0).round() * 0.2, 4.0)
+    }
+    let f = s.scene.coarse
+    let rows: u64 = if f > 1.25 { 3 } else { 5 }
+    let half = (rows / 2).to_f32()
+    let leaves = s.scene.leaves.clone()
+    for l in leaves {
+        let .Some((c, _)) = s.curve(l, now) else { continue }
+        let dx = ((c.x1 - c.x0) * 2.0).round() * 0.5
+        let dy = ((c.y1 - c.y0) * 2.0).round() * 0.5
+        let over = l.state.over()
+        let at = s.scene.inks.wires.find_index { o => o.id == l.id }
+        if at is .Some(k) {
+            s.scene.inks.wires[k].seen = true
+            let o = s.scene.inks.wires[k]
+            if o.dx == dx && o.dy == dy && o.over == over && o.pale == pale && o.coarse == f { continue }
+        }
+        let had = if at is .Some(k) { s.scene.inks.wires[k].print.id } else { ui.ImageId.none() }
+        let paper = std.mem.replace(mut s.scene.paper, ui.Picture.new())
+        paper.clear()
+        let bow = Curve { x0: 0.0, y0: std.num.max(0.0 - dy, 0.0) + 10.0, x1: dx, y1: std.num.max(0.0 - dy, 0.0) + 10.0 + dy }
+        let n = std.num.max((dx.abs() + dy.abs() * 0.6) / (1.9 * f), 8.0).to_u64()
+        for i in 0..n {
+            let t = i.to_f32() / n.to_f32()
+            let (x, y) = bow.at(t)
+            let deep = if over { 1.0 } else { std.num.clamp(1.0 - t * 1.6, 0.0, 1.0) }
+            for r in 0..rows {
+                if (i + r) % 2 == 1 { continue }
+                let off = r.to_f32() - half
+                let side = 2.25 * (0.16 + 0.2 * deep).sqrt() * (if off == 0.0 { 1.0 } else { (deep * (1.0 - off.abs() / (half + 1.4))).sqrt() }) * f
+                if side < 0.35 * f { continue }
+                let _ = paper.paint_rect(ui.PaintRect { at: ui.Rect { x: x - side * 0.5, y: y + off * 1.6 * f - side * 0.5, w: side, h: side }, fill: ui.Color.mix_srgb(s.look.line, s.look.faint, 0.3) })
+            }
+        }
+        let print = Print { id: w.keep_picture(had, paper), from: dx, tall: dy.abs() + 20.0 }
+        s.scene.paper = move paper
+        let wire = Wire { id: l.id, dx, dy, over, pale, coarse: f, print }
+        if at is .Some(k) { s.scene.inks.wires[k] = wire } else { s.scene.inks.wires.push(wire) }
+        fresh = true
+    }
+    for k in 0..s.scene.inks.wires.len() { if !s.scene.inks.wires[k].seen { w.release_image(s.scene.inks.wires[k].print.id) } }
+    s.scene.inks.wires.retain { o => o.seen }
+    fresh
+}
+
+priv fn blud.State.wires(s: blud.State, mut m: Marks, now: u64) {
+    let e = s.scene.world.eye(now)
+    for l in s.scene.leaves {
+        let .Some((c, alpha)) = s.curve(l, now) else { continue }
+        let .Some(k) = s.scene.inks.wires.find_index({ o => o.id == l.id }) else { continue }
+        let o = s.scene.inks.wires[k]
+        let at = e.screen(blud.world.Spot { x: c.x0, y: c.y0 - std.num.max(0.0 - o.dy, 0.0) - 10.0, w: o.dx, h: o.print.tall })
+        m.show(o.print, at.x, at.y, o.dx, e.zoom, alpha, rect(at.wider(8.0)))
+    }
+}
+
+priv fn blud.State.wire_comets(s: blud.State, mut m: Marks, now: u64) {
+    let e = s.scene.world.eye(now)
+    if e.zoom < 0.3 { return }
+    let f = std.num.max(s.scene.coarse, 1.0)
+    let rows: u64 = if f > 1.25 { 3 } else { 5 }
+    let half = (rows / 2).to_f32()
+    for l in s.scene.leaves {
+        if !(l.state is .Running | .Asking) { continue }
+        let .Some((c, alpha)) = s.curve(l, now) else { continue }
+        let blood = l.state is .Asking
+        let lap = ((now + l.id * 310_000_000) % 2_600_000_000).to_f32() / 2_600_000_000.0
+        let p = if blood || s.scene.world.calm { 0.95 } else { lap * 1.5 }
+        let n = std.num.max(((c.x1 - c.x0).abs() + (c.y1 - c.y0).abs() * 0.6) / (1.9 * f), 8.0).to_u64()
+        let ends = e.screen(blud.world.Spot { x: c.x1, y: c.y1, w: 0.0, h: 0.0 })
+        if ends.x < 0.0 || ends.x > m.w + 400.0 || ends.y < -200.0 || ends.y > m.h + 200.0 { continue }
+        for i in 0..n {
+            let t = i.to_f32() / n.to_f32()
+            let d = p - t
+            if d < 0.0 || d > 0.42 { continue }
+            let a = std.f32.pow(1.0 - d / 0.42, 1.4)
+            let (x, y) = c.at(t)
+            for r in 0..rows {
+                if (i + r) % 2 == 1 { continue }
+                let off = r.to_f32() - half
+                let side = 2.0 * (a * (1.0 - off.abs() / (half + 1.4))).sqrt() * f
+                if side < 0.3 * f { continue }
+                let ink = if d < 0.035 { s.look.text } else if blood { s.look.stamp } else { s.look.amber }
+                let q = e.screen(blud.world.Spot { x: x - side * 0.5, y: y + off * 1.6 * f - side * 0.5, w: side, h: side })
+                m.fill(rect(q), ink.with_alpha(alpha * (0.35 + 0.65 * a)))
+            }
+        }
+    }
+}
+
+priv fn blud.State.answers(s: blud.State, mut m: Marks, now: u64) {
+    for a in s.scene.answered {
+        let .Some(i) = s.scene.world.find(a.id) else { continue }
+        let e = s.scene.world.eye(now)
+        let at = e.screen(s.scene.world.rect(i, now))
+        let age = now - std.num.min(a.at, now)
+        let gone = if age > HOLD_NS { eased((age - HOLD_NS).to_f32() / WIPE_NS.to_f32()) } else { 0.0 }
+        if !(s.scene.world.kind(i) is .Full) { m.fill(ui.Rect { x: at.x + a.x * e.zoom, y: at.y + (a.y - 2.0) * e.zoom, w: std.num.max(at.w - a.x * e.zoom, 0.0), h: (blud.art.BIG + 5.0) * e.zoom }, s.look.desk) }
+        s.paper_at(mut m, a.word, at.x + a.x * e.zoom, at.y + a.y * e.zoom, e.zoom, pressed(a.at, now), gone)
+    }
+}
+
+priv fn blud.State.carried_title(s: blud.State, mut m: Marks, seen: Vec<blud.world.Seen>, now: u64) {
+    let .Some(o) = s.scene.carried else { return }
+    if now >= o.at + CARRY_NS { return }
+    let t = 1.0 - (now - std.num.min(o.at, now)).to_f32() / CARRY_NS.to_f32()
+    let p = 1.0 - t * t * t
+    for one in seen {
+        if one.id != o.id { continue }
+        let .Some(k) = s.scene.card_of(one.id, s.scene.world.kind(one.sheet)) else { return }
+        let c = s.scene.cards[k]
+        if c.title.id.is_none() || c.size <= 0.0 { return }
+        let small = 14.0 / c.size
+        let zoom = small + (one.zoom - small) * p
+        let x = o.x - blud.look.PAD * small
+        let at = ui.Rect { x: x + (one.at.x + m.ox - x) * p, y: o.y + (one.at.y + m.oy - o.y) * p, w: c.w * zoom, h: c.title.tall * zoom }
+        m.all.push(ui.PaintRect { at, fill: white(1.0), image: c.title.id, from: ui.Rect { x: 0.0, y: 0.0, w: c.w, h: c.title.tall }, within: ui.Rect { x: 0.0, y: 0.0, w: s.w, h: s.h } })
+        return
+    }
+}
+
+const VEIL: f32 = 60.0
+
+priv fn blud.State.soft_edges(s: blud.State, mut m: Marks, seen: Vec<blud.world.Seen>) {
+    if s.scene.world.free || s.scene.solo || s.scene.world.hold is .Some(_) || s.art.veil.is_none() { return }
+    let (w, h) = (m.w, s.scene.world.h)
+    let (left, right): (f32, f32) = (0.0, 0.0)
+    for one in seen {
+        let (from, to) = (one.at.x, one.at.x + one.at.w)
+        if from < 0.0 { left = std.num.max(left, std.num.min(0.0 - from, to)) }
+        if to > w { right = std.num.max(right, std.num.min(to - w, w - from)) }
+    }
+    for side in [(left, 0.0f32), (right, w - VEIL)] {
+        let strong = std.num.clamp(side.0 / 40.0, 0.0, 1.0)
+        if strong == 0.0 { continue }
+        let at = ui.Rect { x: side.1, y: 0.0, w: VEIL, h }
+        m.put(ui.PaintRect { at, fill: white(strong), image: s.art.veil, from: ui.Rect { x: if side.1 == 0.0 { 0.0 } else { 0.5 }, y: 0.0, w: 0.5, h: 1.0 } }, .Some(at))
+    }
+}
+
+pub fn blud.State.marks(s: blud.State, now: u64) -> Vec<ui.PaintRect> {
+    let w = s.scene.world.w
+    let h = s.scene.world.h
+    let part = s.turned()
+    let slip = s.slipped()
+    let left = std.num.max(s.w - w, 0.0) + slip
+    let m = Marks { ox: left + ((1.0 - part) * s.w).round(), oy: std.num.max(s.h - h, 0.0), w: if slip == 0.0 { w } else { s.w - left }, h }
+    m.all.push(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, fill: s.look.desk })
+    if s.over.open || s.scene.inks.scale == 0.0 || part == 0.0 { return m.all.clone() }
+    let seen = s.seen(now)
+    if s.scene.lifted() && !s.scene.world.free && s.scene.world.hold is .Some(o) && s.scene.world.want(o.id) is .Some(a) {
+        let slot = s.scene.world.eye(now).screen(a.at)
+        let crossed = seen.any { q => q.id != o.id && q.at.x < slot.x + 8.0 && q.at.right() > slot.x - 8.0 && q.at.y < slot.bottom() && q.at.bottom() > slot.y }
+        if !crossed { m.fill(ui.Rect { x: slot.x, y: slot.y, w: 2.0, h: slot.h }, s.look.line, 1.0) }
+    }
+    if s.scene.guide_x is .Some(x) { m.fill(ui.Rect { x: s.scene.world.eye(now).screen(blud.world.Spot { x, y: 0.0, w: 0.0, h: 0.0 }).x - 0.5, y: 0.0, w: 1.0, h }, s.look.line) }
+    if s.scene.guide_y is .Some(y) { m.fill(ui.Rect { x: 0.0, y: s.scene.world.eye(now).screen(blud.world.Spot { x: 0.0, y, w: 0.0, h: 0.0 }).y - 0.5, w, h: 1.0 }, s.look.line) }
+    s.wires(mut m, now)
+    let live = [o.id for o in s.live_in(seen, now)]
+    s.wire_comets(mut m, now)
+    let tails = s.tails(seen, now)
+    for one in seen {
+        s.sheet(mut m, one, live.contains(one.id), now)
+        s.comets(mut m, tails, one.id)
+    }
+    s.soft_edges(mut m, seen)
+    s.bursts(mut m, now)
+    s.answers(mut m, now)
+    s.carried_title(mut m, seen, now)
+    let Marks { all, .. } = move m
+    all
+}
+
+pub fn blud.State.sparkles(s: blud.State) -> bool {
+    if s.over.open || !s.here.visible || s.scene.world.calm || s.turned() == 0.0 { return false }
+    if s.tails(s.seen(s.scene.now), s.scene.now).any({ t => t.hue is .Amber }) { return true }
+    s.scene.leaves.any { l => l.state is .Running } || blud.lanes.sparkles(s)
+}
+
+pub fn blud.State.tend_plays(mut s: blud.State) {
+    let now = s.scene.now
+    s.scene.forget_plays()
+    s.look_again()
+    blud.lanes.pass(mut s)
+    let live = s.tails(s.seen(now), now)
+    for id in s.scene.ran {
+        if live.any({ t => t.id == id }) || s.scene.world.calm { continue }
+        let .Some(i) = s.tile_at(id) else { continue }
+        let .Some(k) = s.scene.world.find(id) else { continue }
+        if !(blud.forms.session_of(s, i).state() is .Fresh | .Seen) { continue }
+        let at = s.scene.world.rect(k, now)
+        s.scene.landed.push(Landed { x: at.x + blud.look.PAD + 40.0, y: at.y + (if s.scene.world.kind(k) is .Full { s.scene.world.sheets[k].brow - 30.0 } else { 36.0 }), at: now, green: true, id })
+    }
+    s.scene.ran = [t.id for t in live if t.hue is .Amber]
+}
+
+pub fn Scene.unanswer(mut c: Scene, tile: u64) { c.answered.retain { a => a.id != tile } }
+
+pub fn blud.State.answered_with(mut s: blud.State, tile: u64, word: u64) {
+    let x: f32 = blud.look.PAD
+    let y: f32 = 30.0
+    for c in s.scene.cards { if c.sheet == tile && c.stamp is .Some(p) && s.scene.world.find(tile) is .Some(i) && s.scene.world.sheets[i].faces.any({ f => f.kind == c.kind && f.w == c.w }) {
+        x = p.x
+        y = p.y
+    } }
+    if s.tile_at(tile) is .Some(i) && s.scene.world.find(tile) is .Some(k) && s.scene.world.kind(k) is .Full && s.tiles[i].asking.sheet.key != "" {
+        x = blud.look.PAD
+        y = s.scene.world.sheets[k].target().h - s.tiles[i].foot() + blud.look.GAP + blud.sheet.stamp_y(s.tiles[i])
+    }
+    s.scene.answered.retain { a => a.id != tile }
+    if !s.scene.world.calm { s.scene.answered.push(Answered { id: tile, at: s.scene.now, word, x, y }) }
+}
+
+pub fn blud.State.trace_feet<M>(mut s: blud.State, mut sh: ui.Window, w: ui.Scene<M>) needs { ui.WindowHost } {
+    let now = s.scene.now
+    let ox = s.w - s.scene.world.w
+    let oy = s.h - s.scene.world.h
+    for one in s.live(now) {
+        let kind: blud.world.Kind = .Full
+        if blud.changes.at(s, one.id) is .Some(k) {
+            s.trace_fields(mut sh, w, one, k)
+            continue
+        }
+        let i = s.tile_at(one.id) ?? continue
+        let tall = s.tiles[i].foot()
+        let face = s.scene.world.sheets[one.sheet].faces[0].w
+        let wide = s.tiles[i].w
+        s.trace_pane(mut sh, w, one, face)
+        if s.tiles[i].asking.fields.any({ f => f.shown }) {
+            if s.scene.cards.find_index({ c => c.sheet == one.id && c.kind == kind && c.w == face }) is .Some(k) { s.scene.cards[k].live = false }
+            continue
+        }
+        let at = ui.Rect { x: ox + one.at.x, y: oy + one.at.y + one.at.h - tall, w: wide, h: tall }
+        let art: Vec<ui.PaintRect> = []
+        let paper = std.mem.replace(mut s.scene.paper, ui.Picture.new())
+        sh.trace(w, at, mut paper, mut art)
+        if paper.marks().1 > 0 {
+            let k = s.scene.card(one.id, kind, face)
+            let says = "${paper.weigh()}"
+            if s.scene.cards[k].foots != says {
+                s.scene.cards[k].foot = Print { id: sh.keep_picture(s.scene.cards[k].foot.id, paper), tall }
+                s.scene.cards[k].foots = says
+                s.scene.cards[k].live = true
+                s.scene.cards[k].art = move art
+            }
+        }
+        s.scene.paper = move paper
+    }
+}
+
+priv fn blud.State.trace_pane<M>(mut s: blud.State, mut sh: ui.Window, w: ui.Scene<M>, one: blud.world.Seen, face: f32) needs { ui.WindowHost } {
+    let i = s.tile_at(one.id) ?? return
+    if blud.shared.pane_of(s, s.tiles[i]) is .None { return }
+    let r = blud.shared.place_in(s.tiles[i], one.at.h)
+    let art: Vec<ui.PaintRect> = []
+    let paper = std.mem.replace(mut s.scene.paper, ui.Picture.new())
+    sh.trace(w, ui.Rect { x: s.w - s.scene.world.w + one.at.x + r.x, y: s.h - s.scene.world.h + one.at.y + r.y, w: r.w, h: r.h }, mut paper, mut art)
+    let says = "${paper.weigh()} ${art.len()}"
+    let k = s.scene.card(one.id, .Full, face)
+    if paper.marks().1 > 0 && s.scene.cards[k].panes != says {
+        s.scene.cards[k].pane = Print { id: sh.keep_picture(s.scene.cards[k].pane.id, paper), tall: r.h }
+        s.scene.cards[k].panes = says
+        s.scene.cards[k].pane_art = move art
+    }
+    s.scene.paper = move paper
+}
+
+priv fn blud.State.feet(s: blud.State, mut v: ui.View<blud.Msg>, one: blud.world.Seen, i: u64) {
+    let t = s.tiles[i]
+    let h = t.foot()
+    let wide = t.w
+    let frame = blud.composer.Frame { listing: blud.mention.open(s, t.session), caret: s.typing == t.id && blud.ask.holds(s, t.id) is .None && !(s.sheet.open || s.palette.open || s.over.open), ..t.box(s.desk.focused() == .Some(t.id)) }
+    v.col_at("feet", one.id, blud.sidebar.at(one.at.x, one.at.y + one.at.h - h, wide, h)) { mut v =>
+        v.col("in", ui.Box { w: .Fixed(wide), h: .Fixed(h), gap: blud.look.GAP, pad: ui.Insets { left: blud.look.PAD - 6.0, right: blud.look.PAD - 6.0, top: blud.look.GAP } }) { mut v =>
+            blud.ask.draw(mut v, s, t)
+            blud.slash.draw(mut v, s, t)
+            blud.attach.shelf(mut v, s, t.session, blud.attach.inner(wide))
+            v.col("box", ui.Box { w: .Fixed(blud.attach.inner(wide)), h: .Hug, style: v.style(ui.Style { bg: .Some(s.look.raised), radius: blud.look.RADIUS }) }) { mut v =>
+                blud.composer.draw(mut v, "reply", t.draft, s.look, frame) { move e => t.write(s, move e, frame) }
+                blud.menu.words(mut v, s, t)
+            }
+        }
+    }
+}
+
+priv fn blud.State.over_text(s: blud.State, mut v: ui.View<blud.Msg>, one: blud.world.Seen, i: u64) {
+    let t = s.tiles[i]
+    if blud.menu.names(s, s.desk.session(t.id).to_owned(), .Header, t.id) {
+        let wide = std.num.min(one.at.w - t.beside - 40.0, 520.0)
+        v.col_at("names", one.id, blud.sidebar.at(one.at.x + blud.look.PAD - 6.0, one.at.y, wide, 30.0)) { mut v =>
+            v.col("in", ui.Box { w: .Fixed(wide), h: .Fixed(30.0) }) { mut v => blud.menu.name_field(mut v, s, blud.look.HEAD, 19.0) }
+        }
+    }
+    let brow = s.scene.world.sheets[one.sheet].brow
+    blud.shared.hung(mut v, s, t, one.at.x, one.at.y, one.at.h)
+    blud.pages.menus(mut v, s, t, one.at.x, one.at.y + brow, t.room())
+    if s.read.seek is .Some(q) && q.tile == t.id {
+        let wide = t.w
+        v.col_at("flows", one.id, blud.sidebar.at(one.at.x, one.at.y + brow - 38.0, wide, 40.0)) { mut v => blud.reading.field(mut v, s, q, wide) }
+    }
+}
+
+pub fn pens(s: blud.State, d: blud.composer.Draft, e: ui.InputEvent) -> Option<ui.Reply<blud.Msg>> {
+    if !(e.kind is .Move | .Leave) || d.grab is .Some(_) { return .None }
+    let on = e.kind is .Move
+    if s.scene.writes == on { .Some(.Pass) } else { .Some(.Send(.World(.Writes(on)))) }
+}
+
+pub fn passed(s: blud.State, e: ui.InputEvent) -> ui.Reply<blud.Msg> {
+    let .Wheel { dx, dy, precise } = e.kind else { return .Pass }
+    let x = e.rect.x + e.x - s.w + s.scene.world.w
+    let y = e.rect.y + e.y - s.h + s.scene.world.h
+    .Send(.World(.Wheel { dx, dy, x, y, precise, zoom: e.mods.cmd, aside: e.mods.opt || e.mods.shift }))
+}
+
+fn local(e: ui.InputEvent, r: ui.Rect) -> ui.InputEvent {
+    ui.InputEvent { kind: e.kind.clone(), x: e.x - r.x, y: e.y - r.y, rect: ui.Rect { x: e.rect.x + r.x, y: e.rect.y + r.y, w: r.w, h: r.h }, mods: e.mods, time_ns: e.time_ns, repeat: e.repeat }
+}
+
+priv fn blud.State.paged(s: blud.State, x: f32, y: f32) -> Option<(u64, ui.Rect)> {
+    let h = s.scene.world.hit(x, y, s.scene.now)?
+    if !(h.part is .Body) { return .None }
+    let i = s.tile_at(h.id)?
+    .Some((i, s.body_rect(i)?))
+}
+
+priv fn blud.State.page_rolls(s: blud.State, e: ui.InputEvent) -> Option<ui.Reply<blud.Msg>> {
+    if s.pages.leaves.is_empty() { return .None }
+    let (i, r) = s.paged(e.x, e.y)?
+    blud.pages.rolls(s, s.tiles[i], r.h, local(e, r))
+}
+
+priv fn blud.State.page_hears(s: blud.State, e: ui.InputEvent) -> Option<ui.Reply<blud.Msg>> {
+    if s.pages.held is .Some(_) || e.kind is .Leave {
+        let on = blud.figures.block_of(if s.pages.held is .Some(_) { s.pages.focus.clone() } else { s.pages.hot.clone() })
+        for t in 0..s.tiles.len() {
+            if !(s.tiles[t].flow.find(on) is .Some(_)) { continue }
+            let r = s.body_rect(t)?
+            return blud.pages.hears(s, s.tiles[t], r.h, local(e, r))
+        }
+        return .None
+    }
+    if s.paged(e.x, e.y) is .Some(at) { return blud.pages.hears(s, s.tiles[at.0], at.1.h, local(e, at.1)) }
+    if s.pages.warm != "" { .Some(.Send(.Page(.Warm("")))) } else { .None }
+}
+
+priv fn blud.State.pill_hears(s: blud.State, e: ui.InputEvent) -> Option<ui.Reply<blud.Msg>> {
+    if s.scene.hand != Hand.None || s.read.press is .Some(_) || !(e.kind is .Down { .. } | .Move) { return .None }
+    let (i, r) = s.paged(e.x, e.y)?
+    let near = local(e, r)
+    let f = s.tiles[i].flow
+    if !f.away(r.h) { return .None }
+    let at = f.latest(s.tiles[i].w, r.h)
+    if near.x < at.x || near.x >= at.x + at.w || near.y < at.y || near.y >= at.y + at.h { return .None }
+    if e.kind is .Move && s.pages.warm != "" { return .Some(.Send(.Page(.Warm("")))) }
+    if e.kind is .Down { button, .. } && !(button is .Left) { return .None }
+    .Some(blud.reading.hear(s, s.tiles[i], r.h, near))
+}
+
+priv fn blud.State.body_hears(s: blud.State, e: ui.InputEvent) -> Option<ui.Reply<blud.Msg>> {
+    if e.kind is .Wheel { .. } { return s.page_rolls(e) }
+    if s.changes_hears(e) is .Some(said) { return .Some(said.clone()) }
+    if s.tag_hears(e) is .Some(said) { return .Some(said.clone()) }
+    if !(e.kind is .Down { .. } | .Move | .Up { .. } | .Cancel | .Leave) { return .None }
+    if s.pill_hears(e) is .Some(said) { return .Some(said.clone()) }
+    if s.scene.hand is .None && s.page_hears(e) is .Some(said) { return .Some(said.clone()) }
+    let held: Option<u64> = if s.read.press is .Some(p) { s.tile_at(p.tile) } else { .None }
+    let i = if held is .Some(k) { k } else {
+        if s.scene.hand != Hand.None { return .None }
+        if e.kind is .Leave {
+            let .Some(o) = s.read.over else { return .None }
+            let k = s.tile_at(o.tile)?
+            return .Some(blud.reading.hear(s, s.tiles[k], 0.0, e))
+        }
+        let hit = s.scene.world.hit(e.x, e.y, s.scene.now)
+        let inside: Option<u64> = if hit is .Some(h) && h.part is .Body && s.scene.world.hold is .None { s.tile_at(h.id) } else { .None }
+        let .Some(k) = inside else {
+            if e.kind is .Move && s.read.over is .Some(_) { return .Some(.Send(.Read(.Out))) }
+            return .None
+        }
+        k
+    }
+    let r = s.body_rect(i)?
+    if held is .None && (e.y < r.y || e.y >= r.y + r.h || e.x >= r.x + r.w) { return if e.kind is .Move && s.read.over is .Some(_) { .Some(.Send(.Read(.Out))) } else { .None } }
+    let near = local(e, r)
+    if e.kind is .Down { button, .. } && button is .Left {
+        for p in blud.attach.hung_at(s, s.tiles[i], s.tiles[i].flow.offset, r.h) {
+            if near.x >= p.at.x && near.x < p.at.x + p.at.w && near.y >= p.at.y && near.y < p.at.y + p.at.h { return .Some(.Send(if p.lost { .Shot(.Open { key: p.key.clone(), name: p.name.clone() }) } else { .Figure(.Open { tile: s.tiles[i].id, key: blud.figures.from_id(p.key).key() }) })) }
+        }
+    }
+    if e.kind is .Down { button, .. } && !(button is .Left) { return .None }
+    let said = blud.reading.hear(s, s.tiles[i], r.h, near)
+    .Some(move said)
+}
+
+priv fn blud.State.menu_at(s: blud.State, e: ui.InputEvent) -> ui.Reply<blud.Msg> {
+    let hit = s.scene.world.hit(e.x, e.y, s.scene.now)
+    if hit is .Some(h) {
+        if blud.lanes.menu_at(s, h, e) is .Some(m) { return .Send(m) }
+        if h.id >= blud.board.NAMES {
+            for w in s.desk.spaces { if blud.board.NAMES + w.id == h.id && w.project != "" { return .Send(.Menu(.Show { about: .Project(w.project.clone()), spot: .Loose, x: e.rect.x + e.x, y: e.rect.y + e.y })) } }
+            return .Take
+        }
+        if s.scene.leaf(h.id) is .Some(l) {
+            let id = s.scene.leaves[l].thread.clone()
+            return if id == "" || s.session(id) is .None { .Take } else { .Send(blud.menu.show_at(s, id, .Loose, e)) }
+        }
+        if h.part is .Body && blud.changes.at(s, h.id) is .Some(k) && s.sheet_body(k) is .Some(r) && s.work.changes[k].about(e.x - r.x, e.y - r.y) is .Some(f) {
+            return .Send(.Menu(.Show { about: .File { tile: h.id, file: f.0, row: f.1 }, spot: .Loose, x: e.rect.x + e.x, y: e.rect.y + e.y }))
+        }
+        return .Send(blud.menu.show_at(s, s.desk.session(h.id).to_owned(), .Header, e))
+    }
+    if s.free() { .Send(.Menu(.Show { about: .Canvas, spot: .Loose, x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Take }
+}
+
+priv fn blud.State.shut_at(s: blud.State, e: ui.InputEvent) -> ui.Reply<blud.Msg> {
+    let .Some(h) = s.scene.world.hit(e.x, e.y, s.scene.now) else { return .Take }
+    if h.part is .Body || h.id >= blud.board.NAMES || s.scene.leaf(h.id) is .Some(_) { .Take } else { .Send(.Close(h.id)) }
+}
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State, tell: (Event) -> ui.Reply<blud.Msg>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let w = s.scene.world.w
+    let h = s.scene.world.h
+    v.stack("world", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
+        for one in s.live(s.scene.now) {
+            if blud.changes.at(s, one.id) is .Some(k) {
+                blud.changes.fields(mut v, s, k, one.at.x, one.at.y)
+            } else if s.tile_at(one.id) is .Some(i) {
+                s.feet(mut v, one, i)
+                s.over_text(mut v, one, i)
+            }
+        }
+    }
+    v.on_input() { move e =>
+        let told: Option<ui.Reply<blud.Msg>> = if e.kind is .Move { .Some(tell(.Move { x: e.x, y: e.y })) } else if e.kind is .Leave { .Some(tell(.Out)) } else { .None }
+        if s.body_hears(e) is .Some(said) { return said.clone() }
+        match e.kind {
+            .Down { button, clicks } => if button is .Right { s.menu_at(e) } else if button is .Middle { s.shut_at(e) } else { tell(.Press { x: e.x, y: e.y, clicks: if button is .Left { clicks } else { 1 } }) }
+            .Move | .Leave => if move told is .Some(r) { r.clone() } else { .Take }
+            .Up { .. } | .Cancel => .Send(.World(.Lift))
+            .Wheel { dx, dy, precise } => tell(.Wheel { dx, dy, x: e.x, y: e.y, precise, zoom: e.mods.cmd, aside: e.mods.opt || e.mods.shift })
+            _ => {
+                if s.scene.hushed && e.kind is .Focus | .Blur { return .Take }
+                if blud.pages.keyed(s, e) is .Some(said) { return said.clone() }
+                if blud.shared.keyed(s, e) is .Some(said) { return said.clone() }
+                let .Some(t) = s.desk.focused() else { return .Pass }
+                if e.kind is .Text { text } && s.read.seek is .Some(q) && q.tile == t && s.lands == blud.reading.field_id(t) { return .Send(.Read(.Add(text.clone()))) }
+                if blud.changes.at(s, t) is .Some(k) { return blud.changes.hear(s, s.work.changes[k], e) }
+                if blud.ask.typing(s, t, e) is .Some(said) { return said.clone() }
+                if s.tile_at(t) is .Some(i) { s.tiles[i].write(s, move e, s.tiles[i].box(true)) } else { .Pass }
+            }
+        }
+    }
+}
+
+pub fn blud.State.every_mark(s: blud.State, now: u64, runs: Vec<blud.ink.Run>) -> Vec<ui.PaintRect> {
+    let all = s.marks(now)
+    for m in blud.ink.marks(s, runs) { all.push(m) }
+    all
+}
+
+pub fn overlay(mut v: ui.View<blud.Msg>, s: blud.State, runs: Vec<blud.ink.Run>) {
+    v.stack("marks", ui.Box { h: .Fill, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        if !v.is_probe { for m in s.every_mark(s.scene.now, runs) { let _ = v.paint_rect(m) } }
+        if !s.scene.quick { v.draw_until(s.until() * s.scene.slow) }
+    }
+}

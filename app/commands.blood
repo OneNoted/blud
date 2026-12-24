@@ -40,7 +40,7 @@ pub struct Selection {
 @derive(Eq, Show)
 pub enum Place {
     Root
-    NewTree { base: str, fetch: bool }
+    NewTree { base: str, fetch: bool, branch: str = "" }
     Tree { path: str, branch: str }
 }
 
@@ -84,6 +84,7 @@ pub enum Act {
     Fork { from: str, to: str, run: str, title: str }
     Side { from: str, to: str }
     Unused(str)
+    Unwatch { thread: str, host: str, repository: str, number: u64 }
 }
 
 @derive(Eq, Show)
@@ -258,8 +259,9 @@ priv fn put_place(mut w: std.json.Writer, p: Place) {
     w.field_object("workspaceStrategy") { mut w =>
         match p {
             .Root => w.field_str("type", "root")
-            .NewTree { base, fetch } => {
+            .NewTree { base, fetch, branch } => {
                 w.field_str("type", "worktree")
+                if !branch.is_empty() { w.field_str("branch", branch) }
                 if !base.trim_view().is_empty() {
                     w.field_str("baseRef", base)
                     w.field_bool("startFromOrigin", fetch)
@@ -404,14 +406,6 @@ pub fn unsettle(thread: str) -> Call needs { std.sys.Random } fails { std.os.Err
     command("thread.unsettle", thread) { mut w => w.field_str("reason", "user") }?
 }
 
-pub fn snooze(thread: str, until: i64) -> Call needs { std.sys.Random } fails { std.os.Errno } {
-    command("thread.snooze", thread) { mut w => w.field_str("snoozedUntil", stamp(until)) }?
-}
-
-pub fn unsnooze(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
-    command("thread.unsnooze", thread) { mut w => w.field_str("reason", "user") }?
-}
-
 pub fn pin(thread: str, order: str = "") -> Call needs { std.sys.Random } fails { std.os.Errno } {
     command("thread.pin", thread) { mut w => if !order.is_empty() { w.field_str("orderKey", order) } }?
 }
@@ -481,6 +475,18 @@ pub fn fork_side(from: str, to: str) -> Call needs { std.sys.Random } fails { st
     fork(from, to, "Side chat") { mut w => put_side_point(mut w) }?
 }
 
+pub fn rewind(thread: str, scope: str, point: str, files: bool) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("checkpoint.rollback", thread) { mut w =>
+        w.field_str("scopeId", scope)
+        w.field_str("checkpointId", point)
+        w.field_bool("restoreFiles", files)
+    }?
+}
+
+pub fn retry_run(thread: str, run: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("prepared-run.retry", thread) { mut w => w.field_str("runId", run) }?
+}
+
 pub fn drop_unused(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } {
     command("thread.delete", thread) { mut w => w.field_bool("onlyIfUnused", true) }?
 }
@@ -492,6 +498,7 @@ pub fn Act.call(a: Act) -> Call needs { std.sys.Random } fails { std.os.Errno } 
         .Fork { from, to, run, title } => fork_run(from, to, run, title)?
         .Side { from, to } => fork_side(from, to)?
         .Unused(thread) => drop_unused(thread)?
+        .Unwatch { thread, host, repository, number } => unwatch(thread, host, repository, number)?
     }
 }
 
@@ -581,9 +588,104 @@ pub fn full_diff(thread: str, last_turn: u64) -> Call {
     }
 }
 
+pub fn loose_diff(folder: str) -> Call {
+    read("review.getDiffPreview") { mut w =>
+        w.field_str("cwd", folder)
+        w.field_str("sourceKind", "working-tree")
+    }
+}
+
+pub fn read_file(folder: str, path: str) -> Call {
+    read("projects.readFile") { mut w =>
+        w.field_str("cwd", folder)
+        w.field_str("relativePath", path)
+    }
+}
+
+pub fn folder_status(folder: str) -> Call { read("vcs.refreshStatus") { mut w => w.field_str("cwd", folder) } }
+
+pub fn find_files(folder: str, query: str, limit: u64) -> Call {
+    read("projects.searchEntries") { mut w =>
+        w.field_str("cwd", folder)
+        w.field_str("query", cut(query.trim_view(), 256))
+        w.field_u64("limit", limit)
+    }
+}
+
+pub fn look_for_tools(instance: str, folder: str) -> Call {
+    read("server.refreshProviders") { mut w =>
+        w.field_str("instanceId", instance)
+        w.field_str("cwd", folder)
+        w.field_bool("workspaceSnapshotsOnDemand", true)
+    }
+}
+
+pub fn switch_branch(folder: str, name: str) -> Call {
+    read("vcs.switchRef") { mut w =>
+        w.field_str("cwd", folder)
+        w.field_str("refName", name)
+    }
+}
+
+pub fn make_branch(folder: str, name: str) -> Call {
+    read("vcs.createRef") { mut w =>
+        w.field_str("cwd", folder)
+        w.field_str("refName", name)
+        w.field_bool("switchRef", true)
+    }
+}
+
+pub fn cancel_setup(thread: str) -> Call { read("worktreeSetup.cancel") { mut w => w.field_str("threadId", thread) } }
+
+pub fn watch_setup(thread: str) -> Call {
+    read("subscribeWorktreeSetup") { mut w =>
+        w.field_str("threadId", thread)
+        w.field_bool("includeProjectCheck", true)
+    }
+}
+
+pub fn pull_branch(folder: str) -> Call { read("vcs.pull") { mut w => w.field_str("cwd", folder) } }
+
+priv fn put_words(mut w: std.json.Writer, name: str, all: Vec<str>) { w.field_array(name) { mut w => for f in all { w.str(f) } } }
+
+priv fn put_line(mut w: std.json.Writer, line: u64) { w.field_object("position") { mut w => if line > 0 { w.field_u64("line", line) } } }
+
+pub fn run_git(r: blud.git.Run) -> Call {
+    read("git.runStackedAction") { mut w =>
+        w.field_str("actionId", r.id)
+        w.field_str("cwd", r.folder)
+        w.field_str("action", r.action)
+        if r.message != "" { w.field_str("commitMessage", cut(r.message, 10_000)) }
+        if r.fresh { w.field_bool("featureBranch", true) }
+        if r.branch != "" { w.field_str("expectedBranch", r.branch) }
+        if !r.files.is_empty() { put_words(mut w, "filePaths", r.files) }
+        w.field_str("threadId", r.thread)
+    }
+}
+
+pub fn open_editor(target: str, editor: str, line: u64, root: str) -> Call {
+    read("shell.openInEditor") { mut w =>
+        w.field_str("cwd", target)
+        w.field_str("editor", editor)
+        put_line(mut w, line)
+        if root != "" { w.field_str("projectRoot", root) }
+    }
+}
+
 pub fn family(thread: str) -> Call {
     read("orchestration.getThreadFamily") { mut w => w.field_str("threadId", thread) }
 }
+
+pub fn unwatch(thread: str, host: str, repository: str, number: u64) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.pull-request.watch", thread) { mut w =>
+        w.field_str("host", host)
+        w.field_str("repository", repository)
+        w.field_u64("number", number)
+        w.field_bool("watching", false)
+    }?
+}
+
+pub fn force(thread: str) -> Call { read("orchestration.forceStopThread") { mut w => w.field_str("threadId", thread) } }
 
 pub fn turn_item(thread: str, item: str) -> Call {
     read("orchestration.getTurnItem") { mut w =>
@@ -631,14 +733,6 @@ pub fn archived() -> Call { read("orchestration.getArchivedShellSnapshot") { _ =
 
 pub fn config() -> Call { read("server.getConfig") { _ => () } }
 
-pub fn watch_config() -> Call {
-    read("subscribeServerConfig") { mut w => w.field_bool("omitKeybindings", true) }
-}
-
-pub fn refresh_models() -> Call {
-    read("server.refreshProviders") { mut w => w.field_bool("modelCatalogOnly", true) }
-}
-
 pub fn refs(folder: str, query: str = "", cursor: u64 = 0) -> Call {
     read("vcs.listRefs") { mut w =>
         w.field_str("cwd", folder)
@@ -655,16 +749,6 @@ pub fn search(query: str, limit: u64 = 20, older_before: i64 = 0) -> Option<Call
         w.field_str("query", words)
         w.field_u64("limit", std.num.clamp(limit, 1, 50))
         if older_before > 0 { w.field_str("olderSettledBefore", stamp(older_before)) }
-    })
-}
-
-pub fn find(thread: str, query: str, index: u64 = 0) -> Option<Call> {
-    let words = cut(query.trim_view(), 200).trim()
-    if words.is_empty() { return .None }
-    .Some(read("orchestration.searchThread") { mut w =>
-        w.field_str("threadId", thread)
-        w.field_str("query", words)
-        w.field_u64("index", index)
     })
 }
 
@@ -698,6 +782,23 @@ pub struct Model {
 }
 
 @derive(Eq, Show)
+pub struct Order {
+    pub name: str = ""
+    pub note: str = ""
+    pub hint: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Skill {
+    pub name: str = ""
+    pub label: str = ""
+    pub note: str = ""
+    pub scope: str = ""
+    pub hand: bool = false
+    pub agent: bool = false
+}
+
+@derive(Eq, Show)
 pub struct Provider {
     pub id: str = ""
     pub driver: str = ""
@@ -708,6 +809,9 @@ pub struct Provider {
     pub why: str = ""
     pub runtimes: Vec<Runtime> = []
     pub models: Vec<Model> = []
+    pub commands: Vec<Order> = []
+    pub skills: Vec<Skill> = []
+    pub rewinds: bool = true
 }
 
 @derive(Eq, Show)
@@ -828,6 +932,33 @@ priv fn driver_name(driver: str) -> str {
     }
 }
 
+pub fn read_orders(c: std.json.Cursor) -> Vec<Order> fails { std.json.Bad } {
+    let out: Vec<Order> = []
+    let each = c
+    while each.next_elem()? is .Some(o) {
+        let hint = if o.opt_field("input")? is .Some(i) { i.str_or("hint", "")? } else { "" }
+        out.push(Order { name: o.str_or("name", "")?, note: o.str_or("description", "")?, hint })
+    }
+    out
+}
+
+pub fn read_skills(c: std.json.Cursor) -> Vec<Skill> fails { std.json.Bad } {
+    let out: Vec<Skill> = []
+    let each = c
+    while each.next_elem()? is .Some(k) {
+        if !k.bool_or("enabled", true)? { continue }
+        out.push(Skill {
+            name: k.str_or("name", "")?
+            label: k.str_or("displayName", "")?
+            note: k.str_or("shortDescription", k.str_or("description", "")?)?
+            scope: k.str_or("scope", "")?
+            hand: k.bool_or("userInvocationOnly", false)?
+            agent: !k.bool_or("userInvocable", true)?
+        })
+    }
+    out
+}
+
 priv fn read_provider(c: std.json.Cursor) -> Provider fails { std.json.Bad } {
     let p = Provider {}
     let on = false
@@ -855,6 +986,9 @@ priv fn read_provider(c: std.json.Cursor) -> Provider fails { std.json.Bad } {
                 let one = f.value
                 while one.next_elem()? is .Some(m) { p.models.push(read_model(m)?) }
             }
+            "slashCommands" => p.commands = read_orders(f.value)?
+            "skills" => p.skills = read_skills(f.value)?
+            "supportsConversationRollback" => p.rewinds = yes(f.value)?
             "subProviders" => {
                 let one = f.value
                 while one.next_elem()? is .Some(s) {

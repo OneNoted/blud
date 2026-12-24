@@ -1,5 +1,18 @@
 namespace blud.thread
 
+priv fn Tally.actions(t: Tally) -> u32 { t.commands + t.edits + t.searches + t.webs + t.tools }
+
+priv fn Thread.checkpoint(t: Thread, run: str) -> Option<view Checkpoint> {
+    let i = t.checkpoints.len()
+    while i > 0 {
+        i -= 1
+        if t.checkpoints[i].run == run && t.checkpoints[i].state != "stale" { return t.checkpoints.get_view(i) }
+    }
+    .None
+}
+
+priv fn Thread.resume(t: Thread) -> Option<u64> { if t.loaded && !t.lost { .Some(t.sequence) } else { .None } }
+
 priv fn feed(mut t: Thread, json: str) -> bool fails { std.json.Bad } {
     let .Some(e) = decode(std.json.Cursor.new(json))? else { return false }
     t.apply(move e)
@@ -327,6 +340,17 @@ test "a rolled back run leaves and inherited rows stay" {
     assert t.lines.len() == 1 && t.row(0).inherited
 }
 
+test "a command you declined never ran, and one your stop ended did not fail" {
+    let ask = r#""type":"run_interrupt_request","message":"Stop""#
+    let off = item("a", "run-1", 1, "cancelled", r#""type":"command_execution","input":"rm -rf x","output":"""#).replace(r#""completedAt":null"#, r#""completedAt":"2026-06-20T00:00:01.000Z""#)
+    let cut = item("b", "run-1", 3, "failed", r#""type":"command_execution","input":"sleep 90","output":"","exitCode":130"#)
+    let bad = item("c", "run-2", 7, "failed", r#""type":"command_execution","input":"false","output":"","exitCode":1"#)
+    let t = opened([turn("run-1", 1, "interrupted", true), turn("run-2", 2, "completed", true)], [shown("local", off), shown("local", reply("m", "run-1", 2, "Next.")), shown("local", cut), shown("local", item("w", "run-1", 4, "completed", ask).replace(r#""startedAt":"2026-06-20T00:00:00.000Z""#, r#""startedAt":"2026-06-20T00:00:09.000Z""#)), shown("local", bad)])?
+    let tales = [t.tale(i) for i in 0..t.lines.len() if t.lines[i].steps]
+    assert tales.len() == 3 && tales[0].declined == 1 && tales[0].ran.commands == 0 && tales[0].failed == 0
+    assert tales[1].stopped == 1 && tales[1].failed == 0 && tales[2].failed == 1 && tales[2].stopped == 0
+}
+
 test "a stop shows only when someone asked for it" {
     let stopped = item("x", "run-1", 2, "completed", r#""type":"run_interrupt_result","message":"Interrupted""#)
         .replace(r#""nodeId":null"#, r#""nodeId":"node-1""#)
@@ -335,7 +359,7 @@ test "a stop shows only when someone asked for it" {
     assert feed(mut quiet, event(2, "run-attempt.updated", attempt))? && quiet.len() == 0
     let wanted = item("w", "run-1", 1, "completed", r#""type":"run_interrupt_request","message":"Stop""#)
     let loud = opened([turn("run-1", 1, "running", true)], [shown("local", wanted), shown("local", stopped)])?
-    assert !feed(mut loud, event(2, "run-attempt.updated", attempt))? && ids(loud) == "w x"
+    assert !feed(mut loud, event(2, "run-attempt.updated", attempt))? && ids(loud) == "x"
 }
 
 test "a long output keeps its tail and an omitted one keeps what was heard" {
@@ -840,7 +864,7 @@ test "a stop stays shown while one of its two requests still stands" {
     ])?
     let _ = feed(mut t, event(2, "run-attempt.updated", attempt))?
     let _ = feed(mut t, event(3, "turn-item.updated", item("w", "run-1", 2, "cancelled", ask)))?
-    assert ids(t) == "v w x"
+    assert ids(t) == "x"
     let _ = feed(mut t, event(4, "turn-item.updated", item("v", "run-1", 1, "cancelled", ask)))?
     assert ids(t) == "v w"
 }
@@ -870,4 +894,16 @@ test "a message sent to the user mid turn reads as the agent's own words" {
         let t = opened([turn("r1", 1, "running", true)], [shown("local", item("b", "r1", 2, "completed", "\"type\":\"dynamic_tool\",$rest"))]) ?? Thread.new("x")
         assert t.lines[0].steps
     }
+}
+
+test "a lone tool step is named while it is closed" {
+    let step = item("b", "r1", 2, "completed", "\"type\":\"dynamic_tool\",\"toolName\":\"t3-code.t3_thread_list\",\"input\":{}")
+    let t = opened([turn("r1", 1, "completed", true)], [shown("local", step.clone())]) ?? Thread.new("x")
+    let f = blud.transcript.Flow.new()
+    f.follow(t, 80)
+    assert f.sheet(t, 0).text.contains("listed sessions")
+    let two = opened([turn("r1", 1, "completed", true)], [shown("local", step.clone()), shown("local", item("c", "r1", 3, "completed", "\"type\":\"dynamic_tool\",\"toolName\":\"Read\",\"input\":{}"))]) ?? Thread.new("x")
+    let g = blud.transcript.Flow.new()
+    g.follow(two, 80)
+    assert g.sheet(two, 0).text.contains("listed sessions, read a file")
 }

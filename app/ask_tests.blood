@@ -61,6 +61,8 @@ priv fn write(mut s: blud.State, text: str) {
 
 priv fn enter(mut s: blud.State) { send(mut s, .Write { tile: s.tiles[at(s)].id, event: event(.Key { key: .Enter, repeat: false }) }) }
 
+priv fn ctrl_enter(mut s: blud.State) { send(mut s, .Write { tile: s.tiles[at(s)].id, event: ui.InputEvent { mods: ui.Mods { cmd: true }, ..event(.Key { key: .Enter, repeat: false }) } }) }
+
 priv fn jobs(s: blud.State) -> Vec<Job> {
     let out: Vec<Job> = []
     for e in s.out { if e is .Ask { job, .. } { out.push(job.clone()) } }
@@ -82,11 +84,80 @@ priv fn sent(s: blud.State) -> Vec<(str, str, str)> {
 
 const PAIR: str = r#""type":"user_input_request","requestId":"r","questions":[{"id":"0","header":"Colour","question":"Which colour?","options":[{"label":"Red","description":"Red"},{"label":"Blue","description":"Blue","value":"b"}]},{"id":"1","header":"Text","question":"What does it say?","options":[]}]"#
 
+test "a number that was picked a while ago is not part of what you write next" {
+    let s = desk(whole([], []))
+    heard_as(mut s, "s7", whole([local(row("q", 1, PAIR))], [wish("r", "user_input", LIVE)]))
+    let i = at(s)
+    rest(mut s)
+    write(mut s, "1")
+    assert picks_for(s.tiles[i], "s7 r 0") == ["Red"]
+    s.scene.now += 2_000_000_000
+    write(mut s, "dark")
+    assert s.tiles[i].draft.text == "dark" && picks_for(s.tiles[i], "s7 r 0").is_empty()
+}
+
+const OPEN: str = r#""type":"user_input_request","requestId":"r","questions":[{"id":"0","header":"Name","question":"Name it","options":[]}]"#
+
+test "a question never takes the box from words you are writing, and enter sends them as a message" {
+    let s = desk(whole([], []))
+    s.scene.now = 5_000_000_000
+    write(mut s, "please also check")
+    heard_as(mut s, "s7", whole([local(row("q", 1, OPEN))], [wish("r", "user_input", LIVE)]))
+    let i = at(s)
+    rest(mut s)
+    write(mut s, " the big files")
+    assert s.tiles[i].draft.text == "please also check the big files" && s.tiles[i].asking.owner == "" && s.tiles[i].asking.front.key == "s7 r"
+    assert s.tiles[i].asking.sheet.hint == "enter sends this as a message, alt y answers"
+    enter(mut s)
+    assert sent(s) == [("s7", "please also check the big files", "")] && jobs(s).is_empty()
+    assert s.tiles[i].asking.owner == ""
+    s.scene.now += 2_000_000_000
+    rest(mut s)
+    assert s.tiles[i].asking.owner == "s7 r 0"
+    write(mut s, "Winter")
+    enter(mut s)
+    assert jobs(s) == [.Answer { thread: "s7", request: "r", answers: [blud.commands.Answer { question: "0", picks: ["Winter"] }], on: "0" }]
+}
+
+test "a question gets the box when you ask for it, and gives it back" {
+    let s = desk(whole([], []))
+    write(mut s, "half")
+    heard_as(mut s, "s7", whole([local(row("q", 1, OPEN))], [wish("r", "user_input", LIVE)]))
+    let i = at(s)
+    rest(mut s)
+    press(mut s, .Yes)
+    assert s.tiles[i].asking.owner == "s7 r 0" && s.tiles[i].draft.text == "" && s.drafts.get_cloned_str("s7") == .Some("half")
+    write(mut s, "Win")
+    press(mut s, .Untake("s7 r"))
+    assert s.tiles[i].asking.owner == "" && s.tiles[i].draft.text == "half"
+    press(mut s, .Take("s7 r"))
+    assert s.tiles[i].draft.text == "Win"
+}
+
+test "an answer never reaches another agent when somebody else answers first" {
+    let two = OPEN.replace("\"r\"", "\"r2\"").replace("Name it", "Name the other")
+    let s = desk(whole([local(row("q", 1, OPEN)), local(row("p", 2, two))], [wish("r", "user_input", LIVE), wish("r2", "user_input", LIVE)]))
+    let i = at(s)
+    rest(mut s)
+    write(mut s, "I would call it")
+    assert s.tiles[i].asking.owner == "s7 r 0"
+    heard_as(mut s, "s7", whole([local(row("p", 2, two))], [wish("r2", "user_input", LIVE)]))
+    write(mut s, " Winter")
+    assert s.tiles[i].asking.owner == "" && s.tiles[i].draft.text == "I would call it Winter" && s.tiles[i].asking.front.key == "s7 r2"
+    rest(mut s)
+    enter(mut s)
+    assert jobs(s).is_empty() && sent(s).is_empty() && s.tiles[i].draft.text == "I would call it Winter"
+    enter(mut s)
+    assert jobs(s).is_empty() && sent(s) == [("s7", "I would call it Winter", "")]
+}
+
 test "the reply box answers and the half-written reply comes back" {
     let s = desk(whole([], []))
     write(mut s, "one more thing")
     heard_as(mut s, "s7", whole([local(row("q", 1, PAIR))], [wish("r", "user_input", LIVE)]))
     let i = at(s)
+    assert s.tiles[i].draft.text == "one more thing"
+    press(mut s, .Take("s7 r"))
     assert s.tiles[i].draft.text == "" && s.tiles[i].asking.kept == "one more thing" && s.drafts.get_cloned_str("s7") == .Some("one more thing")
     enter(mut s)
     assert s.tiles[i].asking.at == 0 && s.tiles[i].asking.said == ""
@@ -151,13 +222,19 @@ priv fn command(options: str) -> str { """
     "type":"approval_request","requestId":"r","requestKind":"command","prompt":"rm -rf build"$options
     """ }
 
-test "words typed at an approval are a reason, or are sent once it is declined" {
+test "enter never decides an approval, ctrl enter declines it and sends the words" {
+    let s = desk(whole([local(row("a", 1, command("")))], [wish("r", "command", LIVE)]))
+    rest(mut s)
+    write(mut s, "also this")
+    assert s.tiles[at(s)].asking.sheet.hint.starts_with("enter sends") && s.tiles[at(s)].asking.sheet.buttons.any({ b => b.label == "decline and say this" })
+    enter(mut s)
+    assert jobs(s).is_empty() && sent(s) == [("s7", "also this", "")] && s.tiles[at(s)].asking.front.key == "s7 r"
     let s = desk(whole([local(row("a", 1, command("")))], [wish("r", "command", REASONS)]))
     write(mut s, "keep it")
-    enter(mut s)
+    ctrl_enter(mut s)
     assert s.out.is_empty() && s.tiles[at(s)].draft.text == "keep it"
     rest(mut s)
-    enter(mut s)
+    ctrl_enter(mut s)
     assert jobs(s) == [.Decide { thread: "s7", request: "r", decision: "decline", why: "keep it" }]
     done_with(mut s)
     assert s.tiles[at(s)].draft.text == "" && sent(s).is_empty()
@@ -165,10 +242,8 @@ test "words typed at an approval are a reason, or are sent once it is declined" 
     let s = desk(whole(two, [wish("r", "command", LIVE), wish("r2", "command", LIVE)]))
     rest(mut s)
     write(mut s, "keep it")
-    enter(mut s)
+    ctrl_enter(mut s)
     assert jobs(s) == [.Decide { thread: "s7", request: "r", decision: "decline" }] && sent(s).is_empty()
-    done_with(mut s)
-    assert jobs(s) == [.Decide { thread: "s7", request: "r2", decision: "decline" }] && sent(s).is_empty()
     done_with(mut s)
     assert sent(s) == [("s7", "keep it", "")] && s.tiles[at(s)].draft.text == ""
 }
@@ -177,7 +252,7 @@ test "a request that arrives meanwhile keeps the message back" {
     let s = desk(whole([local(row("a", 1, command("")))], [wish("r", "command", LIVE)]))
     rest(mut s)
     write(mut s, "keep it")
-    enter(mut s)
+    ctrl_enter(mut s)
     let later: Vec<str> = [local(row("a", 1, command(""))), local(row("b", 2, command("").replace("\"r\"", "\"new\"")))]
     heard_as(mut s, "s7", whole(later, [wish("r", "command", LIVE), wish("new", "command", LIVE)]))
     done_with(mut s)
@@ -191,7 +266,7 @@ test "alt y takes only an accept that was offered and every other choice is show
     press(mut s, .Yes)
     assert s.out.is_empty()
     let sheet = s.tiles[at(s)].asking.sheet
-    assert [b.label.clone() for b in sheet.buttons] == ["decline", "always in this project", "cancel"]
+    assert [b.label.clone() for b in sheet.buttons] == ["decline", "always in this project", "decline and stop"]
     assert sheet.lines.any { l => l.words.contains("Applies to every agent") }
     press(mut s, .Decide { key: "s7 other", decision: "decline" })
     press(mut s, .Decide { key: "s7 r", decision: "accept" })
@@ -324,7 +399,7 @@ test "a child agent's request belongs to its session and is answered there" {
     assert s.tiles[i].asking.front.name == "Write the migration" && s.tiles[i].asking.sheet.title == "Write the migration wants to run this"
     rest(mut s)
     write(mut s, "use a copy")
-    enter(mut s)
+    ctrl_enter(mut s)
     assert jobs(s) == [.Decide { thread: "kid", request: "r", decision: "decline" }]
     done_with(mut s)
     assert sent(s) == [("kid", "use a copy", "")]
@@ -366,4 +441,91 @@ test "cards fit tiles of every size" {
     press(mut s, .Roll(100000.0))
     let x = s.tiles[i].asking.sheet
     assert x.from + x.seen == x.lines.len()
+}
+
+test "the inbox, a card and the open session offer the same and guard the same" {
+    let s = desk(whole([local(row("a", 1, command("")))], [wish("r", "command", LIVE)]))
+    s.scene.now = 1_000_000_000
+    s.sessions[s.session("s7") ?? 0].ask = .Some(blud.session.Ask { id: "r", kind: "command", at: s.now })
+    s.refresh()
+    let i = at(s)
+    let .Some(card) = blud.forms.asked(s, i) else { assert false; return }
+    let entry = s.inbox.items.find_index({ t => t.key == "s7" }) ?? 0
+    let open = [b.label.clone() for b in s.tiles[i].asking.sheet.buttons]
+    assert [w.label.clone() for w in card.ways] == open && [b.label.clone() for b in s.inbox.items[entry].buttons] == open && open.len() == 4
+    send(mut s, .Inbox(.Press { key: "s7", n: 0 }))
+    assert jobs(s).is_empty()
+    rest(mut s)
+    send(mut s, .Inbox(.Press { key: "s7", n: 0 }))
+    assert jobs(s).is_empty()
+    s.scene.now += 400_000_000
+    assert !give(mut s, "s7", "other", .Decide("accept")) && !give(mut s, "s7", "r", .Decide("nonsense"))
+    send(mut s, .Inbox(.Press { key: "s7", n: 0 }))
+    assert jobs(s) == [.Decide { thread: "s7", request: "r", decision: "accept" }] && s.tiles[i].asking.ticket > 0
+    send(mut s, .Inbox(.Press { key: "s7", n: 0 }))
+    press(mut s, .Decide { key: "s7 r", decision: "accept" })
+    assert jobs(s).len() == 1
+    let ticket: u64 = 0
+    for e in s.out { if e is .Ask { ticket: t, .. } { ticket = t } }
+    s.hear(.Failure { ticket, tag: "timeout", why: "T3 Code did not answer in time." })
+    assert !s.inbox.sent("r") && s.tiles[i].asking.said != "" && s.tiles[i].asking.live()
+}
+
+test "an answer given from the inbox to a session that is not open is checked too" {
+    let s = desk(whole([], []))
+    s.scene.now = 1_000_000_000
+    let q = blud.thread.Ask { id: "q", kind: "user_input", questions: [asked(false, 0, .None, true, true)] }
+    s.sessions[s.session("s9") ?? 0].ask = .Some(blud.session.Ask { id: "q", kind: "user_input", at: s.now })
+    s.refresh()
+    blud.peek.put(mut s, "s9", blud.thread.Gist { asks: [q] })
+    s.recount()
+    send(mut s, .Inbox(.Press { key: "s9", n: 1 }))
+    assert jobs(s).is_empty()
+    s.scene.now += 400_000_000
+    send(mut s, .Inbox(.Press { key: "s9", n: 1 }))
+    assert jobs(s) == [.Answer { thread: "s9", request: "q", answers: [blud.commands.Answer { question: "q", picks: ["b"] }], on: "q" }]
+    assert !give(mut s, "s9", "q", .Pick { question: "q", n: 0 })
+    s.hear(.Reply { ticket: s.tickets, body: "{}" })
+    for _ in 0..16u64 { send(mut s, .Inbox(.Beat)) }
+    assert !s.inbox.items.any { t => t.key == "s9" && t.request != "" }
+}
+
+test "an agent that asks is listed once and followed once" {
+    let s = desk(whole([], []))
+    s.hear(.Sessions { reset: false, projects: [], sessions: [kid(s, false)], gone: [], gone_projects: [] })
+    heard_as(mut s, "kid", whole([local(row("a", 1, command("")))], [wish("r", "command", LIVE)]))
+    s.recount()
+    let needs = s.inbox.items.filter { t => t.kind is .Needs && (t.key == "kid" || t.key == "s7") }
+    assert needs.len() == 1 && needs[0].key == "kid" && needs[0].title == "Write the migration" && needs[0].buttons.len() == 4
+    assert s.kids.len() == 1 && !s.peeks.all.any({ p => p.session == "kid" }) && !s.out.any({ e => e is .Hold { what, .. } && what == .Peek("kid") })
+}
+
+test "what an app asks is a request like any other" {
+    let s = desk(whole([local(row("i", 1, "\"type\":\"assistant_message\",\"messageId\":\"m\",\"text\":\"Here.\",\"streaming\":false"))], []))
+    s.pages.apps.pleas.push(blud.mcp.Plea { key: "i", id: 3, words: "send this message from weather?", detail: "hello", say: "hello" })
+    deal_all(mut s)
+    let i = at(s)
+    assert s.tiles[i].asking.front.kind is .App && s.tiles[i].asking.sheet.title == "send this message from weather?"
+    press(mut s, .Go(s.tiles[i].asking.front.key.clone()))
+    assert s.pages.apps.pleas.len() == 1
+    rest(mut s)
+    press(mut s, .Drop(s.tiles[i].asking.front.key.clone()))
+    assert s.pages.apps.pleas.is_empty() && s.tiles[i].asking.front.key == "" && s.out.any({ e => e is .Draw(o) && o is .Post { body, .. } && body.contains("Declined") })
+}
+
+test "a question whose words never came can be answered in your own words, which also closes it" {
+    let s = desk(whole([], [wish("q1", "user_input", r#"{"type":"message"}"#)]))
+    let n = s.session("s7") ?? 0
+    s.now = 1_797_600_000_000
+    s.sessions[n].ask = .Some(blud.session.Ask { id: "q1", kind: "user_input", at: s.now - 1000 })
+    assert wordless(s, "s7") is .None
+    s.now += 60_000
+    assert wordless(s, "s7") == .Some("q1")
+    send(mut s, .Tick)
+    assert s.tiles[at(s)].lost
+    write(mut s, "South quay")
+    enter(mut s)
+    assert s.out.any({ e => e is .Send { text, .. } && text == "South quay" })
+    assert jobs(s).any({ j => j is .Dismiss { thread, request } && thread == "s7" && request == "q1" })
+    assert !s.tiles[at(s)].lost
 }

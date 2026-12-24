@@ -47,6 +47,8 @@ priv fn heard(mut t: Talk, text: str) -> Vec<blud.link.Note> fails { Broken, Bar
 
 const SHELL_ID: u64 = 2
 
+priv fn let_pass(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
 test "opening asks for providers and sessions and then for watched threads" {
     let t = Talk {}
     t.order(.Watch("a\"b"), 0)
@@ -315,9 +317,9 @@ test "a server that never syncs is dropped after seventy-five seconds" {
 
 test "waits grow from a quarter second to five minutes" {
     assert pause_ms(0, 0) == 125 && pause_ms(0, 125) == 250
-    assert pause_ms(1, 0) == 1000 && pause_ms(1, 1000) == 2000
-    assert pause_ms(3, 0) == 4000
-    assert pause_ms(40, 0) == 150_000 && pause_ms(40, 150_000) == 300_000
+    assert pause_ms(1, 0) == 500 && pause_ms(1, 500) == 1000
+    assert pause_ms(3, 0) == 1500 && pause_ms(40, 1500) == 3000
+    assert pause_ms(5000, 5000) == 10_000
 }
 
 priv fn read_head(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
@@ -482,7 +484,7 @@ test "a refused sign-in waits for you and does not retry by itself" {
             link.ask(.Retry)
             wait_for(link, mut got, 3)
             std.tasks.Task.join_ok(move server)
-            std.sys.Clock.sleep(std.time.millis(400))
+            let_pass(400)
             got.append_move(link.drain())
             link.shut()
             std.tasks.Task.join_ok(move net)
@@ -540,7 +542,7 @@ test "pressing pair twice pairs once and connects with the new sign-in" {
                 link.ask(.Pair)
                 link.ask(.Pair)
                 wait_for(link, mut got, 2)
-                std.sys.Clock.sleep(std.time.millis(300))
+                let_pass(300)
                 got.append_move(link.drain())
                 link.shut()
                 std.tasks.Task.join_ok(move net)
@@ -561,7 +563,7 @@ test "pressing pair twice pairs once and connects with the new sign-in" {
 
 test "a held stream is asked for, passed on and asked for again after a cut" {
     let t = Talk {}
-    t.order(.Hold { id: 7, tag: "subscribeVcsStatus", payload: "{\"cwd\":\"/a\"}" }, 0)
+    t.order(.Hold { id: 7, tag: "subscribeVcsStatus", payload: "{\"cwd\":\"/a\"}", once: false }, 0)
     assert t.out.is_empty()
     t.opened()
     assert t.out[2].contains("subscribeVcsStatus") && t.out[2].contains("\"payload\":{\"cwd\":\"/a\"}")
@@ -585,7 +587,7 @@ test "a held stream is asked for, passed on and asked for again after a cut" {
 
 test "a held stream that ends or is refused is over, one that dies is tried again later" {
     let t = started()
-    for id in 1..=3u64 { t.order(.Hold { id, tag: "x", payload: "{}" }, 0) }
+    for id in 1..=3u64 { t.order(.Hold { id, tag: "x", payload: "{}", once: false }, 0) }
     let n = heard(mut t, "{\"_tag\":\"Exit\",\"requestId\":\"3\",\"exit\":{\"_tag\":\"Success\"}}")?
     assert n[0] is .Over { id, tag, .. } && id == 1 && tag == ""
     n = heard(mut t, failed(4, "{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":\"no\",\"requiredScope\":\"preview:operate\"}}"))?
@@ -631,12 +633,12 @@ test "a message is sent again with the same id when the connection drops before 
     t.order(.Call { ticket: 2, tag: "orchestration.dispatchCommand", payload: "{\"type\":\"thread.stop\"}" }, SECOND)
     t.closed(2 * SECOND)
     assert t.notes.len() == 1 && t.notes[0] is .Failure { ticket, tag, .. } && ticket == 2 && tag == "lost"
-    for i in 0..2u64 {
+    for i in 0..RESENDS {
         t.opened()
         assert t.out[2].contains("\"commandId\":\"c1\"")
         t.notes.clear()
         t.closed((3 + i) * SECOND)
-        assert t.notes.is_empty() == (i == 0)
+        assert t.notes.is_empty() == (i + 1 < RESENDS)
     }
     assert t.notes[0] is .Failure { ticket, .. } && ticket == 1
     t.opened()
@@ -656,19 +658,53 @@ test "a message that was answered after a cut is not sent a third time" {
     assert t.out.len() == 2
 }
 
-test "a message still unanswered after a minute offline comes back" {
+test "a rename still unanswered after a minute offline comes back, a message waits as long as it takes" {
     let t = started()
-    t.order(.Call { ticket: 1, tag: "orchestration.dispatchCommand", payload: "{\"type\":\"message.dispatch\"}" }, SECOND)
+    t.order(.Call { ticket: 1, tag: "orchestration.dispatchCommand", payload: "{\"type\":\"thread.rename\",\"commandId\":\"a\"}" }, SECOND)
+    t.order(.Call { ticket: 2, tag: "orchestration.dispatchCommand", payload: "{\"type\":\"message.dispatch\",\"commandId\":\"b\"}" }, SECOND)
     t.closed(2 * SECOND)
     t.closed(40 * SECOND)
     assert t.notes.is_empty()
     t.closed(63 * SECOND)
-    assert t.notes[0] is .Failure { ticket, tag, .. } && ticket == 1 && tag == "lost"
+    assert t.notes.len() == 1 && t.notes[0] is .Failure { ticket, tag, .. } && ticket == 1 && tag == "lost"
+    t.opened()
+    assert t.out.any({ text => text.contains("message.dispatch") })
 }
 
-test "only messages, starts and forks are kept to send again, never an answer or a secret" {
+test "a message written while offline goes once blud is connected, unless it is taken back before" {
+    let t = Talk {}
+    let send = "{\"type\":\"message.dispatch\",\"commandId\":\"c1\"}"
+    t.order(.Call { ticket: 1, tag: "orchestration.dispatchCommand", payload: send.clone(), keeps: true }, 0)
+    t.order(.Call { ticket: 2, tag: "orchestration.dispatchCommand", payload: send, keeps: true }, 0)
+    assert t.notes.is_empty()
+    t.order(.Recall(2), 0)
+    assert t.notes.len() == 1 && t.notes[0] is .Failure { ticket, tag, .. } && ticket == 2 && tag == "back"
+    t.opened()
+    assert t.out.filter({ text => text.contains("message.dispatch") }).len() == 1
+    t.notes.clear()
+    t.order(.Recall(1), 0)
+    assert t.notes.is_empty()
+}
+
+test "only what T3 Code knows by an id is sent again, never a secret" {
     assert lasts("orchestration.launchThread", "{}")
     for tag in ["secrets.answerRequest", "peerLinks.answerRequest", "agentFeedback.answerRequest", "provider.mcpSignIn.start"] { assert !lasts(tag, "{\"type\":\"message.dispatch\"}") }
     assert !lasts("orchestration.dispatchCommand", "{\"type\":\"runtime-request.respond\"}")
-    assert lasts("orchestration.dispatchCommand", "{\"type\":\"message.dispatch\"}")
+    assert lasts("orchestration.dispatchCommand", "{\"type\":\"runtime-request.respond\",\"commandId\":\"c\"}")
+}
+
+test "a commit is asked for once, whatever happens to the connection" {
+    let t = Talk {}
+    t.order(.Hold { id: 4, tag: "git.runStackedAction", payload: "{}", once: true }, 0)
+    assert t.out.is_empty() && t.notes.len() == 1 && t.notes[0] is .Over { tag, .. } && tag == "offline"
+    let u = started()
+    u.order(.Hold { id: 5, tag: "git.runStackedAction", payload: "{}", once: true }, 0)
+    assert u.out.filter({ text => text.contains("runStackedAction") }).len() == 1
+    u.notes.clear()
+    u.closed()
+    let lost = false
+    for n in u.notes { if n is .Over { id, tag, .. } && id == 5 && tag == "lost" { lost = true } }
+    assert lost
+    u.opened()
+    assert u.out.len() == 2 && !u.out.any({ text => text.contains("runStackedAction") })
 }

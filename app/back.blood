@@ -1,0 +1,218 @@
+namespace blud.back
+
+const LINE: f32 = blud.transcript.LINE
+const TAG: f32 = 20.0
+const WORD: f32 = 7.306
+
+@derive(Eq, Show)
+pub struct Loss {
+    pub messages: u64 = 0
+    pub files: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Job { pub thread: str, pub scope: str, pub point: str, pub files: bool, pub text: str, pub key: str = "" }
+
+@derive(Eq)
+pub enum Act {
+    Ask { tile: u64, key: str, from: ui.Rect }
+    Go { tile: u64, key: str, files: bool }
+    Fork { tile: u64, key: str }
+}
+
+pub fn point(t: blud.thread.Thread, turn: u64) -> Option<blud.thread.Point> {
+    let i = t.points.len()
+    while i > 0 {
+        i -= 1
+        let p = t.points[i]
+        if p.stale || p.aside { continue }
+        if p.ordinal == .Some(turn) || (p.ordinal is .None && p.within == turn && (turn == 0 || p.talk)) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+pub fn turn_of(t: blud.thread.Thread, key: str) -> Option<u64> {
+    let .Some(r) = t.find(key) else { return .None }
+    let .You(sent) = r.what else { return .None }
+    if !(sent.intent is .Start) || r.source != "" || r.inherited || r.run == "" { return .None }
+    let .Some(run) = t.run(r.run) else { return .None }
+    if run.state is .Queued | .RolledBack || run.ordinal == 0 { return .None }
+    if point(t, run.ordinal - 1) is .None { return .None }
+    .Some(run.ordinal)
+}
+
+pub fn loss(t: blud.thread.Thread, turn: u64) -> Loss {
+    let out = Loss {}
+    for i in 0..t.len() {
+        let r = t.row(i)
+        if r.what is .You(_) && t.run(r.run) is .Some(run) && run.ordinal >= turn && !(run.state is .RolledBack) { out.messages += 1 }
+    }
+    for p in t.checkpoints {
+        if p.state == "stale" || p.ordinal < turn { continue }
+        for f in p.files { if !out.files.contains(f.path) { out.files.push(f.path.clone()) } }
+    }
+    out
+}
+
+pub fn some(files: Vec<str>) -> str {
+    let n = files.len()
+    let short: Vec<str> = [blud.slash.last_part(f) for f in files]
+    if n == 0 { return "no files" }
+    if n == 1 { return short[0].clone() }
+    if n <= 3 { return "${std.text.join(short.slice(0, n - 1), ", ")} and ${short[n - 1]}" }
+    "${std.text.join(short.slice(0, 2), ", ")} and ${n - 2} more"
+}
+
+pub fn words(l: Loss, own_folder: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(if l.messages <= 1 { "this message leaves the session, with everything the agent did in answer to it" } else if l.messages == 2 { "this message and the one after it leave the session, with every answer to them" } else { "this message and the ${l.messages - 1} after it leave the session, with every answer to them" })
+    out.push("its words go back to the reply box, so you can change them and send them again")
+    if l.files.is_empty() { return out }
+    let changed = "since then the agent changed ${some(l.files)}"
+    out.push(if own_folder { "$changed. keep the files and they stay as they are now. restore them and they go back to how they were before this message, and your own edits since then are lost too" } else { "$changed. they stay as they are: t3 code can only restore files for a session with a worktree of its own" })
+    out
+}
+
+pub fn call(j: Job) -> blud.commands.Call needs { std.sys.Random } fails { std.os.Errno } { blud.commands.rewind(j.thread, j.scope, j.point, j.files)? }
+
+pub fn heard(mut s: blud.State, j: Job) {
+    let at = s.tiles.find_index { t => t.session == j.thread }
+    let was = if at is .Some(i) && s.tiles[i].asking.owner == "" { s.tiles[i].draft.full() } else { s.drafts.get_cloned_str(j.thread) ?? "" }
+    let next = if was.trim() == "" { j.text.clone() } else { "${j.text}\n\n$was" }
+    if at is .Some(i) {
+        if s.tiles[i].asking.owner == "" { s.tiles[i].draft.swap(next) } else { s.tiles[i].asking.kept = next.clone() }
+        s.tiles[i].flow.stuck = true
+        s.tiles[i].fit(s.desk.focused() == .Some(s.tiles[i].id))
+    }
+    s.drafts.insert(j.thread.clone(), next)
+    s.due.touch(s.now)
+    if at is .Some(i) && s.desk.focused() == .Some(s.tiles[i].id) { s.sheet.called = true }
+}
+
+priv fn never(mut s: blud.State, session: str, why: str) {
+    if !why.contains("cannot be restored") { return }
+    if s.work.tried.get_cloned_str(session) is .Some(key) { let _ = s.work.fixed.insert("$session/$key") }
+}
+
+pub fn refused(mut s: blud.State, j: Job, why: str) {
+    never(mut s, j.thread, why)
+    s.read.tell(blud.shared.tile_of(s, j.thread), "it did not go back: ${blud.start.first(why)}")
+}
+
+pub fn tend(mut s: blud.State) {
+    for i in 0..s.tiles.len() {
+        if !s.tiles[i].thread.loaded { continue }
+        let slip = s.tiles[i].thread.setup.slip.clone()
+        let id = s.tiles[i].session.clone()
+        let known = s.work.slips.get_cloned_str(id)
+        if known == .Some(slip.clone()) { continue }
+        if known is .Some(_) && slip != "" {
+            let why = s.tiles[i].thread.setup.why.clone()
+            never(mut s, id, why)
+            s.read.tell(s.tiles[i].id, "it did not go back: ${blud.start.first(why)}")
+        }
+        s.work.slips.insert(id, slip)
+    }
+}
+
+pub fn may(s: blud.State, session: str) -> bool {
+    let .Some(i) = s.session(session) else { return false }
+    if s.offers.provider(s.sessions[i].instance) is .Some(p) { p.rewinds } else { true }
+}
+
+pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match move a {
+        .Ask { tile, key, from } => blud.work.open_pop(mut s, .Back { tile, key }, from)
+        .Go { tile, key, files } => {
+            s.work.pop = .None
+            let .Some(i) = s.tile_at(tile) else { return }
+            if s.tiles[i].thread.live() is .Some(_) { return s.read.tell(tile, "stop the agent first") }
+            let .Some(turn) = turn_of(s.tiles[i].thread, key) else { return s.read.tell(tile, "t3 code has no saved point before this message") }
+            let .Some(p) = point(s.tiles[i].thread, turn - 1) else { return }
+            let text = if s.tiles[i].thread.find(key) is .Some(r) { r.text.clone() } else { "" }
+            blud.work.ask(mut s, .Back(Job { thread: s.tiles[i].session.clone(), scope: p.scope, point: p.id, files, text, key: key.clone() }))
+            s.work.tried.insert(s.tiles[i].session.clone(), key)
+            cmds.focus(blud.stage.reply_id(s, tile))
+        }
+        .Fork { tile, key } => {
+            let .Some(i) = s.tile_at(tile) else { return }
+            let .Some(r) = s.tiles[i].thread.find(key) else { return }
+            let (source, run) = (r.source.clone(), r.run.clone())
+            blud.slash.fork_at(mut s, i, source, run)
+        }
+    }
+}
+
+pub struct Tag { pub tile: u64, pub key: str, pub words: str, pub at: ui.Rect, pub fork: bool = false }
+
+pub fn tag(s: blud.State, t: blud.Tile, room: f32) -> Option<Tag> {
+    let o = s.read.over?
+    if o.tile != t.id || s.read.dragging() || t.w < 330.0 { return .None }
+    let i = t.flow.find(o.under.key)?
+    let b = t.flow.blocks[i]
+    let top = b.top.to_f32() * LINE - t.flow.offset
+    let right = t.w - t.beside - blud.look.PAD + 6.0
+    if b.body is .You(_) {
+        if !may(s, t.session) || t.thread.live() is .Some(_) || turn_of(t.thread, b.key) is .None || s.work.fixed.contains_str("${t.session}/${b.key}") { return .None }
+        let w = narrow("go back to here")
+        return .Some(Tag { tile: t.id, key: b.key.clone(), words: "go back to here", at: ui.Rect { x: right - w, y: std.num.clamp(top + 1.0, 0.0, std.num.max(room - TAG, 0.0)), w, h: TAG } })
+    }
+    if !(b.body is .Reply(_)) { return .None }
+    let r = t.thread.find(b.key)?
+    if !(r.state is .Completed) || r.run == "" || r.inherited || !blud.slash.may_fork(s, t.session) { return .None }
+    if t.thread.run(r.run) is .Some(run) && run.state.busy() { return .None }
+    let end = top + (b.lines - 1).to_f32() * LINE
+    let w = narrow("fork")
+    .Some(Tag { tile: t.id, key: b.key.clone(), words: "fork", at: ui.Rect { x: right - 68.0 - w, y: std.num.max(std.num.min(end, room - LINE), top) + 1.0, w, h: TAG }, fork: true })
+}
+
+priv fn narrow(words: str) -> f32 { words.len().to_f32() * WORD + 16.0 }
+
+priv fn notes(s: blud.State, tile: u64, key: str) -> Option<(Vec<str>, bool)> {
+    let i = s.tile_at(tile)?
+    let t = s.tiles[i]
+    let turn = turn_of(t.thread, key)?
+    let l = loss(t.thread, turn)
+    let own = s.session(t.session) is .Some(n) && s.sessions[n].worktree != ""
+    let all = words(l, own)
+    if t.thread.find(key) is .Some(r) && !r.files.is_empty() { all.push("what you attached to it has to be added again") }
+    .Some((all, own && !l.files.is_empty()))
+}
+
+pub fn card_tall(s: blud.State, tile: u64, key: str, w: f32) -> f32 {
+    let .Some((all, both)) = notes(s, tile, key) else { return blud.work.LINE * 2.0 }
+    let h: f32 = 22.0 + 40.0 + (if both && w < 440.0 { 34.0 } else { 0.0 })
+    for one in all { h += blud.work.tall_of(one, w) + 8.0 }
+    h
+}
+
+pub fn choices(s: blud.State, tile: u64, key: str) -> Vec<blud.Msg> {
+    let .Some((_, both)) = notes(s, tile, key) else { return [] }
+    let out: Vec<blud.Msg> = [.Work(.Back(.Go { tile, key: key.clone(), files: false }))]
+    if both { out.push(.Work(.Back(.Go { tile, key: key.clone(), files: true }))) }
+    out.push(.Work(.Shut))
+    out
+}
+
+pub fn card(mut v: ui.View<blud.Msg>, s: blud.State, tile: u64, key: str, w: f32, at: u64) {
+    let .Some((all, both)) = notes(s, tile, key) else { return blud.work.lines(mut v, "gone", "t3 code has no saved point before this message", w, blud.look.SIDE, s.look.quiet) }
+    let does = choices(s, tile, key)
+    blud.work.heading(mut v, s, "go back to before this")
+    for n in 0..all.len() { blud.work.lines(mut v, "w$n", all[n], w, blud.look.SIDE, s.look.quiet) }
+    let stacked = both && w < 440.0
+    v.row("does", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .End }) { mut v =>
+        blud.shared.button(mut v, s, "keep", if both { "go back, keep the files" } else { "go back" }, at == 0, does[0].clone())
+        if both && !stacked { blud.shared.button(mut v, s, "restore", "restore the files too", at == 1, does[1].clone()) }
+        blud.shared.button(mut v, s, "no", "cancel", at + 1 == does.len(), .Work(.Shut))
+    }
+    if stacked { v.row("more", ui.Box { h: .Fixed(26.0) }) { mut v => blud.shared.button(mut v, s, "restore", "restore the files too", at == 1, does[1].clone()) } }
+}
+
+test "what is lost is said before going back" {
+    assert words(Loss { messages: 1 }, true).len() == 2 && words(Loss { messages: 1 }, true)[0].starts_with("this message leaves")
+    let l = Loss { messages: 4, files: ["src/a.ts", "src/b.ts", "c", "d"] }
+    let all = words(l, true)
+    assert all[0].starts_with("this message and the 3 after it") && all[2].contains("a.ts, b.ts and 2 more") && all[2].contains("your own edits")
+    assert words(l, false)[2].contains("they stay as they are")
+    assert some(["x/a.ts", "b.ts"]) == "a.ts and b.ts" && some(["a", "b", "c"]) == "a, b and c"
+}

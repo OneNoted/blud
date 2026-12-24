@@ -1,0 +1,179 @@
+namespace blud.crew
+
+const T: i64 = 1_000_000_000
+
+priv fn root() -> blud.session.Session { blud.session.Session { id: "root", project: "p", title: "Move billing", run: .Running, live: .Some(.Running), live_since: T, created: T } }
+
+priv fn child(id: str, parent: str) -> blud.session.Session { blud.session.Session { id: id.clone(), title: "Do $id", model: "gpt", parent: parent.clone(), root: "root", kin: .Agent, live_since: T + 1000, ..root() } }
+
+priv fn asking(id: str, parent: str) -> blud.session.Session { blud.session.Session { ask: .Some(blud.session.Ask { id: "r", kind: "command", at: T + 5000 }), ..child(id, parent) } }
+
+pub fn record(id: str, state: str, from: i64, to: i64, more: str = "") -> str {
+    let begun = std.json.encode(blud.commands.stamp(from))
+    let ended = if to > 0 { std.json.encode(blud.commands.stamp(to)) } else { "null" }
+    """
+    {"id":"a-$id","threadId":"root","runId":"r1","parentNodeId":"n","origin":"app_owned","providerInstanceId":"codex","childThreadId":"$id",
+     "prompt":"Please do $id.","title":"Do $id","model":"opus","status":"$state","startedAt":$begun,"completedAt":$ended,$more"updatedAt":"2026-12-23T12:00:00.000Z"}
+    """
+}
+
+pub fn thread(id: str, records: Vec<str>) -> blud.thread.Thread {
+    let list = std.text.join(records, ",")
+    let t = blud.thread.Thread.new(id)
+    let line = """
+        {"kind":"snapshot","snapshotSequence":1,"projection":{
+         "thread":{"id":"$id","projectId":"p","title":"t","providerInstanceId":"codex","modelSelection":{"instanceId":"codex","model":"m"},
+          "runtimeMode":"full-access","interactionMode":"default","branch":null,"worktreePath":null,"activeProviderThreadId":null,
+          "lineage":{"rootThreadId":"root","parentThreadId":null,"relationshipToParent":null},"forkedFrom":null,
+          "createdAt":"2026-12-23T12:00:00.000Z","updatedAt":"2026-12-23T12:00:00.000Z"},
+         "runs":[],"visibleTurnItems":[],"subagents":[$list],"updatedAt":"2026-12-23T12:00:00.000Z"}}
+        """
+    let heard = try blud.thread.decode(std.json.Cursor.new(line))
+    if move heard is .Ok(.Some(e)) { let _ = t.apply(move e) }
+    t
+}
+
+const FLOW: str = """
+    "workflow":{"name":"sweep","phases":[{"index":1,"title":"find"},{"index":2,"title":"judge"},{"index":3,"title":"write"}],"agents":[
+     {"index":1,"label":"Find a","state":"completed","phaseIndex":1,"startedAt":1000002000,"completedAt":1000009000},
+     {"index":2,"label":"Find b","state":"completed","phaseIndex":1,"startedAt":1000002000,"completedAt":1000012000},
+     {"index":3,"label":"Judge a","state":"running","phaseIndex":2,"startedAt":1000012000}]},
+    """
+
+struct Seen { nodes: Vec<blud.graph.Node>, facts: Vec<Fact>, kin: blud.graph.Kin }
+
+priv fn see(threads: Vec<(str, Vec<str>)>, sessions: Vec<blud.session.Session>) -> Seen {
+    let tiles: Vec<blud.Tile> = []
+    for t in threads { tiles.push(blud.Tile { id: tiles.len() + 1, session: t.0.clone(), thread: thread(t.0, t.1) }) }
+    let (nodes, facts) = gather(tiles, sessions, 0)
+    Seen { kin: blud.graph.Kin.of(nodes), nodes, facts }
+}
+
+priv fn Seen.at(s: Seen, id: str) -> u64 { s.nodes.find_index({ n => n.id == id }) ?? 999 }
+
+priv fn Seen.rows(s: Seen, opened: Vec<str>, chosen: str) -> Vec<Row> {
+    let set: Set<str> = []
+    for o in opened { let _ = set.insert(o.clone()) }
+    rows(s.nodes, s.facts, s.kin, set, chosen)
+}
+
+priv fn keys(all: Vec<Row>) -> Vec<str> { [r.key.clone() for r in all] }
+
+priv fn many(done: u64, busy: u64) -> Seen {
+    let all: Vec<str> = []
+    for i in 0..done { all.push(record("d$i", "completed", T + i.to_i64() * 1000, T + 240_000)) }
+    for i in 0..busy { all.push(record("b$i", "running", T + 100_000 + i.to_i64(), 0)) }
+    see([("root", all)], [root()])
+}
+
+test "agents, steps, members and sessions of any depth form one family" {
+    let s = see([("root", [record("a", "completed", T, T + 14_000), record("b", "running", T + 1, 0), record("flow", "running", T + 2, 0, FLOW)])], [root(), child("b", "root"), child("c", "b"), asking("d", "c")])
+    assert s.nodes[0].id == "root" && s.facts[0].kind is .Root && s.nodes[s.at("a")].state is .Done
+    assert s.nodes[s.at("c")].parent == "b" && s.nodes[s.at("d")].parent == "c" && s.kin.depth[s.at("d")] == 3
+    assert s.nodes[s.at("d")].state is .Asking && s.facts[s.at("d")].need == .Some(0) && s.facts[s.at("d")].since == T + 5000
+    assert s.facts[s.at("flow")].flow && s.nodes[s.at("flow/stage/1")].state is .Done && s.nodes[s.at("flow/stage/2")].state is .Running && s.nodes[s.at("flow/stage/3")].state is .Queued
+    assert s.nodes[s.at("flow/3")].parent == "flow/stage/2" && s.nodes[s.at("flow/3")].started == T + 12_000
+    let t = count(s.nodes, s.facts)
+    assert t.total() == 8 && t.busy() == 5 && words(t) == "8 agents, 1 needs you, 4 working" && crowd(t) == "1 agent needs you, 4 working, 3 done"
+}
+
+test "what was stopped or failed is not called done" {
+    assert words(blud.graph.Tally { done: 3 }) == "3 agents, all done"
+    let t = blud.graph.Tally { done: 4, stopped: 2 }
+    assert words(t) == "6 agents, 2 stopped" && crowd(t) == "4 agents done, 2 stopped"
+    let u = blud.graph.Tally { running: 1, failed: 1, stopped: 1 }
+    assert words(u) == "3 agents, 1 working, 1 failed" && crowd(u) == "1 agent working, 1 failed, 1 stopped"
+}
+
+test "an agent that was stopped says so, even while its parent still counts on it" {
+    let ended = blud.session.Session { run: .Interrupted, live: .None, live_since: 0, started: T + 1000, finished: T + 9000, ..child("b", "root") }
+    let s = see([("root", [record("b", "running", T + 1000, 0)])], [root(), ended.clone()])
+    assert s.nodes[s.at("b")].state is .Stopped && s.nodes[s.at("b")].finished == T + 9000
+    let before = see([("root", [record("b", "running", T + 20_000, 0)])], [root(), ended])
+    assert before.nodes[before.at("b")].state is .Running
+}
+
+test "an agent's own agents are known from its own messages too" {
+    let s = see([("root", [record("a", "running", T, 0)]), ("a", [record("a1", "running", T + 5, 0)])], [root()])
+    assert s.nodes[s.at("a1")].parent == "a" && s.facts[s.at("a1")].home == "a"
+}
+
+test "an agent asked again keeps one lane with both stretches of work" {
+    let again = record("b", "running", T + 60_000, 0).replace("\"id\":\"a-b\"", "\"id\":\"a-b2\"")
+    let s = see([("root", [record("b", "completed", T, T + 20_000), again])], [root()])
+    let n = s.nodes[s.at("b")]
+    assert s.nodes.len() == 2 && n.state is .Running && n.past == [(T, T + 20_000)] && n.first() == T && n.took(T + 70_000) == .Some(30_000)
+    let woken = blud.session.Session { live_since: T + 90_000, ..child("b", "root") }
+    let t = see([("root", [record("b", "completed", T, T + 20_000)])], [root(), woken])
+    assert t.nodes[1].state is .Running && t.nodes[1].started == T + 90_000 && t.nodes[1].past == [(T, T + 20_000)]
+}
+
+test "sessions that lead back to each other are read once" {
+    let s = see([("root", [])], [root(), child("b", "root"), child("c", "b"), child("root", "c"), child("b", "c")])
+    assert s.nodes.len() == 3
+}
+
+test "from thirty agents on the finished ones fold and say how long they took together" {
+    let few = many(17, 12)
+    assert few.rows([], "").len() == 29
+    let s = many(18, 12)
+    let all = s.rows([], "")
+    assert all.len() == 13 && all[0].key == "root/done"
+    let .Some(f) = all[0].fold else { assert false; return }
+    assert f.says() == "18 done in 4 min" && f.members.len() == 18 && !f.open
+    let open = s.rows(["root/done"], "")
+    assert open.len() == 31 && open[0].key == "root/done" && open[1].key == "d0" && open[1].depth == 1 && open[1].up == "root/done"
+    let held = s.rows([], "d7")
+    assert held.len() == 14 && held[1].key == "d7"
+}
+
+test "what failed stays in sight" {
+    let all = [record("d$i", "completed", T, T + 9000) for i in 0u64..30]
+    all.push(record("bad", "failed", T, T + 9000))
+    let s = see([("root", all.clone())], [root()])
+    assert keys(s.rows([], "")) == ["root/done", "bad"]
+    for i in 0u64..6 { all.push(record("bad$i", "failed", T, T + 9000)) }
+    let t = see([("root", all)], [root()])
+    assert keys(t.rows([], "bad3")) == ["root/done", "root/failed", "bad3"]
+    assert t.rows([], "")[1].fold is .Some(f) && f.says() == "7 failed in 9 s"
+}
+
+test "a workflow's finished step folds under its own name and opens again" {
+    let s = see([("root", [record("flow", "running", T + 2, 0, FLOW)])], [root()])
+    assert keys(s.rows([], "")) == ["flow", "flow/stage/1", "flow/stage/2", "flow/3", "flow/stage/3"]
+    assert keys(s.rows(["flow/stage/1"], "")) == ["flow", "flow/stage/1", "flow/1", "flow/2", "flow/stage/2", "flow/3", "flow/stage/3"]
+    let all = s.rows([], "")
+    assert all[1].fold is .Some(f) && f.says() == "2 done in 10 s" && !f.open
+    assert way(s.nodes, s.facts, s.kin, "flow/3") == [s.at("flow"), s.at("flow/3")]
+}
+
+test "agents from an earlier turn stand aside for the ones of this turn" {
+    let old = [record("o$i", "completed", T - 900_000, T - 800_000).replace("\"runId\":\"r1\"", "\"runId\":\"r0\"") for i in 0u64..2]
+    old.push(record("now", "running", T, 0))
+    let s = see([("root", old)], [root()])
+    let all = s.rows([], "")
+    assert keys(all) == ["root/early", "now"] && all[0].fold is .Some(f) && f.says() == "2 done earlier"
+}
+
+test "what an agent's lane ends with is a word and a true time" {
+    let n = blud.graph.Node { state: .Running, started: T }
+    assert ends(n, Fact {}, T + 47_000) == "working 47 s" && ends(blud.graph.Node { state: .Done, finished: T + 14_000, ..n.clone() }, Fact {}, T + 99_000) == "done in 14 s"
+    assert ends(blud.graph.Node { state: .Failed, ..n.clone() }, Fact {}, T) == "failed" && ends(blud.graph.Node { state: .Queued, ..n.clone() }, Fact {}, T) == "queued"
+    assert ends(blud.graph.Node { state: .Running }, Fact {}, T) == "working" && ends(blud.graph.Node { state: .Asking, ..n }, Fact { since: T }, T + 3000) == "3 s"
+}
+
+test "the axis can be read from seconds to months" {
+    let span: i64 = 700
+    while span < 9_000_000_000 {
+        let a = Axis { from: T, to: T + span, left: 236.0, room: 760.0 }
+        let all = a.ticks(90.0)
+        assert !all.is_empty() && all[0] == 0 && all.len() <= 10
+        for i in 1..all.len() {
+            assert a.x(T + all[i]) - a.x(T + all[i - 1]) >= 89.9 && a.x(T + all[i]) <= 996.1
+            assert label(all[i]) != label(all[i - 1])
+        }
+        assert a.x(T - 50) == 236.0 && a.x(a.to) <= 996.1
+        span = span * 5 / 4
+    }
+    assert label(0) == "0" && label(45_000) == "45 s" && label(120_000) == "2 min" && label(90_000) == "1 min 30" && label(7_200_000) == "2 h" && label(172_800_000) == "2 d"
+}

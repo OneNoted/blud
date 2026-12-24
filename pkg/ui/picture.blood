@@ -1,0 +1,137 @@
+namespace ui
+
+pub const IMAGE_PICTURE: u32 = 0x40000000
+
+pub trait Easel {
+    fn paint_rect(mut e: Self, mark: ui.PaintRect) -> bool
+    fn paint_text(mut e: Self, text: str, mark: ui.PaintText) -> bool
+}
+
+impl<Msg> Easel for ui.View<Msg> {
+    fn paint_rect(mut e: ui.View<Msg>, mark: ui.PaintRect) -> bool { View.paint_rect(mut e, mark) }
+    fn paint_text(mut e: ui.View<Msg>, text: str, mark: ui.PaintText) -> bool { View.paint_text(mut e, text, mark) }
+}
+
+pub struct Picture {
+    priv quads: Vec<ui.engine.QuadInst> = []
+    priv runs: Vec<ui.engine.TextRun> = []
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub under: ui.Color = ui.Color.clear()
+    priv dx: f32 = 0.0
+    priv dy: f32 = 0.0
+}
+
+pub fn Picture.shift(mut p: Picture, dx: f32, dy: f32) {
+    p.dx += dx
+    p.dy += dy
+}
+
+pub fn Picture.new() -> Picture { Picture {} }
+
+pub fn Picture.clear(mut p: Picture) {
+    p.quads.clear()
+    p.runs.clear()
+    p.bytes.clear()
+    p.dx = 0.0
+    p.dy = 0.0
+}
+
+pub fn Picture.marks(p: Picture) -> (u64, u64) { (p.quads.len(), p.runs.len()) }
+
+impl Easel for Picture {
+    fn paint_rect(mut e: Picture, mark: ui.PaintRect) -> bool {
+        if !mark.valid() || !mark.image.is_none() { return false }
+        let (border_w, border) = normalized_border(mark)
+        if (mark.fill.a > 0.0 || border_w > 0.0) && mark.at.w > 0.0 && mark.at.h > 0.0 {
+            e.quads.push(ui.engine.quad(mark.at.offset(e.dx, e.dy), ui.Rect.zero(), ui.engine.QUAD_RECT, 0, mark.radius, border_w, mark.fill, border, 0.0, 0.0, 0.0, 1.0))
+        }
+        true
+    }
+    fn paint_text(mut e: Picture, text: str, mark: ui.PaintText) -> bool {
+        if !mark.valid() { return false }
+        let size = mark.font.effective_pt()
+        if text.len() == 0 || !(mark.color.a > 0.0) || !(size > 0.0) { return true }
+        let pol = if ui.engine.lin_y(mark.color) < ui.engine.lin_y(e.under) { ui.engine.RUN_ON_LIGHT } else { ui.engine.RUN_ON_DARK }
+        let trim: u8 = if mark.trim_cap { ui.engine.RUN_TRIM_CAP } else { 0 }
+        let from = e.bytes.len()
+        e.bytes.push_str(text)
+        e.runs.push(ui.engine.text_run(
+            mark.at.offset(e.dx, e.dy), ui.Rect.zero(), from.to_u32(), text.len().to_u32(), size, mark.font.face, text_align_code(mark.font.align) | pol | trim,
+            ui.linear_to_srgb_u8(mark.color.r), ui.linear_to_srgb_u8(mark.color.g), ui.linear_to_srgb_u8(mark.color.b), (mark.color.a * 255.0 + 0.5).to_u8(),
+        ))
+        true
+    }
+}
+
+pub fn Window.keep_picture(mut sh: ui.Window, id: ui.ImageId, p: Picture) -> ui.ImageId needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0 { return ui.ImageId.none() }
+    ui.ImageId { raw: ui.WindowHost.picture(sh.core.host_handle(), id.raw.to_u64(), p.quads, p.runs, p.bytes.view_of()).to_u32() }
+}
+
+pub fn View.draw_until<Msg>(mut v: ui.View<Msg>, ns: u64) {
+    v.springs.until = std.num.max(v.springs.until, ns)
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+priv fn rect_at(r: simd<f32, 4>) -> ui.Rect {
+    let a = r.to_array()
+    ui.Rect { x: a[0], y: a[1], w: a[2], h: a[3] }
+}
+
+priv fn within(r: ui.Rect, at: ui.Rect) -> bool {
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    r.y >= at.y - 1.0 && r.y + r.h <= at.y + at.h + 1.0 && r.x >= at.x - 1.0 && r.x < at.x + at.w && x >= at.x - 2000.0 && y >= at.y
+}
+
+fn trace(fb: FrameBuffers, bytes: [u8], at: ui.Rect, mut quads: Vec<QuadInst>, mut runs: Vec<TextRun>, mut text: std.bytes.Bytes, mut art: Vec<ui.PaintRect>) {
+    let none = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    for q in fb.quads {
+        let r = rect_at(q.rect)
+        if q.kind != QUAD_RECT || !within(r, at) { continue }
+        quads.push(QuadInst { rect: std.simd.f32x4.from_array([r.x - at.x, r.y - at.y, r.w, r.h]), clip: none, flags: q.flags & QUAD_SQUIRCLE, ..q })
+    }
+    for t in fb.runs {
+        let r = rect_at(t.rect)
+        if !within(ui.Rect { w: 1.0, ..r }, at) { continue }
+        let from = t.byte_off.to_u64()
+        let to = from + t.byte_len.to_u64()
+        if to > bytes.len() { continue }
+        let off = text.len().to_u32()
+        text.push_bytes(bytes[from..to])
+        runs.push(TextRun { rect: std.simd.f32x4.from_array([r.x - at.x, r.y - at.y, r.w, r.h]), clip: none, byte_off: off, align: t.align & 55, ..t })
+    }
+    for m in fb.images {
+        let r = rect_at(m.rect)
+        if (m.image & ui.IMAGE_PICTURE) != 0 || !within(r, at) { continue }
+        let u = rect_at(m.uv)
+        art.push(ui.PaintRect { at: r.offset(0.0 - at.x, 0.0 - at.y), fill: ui.Color.from_rgb(0xffffff, 1.0), image: ui.ImageId { raw: m.image }, from: ui.Rect { x: u.x, y: u.y, w: u.w - u.x, h: u.h - u.y } })
+    }
+}
+
+namespace ui
+
+pub fn Window.trace<Msg>(sh: ui.Window, w: ui.Scene<Msg>, at: ui.Rect, mut p: Picture, mut art: Vec<ui.PaintRect>) {
+    p.clear()
+    art.clear()
+    ui.engine.trace(sh.core.fb, w.slab.v.decl.bytes.view_of(), at, mut p.quads, mut p.runs, mut p.bytes, mut art)
+}
+
+pub fn Picture.weigh(p: Picture) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in p.bytes.view_of() { h = mix(h, b.to_u64()) }
+    for r in p.runs {
+        for x in r.rect.to_array() { h = mix(h, x.to_bits().to_u64()) }
+        for c in r.rgba { h = mix(h, c.to_u64()) }
+    }
+    for q in p.quads {
+        for x in q.rect.to_array() { h = mix(h, x.to_bits().to_u64()) }
+        for x in q.fill.to_array() { h = mix(h, x.to_f32().to_bits().to_u64()) }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 { (h ^ x) * 0x100000001b3 }

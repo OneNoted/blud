@@ -328,7 +328,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     }
     ui.engine.grow_vec(mut fb.icons, decl.icons.len() + ghost_icons)
     ui.engine.grow_vec(mut fb.tris, std.num.max<u64>(decl.tris.len(), shown.tris.len()))
-    ui.engine.grow_vec(mut fb.images, decl.images.len())
+    ui.engine.grow_vec(mut fb.images, decl.images.len() + decl.paints.len())
     ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()))
     let ml_fields: u64 = 0
     for mk in decl.marks { if mk.multiline_field { ml_fields += 1 } }
@@ -401,7 +401,7 @@ fn apply_quad_clip(q: ui.engine.QuadInst, clip: ui.Rect, radii: [f32; 4], mut fb
 }
 
 @budget(max_heap_allocs: 0)
-priv fn apply_image_clip(im: ui.engine.ImageInst, clip: ui.Rect, radii: [f32; 4], mut fb: FrameBuffers) -> ui.engine.ImageInst {
+fn apply_image_clip(im: ui.engine.ImageInst, clip: ui.Rect, radii: [f32; 4], mut fb: FrameBuffers) -> ui.engine.ImageInst {
     if !ui.has_clip_radii(radii) || !(clip.w > 0.0 && clip.h > 0.0) { return im }
     im.with_clip_ix(intern_fb_clip(mut fb, clip, radii))
 }
@@ -1354,6 +1354,7 @@ fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
 @budget(max_heap_allocs: 0)
 pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme, mut fb: ui.engine.FrameBuffers) {
     fb.clear()
+    fb.redo = .None
     fb.clip_index.reset()
     // Copy shown.clips into slots 0..clip_n first so StrokeInst/TriInst indices remain stable;
     // rounded clips interned for quads, runs, icons, and images append directly after them.
@@ -1422,10 +1423,14 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
         }
         if cur.row <= target { encode_through(decl, shown, theme, gctx, target + 1, mut cur, mut bands, mut fb) }
         emit_sidecars_before(decl, shown, theme, gctx, target, mut bands, mut fb)
+        if pi < decl.paints.len() && decl.paints[pi].node.to_u64() == target {
+            fb.redo = .Some(Redo { node: target, paints: pi, quads: fb.quads.len(), images: fb.images.len(), ends: 0, bands: bands.clone() })
+        }
         while pi < decl.paints.len() && decl.paints[pi].node.to_u64() == target {
             emit_paint_rect(decl.paints[pi].mark, target, shown, false, mut bands, mut fb)
             pi += 1
         }
+        if fb.redo is .Some(r) && r.node == target { fb.redo = .Some(Redo { ends: fb.instances(), ..r.clone() }) }
         while fi < shown.field_paints.len() && shown.field_paints[fi].node.to_u64() == target {
             let item = shown.field_paints[fi]
             fi += 1
@@ -1449,4 +1454,43 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
     emit_sidecars_before(decl, shown, theme, gctx, std.u64.MAX, mut bands, mut fb)
     if bands.tris_mixed { stable_partition_base_first(mut fb.tris) { t => ui.canvas.tri_is_overlay(t) } }
     if bands.strokes_mixed { stable_partition_base_first(mut fb.strokes) { s => ui.canvas.stroke_is_overlay(s) } }
+    if fb.redo is .Some(r) && (r.ends != fb.instances() || pi != decl.paints.len()) { fb.redo = .None }
 }
+
+pub struct Redo { node: u64, paints: u64, quads: u64, images: u64, ends: u64, bands: DrawBands }
+
+@budget(max_heap_allocs: 0)
+priv fn FrameBuffers.instances(fb: FrameBuffers) -> u64 {
+    fb.quads.len() + fb.images.len() + fb.runs.len() + fb.icons.len() + fb.strokes.len() + fb.tris.len()
+}
+
+fn encode_marks(mut decl: ui.engine.Decl, shown: ui.engine.Shown, marks: [ui.PaintRect], mut fb: FrameBuffers) -> bool {
+    let .Some(r) = std.mem.replace(mut fb.redo, .None) else { return false }
+    if r.node >= shown.presented.len() || r.node >= decl.len() || decl.id[r.node] != shown.id[r.node] { return false }
+    fb.quads.truncate(r.quads)
+    fb.images.truncate(r.images)
+    decl.paints.truncate(r.paints)
+    ui.engine.grow_vec(mut fb.quads, r.quads + marks.len())
+    ui.engine.grow_vec(mut fb.images, r.images + marks.len())
+    let bands = r.bands.clone()
+    for m in marks {
+        if !m.valid() { continue }
+        decl.paints.push(PaintAt { node: r.node.to_u32(), mark: m })
+        emit_paint_rect(m, r.node, shown, false, mut bands, mut fb)
+    }
+    fb.redo = .Some(Redo { ends: fb.instances(), ..r })
+    true
+}
+
+namespace ui
+
+pub fn Window.repaint<Msg>(mut sh: ui.Window, mut w: ui.Scene<Msg>, marks: [ui.PaintRect]) -> bool needs { ui.WindowHost } {
+    if w.staged || !(w.pending is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || w.now_ns <= w.shown_ns { return true }
+    if !ui.engine.encode_marks(mut w.slab.v.decl, w.slab.shown, marks, mut sh.core.fb) { return false }
+    w.shown_ns = w.now_ns
+    let _ = sh.flush_with_anim(w.slab.v.decl.bytes.view_of(), .Paint, w.wants_frame_now(), false, if w.only_drifts() { ui.PRESENT_CALM } else { 0 })
+    sh.core.presented += 1
+    true
+}
+
+namespace ui.engine

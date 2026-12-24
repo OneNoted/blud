@@ -11,6 +11,7 @@
 #include "third_party/xdg-shell-client-protocol.h"
 #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
 #include "third_party/cursor-shape-v1-client-protocol.h"
+#include "third_party/pointer-gestures-unstable-v1-client-protocol.h"
 #if UI_LINUX_HAS_TEXT_INPUT
 #include "third_party/text-input-unstable-v3-client-protocol.h"
 #endif
@@ -64,6 +65,7 @@
 #define BENCH_MAX   512u
 #define MAX_OUTPUTS 8u
 #define TICK_NS     8333333uLL
+#define CALM_TICK_NS 33000000uLL
 #define WL_FRAME_WAIT_NS 100000000uLL
 
 #define EV_TICK   1u
@@ -146,6 +148,9 @@ typedef struct LinuxShell {
     struct wl_pointer    *wl_ptr;
     struct wp_cursor_shape_manager_v1 *cur_mgr;
     struct wp_cursor_shape_device_v1 *cur_dev;
+    struct zwp_pointer_gestures_v1 *gestures;
+    struct zwp_pointer_gesture_pinch_v1 *pinch;
+    double pinch_scale;
     uint32_t              cur_kind;
     uint32_t              ptr_serial;
     bool                  ptr_inside;
@@ -177,6 +182,7 @@ typedef struct LinuxShell {
     uint32_t                          ti_commit_pend_len;
 #endif
     struct wl_callback   *frame_cb;
+    bool                  calm;
     bool                  frame_skipped;
     bool                  configured;
     bool                  pending_suspended;

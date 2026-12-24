@@ -188,6 +188,20 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
             prev->t_ns = ev.t_ns;
             return true;
         }
+        if (ev.kind == EV_SCROLL && (ev.mods & UI_WHEEL_PRECISE)) {
+            for (uint32_t i = 1u; i <= 2u; i++) {
+                uint32_t at = (*tail + INBOX_CAP - i) % INBOX_CAP;
+                HostEvent *old = &ring[at];
+                if (old->kind != EV_SCROLL || old->mods != ev.mods) break;
+                if ((old->a == 0) == (ev.a == 0) && (old->b == 0) == (ev.b == 0)) {
+                    old->a += ev.a;
+                    old->b += ev.b;
+                    old->t_ns = ev.t_ns;
+                    return true;
+                }
+                if (at == head) break;
+            }
+        }
         if (ev.kind == EV_TICK
             && prev->kind == EV_TICK && prev->mods == ev.mods && prev->a == ev.a && prev->b == ev.b) {
             prev->t_ns = ev.t_ns;
@@ -1173,6 +1187,11 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
     return ok ? 1u : 0u;
 }
 
+static uint64_t tick_due_ns(const LinuxShell *s) {
+    bool shown = s->calm || s->kind != UI_SURFACE_WAYLAND || !s->frame_cb;
+    return shown ? s->next_tick_ns : s->next_tick_ns + WL_FRAME_WAIT_NS;
+}
+
 uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
     BORROW_SHELL(s, host);
     if (!s || !ev_buf || ev_cap == 0) return 0;
@@ -1207,7 +1226,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     if ((empty || read_wayland) && !ui_shell_core_is_closing(&s->core)) {
         int timeout = !empty ? 0 : (wait_ms > 2000u ? 2000 : (int)wait_ms);
         if (drive_ticks) {
-            int t = ms_until(s->next_tick_ns, now);
+            int t = ms_until(tick_due_ns(s), now);
             if (t < timeout) timeout = t;
         }
         if (s->rep_active) {
@@ -1243,9 +1262,9 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
             s->rep_next_ns = now + 1000000000uLL / (uint64_t)s->rep_rate;
         }
     }
-    if (drive_ticks && now >= s->next_tick_ns) {
+    if (drive_ticks && now >= tick_due_ns(s)) {
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
-        s->next_tick_ns = now + TICK_NS;
+        s->next_tick_ns = now + (s->calm ? CALM_TICK_NS : TICK_NS);
     }
     return drain_events(s, host, ev_buf, ev_cap);
 }
@@ -1652,7 +1671,9 @@ static uint64_t present_scene(
     }
     if (!offscreen_only) {
         bool active = (flags & 1uLL) != 0;
-        if (active && !s->animating) s->next_tick_ns = mono_ns() + TICK_NS;
+        s->calm = active && (flags & UI_PRESENT_CALM) != 0uLL;
+        if (s->calm) s->next_tick_ns = mono_ns() + CALM_TICK_NS;
+        else if (active && !s->animating) s->next_tick_ns = mono_ns() + TICK_NS;
         s->animating = active;
     }
     if (s->kind == UI_SURFACE_WAYLAND) {
@@ -2209,6 +2230,14 @@ uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, floa
 uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
     return blood_linux_image(host, image, rgba, rgba_len, w, h);
 }
+uint64_t blood_ui_picture(
+    uint64_t host, uint64_t id, const QuadInst *quads, uint64_t quad_count,
+    const TextRun *runs, uint64_t run_count, const uint8_t *bytes, uint64_t byte_len
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || id > UINT32_MAX || quad_count > UINT32_MAX || run_count > UINT32_MAX) return 0;
+    return ui_gpu_picture(s->gpu, (uint32_t)id, quads, (uint32_t)quad_count, runs, (uint32_t)run_count, bytes, byte_len);
+}
 uint64_t blood_ui_image_release(uint64_t host, uint64_t image) { return blood_linux_image_release(host, image); }
 uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_len) {
     return blood_linux_screenshot(host, path, path_len);
@@ -2620,6 +2649,14 @@ uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, floa
 }
 uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
     return blood_linux_image(host, image, rgba, rgba_len, w, h);
+}
+uint64_t blood_ui_picture(
+    uint64_t host, uint64_t id, const QuadInst *quads, uint64_t quad_count,
+    const TextRun *runs, uint64_t run_count, const uint8_t *bytes, uint64_t byte_len
+) {
+    (void)host; (void)id; (void)quads; (void)quad_count; (void)runs; (void)run_count; (void)bytes; (void)byte_len;
+    errno = ENOSYS;
+    return 0;
 }
 uint64_t blood_ui_image_release(uint64_t host, uint64_t image) { return blood_linux_image_release(host, image); }
 uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_len) {

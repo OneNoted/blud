@@ -1,0 +1,425 @@
+namespace blud.crew
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Root, Agent, Stage, Member }
+
+@derive(Eq, Show)
+pub struct Fact {
+    pub kind: Kind = .Agent
+    pub agent: str = ""
+    pub home: str = ""
+    pub run: str = ""
+    pub who: str = ""
+    pub machine: str = ""
+    pub member: u64 = 0
+    pub native: bool = false
+    pub stops: bool = false
+    pub flow: bool = false
+    pub known: bool = false
+    pub early: bool = false
+    pub need: Option<u64> = .None
+    pub since: i64 = 0
+}
+
+priv struct Found {
+    nodes: Vec<blud.graph.Node> = []
+    facts: Vec<Fact> = []
+    at: Map<str, u64> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct Fold {
+    pub members: Vec<u64> = []
+    pub early: bool = false
+    pub open: bool = false
+    pub busy: u64 = 0
+    pub done: u64 = 0
+    pub failed: u64 = 0
+    pub stopped: u64 = 0
+    pub from: i64 = 0
+    pub to: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Row {
+    pub key: str
+    pub node: u64
+    pub up: str = ""
+    pub depth: u64 = 0
+    pub fold: Option<Fold> = .None
+}
+
+pub const MANY: u64 = 30
+const LEAST_FOLD: u64 = 3
+const MOST_FAILED: u64 = 6
+
+priv fn state_of(s: blud.thread.State) -> blud.graph.State {
+    match s {
+        .Idle | .Completed => .Done
+        .Pending => .Queued
+        .Running => .Running
+        .Waiting => .Waiting
+        .Failed => .Failed
+        .Cancelled | .Interrupted => .Stopped
+    }
+}
+
+priv fn Found.add(mut f: Found, move n: blud.graph.Node, move x: Fact) {
+    if f.at.contains(n.id) { return }
+    f.at.insert(n.id.clone(), f.nodes.len())
+    f.nodes.push(move n)
+    f.facts.push(move x)
+}
+
+priv fn begun(x: blud.session.Session) -> i64 { if x.live_since > 0 { x.live_since } else if x.started > 0 { x.started } else { x.created } }
+
+priv fn from_session(x: blud.session.Session, parent: str) -> blud.graph.Node {
+    let state = blud.graph.State.of(x)
+    blud.graph.Node {
+        id: x.id.clone()
+        parent: parent.clone()
+        title: x.title.clone()
+        model: x.model.clone()
+        state
+        started: begun(x)
+        finished: if state.over() { x.finished } else { 0 }
+        thread: x.id.clone()
+    }
+}
+
+priv fn again(mut n: blud.graph.Node, state: blud.graph.State, from: i64, to: i64) {
+    if n.started > 0 && n.finished >= n.started { n.past.push((n.started, n.finished)) }
+    n.state = state
+    n.started = from
+    n.finished = to
+}
+
+priv fn Found.heed(mut f: Found, i: u64, x: blud.session.Session) {
+    f.facts[i].known = true
+    f.facts[i].native = f.facts[i].native || x.native
+    if f.nodes[i].model == "" { f.nodes[i].model = x.model.clone() }
+    let state = blud.graph.State.of(x)
+    if i > 0 && f.nodes[i].state.over() {
+        if !state.over() { again(mut f.nodes[i], state, begun(x), 0) } else if x.started > f.nodes[i].finished && x.finished >= x.started && f.nodes[i].finished > 0 { again(mut f.nodes[i], state, x.started, x.finished) }
+    }
+    if i > 0 && (state is .Stopped | .Failed) && !f.nodes[i].state.over() && x.live is .None && x.finished > 0 && x.finished >= f.nodes[i].started {
+        f.nodes[i].state = state
+        f.nodes[i].finished = x.finished
+    }
+    if !(state is .Asking) { return }
+    f.nodes[i].state = .Asking
+    f.facts[i].need = blud.sidebar.stamp_of(x.mine())
+    f.facts[i].since = if x.own() is .Some(a) { a.at } else { 0 }
+}
+
+priv fn newer(a: blud.thread.Agent, b: blud.thread.Agent) -> bool {
+    if a.state.busy() != b.state.busy() { return a.state.busy() }
+    a.begun > b.begun || (a.begun == b.begun && a.id > b.id)
+}
+
+priv fn earlier_tries(all: Vec<blud.thread.Agent>, a: blud.thread.Agent) -> Option<Vec<(i64, i64)>> {
+    let out: Vec<(i64, i64)> = []
+    if a.child == "" { return .Some(out) }
+    for b in all {
+        if b.child != a.child || b.id == a.id { continue }
+        if newer(b, a) { return .None }
+        if b.begun > 0 && b.ended >= b.begun { out.push((b.begun, b.ended)) }
+    }
+    out.sort_by { x, y => x.0.cmp(y.0) }
+    .Some(out)
+}
+
+priv fn Found.stage(mut f: Found, a: blud.thread.Agent, home: str, up: str, g: blud.thread.Stage) {
+    let t = blud.graph.Tally {}
+    let from: i64 = 0
+    let to: i64 = 0
+    for m in a.crew {
+        if m.stage != .Some(g.index) { continue }
+        t.add(state_of(m.state))
+        if m.begun > 0 && (from == 0 || m.begun < from) { from = m.begun }
+        to = std.num.max(to, m.ended)
+    }
+    let all = t.total()
+    let state: blud.graph.State = if t.running + t.waiting > 0 { .Running }
+        else if all > 0 && t.over() == all { if t.failed == all { .Failed } else { .Done } }
+        else if t.over() > 0 { .Waiting }
+        else if a.state.over() { .Stopped }
+        else { .Queued }
+    f.add(blud.graph.Node {
+        id: "$up/stage/${g.index}"
+        parent: up.clone()
+        title: g.title.clone()
+        state
+        started: from
+        finished: if state.over() { to } else { 0 }
+    }, Fact { kind: .Stage, native: a.native, who: a.instance.clone(), home: home.clone(), agent: a.id.clone() })
+}
+
+priv fn Found.member(mut f: Found, a: blud.thread.Agent, home: str, up: str, m: blud.thread.Member) {
+    let stage = "$up/stage/${m.stage ?? 0}"
+    f.add(blud.graph.Node {
+        id: if m.child == "" { "$up/${m.index}" } else { m.child.clone() }
+        parent: if m.stage is .Some(_) && f.at.contains(stage) { stage } else { up.clone() }
+        title: if m.label == "" { blud.transcript.one_line(m.prompt) } else { m.label.clone() }
+        model: m.model.clone()
+        state: state_of(m.state)
+        started: m.begun
+        finished: m.ended
+        thread: m.child.clone()
+    }, Fact { kind: .Member, native: true, who: a.instance.clone(), home: home.clone(), agent: a.id.clone(), member: m.index })
+}
+
+priv fn latest_run(t: blud.thread.Thread) -> str {
+    if t.live() is .Some(r) && t.agents.any({ a => a.run == r.id }) { return r.id.clone() }
+    let run = ""
+    let at: i64 = -1
+    for a in t.agents {
+        if a.begun <= at { continue }
+        at = a.begun
+        run = a.run.clone()
+    }
+    run
+}
+
+priv fn Found.book(mut f: Found, t: blud.thread.Thread, home: str, over: str, top: bool) {
+    let latest = if top { latest_run(t) } else { "" }
+    for a in t.agents {
+        let .Some(past) = earlier_tries(t.agents, a) else { continue }
+        let state = state_of(a.state)
+        let id = if a.child == "" { a.id.clone() } else { a.child.clone() }
+        f.add(blud.graph.Node {
+            id: id.clone()
+            parent: over.clone()
+            title: a.title.clone()
+            model: a.model.clone()
+            state
+            started: a.begun
+            finished: a.ended
+            thread: if a.machine == "" { a.child.clone() } else { "" }
+            past
+        }, Fact {
+            agent: a.id.clone(), home: home.clone(), run: a.run.clone(), who: a.instance.clone(), machine: a.machine.clone()
+            native: a.native, stops: a.stops, flow: a.workflow is .Some(_)
+            early: top && state.over() && a.run != "" && a.run != latest
+        })
+        for g in a.stages { f.stage(a, home, id, g) }
+        for m in a.crew { f.member(a, home, id, m) }
+    }
+}
+
+pub fn gather(tiles: Vec<blud.Tile>, sessions: Vec<blud.session.Session>, n: u64) -> (Vec<blud.graph.Node>, Vec<Fact>) {
+    let f = Found {}
+    f.add(from_session(sessions[n], ""), Fact { kind: .Root, known: true })
+    f.heed(0, sessions[n])
+    let kids = [i for i in 0..sessions.len() if sessions[i].kin is .Agent && sessions[i].archived_at == 0]
+    let i: u64 = 0
+    while i < f.nodes.len() {
+        let home = f.nodes[i].thread.clone()
+        let over = f.nodes[i].id.clone()
+        if home != "" {
+            if tiles.find_index({ t => t.session == home && t.thread.loaded }) is .Some(t) { f.book(tiles[t].thread, home, over, i == 0) }
+            for k in kids {
+                if sessions[k].parent != home { continue }
+                let id = sessions[k].id.clone()
+                if !f.at.contains(id) { f.add(from_session(sessions[k], over), Fact { home: home.clone(), who: sessions[k].instance.clone(), native: sessions[k].native || (i > 0 && f.facts[i].native) }) }
+                if f.at.get_cloned_str(id) is .Some(at) && at > 0 { f.heed(at, sessions[k]) }
+            }
+        }
+        i += 1
+    }
+    let Found { nodes, facts, at: _ } = move f
+    (nodes, facts)
+}
+
+pub fn count(nodes: Vec<blud.graph.Node>, facts: Vec<Fact>) -> blud.graph.Tally {
+    let t = blud.graph.Tally {}
+    for i in 0..nodes.len() { if !(facts[i].kind is .Root | .Stage) { t.add(nodes[i].state) } }
+    t
+}
+
+pub fn some(n: u64) -> str { if n == 1 { "1 agent" } else { "$n agents" } }
+
+pub fn crowd(t: blud.graph.Tally) -> str {
+    let said = if t.asking == 0 { "" } else if t.asking == 1 { "1 agent needs you" } else { "${t.asking} agents need you" }
+    for p in [(t.busy() - t.asking, "working"), (t.done, "done"), (t.failed, "failed"), (t.stopped, "stopped")] {
+        if p.0 == 0 { continue }
+        said = if said == "" { "${some(p.0)} ${p.1}" } else { "$said, ${p.0} ${p.1}" }
+    }
+    said
+}
+
+pub fn words(t: blud.graph.Tally, apart: bool = false, room: u64 = 200) -> str {
+    if t.total() == 0 { return "no agents yet" }
+    let all: Vec<str> = [some(t.total())]
+    if t.busy() == 0 && t.failed + t.stopped == 0 { all.push("all done") }
+    if t.asking > 0 && !apart { all.push("${t.asking} need${if t.asking == 1 { "s" } else { "" }} you") }
+    if t.busy() > t.asking { all.push("${t.busy() - t.asking} working") }
+    if t.failed > 0 { all.push("${t.failed} failed") }
+    if t.busy() == 0 && t.stopped > 0 { all.push("${t.stopped} stopped") }
+    while !all.is_empty() && std.text.join(all, ", ").str_width() > room { let _ = all.try_pop() }
+    std.text.join(all, ", ")
+}
+
+priv struct List {
+    nodes: Vec<blud.graph.Node>
+    facts: Vec<Fact>
+    kin: blud.graph.Kin
+    opened: Set<str>
+    chosen: u64
+    many: bool
+}
+
+priv fn List.holds(l: List, i: u64) -> bool {
+    let at = l.chosen
+    for _ in 0..l.nodes.len() {
+        if at == i { return true }
+        if at >= l.nodes.len() { return false }
+        at = l.kin.up[at]
+    }
+    false
+}
+
+priv fn List.settled(l: List, i: u64, failed: bool) -> bool {
+    let s = l.nodes[i].state
+    if !(s is .Done | .Stopped || (failed && s is .Failed)) { return false }
+    for k in l.kin.kids[i] { if !l.settled(k, failed) { return false } }
+    true
+}
+
+priv fn List.leaves(l: List, i: u64, mut out: Vec<u64>) {
+    if !(l.facts[i].kind is .Stage) { out.push(i) }
+    for k in l.kin.kids[i] { l.leaves(k, mut out) }
+}
+
+priv fn List.fold(l: List, all: Vec<u64>, early: bool, open: bool) -> Fold {
+    let f = Fold { early, open }
+    for i in all { l.leaves(i, mut f.members) }
+    for i in f.members {
+        let n = l.nodes[i]
+        match n.state {
+            .Failed => f.failed += 1
+            .Stopped => f.stopped += 1
+            .Done => f.done += 1
+            _ => f.busy += 1
+        }
+        let from = n.first()
+        if from > 0 && (f.from == 0 || from < f.from) { f.from = from }
+        f.to = std.num.max(f.to, n.finished)
+    }
+    f
+}
+
+priv fn List.put(l: List, i: u64, up: str, depth: u64, mut out: Vec<Row>) {
+    let id = l.nodes[i].id.clone()
+    if l.facts[i].kind is .Stage {
+        let shut = l.settled(i, true) && !l.kin.kids[i].is_empty()
+        let open = !shut || l.opened.contains(id)
+        out.push(Row { key: id.clone(), node: i, up: up.clone(), depth, fold: .Some(l.fold(l.kin.kids[i], false, open)) })
+        if !open {
+            for k in l.kin.kids[i] { if l.holds(k) { l.put(k, id, depth + 1, mut out) } }
+            return
+        }
+    } else { out.push(Row { key: id.clone(), node: i, up: up.clone(), depth }) }
+    l.list(i, id, depth + 1, mut out)
+}
+
+priv fn List.list(l: List, up: u64, key: str, depth: u64, mut out: Vec<Row>) {
+    let early: Vec<u64> = []
+    let done: Vec<u64> = []
+    let bad: Vec<u64> = []
+    for i in l.kin.kids[up] {
+        if l.facts[i].early && l.settled(i, true) { early.push(i) } else if !l.many || l.facts[i].kind is .Stage { continue } else if l.settled(i, false) { done.push(i) } else if l.settled(i, true) { bad.push(i) }
+    }
+    if done.len() < LEAST_FOLD { done = [] }
+    if bad.len() < MOST_FAILED { bad = [] }
+    for some in [(early.clone(), "early"), (done.clone(), "done"), (bad.clone(), "failed")] {
+        if some.0.is_empty() { continue }
+        let name = "$key/${some.1}"
+        let open = l.opened.contains(name)
+        out.push(Row { key: name.clone(), node: some.0[0], up: key.clone(), depth, fold: .Some(l.fold(some.0, some.1 == "early", open)) })
+        for i in some.0 { if open || l.holds(i) { l.put(i, name, depth + 1, mut out) } }
+    }
+    for i in l.kin.kids[up] { if !early.contains(i) && !done.contains(i) && !bad.contains(i) { l.put(i, key, depth, mut out) } }
+}
+
+pub fn rows(nodes: Vec<blud.graph.Node>, facts: Vec<Fact>, kin: blud.graph.Kin, opened: Set<str>, chosen: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    if nodes.len() < 2 { return out }
+    let l = List { nodes: nodes.clone(), facts: facts.clone(), kin: kin.clone(), opened: opened.clone(), chosen: nodes.find_index({ n => n.id == chosen }) ?? nodes.len(), many: count(nodes, facts).total() >= MANY }
+    l.list(0, nodes[0].id, 0, mut out)
+    out
+}
+
+pub fn Fold.says(f: Fold) -> str {
+    let parts: Vec<str> = []
+    if f.done > 0 { parts.push("${f.done} done") }
+    if f.failed > 0 { parts.push("${f.failed} failed") }
+    if f.stopped > 0 { parts.push("${f.stopped} stopped") }
+    let lead = std.text.join(parts, ", ")
+    if f.early { return "$lead earlier" }
+    if f.from > 0 && f.to > f.from { "$lead in ${blud.clock.lasting(f.to - f.from)}" } else { lead }
+}
+
+pub fn way(nodes: Vec<blud.graph.Node>, facts: Vec<Fact>, kin: blud.graph.Kin, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = nodes.find_index({ n => n.id == key }) ?? return out
+    for _ in 0..nodes.len() {
+        if at == 0 || at >= nodes.len() { break }
+        if !(facts[at].kind is .Stage) { out.push(at) }
+        at = kin.up[at]
+    }
+    out.reverse()
+    out
+}
+
+pub fn ends(n: blud.graph.Node, f: Fact, now: i64) -> str {
+    let took = if n.took(now) is .Some(ms) { blud.clock.lasting(ms) } else { "" }
+    match n.state {
+        .Queued => "queued"
+        .Running => blud.mark.joined("working", took)
+        .Waiting => blud.mark.joined("on hold", took)
+        .Asking => if f.since > 0 { blud.clock.lasting(now - f.since) } else { "" }
+        .Done => if took == "" || took == "0 s" { "done" } else { "done in $took" }
+        .Failed => "failed"
+        .Stopped => "stopped"
+    }
+}
+
+const STRIDES: [i64; 17] = [
+    1_000, 5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 1_800_000,
+    3_600_000, 7_200_000, 21_600_000, 43_200_000, 86_400_000, 172_800_000, 604_800_000, 2_419_200_000,
+]
+pub const LEAST_SPAN: i64 = 12_000
+
+@derive(Copy, Eq, Show)
+pub struct Axis {
+    pub from: i64 = 0
+    pub to: i64 = 0
+    pub left: f32 = 0.0
+    pub room: f32 = 1.0
+}
+
+pub fn Axis.span(a: Axis) -> i64 { std.num.max(a.to - a.from, LEAST_SPAN) }
+
+pub fn Axis.x(a: Axis, at: i64) -> f32 { a.left + ((std.num.max(at - a.from, 0)).to_f64() / a.span().to_f64()).to_f32() * a.room }
+
+pub fn Axis.stride(a: Axis, apart: f32) -> i64 {
+    for s in STRIDES { if s.to_f64().to_f32() / a.span().to_f64().to_f32() * a.room >= apart { return s } }
+    let s = STRIDES[STRIDES.len() - 1]
+    while s.to_f64().to_f32() / a.span().to_f64().to_f32() * a.room < apart { s *= 2 }
+    s
+}
+
+pub fn Axis.ticks(a: Axis, apart: f32) -> Vec<i64> {
+    let s = a.stride(apart)
+    [k * s for k in 0..=(a.span() / s)]
+}
+
+pub fn label(ms: i64) -> str {
+    let s = ms / 1000
+    if s == 0 { return "0" }
+    if s % 86_400 == 0 { return "${s / 86_400} d" }
+    if s % 3600 == 0 { return "${s / 3600} h" }
+    if s % 60 == 0 { return if s < 3600 { "${s / 60} min" } else { "${s / 3600} h ${s % 3600 / 60}" } }
+    if s < 60 { "$s s" } else { "${s / 60} min ${s % 60}" }
+}

@@ -1,0 +1,231 @@
+namespace blud.refs
+
+const HOSTED: str = "https://app.t3.codes/threads/"
+
+@derive(Eq, Show)
+pub enum Ref {
+    Talk { machine: str, thread: str }
+    Quote { machine: str, thread: str, message: str, text: str, note: str }
+    Pull { place: str, number: u64, url: str }
+    Issue { place: str, name: str, url: str }
+}
+
+priv fn decoded(s: str) -> str {
+    let out = ""
+    if (try std.enc.push_percent_decode(mut out, s)).is_err() { return s.clone() }
+    out
+}
+
+priv fn bare(s: str) -> bool {
+    if s.is_empty() || s.len() > 512 { return false }
+    let b: [u8] = s
+    for c in b { if c <= 32 || c == '/' || c == '?' || c == '#' || c == '<' || c == '>' || c == 127 { return false } }
+    true
+}
+
+priv fn pair(path: str, clean: bool) -> Option<Ref> {
+    let parts = path.split("/")
+    if parts.len() != 2 || !bare(parts[0]) || !bare(parts[1]) { return .None }
+    .Some(.Talk { machine: if clean { decoded(parts[0]) } else { parts[0].clone() }, thread: if clean { decoded(parts[1]) } else { parts[1].clone() } })
+}
+
+priv fn talk(address: str) -> Option<Ref> {
+    if address.starts_with(HOSTED) {
+        let path = address[HOSTED.len()..].clone()
+        return pair(path, true)
+    }
+    if !address.starts_with("t3-thread://v1/") && !address.starts_with("t3-thread://v2/") { return .None }
+    let rest = address[15..].clone()
+    if address.starts_with("t3-thread://v2/") { return pair(rest, false) }
+    if rest.contains("/") { return pair(rest, false) }
+    if bare(rest) { .Some(.Talk { machine: "", thread: rest }) } else { .None }
+}
+
+priv fn asked(query: str, key: str) -> str {
+    for part in query.split("&") {
+        if !part.starts_with("$key=") { continue }
+        let words = part[key.len() + 1..].clone()
+        return decoded(words.replace("+", " "))
+    }
+    ""
+}
+
+priv fn quote(address: str) -> Option<Ref> {
+    if !address.starts_with("t3-citation://v1/") { return .None }
+    let rest = address[17..].clone()
+    let at = rest.find("?") ?? return .None
+    let way = rest[0..at].clone()
+    let path = way.split("/")
+    if path.len() != 3 { return .None }
+    let query = rest[at + 1..].clone()
+    let text = asked(query, "text")
+    if text == "" { return .None }
+    .Some(.Quote { machine: decoded(path[0]), thread: decoded(path[1]), message: decoded(path[2]), text, note: asked(query, "comment") })
+}
+
+priv fn number(s: str) -> u64 {
+    let b: [u8] = s
+    let end: u64 = 0
+    while end < b.len() && std.text.is_ascii_digit(b[end]) { end += 1 }
+    if end == 0 || end > 9 || (end < b.len() && b[end] != '#' && b[end] != '?') { return 0 }
+    std.num.parse_u64(s[0..end]) ?? 0
+}
+
+priv fn forge(address: str) -> Option<Ref> {
+    if !address.starts_with("https://") && !address.starts_with("http://") { return .None }
+    let from = (address.find("://") ?? 0) + 3
+    let path = address[from..].clone()
+    let parts = path.split("/")
+    if parts.len() < 5 { return .None }
+    let host = parts[0].clone()
+    if host == "linear.app" && parts[2] == "issue" { return .Some(.Issue { place: parts[1].clone(), name: parts[3].clone(), url: address.clone() }) }
+    for i in 2..parts.len() - 1 {
+        let kind = parts[i].clone()
+        let n = number(parts[i + 1])
+        if n == 0 { continue }
+        let end = if parts[i - 1] == "-" { i - 1 } else { i }
+        let place = parts[end - 1].clone()
+        if kind == "pull" || kind == "merge_requests" || kind == "pull-requests" || kind == "pulls" { return .Some(.Pull { place, number: n, url: address.clone() }) }
+        if kind == "issues" { return .Some(.Issue { place, name: "$n", url: address.clone() }) }
+    }
+    .None
+}
+
+pub fn read(address: str) -> Option<Ref> {
+    if talk(address) is .Some(r) { return .Some(r.clone()) }
+    if quote(address) is .Some(r) { return .Some(r.clone()) }
+    forge(address)
+}
+
+pub fn title(r: Ref) -> str {
+    match r {
+        .Talk { .. } => "a session"
+        .Quote { text, .. } => "\"${short(text)}\""
+        .Pull { place, number, .. } => "$place pull request $number"
+        .Issue { place, name, .. } => if name.contains("-") { "issue $name" } else { "$place issue $name" }
+    }
+}
+
+pub fn title_after(r: Ref, before: str) -> str {
+    let low = std.text.lower(before.trim_end())
+    while low.ends_with(":") || low.ends_with("(") { low = low[0..low.len() - 1].trim_end() }
+    let named = low.ends_with("pull request") || low.ends_with(" pr") || low == "pr" || low.ends_with("issue") || low.ends_with("merge request")
+    if !named { return title(r) }
+    match r {
+        .Pull { place, number, .. } => "$number in $place"
+        .Issue { place, name, .. } => if name.contains("-") { name.clone() } else { "$name in $place" }
+        _ => title(r)
+    }
+}
+
+pub fn short(words: str) -> str {
+    let line = std.text.join([w.clone() for w in words.split(" ") if w != ""], " ").replace("\n", " ")
+    if line.str_width() <= 64 { line } else { "${line[0..line.floor_char_boundary(60)]}…" }
+}
+
+pub fn state_word(state: blud.session.State) -> str {
+    match state {
+        .Needs(n) => match n {
+            .Approval => "needs approval"
+            .Answer => "needs an answer"
+            .Action => "needs you"
+            .Plan => "has a plan"
+        }
+        .Failed => "failed"
+        .Limited => "limited"
+        .Working => "working"
+        .Held => "on hold"
+        .Fresh | .Seen => "done"
+        .Quiet => "idle"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Work {
+    pub number: str = ""
+    pub title: str = ""
+    pub url: str = ""
+    pub state: str = ""
+    pub checks: str = ""
+    pub host: str = ""
+    pub repository: str = ""
+    pub issue: bool = false
+    pub watched: bool = false
+}
+
+priv fn read_checks(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(f) = c.opt_field("checksState")? else { return "" }
+    if !(f.kind()? is .Str) { return "" }
+    match f.as_str()? {
+        "passing" | "success" | "passed" => "checks passed"
+        "failing" | "failure" | "failed" => "checks failed"
+        "pending" | "running" => "checks running"
+        _ => ""
+    }
+}
+
+priv fn read_pull(p: std.json.Cursor) -> Work fails { std.json.Bad } {
+    let w = Work {
+        number: "${p.u64_or("number", 0)?}"
+        url: p.str_or("url", "")?
+        host: p.str_or("host", "")?
+        repository: p.str_or("repository", "")?
+        watched: p.opt_field("watch")? is .Some(_)
+    }
+    if p.opt_field("snapshot")? is .Some(s) {
+        w.title = s.str_or("title", "")?
+        w.state = if s.bool_or("isDraft", false)? { "draft" } else { s.str_or("state", "")? }
+        w.checks = read_checks(s)?
+    }
+    w
+}
+
+priv fn read_issue(p: std.json.Cursor) -> Work fails { std.json.Bad } {
+    let state = p.str_or("state", "") ?? ""
+    Work { issue: true, number: p.str_or("displayKey", "")?, title: p.str_or("title", "")?, url: p.str_or("url", "")?, state }
+}
+
+pub fn read_work(c: std.json.Cursor, mut into: Vec<Work>) fails { std.json.Bad } {
+    let pulls = c.get_field("pullRequests")?
+    let issues = c.get_field("issues")?
+    if pulls is .None && issues is .None { return }
+    let out: Vec<Work> = []
+    for old in into { if (if old.issue { issues is .None } else { pulls is .None }) { out.push(old.clone()) } }
+    if pulls is .Some(list) && list.kind()? is .Array {
+        let each = list
+        while each.next_elem()? is .Some(p) { out.push(read_pull(p)?) }
+    }
+    if issues is .Some(list) && list.kind()? is .Array {
+        let each = list
+        while each.next_elem()? is .Some(p) { out.push(read_issue(p)?) }
+    }
+    into = move out
+}
+
+test "a link does not repeat the word before it" {
+    let pull = Ref.Pull { place: "t3code", number: 214, url: "" }
+    assert title_after(pull, "See ") == "t3code pull request 214" && title_after(pull, "Merged pull request: ") == "214 in t3code"
+    assert title_after(.Issue { place: "acme", name: "ENG-12", url: "" }, "and issue ") == "ENG-12"
+}
+
+test "addresses are read as what they point at" {
+    assert read("t3-thread://v2/env-1/abc") == .Some(.Talk { machine: "env-1", thread: "abc" })
+    assert read("t3-thread://v1/abc") == .Some(.Talk { machine: "", thread: "abc" })
+    assert read("https://app.t3.codes/threads/env%2D1/a%20b") == .Some(.Talk { machine: "env-1", thread: "a b" })
+    assert read("t3-citation://v1/e/t/m?text=two+words%21&start=1&end=9&prefix=&suffix=") == .Some(.Quote { machine: "e", thread: "t", message: "m", text: "two words!", note: "" })
+    assert read("https://github.com/pingdotgg/t3code/pull/214#issue-1") == .Some(.Pull { place: "t3code", number: 214, url: "https://github.com/pingdotgg/t3code/pull/214#issue-1" })
+    assert read("https://github.com/a/b/issues/7") == .Some(.Issue { place: "b", name: "7", url: "https://github.com/a/b/issues/7" })
+    assert read("https://gitlab.com/g/s/p/-/merge_requests/3") == .Some(.Pull { place: "p", number: 3, url: "https://gitlab.com/g/s/p/-/merge_requests/3" })
+    assert read("https://linear.app/acme/issue/ENG-12/fix-it") == .Some(.Issue { place: "acme", name: "ENG-12", url: "https://linear.app/acme/issue/ENG-12/fix-it" })
+    for s in ["https://github.com/a/b/pull/x", "https://github.com/a/b/commits", "t3-thread://v3/a/b", "t3-citation://v1/a", "https://a.dev/b/c/d/e"] { assert read(s) is .None }
+}
+
+test "work on a session is read and said in words" {
+    let all: Vec<Work> = []
+    let _ = try read_work(std.json.Cursor.new(r#"{"pullRequests":[{"host":"github.com","repository":"a/b","number":214,"url":"https://github.com/a/b/pull/214","snapshot":{"title":"Fix it","state":"open","isDraft":false,"checksState":"pending"},"watch":{}}],"issues":[{"displayKey":"ENG-7","title":"Broken","url":"https://github.com/a/b/issues/7"}]}"#), mut all)
+    assert all.len() == 2 && blud.linked.name(all[0]) == "pull request 214" && blud.linked.state(all[0]) == "open, checks running" && all[0].watched && blud.linked.name(all[1]) == "issue ENG-7"
+    let _ = try read_work(std.json.Cursor.new(r#"{"title":"x"}"#), mut all)
+    assert all.len() == 2
+    let _ = try read_work(std.json.Cursor.new(r#"{"pullRequests":[]}"#), mut all)
+    assert all.len() == 1 && all[0].issue
+}

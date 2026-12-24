@@ -14,8 +14,10 @@ const SYNC_WITHIN: u64 = 75 * SECOND
 const ANSWER_WITHIN: u64 = 60 * SECOND
 const STEADY_AFTER: u64 = 30 * SECOND
 const TRIES: u64 = 5
-const RESENDS: u64 = 2
-const LASTING: [str; 5] = ["message.dispatch", "thread.fork", "queue.resume", "queued-run.start", "queued-message.promote-to-steer"]
+const RESENDS: u64 = 5
+const ENDURING: [str; 2] = ["message.dispatch", "runtime-request.respond"]
+pub const OFFLINE: str = "blud is not connected to T3 Code."
+pub const LAUNCH: str = "orchestration.launchThread"
 
 const SHELL: str = "orchestration.subscribeShell"
 const THREAD: str = "orchestration.subscribeThread"
@@ -39,6 +41,7 @@ priv struct Kept {
     tag: str
     payload: str
     request: u64 = 0
+    once: bool = false
     fresh: bool = true
     misses: u64 = 0
     pause: u64 = 0
@@ -157,10 +160,11 @@ priv fn Talk.ask_kept(mut t: Talk, i: u64) {
     t.kept[i].again = 0
 }
 
-priv fn Talk.hold(mut t: Talk, id: u64, tag: str, payload: str) {
+priv fn Talk.hold(mut t: Talk, id: u64, tag: str, payload: str, once: bool) {
+    if once && !t.open { return t.notes.push(.Over { id, tag: "offline", why: OFFLINE }) }
     if !whole(payload) { return t.notes.push(.Over { id, tag: "payload", why: "blud made a request that is not valid JSON." }) }
     t.drop_kept(id)
-    t.kept.push(Kept { id, tag: tag.clone(), payload: payload.clone() })
+    t.kept.push(Kept { id, tag: tag.clone(), payload: payload.clone(), once })
     if t.open { t.ask_kept(t.kept.len() - 1) }
 }
 
@@ -181,7 +185,7 @@ priv fn Talk.kept_items(mut t: Talk, i: u64, values: std.json.Cursor) fails { st
 }
 
 priv fn Talk.kept_over(mut t: Talk, i: u64, f: blud.commands.Fault, fine: bool) {
-    let again = !fine && (f.tag == "Die" || f.tag == "Interrupt") && t.kept[i].misses < TRIES
+    let again = !fine && !t.kept[i].once && (f.tag == "Die" || f.tag == "Interrupt") && t.kept[i].misses < TRIES
     if again {
         t.kept[i].request = 0
         t.kept[i].pause = SECOND << t.kept[i].misses
@@ -223,9 +227,11 @@ pub fn Talk.opened(mut t: Talk) {
 }
 
 priv fn lasts(tag: str, payload: str) -> bool {
-    if tag == "orchestration.launchThread" { return true }
-    if tag != "orchestration.dispatchCommand" { return false }
-    for k in LASTING { if payload.starts_with("{\"type\":\"$k\"") { return true } }
+    tag == LAUNCH || (tag == "orchestration.dispatchCommand" && payload.contains("\"commandId\""))
+}
+
+priv fn endures(k: Sending) -> bool {
+    for kind in ENDURING { if k.payload.starts_with("{\"type\":\"$kind\"") { return true } }
     false
 }
 
@@ -244,11 +250,13 @@ pub fn Talk.closed(mut t: Talk, now: u64 = 0) {
         k.pause = 0
         k.again = 0
     }
+    for k in t.kept { if k.once { t.notes.push(.Over { id: k.id, tag: "lost", why: "The connection dropped before T3 Code finished." }) } }
+    t.kept.retain { k => !k.once }
     let asked = std.mem.take(mut t.asked)
     for k in mut t.lasting { if k.since == 0 { k.since = t.clock + 1 } }
     let over = t.clock
     let worn: Vec<u64> = []
-    for k in t.lasting { if k.sends > RESENDS || over >= k.since + ANSWER_WITHIN { worn.push(k.ticket) } }
+    for k in t.lasting { if k.sends > RESENDS || (over >= k.since + ANSWER_WITHIN && !endures(k)) { worn.push(k.ticket) } }
     for a in asked {
         if t.lasting.any({ k => k.ticket == a.ticket }) { continue }
         t.notes.push(.Failure { ticket: a.ticket, tag: "lost", why: "The connection dropped before T3 Code answered." })
@@ -277,9 +285,11 @@ pub fn Talk.order(mut t: Talk, move order: blud.link.Order, now: u64) {
             t.interrupt(t.watched[i].request)
             let _ = try t.watched.swap_remove(i)
         }
-        .Call { ticket, tag, payload } => {
-            if !t.open {
-                t.notes.push(.Failure { ticket, tag: "offline", why: "blud is not connected to T3 Code." })
+        .Call { ticket, tag, payload, keeps } => {
+            if !t.open && keeps && lasts(tag, payload) {
+                t.lasting.push(Sending { ticket, tag: tag.clone(), payload: payload.clone(), request: 0, sends: 0 })
+            } else if !t.open {
+                t.notes.push(.Failure { ticket, tag: "offline", why: OFFLINE })
             } else if !whole(payload) {
                 t.notes.push(.Failure { ticket, tag: "payload", why: "blud made a request that is not valid JSON." })
             } else {
@@ -290,8 +300,14 @@ pub fn Talk.order(mut t: Talk, move order: blud.link.Order, now: u64) {
             }
             payload.zeroize()
         }
+        .Recall(ticket) => {
+            if t.lasting.any({ k => k.ticket == ticket && k.sends == 0 }) {
+                t.lasting.retain { k => k.ticket != ticket }
+                t.notes.push(.Failure { ticket, tag: "back", why: "" })
+            }
+        }
         .Pair | .Retry => {}
-        .Hold { id, tag, payload } => t.hold(id, tag, payload)
+        .Hold { id, tag, payload, once } => t.hold(id, tag, payload, once)
         .Drop(id) => t.drop_kept(id)
         .Rest(id) => {
             let .Some(i) = t.find(id) else { return }
@@ -430,7 +446,7 @@ priv fn Talk.config_items(mut t: Talk, values: std.json.Cursor) fails { std.json
             _ => Option<std.json.Cursor>.None
         }
         let .Some(h) = holder else { continue }
-        if pick(h, ["providers", "settings", "environment"])? is .Some(part) { t.notes.push(.Providers(part)) }
+        if pick(h, ["providers", "settings", "environment", "availableEditors"])? is .Some(part) { t.notes.push(.Providers(part)) }
     }
 }
 
@@ -651,7 +667,7 @@ priv fn nonce() -> [u8; 16] needs { std.sys.Random } fails { Broken } {
 }
 
 priv fn pause_ms(failures: u64, roll: u64) -> u64 {
-    let most: u64 = if failures == 0 { 250 } else { std.num.min(1000 << std.num.min(failures, 9), 300_000) }
+    let most: u64 = if failures == 0 { 250 } else if failures < 200 { std.num.min(failures * 1000, 3000) } else { 10_000 }
     most / 2 + roll % (most / 2 + 1)
 }
 

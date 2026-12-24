@@ -1,0 +1,335 @@
+namespace blud.trees
+
+const ROWS: u64 = 9
+const CELL: f32 = 7.306
+
+@derive(Eq, Show)
+pub struct Row { pub name: str, pub note: str = "", pub make: bool = false, pub shut: bool = false }
+
+@derive(Eq, Show)
+pub struct Branches {
+    pub tile: u64 = 0
+    pub folder: str = ""
+    pub query: str = ""
+    pub refs: blud.start.Refs = blud.start.Refs {}
+    pub rows: Vec<Row> = []
+    pub at: u64 = 0
+    pub trouble: str = ""
+    pub busy: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Stage { pub id: str, pub state: str = "", pub percent: u64 = 0, pub detail: str = "", pub tail: str = "" }
+
+@derive(Eq, Show)
+pub struct Setup {
+    pub session: str = ""
+    pub phase: str = ""
+    pub branch: str = ""
+    pub error: str = ""
+    pub stages: Vec<Stage> = []
+}
+
+@derive(Eq, Show)
+pub enum Job {
+    Refs { folder: str, query: str }
+    Switch { folder: str, name: str, make: bool, session: str }
+    Cancel(str)
+    Retry { session: str, run: str }
+}
+
+@derive(Eq)
+pub enum Act { Open { tile: u64, from: ui.Rect }, Typed(str), Go(i64), Choose, Press(u64), Cancel(str), Retry(str), Hide(str) }
+
+pub fn call(j: Job) -> blud.commands.Call needs { std.sys.Random } fails { std.os.Errno } {
+    match j {
+        .Refs { folder, query } => blud.commands.refs(folder, query)
+        .Switch { folder, name, make, .. } => if make { blud.commands.make_branch(folder, name) } else { blud.commands.switch_branch(folder, name) }
+        .Cancel(session) => blud.commands.cancel_setup(session)
+        .Retry { session, run } => blud.commands.retry_run(session, run)?
+    }
+}
+
+pub fn fair(name: str) -> bool {
+    if name == "" || name.starts_with("-") || name.starts_with("/") || name.starts_with(".") || name.ends_with("/") || name.ends_with(".") || name.ends_with(".lock") || name.contains("..") || name.contains("//") || name.contains("@{") { return false }
+    let b: [u8] = name
+    for c in b { if c <= 32 || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return false } }
+    true
+}
+
+pub fn rows(r: blud.start.Refs, query: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let want = std.text.lower(query.trim())
+    for b in r.list {
+        if want != "" && !std.text.lower(b.name).contains(want) { continue }
+        let away = b.path != "" && !b.current
+        out.push(Row { name: b.name.clone(), note: if b.current { "checked out here" } else if away { "checked out in another worktree" } else if b.standard { "default" } else if b.remote { "remote" } else { "" }, shut: b.current || away })
+    }
+    let name = query.trim()
+    if fair(name) && !r.list.any({ b => b.name == name }) { out.push(Row { name, note: "a new branch from here", make: true }) }
+    out
+}
+
+priv fn Branches.renew(mut b: Branches) {
+    b.rows = rows(b.refs, b.query)
+    b.at = b.rows.find_index({ r => !r.shut }) ?? 0
+}
+
+priv fn look(mut s: blud.State, folder: str, query: str) { blud.work.ask(mut s, .Trees(.Refs { folder: folder.clone(), query: query.clone() })) }
+
+pub fn field_id() -> ui.Id { ui.key("root").child("pop").child("place").child("panel").child("in").child("find") }
+
+priv fn choose(mut s: blud.State, at: u64) {
+    let b = s.work.branches.clone()
+    if at >= b.rows.len() || b.rows[at].shut || b.busy != "" { return }
+    if !s.host.may("source-control:write") {
+        s.work.branches.trouble = "blud's sign-in may not switch branches. pair it with t3 code again"
+        return
+    }
+    let r = b.rows[at].clone()
+    let session = if s.tile_at(b.tile) is .Some(i) { s.tiles[i].session.clone() } else { "" }
+    s.work.branches.busy = if r.make { "making ${r.name}" } else { "switching to ${r.name}" }
+    s.work.branches.trouble = ""
+    blud.work.ask(mut s, .Trees(.Switch { folder: b.folder, name: r.name, make: r.make, session }))
+}
+
+pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match move a {
+        .Open { tile, from } => {
+            let .Some(i) = s.tile_at(tile) else { return }
+            let folder = s.folder(s.tiles[i].session)
+            s.work.branches = Branches { tile, folder: folder.clone() }
+            blud.work.open_pop(mut s, .Branches(tile), from)
+            look(mut s, folder, "")
+            blud.work.aim(mut s, field_id(), mut cmds)
+        }
+        .Typed(text) => {
+            s.work.branches.query = move text
+            s.work.branches.renew()
+            let far = s.work.branches.refs.more && s.work.branches.query.trim() != ""
+            if far { look(mut s, s.work.branches.folder.clone(), s.work.branches.query.trim()) }
+        }
+        .Go(by) => {
+            let n = s.work.branches.rows.len().to_i64()
+            let i = s.work.branches.at.to_i64() + by
+            while i >= 0 && i < n && s.work.branches.rows[i.to_u64()].shut { i += by }
+            if i >= 0 && i < n { s.work.branches.at = i.to_u64() }
+        }
+        .Choose => choose(mut s, s.work.branches.at)
+        .Press(at) => choose(mut s, at)
+        .Cancel(session) => blud.work.ask(mut s, .Trees(.Cancel(session)))
+        .Hide(session) => s.work.setups.retain { x => x.session != session }
+        .Retry(session) => {
+            let .Some(i) = s.session(session) else { return }
+            let run = s.sessions[i].run_id.clone()
+            blud.work.ask(mut s, .Trees(.Retry { session, run }))
+        }
+    }
+}
+
+pub fn heard(mut s: blud.State, j: Job, body: str) {
+    match j {
+        .Refs { folder, query } => {
+            if s.work.branches.folder != folder { return }
+            let got = (try blud.start.Refs.read(std.json.Cursor.new(body))).ok() ?? return
+            if query == "" { s.work.branches.refs = got } else {
+                for b in got.list { if !s.work.branches.refs.list.any({ x => x.name == b.name }) { s.work.branches.refs.list.push(b.clone()) } }
+            }
+            s.work.branches.renew()
+        }
+        .Switch { name, session, folder, .. } => {
+            s.work.branches.busy = ""
+            if s.work.pop is .Some(p) && p.what is .Branches(_) {
+                s.work.pop = .None
+                s.sheet.called = true
+            }
+            if s.repos.get_view_str(folder) is .Some(r) {
+                let now = r.to_owned()
+                now.branch = name.clone()
+                s.repos.insert(folder.clone(), now)
+            }
+            if session != "" { s.read.tell(blud.shared.tile_of(s, session), "now on $name") }
+        }
+        _ => {}
+    }
+}
+
+pub fn refused(mut s: blud.State, j: Job, why: str) {
+    match j {
+        .Refs { folder, .. } => { if s.work.branches.folder == folder { s.work.branches.trouble = "the branches could not be read: ${blud.start.first(why)}" } }
+        .Switch { .. } => {
+            s.work.branches.busy = ""
+            s.work.branches.trouble = blud.git.plain(why)
+        }
+        .Cancel(session) | .Retry { session, .. } => s.read.tell(blud.shared.tile_of(s, session), blud.start.first(why))
+    }
+}
+
+priv fn card_says(s: blud.State) -> str {
+    let b = s.work.branches
+    let shared: u64 = 0
+    for x in s.sessions { if x.listed() && !x.settled && s.folder(x.id) == b.folder { shared += 1 } }
+    let live = s.tile_at(b.tile) is .Some(i) && s.tiles[i].thread.live() is .Some(_)
+    if b.trouble != "" { b.trouble.clone() } else if b.busy != "" { b.busy.clone() } else if live { "the agent is still working in this folder, so switching now changes its files under it" } else if shared > 1 { "this switches the folder for all $shared sessions that work in it" } else { "this switches the folder this session works in" }
+}
+
+priv fn card_rows(b: Branches) -> u64 { std.num.clamp(b.rows.len(), 1, ROWS) }
+
+pub fn card_tall(s: blud.State, w: f32) -> f32 {
+    let says = card_says(s)
+    32.0 + 8.0 + card_rows(s.work.branches).to_f32() * blud.work.ROW + (if says == "" { 0.0 } else { 8.0 + blud.work.tall_of(says, w) })
+}
+
+pub fn card(mut v: ui.View<blud.Msg>, s: blud.State, w: f32) {
+    let b = s.work.branches
+    let field = v.style(ui.Style { bg: .Some(s.look.raised), radius: blud.look.RADIUS, font: ui.Font.sized(14.0, blud.look.TEXT), color: .Some(if b.query == "" { s.look.faint } else { s.look.text }), caret_ink: .Some(s.look.text), pad: ui.Insets.xy(10.0, 5.0) })
+    v.field("find", "find a branch, or name a new one", b.query, ui.FieldSpec { h: .Fixed(32.0), style: field }) { move t => .Work(.Trees(.Typed(move t))) }
+    for k in [(ui.KeyIn.Down, 1i64), (ui.KeyIn.Up, -1i64)] { v.on_key(k.0, ui.Mods {}, .Work(.Trees(.Go(k.1)))) }
+    v.on_key(.Enter, ui.Mods {}, .Work(.Trees(.Choose)))
+    v.on_key(.Escape, ui.Mods {}, .Work(.Shut))
+    if b.rows.is_empty() { v.row("none", ui.Box { h: .Fixed(blud.work.ROW), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", if b.refs.ground is .Asking { "reading the branches" } else if b.query == "" { "there are no branches yet" } else { "that can't be the name of a branch" }, v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.faint))) } }
+    let top = if b.at >= ROWS { b.at + 1 - ROWS } else { 0 }
+    if !b.rows.is_empty() { v.col("rows", ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        for i in top..std.num.min(top + ROWS, b.rows.len()) {
+            let r = b.rows[i]
+            if !r.shut {
+                blud.work.row(mut v, s, i, w, i == b.at, .Work(.Trees(.Press(i))), r.name, r.note, s.look.faint)
+                continue
+            }
+            v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(blud.work.ROW), align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.text("t", ui.tokens.fit(r.name, std.num.max((w - r.note.len().to_f32() * CELL - 40.0) / CELL, 8.0).floor().to_u64(), .Left), v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.faint)))
+                v.space()
+                v.text("n", r.note, v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.faint)))
+            }
+        }
+    } }
+    let says = card_says(s)
+    if says != "" { blud.work.lines(mut v, "says", says, w, blud.look.SIDE, if b.trouble != "" { s.look.red } else { s.look.quiet }) }
+}
+
+pub fn watches(s: blud.State, session: str) -> bool {
+    if s.work.setups.find_index({ x => x.session == session }) is .Some(i) && (s.work.setups[i].phase == "running" || s.work.setups[i].phase == "failed" || s.work.setups[i].phase == "cancelled") { return true }
+    let .Some(n) = s.session(session) else { return false }
+    let x = s.sessions[n]
+    if s.starting(session) is .Some(_) { return false }
+    x.run is .Preparing || x.live is .Some(.Preparing) || (x.run is .Failed && x.finished == 0)
+}
+
+priv fn read(item: str, session: str) -> Option<Setup> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(item)
+    if !(c.kind()? is .Object) { return .None }
+    let out = Setup { session: session.clone(), phase: c.str_or("phase", "")?, branch: c.str_or("branch", "")?, error: c.str_or("error", "")? }
+    let each = c.field("stages")?
+    while each.next_elem()? is .Some(g) {
+        let one = Stage { id: g.str_or("id", "")?, state: g.str_or("status", "")?, percent: g.u64_or("percent", 0)?, detail: g.str_or("detail", "")? }
+        if g.opt_field("tail")? is .Some(list) {
+            let l = list
+            while l.next_elem()? is .Some(t) { one.tail = t.as_str()? }
+        }
+        out.stages.push(one)
+    }
+    .Some(out)
+}
+
+pub fn progress(mut s: blud.State, session: str, items: Vec<str>) {
+    for one in items {
+        let got = read(one, session) ?? .None
+        s.work.setups.retain { x => x.session != session }
+        if got is .Some(x) { s.work.setups.push(x.clone()) }
+    }
+}
+
+pub fn stage_words(g: Stage) -> str {
+    let base = match g.id {
+        "check-project" => "checking the project"
+        "fetch" => "fetching the branch"
+        "checkout" => "making the worktree"
+        "submodules" => "getting submodules"
+        "setup-script" => "running the setup script"
+        "agent" => "starting the agent"
+        _ => g.id.clone()
+    }
+    if g.state == "running" && g.percent > 0 { "$base ${g.percent}%" } else { base }
+}
+
+pub fn shown(s: blud.State, session: str) -> Option<view Setup> {
+    let i = s.work.setups.find_index({ x => x.session == session })?
+    if s.work.setups[i].phase == "done" && !s.work.setups[i].stages.any({ g => g.state == "failed" }) { return .None }
+    s.work.setups.get_view(i)
+}
+
+const TOLD: f32 = 20.0
+
+priv fn at_stage(x: Setup) -> u64 { x.stages.find_index({ g => g.state == "failed" }) ?? x.stages.find_index({ g => g.state == "running" }) ?? x.stages.find_index({ g => g.state == "pending" }) ?? 0 }
+
+priv fn progress_words(x: Setup) -> (str, str) {
+    let at = at_stage(x)
+    let failed = x.phase == "failed" || x.phase == "cancelled"
+    let here = at < x.stages.len()
+    let broke = here && x.stages[at].state == "failed"
+    let words = if x.phase == "cancelled" { "the worktree was not made, you cancelled it" } else if !here { "making the worktree" } else if failed { "failed while ${stage_words(x.stages[at])}" } else if broke { "failed while ${stage_words(x.stages[at])}, the agent starts anyway" } else { stage_words(x.stages[at]) }
+    let under = if x.error != "" { blud.transcript.one_line(x.error) } else if !here { "" } else if x.stages[at].tail != "" { x.stages[at].tail.clone() } else { x.stages[at].detail.clone() }
+    (words, under)
+}
+
+pub fn tall(s: blud.State, session: str) -> f32 { if shown(s, session) is .Some(x) { if progress_words(x).1 == "" { TOLD + 4.0 } else { TOLD * 2.0 + 4.0 } } else { 0.0 } }
+
+pub fn says(s: blud.State, session: str) -> str {
+    let .Some(x) = shown(s, session) else { return "" }
+    let (words, under) = progress_words(x)
+    let out = "${x.phase} $words|$under"
+    for g in x.stages { out.push(" ${g.state}") }
+    out
+}
+
+pub fn print(mut p: ui.Picture, s: blud.State, session: str, w: f32, y: f32, lit: Option<u64>, mut hots: Vec<blud.forms.Hot>) -> f32 {
+    let .Some(x) = shown(s, session) else { return y }
+    let failed = x.phase == "failed" || x.phase == "cancelled"
+    let broke = x.stages.any { g => g.state == "failed" }
+    let (words, under) = progress_words(x)
+    let does: (str, blud.Msg) = if x.phase == "done" { ("hide", .Work(.Trees(.Hide(session.clone())))) } else if failed { ("try again", .Work(.Trees(.Retry(session.clone())))) } else { ("cancel", .Work(.Trees(.Cancel(session.clone())))) }
+    let squares = x.stages.len().to_f32() * 12.0
+    let room = w - blud.look.PAD * 2.0 - does.0.len().to_f32() * CELL - 24.0
+    let said = ui.tokens.fit(words, std.num.max((room - squares) / CELL, 8.0).floor().to_u64(), .Right)
+    let x0 = blud.look.PAD
+    put(mut p, said, x0, y, blud.look.SIDE, if x.phase == "failed" || broke { s.look.red } else if failed { s.look.quiet } else { s.look.amber })
+    let at = x0 + said.str_width().to_f32() * CELL + 12.0
+    for g in x.stages {
+        let ink = match g.state {
+            "failed" => s.look.red
+            "running" => s.look.amber
+            "done" | "skipped" | "warning" => s.look.quiet
+            _ => s.look.line
+        }
+        let _ = p.paint_rect(ui.PaintRect { at: ui.Rect { x: at, y: y + 6.0, w: 9.0, h: 9.0 }, fill: ink, radius: 1.0 })
+        at += 12.0
+    }
+    let long = does.0.len().to_f32() * CELL
+    let on = lit == .Some(hots.len())
+    put(mut p, does.0, at + 12.0, y, blud.look.SIDE, if on { s.look.text } else { s.look.quiet })
+    let _ = p.paint_rect(ui.PaintRect { at: ui.Rect { x: at + 12.0, y: y + TOLD - 2.0, w: long, h: 1.0 }, fill: if on { s.look.quiet } else { s.look.line } })
+    hots.push(blud.forms.Hot { at: ui.Rect { x: at + 9.0, y: y - 1.0, w: long + 6.0, h: TOLD + 1.0 }, msg: does.1, quiet: true })
+    if under != "" { put(mut p, ui.tokens.fit(under, std.num.max((w - x0 * 2.0) / CELL, 8.0).floor().to_u64(), .Right), x0, y + TOLD, blud.look.SIDE, s.look.faint) }
+    y + tall(s, session)
+}
+
+priv fn put(mut p: ui.Picture, words: str, x: f32, y: f32, face: u8, ink: ui.Color) { let _ = p.paint_text(words, ui.PaintText { at: ui.Rect { x, y, w: 4000.0, h: TOLD }, color: ink, font: ui.Font.sized(13.0, face) }) }
+
+test "a branch name is checked before git sees it" {
+    assert fair("fix/login") && fair("a") && !fair("-x") && !fair("a b") && !fair("a..b") && !fair("x.lock") && !fair("") && !fair("a~1") && !fair("/x")
+}
+
+test "branches can be found, switched to and made" {
+    let r = blud.start.Refs { ground: .Git, list: [blud.start.Branch { name: "main", current: true, standard: true }, blud.start.Branch { name: "fix/login" }, blud.start.Branch { name: "other", path: "/w/other" }] }
+    let all = rows(r, "")
+    assert all.len() == 3 && all[0].shut && !all[1].shut && all[2].shut
+    let some = rows(r, "fix")
+    assert some.len() == 2 && some[0].name == "fix/login" && some[1].make && some[1].name == "fix"
+    assert rows(r, "main").len() == 1 && rows(r, "no way").is_empty()
+}
+
+test "a worktree being made says its stage" {
+    let x = read(r#"{"threadId":"t","phase":"running","branch":"b","error":null,"stages":[{"id":"fetch","status":"done","percent":null,"detail":null,"tail":[]},{"id":"checkout","status":"running","percent":40,"detail":"x","tail":["a","b"]}]}"#, "t") ?? .None
+    assert x is .Some(g) && g.phase == "running" && g.stages[1].tail == "b" && stage_words(g.stages[1]) == "making the worktree 40%"
+    assert (read("null", "t") ?? .None) is .None
+}

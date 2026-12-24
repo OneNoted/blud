@@ -1,0 +1,262 @@
+namespace blud.telling
+
+const MOST: u64 = 40
+const LONG: u64 = 20_000
+
+@derive(Eq, Show)
+pub struct Say {
+    pub head: str = ""
+    pub name: str = ""
+    pub to: str = ""
+    pub tail: str = ""
+    pub more: str = ""
+    pub open: bool = false
+    pub bad: bool = false
+    pub glimpse: bool = false
+    pub after: str = ""
+}
+
+pub fn thread_link(id: str) -> str { if id == "" { "" } else { "t3-thread://v1/$id" } }
+
+priv fn thousands(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let tenths = n / 100
+    if n < 10_000 && tenths % 10 > 0 { "${tenths / 10}.${tenths % 10}k" } else { "${n / 1000}k" }
+}
+
+priv fn first(s: str) -> (str, str) {
+    let words = s.trim()
+    let at = words.find("\n") ?? return (words, "")
+    (words[0..at].trim(), words[at + 1..].trim())
+}
+
+priv fn name_of(names: Vec<(str, str, str)>, id: str) -> str {
+    let to = thread_link(id)
+    for n in names { if n.0 == to { return n.1.clone() } }
+    ""
+}
+
+priv fn stopped(why: str) -> str {
+    match why {
+        "" => "stopped"
+        "Stopped by user" | "stopped_by_user" | "Run interrupted by user." => "stopped, you asked for it"
+        "Stopped by the provider" | "stopped_by_provider" => "stopped"
+        _ => "stopped, $why"
+    }
+}
+
+priv fn squeeze(r: blud.thread.Row, n: blud.thread.Notice) -> str {
+    if r.state.busy() { return "making the conversation shorter so it fits" }
+    if r.state is .Failed { return "the conversation could not be made shorter" }
+    if n.after > 0 && n.before > n.after { return "made the conversation shorter, from ${thousands(n.before)} to ${thousands(n.after)} tokens" }
+    if n.after > 0 && n.before == 0 { "made the conversation shorter, now ${thousands(n.after)} tokens" } else { "made the conversation shorter" }
+}
+
+priv fn woken(r: blud.thread.Row, n: blud.thread.Notice) -> Say {
+    let (head, rest) = first(r.text)
+    let more = if rest == "" { n.detail.clone() } else if n.detail == "" { rest } else { "$rest\n\n${n.detail}" }
+    if more.trim() == head { more = "" }
+    Say { head, to: thread_link(n.thread), tail: if n.thread == "" { "" } else { "open it" }, more, bad: n.level is .Error }
+}
+
+pub fn notice(r: blud.thread.Row, names: Vec<(str, str, str)>) -> Option<Say> {
+    let .Notice(n) = r.what else { return .None }
+    .Some(match n.topic {
+        .System => {
+            let (head, more) = first(r.text)
+            Say { head, more, bad: n.level is .Error }
+        }
+        .Interrupt => if n.detail == "run_interrupt_request" {
+            Say { head: if n.stuck { "asked it to stop, but it isn't answering" } else if r.state.busy() { "asking it to stop" } else { "you asked it to stop" }, to: if n.stuck { "blud-force:" } else { "" }, tail: if n.stuck { "stop it anyway" } else { "" } }
+        } else {
+            Say { head: stopped(r.text.trim()) }
+        }
+        .Compaction => Say { head: squeeze(r, n), more: n.detail.clone(), bad: r.state is .Failed }
+        .Handoff => {
+            let to = if r.text == "" { "another model" } else { r.text.clone() }
+            let from = if n.from == "" { "" } else { " from ${n.from}" }
+            Say { head: if r.state is .Failed { "the conversation could not be handed over$from to $to" } else if r.state.busy() { "handing the conversation over$from to $to" } else { "handed the conversation over$from to $to" }, more: n.detail.clone(), bad: r.state is .Failed }
+        }
+        .Fork => {
+            let name = name_of(names, n.thread)
+            let head = if n.detail == "run" { "this session was split off from" } else { "split off into" }
+            Say { head, name: if name == "" { "another session" } else { name }, to: thread_link(n.thread) }
+        }
+        .Opened => {
+            let name = name_of(names, n.thread)
+            let title = if name != "" { name } else if r.title != "" { r.title.clone() } else { "a new session" }
+            Say { head: "started", name: title, to: thread_link(n.thread), tail: "" }
+        }
+        .Wake => woken(r, n)
+    })
+}
+
+pub fn sender(r: blud.thread.Row, names: Vec<(str, str, str)>) -> Option<Say> {
+    let .You(s) = r.what else { return .None }
+    let more = r.text.clone()
+    if s.guest != "" { return .Some(Say { head: "from a guest, ${s.guest}", more, open: true }) }
+    if s.schedule { return .Some(Say { head: "from a schedule", more, glimpse: true }) }
+    if s.by != "agent" { return .None }
+    if s.server { return .Some(Say { head: if s.idle == "" { "from T3 Code" } else if s.idle == "onReturn" { "T3 Code made the conversation shorter before sending" } else { "T3 Code made the conversation shorter before its cache ran out" }, more }) }
+    let name = name_of(names, s.sender)
+    if name == "" { name = s.sender_title.clone() }
+    .Some(Say { head: "from", name: if name == "" { "another agent" } else { name }, to: thread_link(s.sender), more, glimpse: true })
+}
+
+pub fn before(r: blud.thread.Row) -> str {
+    let .You(s) = r.what else { return "" }
+    let out: Vec<str> = []
+    if s.fresh { out.push("a clean slate, nothing above is remembered") }
+    if s.switched != "" { out.push("now with ${s.switched}") }
+    std.text.join(out, ", ")
+}
+
+pub fn fault(r: blud.thread.Row) -> Say {
+    let .Error(f) = r.what else { return Say {} }
+    let head = if r.text.trim() == "" { r.title.clone() } else { r.text.trim() }
+    let out: Vec<str> = []
+    if f.attempt > 0 {
+        let of = if f.most > 0 { " of ${f.most}" } else { "" }
+        let wait = if f.delay >= 1000 && r.state.busy() { ", again in ${blud.clock.lasting(f.delay.to_i64())}" } else { "" }
+        out.push("try ${f.attempt}$of$wait")
+    }
+    if !out.is_empty() { head = "$head\n${std.text.join(out, ", ")}" }
+    Say { head, to: f.url.clone(), tail: if f.url == "" { "" } else { "verify your account" }, bad: true }
+}
+
+pub fn other(t: blud.thread.Thread, r: blud.thread.Row) -> Say {
+    let head = blud.transcript.label(t, r)
+    match r.what {
+        .Question(f) => {
+            let out = ""
+            for q in f.questions {
+                if out != "" { out.push("\n") }
+                out.push("- ${literal(blud.transcript.one_line(q.text))}")
+                if q.answer != "" { out.push("  \n  **${literal(blud.transcript.one_line(q.answer))}**") }
+            }
+            if f.questions.len() < 2 && !f.questions.any({ q => q.answer != "" }) {
+                return Say { head: if f.questions.is_empty() { head } else { "asked: ${blud.transcript.one_line(f.questions[0].text)}" } }
+            }
+            Say { head, more: out }
+        }
+        .Approval(p) => {
+            let more = ""
+            if r.text.trim().contains("\n") { more.push("```\n${r.text.trim()}\n```") }
+            if p.reason != "" {
+                if more != "" { more.push("\n\n") }
+                more.push(literal(p.reason))
+            }
+            Say { head, more }
+        }
+        _ => Say { head }
+    }
+}
+
+pub fn search_label(text: str, s: blud.thread.Search, busy: bool) -> str {
+    let what = if text.trim() == "" { "the files" } else { "for ${blud.transcript.one_line(text)}" }
+    if busy { return "searching $what" }
+    if s.total == 0 { "searched $what" } else if s.total == 1 { "searched $what, 1 hit" } else { "searched $what, ${s.total} hits" }
+}
+
+pub fn web_label(text: str, title: str, busy: bool) -> str {
+    let what = if text.trim() == "" { title.trim() } else { blud.transcript.one_line(text) }
+    if what == "" { return if busy { "looking online" } else { "looked online" } }
+    if busy { "looking online for $what" } else { "looked online for $what" }
+}
+
+priv fn literal(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '`' || c == '*' || c == '_' || c == '[' || c == ']' || c == '<' || c == '\\' || c == '~' || c == '$' || c == '!' || c == '#' || c == '|' || c == '>' || c == '&' { out.push("\\") }
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+priv fn found(s: blud.thread.Search) -> str {
+    let out = ""
+    let last = ""
+    for n in 0..std.num.min(s.hits.len(), MOST) {
+        let h = s.hits[n]
+        let at = if h.line > 0 { "${h.path}:${h.line}" } else { h.path.clone() }
+        if h.path != last || h.line > 0 { out.push("- [${literal(at)}](<$at>)") } else { out.push("-") }
+        if h.text.trim() != "" { out.push("  ${literal(h.text.trim())}") }
+        out.push("\n")
+        last = h.path.clone()
+    }
+    if s.total > MOST { out.push("\nand ${s.total - MOST} more") }
+    out
+}
+
+priv fn online(w: blud.thread.Web) -> str {
+    let out = ""
+    for n in 0..std.num.min(w.links.len(), MOST) {
+        let l = w.links[n]
+        let title = if l.title.trim() == "" { l.url.clone() } else { l.title.trim() }
+        out.push(if l.url == "" { "- ${literal(title)}" } else { "- [${literal(title)}](<${l.url}>)" })
+        if l.text.trim() != "" { out.push("  \n  ${literal(blud.transcript.one_line(l.text))}") }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn cut(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${s[0..s.floor_char_boundary(most)]}\n…" } }
+
+pub fn pretty(s: str) -> str {
+    let words = s.trim()
+    if !words.starts_with("{") && !words.starts_with("[") { return words }
+    std.json.format_pretty(words) ?? words
+}
+
+priv fn first_lines(s: str, most: u64) -> str {
+    let all = s.trim().lines()
+    if all.len() <= most + 2 { return s.trim() }
+    "${std.text.join(all.slice(0, most), "\n")}\nand ${all.len() - most} more lines"
+}
+
+pub fn detail(r: blud.thread.Row, columns: u64, last: u64) -> Option<blud.prose.Page> {
+    let want = blud.prose.Want { columns, fold: true, breaks: true }
+    match r.what {
+        .Command(c) => if c.output == "" { .None } else { .Some(blud.prose.raw_page(blud.transcript.last_lines(c.output, last), want)) }
+        .Edit(e) => if e.patch == "" || r.failed() { .None } else { .Some(blud.prose.diff(blud.transcript.named_patch(e), blud.prose.Want { columns })) }
+        .Thought => .Some(blud.prose.layout(r.text, want))
+        .Search(s) => if s.hits.is_empty() { .None } else { .Some(blud.prose.layout(found(s), blud.prose.Want { columns })) }
+        .Web(w) => if w.links.is_empty() { .None } else { .Some(blud.prose.layout(online(w), blud.prose.Want { columns })) }
+        .Tool(k) => {
+            let text = cut(blud.tools.call(k.name, pretty(k.input)), LONG)
+            if k.output != "" { text = "$text\n\n${cut(blud.tools.result(k.output), LONG)}" }
+            .Some(blud.prose.raw_page(first_lines(text, last * 4), want))
+        }
+        _ => .None
+    }
+}
+
+priv fn row(facts: str) -> blud.thread.Row {
+    let read = try blud.thread.read_item(std.json.Cursor.new("{\"item\":{\"id\":\"i\",\"status\":\"completed\",$facts}}"))
+    if move read is .Ok(.Some(r)) { return r.clone() }
+    let none = blud.thread.Thread.of_text("", "", "", "")
+    let r = none.row(0).to_owned()
+    r
+}
+
+test "what happened is said in full words" {
+    let names: Vec<(str, str, str)> = [("t3-thread://v1/t2", "Move billing", "working")]
+    let squeezed = row(r#""type":"compaction","beforeTokenCount":182400,"afterTokenCount":24100,"summary":"Kept the plan.""#)
+    assert notice(squeezed, names) == .Some(Say { head: "made the conversation shorter, from 182k to 24k tokens", more: "Kept the plan." })
+    let handed = row(r#""type":"handoff","toModel":"opus","fromModelSelections":[{"instanceId":"codex","model":"gpt"}]"#)
+    assert notice(handed, names) is .Some(s) && s.head == "handed the conversation over from gpt to opus"
+    let split = row(r#""type":"fork","targetThreadId":"t1","source":{"type":"run","threadId":"t2","runId":"r"}"#)
+    assert notice(split, names) is .Some(s) && s.name == "Move billing" && s.to == "t3-thread://v1/t2"
+    let halted = row(r#""type":"run_interrupt_result","message":"Stopped by user""#)
+    assert notice(halted, names) is .Some(s) && s.head == "stopped, you asked for it"
+    let stuck = row(r#""type":"run_interrupt_request","message":"","unresponsiveAt":"2026-12-24T10:00:00Z""#)
+    assert notice(stuck, names) is .Some(s) && s.tail == "stop it anyway"
+}
+
+test "a message says who sent it unless it was you" {
+    let names: Vec<(str, str, str)> = [("t3-thread://v1/t2", "Move billing", "")]
+    assert sender(row(r#""type":"user_message","text":"hi","createdBy":"user""#), names) is .None
+    assert sender(row(r#""type":"user_message","text":"hi","createdBy":"agent","senderThreadId":"t2""#), names) is .Some(s) && s.name == "Move billing" && s.more == "hi"
+    assert sender(row(r#""type":"user_message","text":"hi","createdBy":"agent","scheduledTaskId":"s""#), names) is .Some(s) && s.head == "from a schedule"
+    assert sender(row(r#""type":"user_message","text":"Ada (guest): hi","createdBy":"user","context":{"version":1,"guest":{"name":"Ada","text":"hi"}}"#), names) is .Some(s) && s.head == "from a guest, Ada" && s.open && s.more == "hi"
+}

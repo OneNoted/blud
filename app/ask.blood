@@ -1,9 +1,11 @@
 namespace blud.ask
 
 const BEATS: u64 = 5
+const LINGER: u64 = 860_000_000
+const IDLE: u64 = 1_500_000_000
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Approval, Question, Secret, Link, Move, Report, Sign, Plan }
+pub enum Kind { Approval, Question, Secret, Link, Move, Report, Sign, Plan, App }
 
 @derive(Eq, Show)
 pub struct Item {
@@ -45,6 +47,9 @@ pub enum Act {
     Halt(str)
     Pair
     Queue { run: str, what: blud.queue.Do }
+    Take(str)
+    Untake(str)
+    Redirect(str)
 }
 
 @derive(Eq, Show)
@@ -70,7 +75,7 @@ pub enum Job {
 }
 
 @derive(Eq, Show)
-pub enum What { Answer, Feedback(str), Chain, Machines, Signed(str), Page, Queue, Edit(str) }
+pub enum What { Answer, Quick(str), Feedback(str), Chain, Machines, Signed(str), Page, Queue, Edit(str) }
 
 @derive(Eq, Show)
 pub struct Due { pub home: str, pub key: str, pub what: What }
@@ -95,11 +100,13 @@ pub struct Asking {
     pub owner: str = ""
     pub kept: str = ""
     pub digit: u64 = 0
+    pub digit_at: u64 = 0
     pub top: u64 = 0
     pub whole: bool = false
     pub ticket: u64 = 0
     pub said: str = ""
     pub pair: bool = false
+    pub apart: bool = false
     pub fields: Vec<blud.vault.Field> = []
     pub on: Option<u64> = .None
     pub last: u64 = 0
@@ -117,6 +124,10 @@ pub struct Asking {
     pub step: u64 = 0
     pub edit: str = ""
     pub all: bool = false
+    pub leaves: u64 = 0
+    pub takes: str = ""
+    pub stray: bool = false
+    pub typed_at: u64 = 0
     pub sheet: blud.sheet.Sheet = blud.sheet.Sheet {}
     pub strip: blud.queue.Strip = blud.queue.Strip {}
 }
@@ -128,7 +139,15 @@ pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile) {
     blud.queue.draw(mut v, s, t)
 }
 
-pub fn waking(s: blud.State) -> bool { s.tiles.any { t => t.asking.young } }
+pub fn waking(s: blud.State) -> bool { blud.flight.young(s) || s.tiles.any { t => t.asking.young || t.asking.leaves > 0 || t.asking.waits() } }
+
+priv fn Asking.waits(a: Asking) -> bool { a.typed_at > 0 && a.owner == "" && a.front.key != "" && a.front.kind is .Question }
+
+priv fn Asking.busy(a: Asking, now: u64) -> bool { a.typed_at > 0 && now < a.typed_at + IDLE }
+
+priv fn idle(s: blud.State, i: u64) -> bool { s.tiles[i].draft.is_blank() && s.tiles[i].draft.preedit == "" && !shots(s, i) && !s.tiles[i].asking.busy(s.scene.now) }
+
+pub fn Asking.answers(a: Asking) -> bool { a.front.key != "" && a.owner.starts_with("${a.front.key} ") }
 
 pub fn Asking.live(a: Asking) -> bool { a.front.key != "" && !a.young && a.ticket == 0 }
 
@@ -146,7 +165,7 @@ pub fn request(s: blud.State, i: u64) -> Option<view blud.thread.Ask> {
 
 pub fn card(s: blud.State, i: u64) -> Option<view blud.card.Card> {
     let f = s.tiles[i].asking.front
-    if f.kind is .Approval | .Question | .Plan || f.key == "" { return .None }
+    if f.kind is .Approval | .Question | .Plan | .App || f.key == "" { return .None }
     let .Some(t) = blud.kin.thread(s, f.thread) else { return .None }
     let .Some(r) = t.find(f.id) else { return .None }
     r.card.get_view(0)
@@ -178,14 +197,14 @@ priv fn helper(t: blud.thread.Thread, text: str) -> str {
     who
 }
 
-priv fn gather(t: blud.thread.Thread, a: Asking, name: str, mut out: Vec<Item>) {
+priv fn gather(t: blud.thread.Thread, a: Asking, name: str, waits: bool, mut out: Vec<Item>) {
     for q in t.asks { out.push(Item { key: "${t.id} ${q.id}", thread: t.id.clone(), id: q.id.clone(), kind: if q.question() { .Question } else { .Approval }, name: name.clone(), who: if name == "" { helper(t, q.text) } else { name.clone() }, at: q.at }) }
     for id in t.cards {
         let .Some(r) = t.find(id) else { continue }
         let kind = kind_of(r.card[0].kind)
         if name != "" && !(kind is .Secret | .Link) { continue }
         let key = "${t.id} $id"
-        let passed = !(kind is .Secret) && t.spoke_after(id) && !a.shown.contains(key)
+        let passed = !(kind is .Secret) && !waits && t.spoke_after(id) && !a.shown.contains(key)
         if passed && kind is .Sign { continue }
         out.push(Item { key, thread: t.id.clone(), id: id.clone(), kind, name: name.clone(), who: name.clone(), at: r.begun, back: passed })
     }
@@ -195,38 +214,57 @@ priv fn line_up(s: blud.State, i: u64) -> Vec<Item> {
     let out: Vec<Item> = []
     let t = s.tiles[i]
     if !t.thread.loaded { return out }
-    gather(t.thread, t.asking, "", mut out)
+    gather(t.thread, t.asking, "", s.session(t.session) is .Some(n) && s.sessions[n].own() is .Some(a) && a.only, mut out)
+    for p in s.pages.apps.pleas { if t.thread.find(p.key) is .Some(_) { out.push(Item { key: "${t.session} app ${p.key} ${p.id}", thread: t.session.clone(), id: p.key.clone(), kind: .App, at: s.now + p.id.to_i64() }) } }
     for n in 0..s.sessions.len() {
         let x = s.sessions[n]
-        if x.own() is .None || x.id == t.session || !blud.kin.under(s.sessions, n, t.session) { continue }
-        if blud.kin.thread(s, x.id) is .Some(k) && k.loaded { gather(k, t.asking, if x.title == "" { "an agent" } else { x.title }, mut out) }
+        if x.own() is .None || x.id == t.session || !blud.kin.under(s.sessions, n, t.session) || blud.lanes.beside(s, t.id, x.id) { continue }
+        if blud.kin.thread(s, x.id) is .Some(k) && k.loaded { gather(k, t.asking, if x.title == "" { "an agent" } else { x.title }, x.own() is .Some(a) && a.only, mut out) }
     }
     out.sort_by { a, b => a.at.cmp(b.at) }
     if t.thread.setup.plan && t.thread.live() is .None && t.thread.offered() is .Some(r) {
         out.push(Item { key: "${t.session} plan ${r.link}", thread: t.session.clone(), id: r.link.clone(), kind: .Plan, at: r.ended, back: s.planning.contains(r.link) })
     }
-    for x in mut out { if t.asking.aside.contains(x.key) { x.back = true } }
+    let called = s.inbox.called != "" && (s.inbox.called == t.session || out.any({ x => x.thread == s.inbox.called }))
+    for x in mut out { x.back = !called && (x.back || t.asking.aside.contains(x.key)) }
     out
 }
 
 pub fn forgets(s: blud.State, i: u64) -> bool {
     let a = s.tiles[i].asking
-    a.front.key == "" && a.items.is_empty() && a.owner == "" && a.edit == "" && a.sheet.tall == 0.0 && a.strip.tall == 0.0 && s.tiles[i].thread.queue.is_empty()
+    a.front.key == "" && a.items.is_empty() && a.owner == "" && a.edit == "" && a.sheet.tall == 0.0 && a.strip.tall == 0.0 && s.tiles[i].thread.queue.is_empty() && blud.flight.rows(s, s.tiles[i].session).is_empty()
 }
 
 pub fn deal(mut s: blud.State, i: u64) {
     let items = line_up(s, i)
+    let called = s.inbox.called == s.tiles[i].session && s.tiles[i].thread.loaded
+    if called {
+        for x in items { s.tiles[i].asking.shown.push(x.key.clone()) }
+        s.tiles[i].asking.aside = []
+        s.inbox.called = ""
+    }
     if items.is_empty() && forgets(s, i) { return }
     let gone = std.mem.take(mut s.tiles[i].asking.done)
     s.tiles[i].asking.done = [k.clone() for k in gone if items.any({ x => x.key == k })]
     items.retain { x => !s.tiles[i].asking.done.contains(x.key) }
     let next = Item {}
     let now = s.tiles[i].asking.front.key.clone()
+    if s.tiles[i].asking.leaves > s.scene.now && !items.any({ x => !x.back && x.key != now }) {
+        s.tiles[i].asking.done = move gone
+        return
+    }
+    s.tiles[i].asking.leaves = 0
+    if !s.tiles[i].asking.busy(s.scene.now) && s.tiles[i].draft.is_blank() { s.tiles[i].asking.stray = false }
     if items.find_index({ x => x.key == now && !x.back }) is .Some(n) { next = items[n].clone() } else if items.find_index({ x => !x.back }) is .Some(n) { next = items[n].clone() }
     s.tiles[i].asking.items = move items
     if next.key != now { turn(mut s, i, next) } else { s.tiles[i].asking.front = move next }
-    own(mut s, i)
-    prune(mut s, i)
+    if called && !s.tiles[i].asking.fields.is_empty() {
+        s.tiles[i].asking.hold = true
+        s.sheet.called = true
+    }
+    if called { s.tiles[i].asking.takes = s.tiles[i].asking.front.key.clone() }
+    own(mut s, i, gone)
+    prune(mut s, i, gone)
     s.tiles[i].asking.sheet = blud.sheet.build(s, i)
     s.tiles[i].asking.strip = blud.queue.build(s, i)
 }
@@ -235,15 +273,14 @@ pub fn deal_all(mut s: blud.State) {
     for i in 0..s.tiles.len() {
         let was = height(s.tiles[i])
         deal(mut s, i)
-        if height(s.tiles[i]) != was {
-            let focused = s.desk.focused() == .Some(s.tiles[i].id)
-            s.tiles[i].fit(focused)
-        }
+        if height(s.tiles[i]) != was { s.follow(i) }
     }
 }
 
 pub fn synced(mut s: blud.State) {
     for t in mut s.tiles {
+        if t.asking.apart { t.asking.said = "" }
+        t.asking.apart = false
         if !t.asking.pair { continue }
         t.asking.pair = false
         t.asking.said = ""
@@ -279,6 +316,8 @@ priv fn turn(mut s: blud.State, i: u64, to: Item) {
         s.read.tell(s.tiles[i].id, "the agent stopped waiting, so nothing was sent")
     }
     s.tiles[i].asking.front = to.clone()
+    s.tiles[i].asking.takes = ""
+    s.scene.unanswer(s.tiles[i].id)
     if to.key != "" { wake(mut s.tiles[i].asking) } else { s.tiles[i].asking.young = false }
     s.tiles[i].asking.at = 0
     s.tiles[i].asking.top = 0
@@ -305,7 +344,7 @@ priv fn turn(mut s: blud.State, i: u64, to: Item) {
         .Move => ask_for(mut s, i, .Moves(to.thread.clone()), .Machines)
         .Sign => ask_for(mut s, i, .Servers, .Signed(server))
         .Secret => {
-            s.tiles[i].asking.hold = s.tiles[i].draft.is_blank()
+            s.tiles[i].asking.hold = idle(s, i)
             if s.typing == s.tiles[i].id && s.tiles[i].asking.hold { s.sheet.called = true }
         }
         _ => {}
@@ -330,18 +369,33 @@ priv fn seed(s: blud.State, i: u64, owner: str) -> str {
     ""
 }
 
-priv fn own(mut s: blud.State, i: u64) {
-    let want = ""
-    if s.tiles[i].asking.edit != "" { want = "edit ${s.tiles[i].asking.edit}" }
-    if request(s, i) is .Some(a) && !(a.can is .Dead) && question(s, i) is .Some(q) { want = keyed(s.tiles[i].asking.front, q) }
+priv fn own(mut s: blud.State, i: u64, sent: Vec<str> = []) {
     let was = s.tiles[i].asking.owner.clone()
+    let edit = if s.tiles[i].asking.edit == "" { "" } else { "edit ${s.tiles[i].asking.edit}" }
+    let asks = if request(s, i) is .Some(a) && !(a.can is .Dead) && question(s, i) is .Some(q) { keyed(s.tiles[i].asking.front, q) } else { "" }
+    let answered = was != "" && !was.starts_with("edit ")
+    let open = [x.key.clone() for x in s.tiles[i].asking.items]
+    let shut = answered && !within(was, open) && !within(was, sent)
+    let a = s.tiles[i].asking
+    let next = answered && !shut && a.kept.trim_view().is_empty()
+    let mine = asks != "" && (answered && was.starts_with("${a.front.key} ") || a.takes == a.front.key || next || (was == "" && edit == "" && idle(s, i)))
+    let want = if mine { asks } else { edit }
     if want == was { return }
-    let text = s.tiles[i].draft.text.clone()
+    let text = s.tiles[i].draft.full()
+    if shut && want == "" {
+        let kept = std.mem.take(mut s.tiles[i].asking.kept)
+        s.tiles[i].asking.owner = ""
+        s.tiles[i].asking.digit = 0
+        s.tiles[i].asking.stray = !text.trim_view().is_empty()
+        if !kept.trim_view().is_empty() { s.tiles[i].draft = blud.composer.Draft { rev: s.tiles[i].draft.rev + 1, ..blud.composer.Draft.of(joined(kept, text)) } }
+        return
+    }
     if was == "" { s.tiles[i].asking.kept = text } else { s.tiles[i].asking.texts.push((was, text)) }
-    let next = if want == "" { std.mem.take(mut s.tiles[i].asking.kept) } else { take(mut s.tiles[i].asking.texts, want) ?? seed(s, i, want) }
-    s.tiles[i].draft = blud.composer.Draft { rev: s.tiles[i].draft.rev + 1, ..blud.composer.Draft.of(next) }
+    let words = if want == "" { std.mem.take(mut s.tiles[i].asking.kept) } else { take(mut s.tiles[i].asking.texts, want) ?? seed(s, i, want) }
+    s.tiles[i].draft = blud.composer.Draft { rev: s.tiles[i].draft.rev + 1, ..blud.composer.Draft.of(words) }
     s.tiles[i].asking.owner = want
     s.tiles[i].asking.digit = 0
+    s.tiles[i].asking.stray = false
 }
 
 priv fn joined(a: str, b: str) -> str { if a.trim_view().is_empty() { b.trim() } else if b.trim_view().is_empty() { a.clone() } else { "${a.trim()}\n\n${b.trim()}" } }
@@ -349,7 +403,7 @@ priv fn joined(a: str, b: str) -> str { if a.trim_view().is_empty() { b.trim() }
 pub fn set_aside(mut s: blud.State, i: u64, text: str) {
     if text.trim_view().is_empty() { return }
     if s.tiles[i].asking.owner == "" {
-        s.tiles[i].draft = blud.composer.Draft.of(joined(s.tiles[i].draft.text, text))
+        s.tiles[i].draft = blud.composer.Draft { rev: s.tiles[i].draft.rev + 1, ..blud.composer.Draft.of(joined(text, s.tiles[i].draft.full())) }
     } else {
         s.tiles[i].asking.kept = joined(s.tiles[i].asking.kept, text)
     }
@@ -360,10 +414,9 @@ priv fn within(key: str, all: Vec<str>) -> bool {
     false
 }
 
-priv fn prune(mut s: blud.State, i: u64) {
+priv fn prune(mut s: blud.State, i: u64, sent: Vec<str>) {
     let open: Vec<str> = []
     for x in s.tiles[i].asking.items { open.push(x.key.clone()) }
-    let sent = s.tiles[i].asking.done.clone()
     let runs: Vec<str> = []
     for q in s.tiles[i].thread.queue { runs.push("edit ${q.run}") }
     s.tiles[i].asking.picks.retain { p => within(p.0, open) }
@@ -377,7 +430,7 @@ priv fn prune(mut s: blud.State, i: u64) {
     let edit = s.tiles[i].asking.edit.clone()
     if edit != "" && s.tiles[i].thread.loaded && !runs.contains("edit $edit") {
         let mine = s.tiles[i].asking.owner == "edit $edit"
-        let text = if mine { s.tiles[i].draft.text.clone() } else { take(mut s.tiles[i].asking.texts, "edit $edit") ?? "" }
+        let text = if mine { s.tiles[i].draft.full() } else { take(mut s.tiles[i].asking.texts, "edit $edit") ?? "" }
         s.tiles[i].asking.edit = ""
         own(mut s, i)
         let _ = take(mut s.tiles[i].asking.texts, "edit $edit")
@@ -413,7 +466,7 @@ pub fn resolve(q: blud.thread.Question, picks: Vec<str>, text: str) -> Given {
 }
 
 pub fn text_for(t: blud.Tile, key: str, q: blud.thread.Question) -> str {
-    if t.asking.owner == key { return t.draft.text.clone() }
+    if t.asking.owner == key { return t.draft.full() }
     for x in t.asking.texts { if x.0 == key { return x.1.clone() } }
     q.initial.clone()
 }
@@ -441,10 +494,147 @@ priv fn answers(t: blud.Tile, a: blud.thread.Ask) -> Option<Vec<blud.commands.An
 
 priv fn fire(mut s: blud.State, i: u64, move job: Job, move what: What) {
     let ticket = s.expect(.Ask(Due { home: s.tiles[i].session.clone(), key: s.tiles[i].asking.front.key.clone(), what }))
+    went(mut s, job)
     s.tiles[i].asking.ticket = ticket
     s.tiles[i].asking.said = ""
     s.tiles[i].asking.pair = false
     s.out.push(.Ask { ticket, job })
+}
+
+priv fn went(mut s: blud.State, job: Job) {
+    let (thread, request, word) = match job {
+        .Decide { thread, request, decision, .. } => (thread.clone(), request.clone(), if decision.starts_with("accept") { 0u64 } else { 1u64 })
+        .Answer { thread, request, .. } => (thread.clone(), request.clone(), 2u64)
+        _ => return
+    }
+    if s.net is .Lost(_) | .Barred(_) { return }
+    blud.inbox.mark(mut s, thread, request, word)
+    let key = "$thread $request"
+    for k in 0..s.tiles.len() {
+        if s.tiles[k].asking.front.key != key { continue }
+        s.answered_with(s.tiles[k].id, word)
+        if !s.scene.world.calm && s.scene.now > 0 { s.tiles[k].asking.leaves = s.scene.now + LINGER }
+    }
+}
+
+@derive(Eq, Show)
+pub enum Do { Decide(str), Pick { question: str, n: u64 }, Open }
+
+@derive(Eq, Show)
+pub struct Way { pub label: str, pub key: str = "", pub does: Do, pub main: bool = false, pub quiet: bool = false }
+
+@derive(Eq, Show)
+pub struct Offer { pub words: str = "", pub code: str = "", pub ways: Vec<Way> = [], pub warns: bool = false }
+
+pub fn brief(code: str, room: u64, most: u64) -> Vec<str> {
+    let lines = [std.text.join(std.text.split_whitespace(l), " ") for l in code.trim().lines() if !l.trim_view().is_empty()]
+    let out: Vec<str> = []
+    for l in lines { for c in blud.prose.cuts(l, std.num.max(room, 8)) { out.push(l[c.0..c.1].trim()) } }
+    if out.len() <= most { return out }
+    out.truncate(most - 1)
+    out.push(ui.tokens.fit(if lines.len() > 1 { "${lines.len()} lines, open to read all" } else { "open to read the rest" }, room, .Right))
+    out
+}
+
+priv fn softly(words: str) -> str {
+    let s = words.trim()
+    if s.ends_with(".") && !s[..s.len() - 1].contains(". ") { s = s[..s.len() - 1].clone() }
+    if s.len() > 1 && std.text.is_ascii_upper(s.byte(0)) && std.text.is_ascii_lower(s.byte(1)) { "${std.text.lower(s[..1])}${s[1..]}" } else { s }
+}
+
+pub fn offer(a: blud.thread.Ask, who: str, here: str) -> Offer {
+    if a.question() {
+        if a.questions.is_empty() { return Offer { words: "has a question for you", ways: [Way { label: "answer", does: .Open, main: true }] } }
+        let q = a.questions[0]
+        let out = Offer { words: if who == "" { q.text.clone() } else { "$who asks: ${q.text}" } }
+        if a.questions.len() > 1 { out.words = "${out.words} And ${a.questions.len() - 1} more." }
+        if a.questions.len() == 1 && !q.many && !q.picks.is_empty() && q.picks.len() <= 9 && !(a.can is .Dead) {
+            for n in 0..q.picks.len() { out.ways.push(Way { label: q.picks[n].label.clone(), key: "${n + 1}", does: .Pick { question: q.id.clone(), n } }) }
+        } else { out.ways.push(Way { label: "answer", does: .Open, main: true }) }
+        return out
+    }
+    let out = Offer { words: blud.sheet.wants(a, here), code: if a.hooks.is_empty() { blud.sheet.open_up(a.text).0 } else { std.text.join([h.1.clone() for h in a.hooks], ", ") } }
+    if a.reason != "" && a.reason != a.text { out.words = softly(blud.sheet.open_up(a.reason).0) }
+    if who != "" { out.words = if out.words.starts_with("wants") || out.words.starts_with("needs") { "$who ${out.words}" } else { "$who: ${out.words}" } }
+    if a.can is .Live { for c in blud.sheet.wishes(a) {
+        let w = blud.sheet.wish(c)
+        if c.warning != "" {
+            out.words = "${out.words}. ${w.0}: ${c.warning}"
+            out.warns = true
+        }
+        out.ways.push(Way { label: w.0.clone(), key: w.1.clone(), does: .Decide(c.decision.clone()), main: c.decision == "accept", quiet: !(c.decision == "accept" || c.decision == "decline") })
+    } }
+    if out.ways.is_empty() { out.ways.push(Way { label: "open", does: .Open, main: true }) }
+    out
+}
+
+pub fn offer_card(c: blud.card.Card, who: str) -> Offer {
+    let words = blud.sheet.title(c)
+    if c.reason != "" { words = "$words. ${blud.sheet.open_up(c.reason).0}" }
+    Offer { words: if who == "" { words } else { "$who $words" }, ways: [Way { label: match c.kind {
+        .Secret => "enter it"
+        .Sign => "sign in"
+        .Move => "choose"
+        .Report => "read it"
+        .Link => "link it"
+    }, does: .Open, main: true }] }
+}
+
+priv fn known(s: blud.State, thread: str, id: str) -> Option<blud.thread.Ask> {
+    if blud.kin.thread(s, thread) is .Some(t) && t.asks.find_index({ a => a.id == id }) is .Some(n) { return .Some(t.asks[n].clone()) }
+    let g = blud.peek.gist(s, thread)?
+    let n = g.asks.find_index({ a => a.id == id })?
+    .Some(g.asks[n].clone())
+}
+
+pub fn request_of(s: blud.State, thread: str, id: str) -> Option<blud.thread.Ask> { known(s, thread, id) }
+
+pub const LOST: str = "asked something, but t3 code lost the question"
+
+pub fn wordless(s: blud.State, session: str) -> Option<str> {
+    let n = s.session(session)?
+    let a = s.sessions[n].own()?
+    if a.kind != "user_input" || a.only || s.now - a.at < 4000 || s.inbox.sent(a.id) || known(s, session, a.id) is .Some(_) { return .None }
+    let heard = if blud.kin.thread(s, session) is .Some(t) { t.loaded } else { blud.peek.gist(s, session) is .Some(_) }
+    if heard { .Some(a.id.clone()) } else { .None }
+}
+
+pub fn told(mut s: blud.State, session: str) {
+    let .Some(id) = wordless(s, session) else { return }
+    for t in mut s.tiles { if t.session == session { t.lost = false } }
+    let ticket = s.expect(.Ask(Due { home: session.clone(), key: "$session $id", what: .Quick(id.clone()) }))
+    s.out.push(.Ask { ticket, job: .Dismiss { thread: session.clone(), request: id } })
+}
+
+pub fn give(mut s: blud.State, thread: str, id: str, does: Do) -> bool {
+    let key = "$thread $id"
+    for i in 0..s.tiles.len() {
+        if s.tiles[i].asking.front.key != key { continue }
+        if !s.tiles[i].asking.live() { return false }
+        match does {
+            .Decide(d) => decide(mut s, i, id, d)
+            .Pick { question: want, n } => { if question(s, i) is .Some(q) && q.id == want && toggle(mut s, i, n) { next(mut s, i) } }
+            .Open => {}
+        }
+        return s.tiles[i].asking.ticket != 0
+    }
+    let .Some(a) = known(s, thread, id) else { return false }
+    if a.can is .Dead || s.inbox.sent(id) { return false }
+    let job: Job = match does {
+        .Decide(d) => {
+            if a.question() || !(a.can is .Live) || !a.choices.any({ c => c.decision == d }) { return false }
+            .Decide { thread: thread.clone(), request: id.clone(), decision: d.clone() }
+        }
+        .Pick { question: want, n } => {
+            if a.questions.len() != 1 || a.questions[0].id != want || a.questions[0].many || n >= a.questions[0].picks.len() { return false }
+            .Answer { thread: thread.clone(), request: id.clone(), answers: [blud.commands.Answer { question: want.clone(), picks: [a.questions[0].picks[n].value.clone()] }], on: want.clone() }
+        }
+        .Open => return false
+    }
+    let ticket = s.expect(.Ask(Due { home: thread.clone(), key, what: .Quick(id.clone()) }))
+    went(mut s, job)
+    s.out.push(.Ask { ticket, job })
+    true
 }
 
 priv fn gripe(mut s: blud.State, i: u64, why: str) { s.tiles[i].asking.said = why.clone() }
@@ -491,7 +681,7 @@ priv fn toggle(mut s: blud.State, i: u64, n: u64) -> bool {
     let key = keyed(s.tiles[i].asking.front, q)
     let value = q.picks[n].value.clone()
     let many = q.many
-    let typed = if s.tiles[i].draft.text == q.initial { "" } else { s.tiles[i].draft.text.clone() }
+    let typed = if s.tiles[i].draft.text == q.initial { "" } else { s.tiles[i].draft.full() }
     let had = s.tiles[i].asking.picks.contains((key.clone(), value.clone()))
     s.tiles[i].asking.picks.retain { p => p.0 != key || (many && p.1 != value) }
     if !(many && had) { s.tiles[i].asking.picks.push((key.clone(), value)) }
@@ -502,6 +692,8 @@ priv fn toggle(mut s: blud.State, i: u64, n: u64) -> bool {
     s.tiles[i].asking.said = ""
     true
 }
+
+const RUNS_ON: u64 = 900_000_000
 
 pub fn key(mut s: blud.State, i: u64, e: ui.InputEvent) -> bool {
     if s.tiles[i].asking.edit != "" && s.tiles[i].asking.owner.starts_with("edit ") && e.kind is .Key { key, .. } && key is .Escape {
@@ -519,7 +711,10 @@ pub fn key(mut s: blud.State, i: u64, e: ui.InputEvent) -> bool {
     let digit: u64 = 0
     if e.kind is .Text { text } && text.len() == 1 && text.byte(0) >= '1' && text.byte(0) <= '9' { digit = (text.byte(0) - '0').to_u64() }
     if blank && digit > 0 && digit <= options {
-        if s.tiles[i].asking.live() && toggle(mut s, i, digit - 1) { s.tiles[i].asking.digit = digit }
+        if s.tiles[i].asking.live() && toggle(mut s, i, digit - 1) {
+            s.tiles[i].asking.digit = digit
+            s.tiles[i].asking.digit_at = s.scene.now
+        }
         return true
     }
     if e.kind is .Key { key, repeat } && key is .Enter && !e.mods.shift {
@@ -531,7 +726,7 @@ pub fn key(mut s: blud.State, i: u64, e: ui.InputEvent) -> bool {
     let writes = e.kind is .Text { .. } || e.kind is .Key { key, .. } && key is .Space && !e.mods.cmd && !e.mods.opt
     if writes && blank && held > 0 && !q.many && custom {
         let _ = toggle_off(mut s, i, held - 1)
-        s.tiles[i].draft.write("$held")
+        if s.scene.now <= s.tiles[i].asking.digit_at + RUNS_ON { s.tiles[i].draft.write("$held") }
     }
     if e.kind is .Text { .. } || e.kind is .Key { .. } { s.tiles[i].asking.digit = 0 }
     !custom && (writes || e.kind is .Composing { .. })
@@ -546,6 +741,8 @@ priv fn toggle_off(mut s: blud.State, i: u64, n: u64) -> bool {
 }
 
 pub fn typed(mut s: blud.State, i: u64) {
+    s.tiles[i].asking.typed_at = std.num.max(s.scene.now, 1)
+    if s.tiles[i].draft.is_blank() { s.tiles[i].asking.stray = false }
     let .Some(q) = question(s, i) else { return }
     let key = keyed(s.tiles[i].asking.front, q)
     if s.tiles[i].asking.owner != key || !q.custom { return }
@@ -572,7 +769,7 @@ priv fn go_on(mut s: blud.State, i: u64) {
     }
     let again = if blud.kin.thread(s, c.to) is .Some(t) { lives(t).any { id => !c.known.contains(id) } } else { false }
     if again { return gripe(mut s, i, "another request came in, so your message was not sent yet") }
-    if s.tiles[i].asking.owner != "" || s.tiles[i].draft.text != c.text { return gripe(mut s, i, "your message changed, so it was not sent yet") }
+    if s.tiles[i].asking.owner != "" || s.tiles[i].draft.full() != c.text { return gripe(mut s, i, "your message changed, so it was not sent yet") }
     if c.to == s.tiles[i].session { return s.post_now(i, c.steer) }
     let home = s.tiles[i].session.clone()
     let text = s.tiles[i].draft.take()
@@ -585,37 +782,39 @@ priv fn go_on(mut s: blud.State, i: u64) {
 
 priv fn shots(s: blud.State, i: u64) -> bool { blud.attach.any(s, s.tiles[i].session) }
 
+pub fn redirects(s: blud.State, i: u64) -> bool {
+    let a = s.tiles[i].asking
+    a.front.key != "" && a.front.kind is .Approval && a.chain is .None && request(s, i) is .Some(q) && q.can is .Live && q.choices.any({ c => c.decision == "decline" }) && (!s.tiles[i].draft.is_blank() || shots(s, i))
+}
+
+pub fn redirect(mut s: blud.State, i: u64) -> bool {
+    if !redirects(s, i) { return false }
+    if !s.tiles[i].asking.live() { return true }
+    let f = s.tiles[i].asking.front.clone()
+    let text = s.tiles[i].draft.full()
+    if request(s, i) is .Some(a) && a.feedback && !shots(s, i) {
+        fire(mut s, i, .Decide { thread: f.thread, request: f.id, decision: "decline", why: text.clone() }, .Feedback(text))
+        return true
+    }
+    let .Some(t) = blud.kin.thread(s, f.thread) else { return false }
+    let known = lives(t)
+    begin(mut s, i, Chain { jobs: [.Decide { thread: f.thread.clone(), request: f.id, decision: "decline" }], text, steer: true, to: f.thread, known })
+    true
+}
+
 pub fn post(mut s: blud.State, i: u64, steer: bool) -> bool {
     if s.tiles[i].asking.chain is .Some(_) { return true }
+    if std.mem.replace(mut s.tiles[i].asking.stray, false) && s.tiles[i].asking.owner == "" { return true }
     if s.tiles[i].asking.owner.starts_with("edit ") {
         if s.tiles[i].asking.ticket != 0 { return true }
         let run = s.tiles[i].asking.edit.clone()
-        fire(mut s, i, .Queue { thread: s.tiles[i].session.clone(), run: run.clone(), what: .Edit, text: s.tiles[i].draft.text.clone() }, .Edit(run))
+        fire(mut s, i, .Queue { thread: s.tiles[i].session.clone(), run: run.clone(), what: .Edit, text: s.tiles[i].draft.full() }, .Edit(run))
         return true
     }
-    let f = s.tiles[i].asking.front.clone()
-    let text = s.tiles[i].draft.text.clone()
-    if f.key != "" && (s.tiles[i].asking.young || (s.tiles[i].asking.ticket != 0 && f.kind is .Approval | .Question)) { return true }
-    match f.kind {
-        .Question if f.key != "" && s.tiles[i].asking.owner != "" => {
-            next(mut s, i)
-            return true
-        }
-        .Approval if f.key != "" => {
-            let .Some(a) = request(s, i) else { return false }
-            if !(a.can is .Live) { return false }
-            if text.trim_view().is_empty() && !shots(s, i) { return true }
-            if a.feedback && !shots(s, i) {
-                fire(mut s, i, .Decide { thread: f.thread, request: f.id, decision: "decline", why: text.clone() }, .Feedback(text))
-                return true
-            }
-            let .Some(t) = blud.kin.thread(s, f.thread) else { return false }
-            let ids = lives(t)
-            let jobs: Vec<Job> = [Job.Decide { thread: f.thread.clone(), request: id.clone(), decision: "decline" } for id in ids]
-            begin(mut s, i, Chain { jobs, text, steer, to: f.thread, known: ids })
-            return true
-        }
-        _ => {}
+    let text = s.tiles[i].draft.full()
+    if s.tiles[i].asking.answers() {
+        if !s.tiles[i].asking.young && s.tiles[i].asking.ticket == 0 { next(mut s, i) }
+        return true
     }
     if private(s, i, text) is .Some(k) && fill(mut s, i, k) {
         let _ = s.tiles[i].draft.take()
@@ -666,15 +865,23 @@ pub fn paste(mut s: blud.State, tile: u64, text: str) -> bool {
     done
 }
 
-pub fn box_id(tile: u64) -> ui.Id { blud.stage.hold_id(tile).child("tile").child("foot").child("reply") }
+pub fn box_id(tile: u64) -> ui.Id { blud.scene.reply_id(tile) }
 
-pub fn field_id(tile: u64, n: u64) -> ui.Id { blud.stage.hold_id(tile).child("tile").child("foot").child("ask").child("rows").child("field$n") }
+pub fn field_id(tile: u64, n: u64) -> ui.Id { blud.scene.feet_id(tile).child("ask").child("rows").child("field$n") }
 
 pub fn holds(s: blud.State, tile: u64) -> Option<ui.Id> {
     let .Some(i) = s.tile_at(tile) else { return .None }
     let a = s.tiles[i].asking
     if !a.hold || a.fields.is_empty() || !(a.front.kind is .Secret | .Sign | .Link) { return .None }
     .Some(field_id(tile, std.num.min(a.last, a.fields.len() - 1)))
+}
+
+pub fn typing(s: blud.State, tile: u64, e: ui.InputEvent) -> Option<ui.Reply<blud.Msg>> {
+    if holds(s, tile) is .None { return .None }
+    let i = s.tile_at(tile)?
+    if e.kind is .Focus | .Blur { return .Some(.Take) }
+    if !blud.vault.wants(e) { return .None }
+    .Some(.Send(.Ask { tile, act: .Type { n: std.num.min(s.tiles[i].asking.last, s.tiles[i].asking.fields.len() - 1), event: e.clone() } }))
 }
 
 priv fn submit(mut s: blud.State, i: u64) {
@@ -706,6 +913,7 @@ priv fn submit(mut s: blud.State, i: u64) {
             let job: Job = .SignIn { thread: f.thread, provider: c.provider.clone(), server: c.label.clone() }
             fire(mut s, i, move job, .Page)
         }
+        .App => blud.mcp.settle(mut s, f.id, f.key, true)
         .Plan => {
             let home = f.thread.clone()
             s.planning.retain { p => p != home && p != f.id }
@@ -740,6 +948,7 @@ priv fn drop(mut s: blud.State, i: u64) {
         .Move => .Stay { thread: f.thread.clone(), row: f.id.clone() }
         .Report => .Report { thread: f.thread.clone(), row: f.id.clone(), yes: false, whole: false }
         .Question => .Dismiss { thread: f.thread.clone(), request: f.id.clone() }
+        .App => return blud.mcp.settle(mut s, f.id, f.key, false)
         _ => {
             s.tiles[i].asking.aside.push(f.key.clone())
             if f.kind is .Plan { s.planning.push(f.id.clone()) }
@@ -765,6 +974,8 @@ priv fn say(mut s: blud.State, i: u64, wish: [str]) {
 pub fn on(mut s: blud.State, tile: u64, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
     if act is .Wait {
         for t in mut s.tiles {
+            if t.asking.leaves > 0 && t.asking.leaves <= s.scene.now { t.asking.leaves = 0 }
+            if t.asking.typed_at > 0 && !t.asking.busy(s.scene.now) { t.asking.typed_at = 0 }
             if !t.asking.young { continue }
             t.asking.beats += 1
             if t.asking.beats >= BEATS { t.asking.young = false }
@@ -773,13 +984,14 @@ pub fn on(mut s: blud.State, tile: u64, move act: Act, mut cmds: ui.Cmds<blud.Ms
     }
     let .Some(i) = s.tile_at(tile) else { return }
     let pressed = !(act is .Type { .. } | .Roll(_))
+    let nods = act is .Yes | .No | .Number(_) && s.tiles[i].asking.front.kind is .Approval | .Plan | .App
     match act {
         .Wait => {}
         .Decide { key, decision } => { if s.tiles[i].asking.may(key) { decide(mut s, i, s.tiles[i].asking.front.id.clone(), decision) } }
         .Choose { key, n } => {
             if s.tiles[i].asking.may(key) && toggle(mut s, i, n) && question(s, i) is .Some(q) && !q.many { next(mut s, i) }
         }
-        .Number(n) => { if s.tiles[i].asking.live() { let _ = toggle(mut s, i, n - 1) } }
+        .Number(n) => { if s.tiles[i].asking.live() && toggle(mut s, i, n - 1) && !s.tiles[i].asking.answers() && question(s, i) is .Some(q) && !q.many { next(mut s, i) } }
         .Machine { key, id } => {
             if s.tiles[i].asking.may(key) {
                 s.tiles[i].asking.machine = if s.tiles[i].asking.machine == id && s.tiles[i].asking.front.kind is .Link { "" } else { id.clone() }
@@ -806,7 +1018,28 @@ pub fn on(mut s: blud.State, tile: u64, move act: Act, mut cmds: ui.Cmds<blud.Ms
             }
         }
         .Drop(key) => { if s.tiles[i].asking.may(key) { drop(mut s, i) } }
-        .Yes => { if s.tiles[i].asking.live() { if s.tiles[i].asking.front.kind is .Plan { submit(mut s, i) } else { say(mut s, i, ["accept"]) } } }
+        .Yes if s.tiles[i].asking.front.key == "" => blud.lanes.nod(mut s, tile, true)
+        .No if s.tiles[i].asking.front.key == "" => blud.lanes.nod(mut s, tile, false)
+        .Yes => { if s.tiles[i].asking.live() { match s.tiles[i].asking.front.kind {
+            .Plan => submit(mut s, i)
+            .Question => s.tiles[i].asking.takes = s.tiles[i].asking.front.key.clone()
+            .Secret | .Sign | .Link if !s.tiles[i].asking.fields.is_empty() => {
+                s.tiles[i].asking.hold = true
+                s.sheet.called = true
+            }
+            _ => say(mut s, i, ["accept"])
+        } } }
+        .Take(key) => { if s.tiles[i].asking.front.key == key { s.tiles[i].asking.takes = key.clone() } }
+        .Untake(key) => {
+            if s.tiles[i].asking.front.key == key && s.tiles[i].asking.answers() {
+                let words = std.mem.take(mut s.tiles[i].asking.kept)
+                s.tiles[i].asking.texts.push((s.tiles[i].asking.owner.clone(), s.tiles[i].draft.full()))
+                s.tiles[i].draft = blud.composer.Draft { rev: s.tiles[i].draft.rev + 1, ..blud.composer.Draft.of(words) }
+                s.tiles[i].asking.owner = ""
+                s.tiles[i].asking.takes = ""
+            }
+        }
+        .Redirect(key) => { if s.tiles[i].asking.may(key) { let _ = redirect(mut s, i) } }
         .No => { if s.tiles[i].asking.live() { if s.tiles[i].asking.front.kind is .Plan { drop(mut s, i) } else { say(mut s, i, ["decline", "cancel"]) } } }
         .Step => step(mut s, i)
         .Later(key) => { if s.tiles[i].asking.front.key == key && s.tiles[i].asking.ticket == 0 { s.tiles[i].asking.aside.push(key.clone()) } }
@@ -837,12 +1070,14 @@ pub fn on(mut s: blud.State, tile: u64, move act: Act, mut cmds: ui.Cmds<blud.Ms
         .Queue { run, what } => blud.queue.on(mut s, i, run, what, mut cmds)
     }
     deal(mut s, i)
-    let focused = s.desk.focused() == .Some(tile)
-    s.tiles[i].fit(focused)
+    s.follow(i)
     s.keep_draft(i)
-    if s.over.open || !(pressed || s.sheet.called) { return }
+    let near = s.scene.world.want(tile) is .Some(a) && !(a.kind is .Full)
+    if s.over.open || near || !(pressed || s.sheet.called) { return }
     s.sheet.called = false
-    if s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) } else { cmds.focus(blud.stage.reply_id(s, tile)) }
+    if nods && s.desk.focused() is .Some(f) && blud.changes.of(s.desk.session(f)) is .Some(_) { return }
+    let home = blud.lanes.sheet_of(s, tile)
+    if s.desk.focused() != .Some(home) && s.desk.focus_tile(home) { s.settle_in(mut cmds) } else { cmds.focus(blud.stage.reply_id(s, home)) }
 }
 
 priv fn step(mut s: blud.State, i: u64) {
@@ -923,7 +1158,7 @@ pub fn heard(mut s: blud.State, due: Due, body: str) {
             s.tiles[i].asking.step += 1
             go_on(mut s, i)
         }
-        .Queue => {}
+        .Queue | .Quick(_) => {}
         .Signed(server) => { if blud.card.signed(body, server) { finish(mut s, i, due.key) } }
         .Edit(run) => {
             s.tiles[i].asking.ticket = 0
@@ -934,7 +1169,7 @@ pub fn heard(mut s: blud.State, due: Due, body: str) {
             }
         }
         .Feedback(text) => {
-            if s.tiles[i].asking.owner == "" && s.tiles[i].draft.text == text { let _ = s.tiles[i].draft.take() }
+            if s.tiles[i].asking.owner == "" && s.tiles[i].draft.full() == text { let _ = s.tiles[i].draft.take() }
             finish(mut s, i, due.key)
         }
         .Answer => {
@@ -943,8 +1178,7 @@ pub fn heard(mut s: blud.State, due: Due, body: str) {
         }
     }
     deal(mut s, i)
-    let focused = s.desk.focused() == .Some(s.tiles[i].id)
-    s.tiles[i].fit(focused)
+    s.follow(i)
     s.keep_draft(i)
 }
 
@@ -957,8 +1191,13 @@ priv fn finish(mut s: blud.State, i: u64, key: str) {
 }
 
 pub fn refused(mut s: blud.State, due: Due, tag: str, why: str) {
+    let away = !s.tiles.any({ t => t.asking.front.key == due.key && s.scene.world.want(t.id) is .Some(a) && a.kind is .Full }) || s.over.open
+    if due.what is .Quick(id) { return blud.inbox.refused(mut s, due.home, id, tag, why, true) }
     let .Some(i) = s.tiles.find_index { t => t.session == due.home } else { return }
     if due.what is .Signed(_) { return }
+    s.tiles[i].asking.leaves = 0
+    s.scene.unanswer(s.tiles[i].id)
+    if due.what is .Answer | .Feedback(_) | .Chain && s.tiles[i].asking.front.key == due.key { blud.inbox.refused(mut s, s.tiles[i].asking.front.thread.clone(), s.tiles[i].asking.front.id.clone(), tag, why, away) }
     if due.what is .Machines {
         if s.tiles[i].asking.front.key == due.key { s.tiles[i].asking.machines = .Some([]) }
     }
@@ -967,12 +1206,12 @@ pub fn refused(mut s: blud.State, due: Due, tag: str, why: str) {
         if !(due.what is .Queue | .Machines) { s.tiles[i].asking.ticket = 0 }
         if due.what is .Queue | .Edit(_) || s.tiles[i].asking.front.key == "" { blud.menu.failed(mut s, s.tiles[i].id, why) } else {
             s.tiles[i].asking.said = why.clone()
+            s.tiles[i].asking.apart = tag == "offline"
             s.tiles[i].asking.pair = tag == "EnvironmentAuthorizationError" || tag == "EnvironmentScopeRequiredError"
         }
     }
     deal(mut s, i)
-    let focused = s.desk.focused() == .Some(s.tiles[i].id)
-    s.tiles[i].fit(focused)
+    s.follow(i)
 }
 
 priv fn held(s: blud.State, tile: u64) -> Item { if s.tile_at(tile) is .Some(i) { s.tiles[i].asking.front.clone() } else { Item {} } }

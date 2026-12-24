@@ -179,8 +179,19 @@ uint32_t       ui_text_shape_band(
 // The atlas rows written since the last call, [*y0, *y1); false when there are none.
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
+
+typedef struct {
+    float       x, base, dy;
+    uint32_t    gid, font, clip_ix;
+    blood_f16x4 color;
+} UiLaidGlyph;
+
+UiLaidGlyph   *ui_text_lay(UiText *t, const TextRun *runs, uint32_t run_count, const uint8_t *bytes, uint64_t byte_len, uint32_t *count);
+uint32_t       ui_text_place(UiText *t, const UiLaidGlyph *laid, uint32_t count, float scale, GlyphInst *out);
+uint32_t       ui_text_epoch(const UiText *t);
 float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
+uint32_t       ui_text_cells(const uint8_t *text, uint32_t len);
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
 
 // The surface the renderer presents to: none (headless, an offscreen target), a Wayland
@@ -240,6 +251,7 @@ void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
+uint32_t ui_gpu_picture(UiGpu *g, uint32_t id, const QuadInst *quads, uint32_t quad_count, const TextRun *runs, uint32_t run_count, const uint8_t *bytes, uint64_t byte_len);
 // Headless only: the last frame as an 8-bit straight-alpha sRGB PNG.
 UiText  *ui_gpu_text(UiGpu *g);
 bool     ui_gpu_save_png(UiGpu *g, const char *path);

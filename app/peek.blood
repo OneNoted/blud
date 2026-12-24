@@ -1,0 +1,414 @@
+namespace blud.peek
+
+pub const MOST: u64 = 12
+const AT_ONCE: u64 = 4
+const NEWEST: u64 = 24
+const SHORT: u64 = 26
+const AGAIN: i64 = 30_000
+const LATE: i64 = 4_000
+
+pub struct Peek {
+    pub session: str
+    pub once: bool = false
+    pub fails: u64 = 0
+    pub wait: i64 = 0
+    pub until: i64 = 0
+    priv read_at: i64 = 0
+    priv digest: blud.thread.Digest = blud.thread.Digest.new()
+    priv gist: blud.thread.Gist = blud.thread.Gist {}
+}
+
+@derive(Eq, Show)
+pub struct Result { pub session: str, pub at: i64, pub words: str }
+
+pub struct Peeks {
+    pub all: Vec<Peek> = []
+    pub results: Vec<Result> = []
+    pub heard: u64 = 0
+}
+
+priv fn listed(s: blud.State, i: u64) -> bool {
+    let x = s.sessions[i]
+    x.listed() && !x.settled && !x.asleep(s.now)
+}
+
+pub fn asks(x: blud.session.Session) -> bool { x.archived_at == 0 && x.ask is .Some(a) && a.kind != "auth_refresh" }
+
+pub fn open(s: blud.State, session: str) -> Option<u64> { s.tiles.find_index { t => t.session == session && t.thread.loaded && !t.rests } }
+
+priv fn covered(s: blud.State, id: str) -> bool {
+    if open(s, id) is .Some(_) || s.starting(id) is .Some(_) || blud.kin.follows(s, id) { return true }
+    s.tiles.any({ t => t.session == id && !t.rests }) && !s.peeks.all.any { p => p.session == id }
+}
+
+priv fn newest(s: blud.State, all: Vec<u64>, when: (blud.session.Session) -> i64) -> Vec<u64> {
+    let out = all.clone()
+    out.sort_by { a, b => when(s.sessions[b]).cmp(when(s.sessions[a])) }
+    out
+}
+
+priv fn follow(s: blud.State) -> Vec<str> {
+    let need: Vec<u64> = []
+    let work: Vec<u64> = []
+    for i in 0..s.sessions.len() {
+        let x = s.sessions[i]
+        if s.inbox_shut() && !asks(x) { continue }
+        if asks(x) { if listed(s, i) || x.kin is .Agent | .Hidden { need.push(i) } } else if listed(s, i) && x.state() is .Working | .Held { work.push(i) }
+    }
+    let out: Vec<str> = []
+    for i in newest(s, need, { x => if x.ask is .Some(a) { a.at } else { 0 } }) { if !covered(s, s.sessions[i].id) { out.push(s.sessions[i].id.clone()) } }
+    let asked = out.len()
+    for i in newest(s, work, { x => x.live_since }) { if out.len() < asked + MOST && !covered(s, s.sessions[i].id) { out.push(s.sessions[i].id.clone()) } }
+    out
+}
+
+priv fn fresh(s: blud.State) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.inbox_shut() { return out }
+    let seen: u64 = 0
+    let away: u64 = 0
+    for i in s.lists.finished {
+        let x = s.sessions[i]
+        if !(x.state() is .Fresh) { continue }
+        seen += 1
+        if seen > NEWEST || away >= AT_ONCE { break }
+        let here = open(s, x.id) is .Some(_)
+        if !here && s.peeks.results.any({ r => r.session == x.id && r.at == x.finished }) { continue }
+        if !here && covered(s, x.id) { continue }
+        if !here { away += 1 }
+        out.push(x.id.clone())
+    }
+    out
+}
+
+priv fn keep(mut s: blud.State, id: str, words: str) {
+    let .Some(i) = s.session(id) else { return }
+    let at = s.sessions[i].finished
+    if at == 0 || s.peeks.results.any({ r => r.session == id && r.at == at && r.words == words }) { return }
+    s.peeks.results.retain { r => r.session != id }
+    s.peeks.results.push(Result { session: id.clone(), at, words: words.clone() })
+}
+
+pub fn tend(mut s: blud.State) {
+    if s.here.away(s.now) {
+        s.peeks.all.clear()
+        return
+    }
+    let some: Vec<str> = []
+    for r in s.peeks.results { if s.session(r.session) is .Some(i) && s.sessions[i].finished == r.at { some.push(r.session.clone()) } }
+    if some.len() < s.peeks.results.len() { s.peeks.results.retain { r => some.contains(r.session) } }
+    let stay = follow(s)
+    for id in fresh(s) {
+        if open(s, id) is .Some(i) {
+            keep(mut s, id, first_sentence(s.tiles[i].thread.gist().first))
+            continue
+        }
+        if s.peeks.all.find_index({ p => p.session == id }) is .Some(i) && !s.peeks.all[i].once && s.peeks.all[i].gist.first != "" {
+            s.peeks.all[i].until = s.now + LATE
+            keep(mut s, id, first_sentence(s.peeks.all[i].gist.first))
+        } else if !stay.contains(id) {
+            stay.push(id.clone())
+        }
+    }
+    if !s.inbox_shut() { for id in blud.titles.wants(s) { if !stay.contains(id) && (open(s, id) is .Some(_) || !covered(s, id)) { stay.push(id.clone()) } } }
+    s.peeks.all.retain { p => stay.contains(p.session) || p.until > s.now }
+    let follows = follow(s)
+    for id in stay {
+        let once = !follows.contains(id)
+        if s.peeks.all.find_index({ p => p.session == id }) is .Some(i) {
+            s.peeks.all[i].once = once
+            if !once { s.peeks.all[i].until = 0 }
+        } else { s.peeks.all.push(Peek { session: id.clone(), once }) }
+    }
+}
+
+priv fn known(s: blud.State, p: Peek) -> bool {
+    let .Some(i) = s.session(p.session) else { return false }
+    p.digest.loaded && s.sessions[i].ask is .Some(a) && (a.only || p.gist.asks.any({ q => q.id == a.id }) || s.now > p.read_at + LATE)
+}
+
+pub fn wanted(s: blud.State) -> Vec<blud.stream.What> {
+    let out: Vec<blud.stream.What> = []
+    let reading: u64 = 0
+    for p in s.peeks.all {
+        if p.fails >= 3 || p.wait > s.now { continue }
+        if s.session(p.session) is .Some(i) && asks(s.sessions[i]) {
+            if known(s, p) || reading >= MOST { continue }
+            reading += 1
+        }
+        out.push(.Peek(p.session.clone()))
+    }
+    out
+}
+
+pub fn heard(mut s: blud.State, id: str, fresh: bool, items: Vec<str>) -> bool {
+    let .Some(i) = s.peeks.all.find_index { p => p.session == id } else { return true }
+    if fresh { s.peeks.all[i].digest = blud.thread.Digest.new() }
+    for one in items {
+        s.peeks.heard += one.len()
+        let read = try blud.thread.decode(std.json.Cursor.new(one))
+        if move read is .Ok(.Some(e)) { s.peeks.all[i].digest.apply(move e) }
+    }
+    if s.peeks.all[i].digest.lost {
+        s.peeks.all[i].digest.lost = false
+        return false
+    }
+    if !s.peeks.all[i].digest.loaded { return true }
+    if fresh { s.peeks.all[i].read_at = s.now }
+    s.peeks.all[i].gist = s.peeks.all[i].digest.gist()
+    if s.session(id) is .Some(n) && blud.titles.unnamed(s.sessions[n].title) {
+        blud.titles.learn(mut s, id, s.peeks.all[i].gist.asked)
+        blud.titles.dress(mut s)
+    }
+    if !s.peeks.all[i].once && s.peeks.all[i].until == 0 { return true }
+    keep(mut s, id, first_sentence(s.peeks.all[i].gist.first))
+    if s.peeks.all[i].once { s.peeks.all.retain { p => p.session != id } }
+    true
+}
+
+pub fn over(mut s: blud.State, id: str) {
+    let .Some(i) = s.peeks.all.find_index { p => p.session == id } else { return }
+    s.peeks.all[i].fails += 1
+    s.peeks.all[i].wait = s.now + AGAIN
+    if s.peeks.all[i].fails >= 3 && s.session(id) is .Some(n) && blud.titles.unnamed(s.sessions[n].title) { blud.titles.learn(mut s, id, "") }
+}
+
+pub fn put(mut s: blud.State, id: str, move gist: blud.thread.Gist) {
+    s.peeks.all.retain { p => p.session != id }
+    s.peeks.all.push(Peek { session: id.clone(), gist })
+}
+
+pub fn gist(s: blud.State, id: str) -> Option<blud.thread.Gist> {
+    if open(s, id) is .Some(i) { return .Some(s.tiles[i].thread.gist()) }
+    if s.kids.find_index({ k => k.session == id && k.thread.loaded }) is .Some(i) { return .Some(s.kids[i].thread.gist()) }
+    if s.peeks.all.find_index({ p => p.session == id }) is .Some(i) { return .Some(s.peeks.all[i].gist.clone()) }
+    .None
+}
+
+pub fn result(s: blud.State, x: blud.session.Session) -> str {
+    for r in s.peeks.results { if r.session == x.id && r.at == x.finished { return r.words.clone() } }
+    ""
+}
+
+priv fn bare_link(s: str, at: u64) -> Option<(str, u64)> {
+    let close = s.find_from("](", at) ?? return .None
+    let end = s.find_from(")", close) ?? return .None
+    let inside: view str = s[at + 1..close]
+    if inside.contains("[") || inside.contains("\n") { return .None }
+    .Some((inside.to_owned(), end + 1))
+}
+
+priv fn inline(line: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let b = line.byte(at)
+        if b == '`' || b == '*' || (b == '~' && at + 1 < line.len() && line.byte(at + 1) == '~') {
+            if b == '*' && at + 1 < line.len() && line.byte(at + 1) == ' ' && at > 0 && line.byte(at - 1) == ' ' { out.push("*") }
+            at += if b == '~' { 2 } else { 1 }
+            continue
+        }
+        if b == '_' && at + 1 < line.len() && line.byte(at + 1) == '_' {
+            at += 2
+            continue
+        }
+        if b == '!' && at + 1 < line.len() && line.byte(at + 1) == '[' && bare_link(line, at + 1) is .Some(p) {
+            at = p.1
+            continue
+        }
+        if b == '!' && at + 1 < line.len() && line.byte(at + 1) == '[' && line[at..].contains("](") { break }
+        if b == '[' && bare_link(line, at) is .Some(p) {
+            out.push(p.0.replace("`", ""))
+            at = p.1
+            continue
+        }
+        let next = std.text.cluster_bounded(line, at, line.len()).end
+        if b >= 0xF0 {
+            out = out.trim_end()
+            at = next
+            continue
+        }
+        out.push(line[at..next])
+        at = next
+    }
+    out
+}
+
+priv fn unmarked(line: str) -> str {
+    let t = line.trim()
+    while t.starts_with(">") { t = t[1..].trim() }
+    if t.starts_with("#") {
+        while t.starts_with("#") { t = t[1..].clone() }
+        return t.trim()
+    }
+    for mark in ["- [ ] ", "- [x] ", "- ", "* ", "+ "] { if t.starts_with(mark) { return t[mark.len()..].trim() } }
+    let n: u64 = 0
+    while n < t.len() && t.byte(n) >= '0' && t.byte(n) <= '9' { n += 1 }
+    if n > 0 && n < 4 && t[n..].starts_with(". ") { return t[n + 2..].trim() }
+    t
+}
+
+pub fn flat(said: str) -> str {
+    let out: Vec<str> = []
+    let fenced = false
+    for line in said.lines() {
+        let t = line.trim()
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced
+            continue
+        }
+        if fenced || t == "" || t.starts_with("|") || t.starts_with("<!--") || t.replace("-", "").replace("*", "").replace("=", "").trim() == "" { continue }
+        let words = inline(unmarked(t)).trim()
+        if words == "" { continue }
+        let end = words.byte(words.len() - 1)
+        out.push(if end == '.' || end == '!' || end == '?' || end == ':' || end == ',' || end == ';' { words } else if t.starts_with("#") || t.starts_with("-") || t.starts_with("*") { "$words." } else { words })
+    }
+    std.text.join(std.text.split_whitespace(std.text.join(out, " ")), " ")
+}
+
+priv fn stops(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != '.' && b != '!' && b != '?' { continue }
+        if i + 1 < s.len() && s.byte(i + 1) != ' ' { continue }
+        if b == '.' && i > 1 {
+            let word = i
+            while word > 0 && s.byte(word - 1) != ' ' { word -= 1 }
+            let said: view str = s[word..i]
+            if said == "e.g" || said == "i.e" || said == "etc" || said == "vs" || (i - word == 1 && i + 1 < s.len()) { continue }
+        }
+        out.push(i + 1)
+    }
+    out
+}
+
+pub fn first_sentence(said: str) -> str {
+    let s = flat(said)
+    for end in stops(s) { if end >= SHORT || end == s.len() { return s[..end].clone() } }
+    s
+}
+
+pub fn last_sentence(said: str) -> str {
+    let s = flat(said)
+    let all = stops(s)
+    if all.is_empty() { return s }
+    let end = all[all.len() - 1]
+    let i = all.len() - 1
+    let from: u64 = 0
+    while i > 0 {
+        i -= 1
+        if end - all[i] >= SHORT {
+            from = all[i]
+            break
+        }
+    }
+    s[from..end].trim()
+}
+
+namespace blud.commands
+
+pub fn peek(session: str) -> Call {
+    read("orchestration.subscribeThread") { mut w =>
+        w.field_str("threadId", session)
+        for flag in ["requestCompletionMarker", "acceptBoundedSnapshot", "acceptDeferredWork", "acceptCompactTurnItems", "acceptCompactItemBodies", "acceptPrunedOffWindowMessages", "acceptTextDeltas"] { w.field_bool(flag, true) }
+    }
+}
+
+namespace blud.peek
+
+test "a reply loses its marks and keeps its words" {
+    assert flat("## Done\n\nSigning in now **returns** you to `next`.") == "Done. Signing in now returns you to next."
+    assert flat("All of it at once \u{1F389}. Then \u{1F680} more.") == "All of it at once. Then more."
+    assert flat("A picture: ![inline](data:image/png;base64,AAAA") == "A picture:"
+    assert flat("See [the guide](https://x.y/z) and ![shot](a.png) it.") == "See the guide and it."
+    assert flat("```ts\nconst a = 1\n```\nIt works.") == "It works."
+    assert flat("| a | b |\n|---|---|\n- one\n- two") == "one. two."
+    assert flat("1. First\n> quoted *words*") == "First quoted words"
+    assert flat("a_b and __c__ and 2 * 3") == "a_b and c and 2 * 3" && flat("") == ""
+}
+
+test "the first sentence says enough and the last is whole" {
+    assert first_sentence("Done. The callback read next too late. More follows.") == "Done. The callback read next too late."
+    assert first_sentence("It now runs gpt 5.6 on every file, e.g. the big ones. Next.") == "It now runs gpt 5.6 on every file, e.g. the big ones."
+    assert first_sentence("no stop here") == "no stop here" && first_sentence("Yes.") == "Yes."
+    assert last_sentence("I'll look at the upload code first. The upload is sent once and any error ends it. I'll add a sm") == "The upload is sent once and any error ends it."
+    assert last_sentence("Looking") == "Looking" && last_sentence("") == ""
+}
+
+struct Few { s: blud.State }
+
+priv fn Few.of() -> Few {
+    let s = blud.State { look: blud.look.Look.of(.Dark), w: 1600.0, h: 900.0, now: 10_000_000 }
+    s.projects = [blud.session.Project { id: "p", title: "harbour" }]
+    for n in 0..300u64 {
+        let x = blud.session.Session { id: "s$n", project: "p", title: "t$n", run: .Completed, finished: 1000 + n.to_i64(), visited: 5000 }
+        if n < 20 {
+            x.run = .Running
+            x.live = .Some(.Running)
+            x.live_since = n.to_i64() + 1
+            x.finished = 0
+        }
+        if n >= 20 && n < 23 { x.visited = 0 }
+        if n == 5 { x.ask = .Some(blud.session.Ask { id: "q", kind: "command", at: 9 }) }
+        s.sessions.push(move x)
+    }
+    s.refresh()
+    Few { s: move s }
+}
+
+priv fn Few.say(mut f: Few, id: str, words: str) {
+    let _ = heard(mut f.s, id, true, ["""
+        {"kind":"snapshot","snapshotSequence":1,"projection":{"thread":{"id":"$id"},"visibleTurnItems":[{"visibility":"local","item":
+         {"id":"i1","runId":"r","ordinal":1,"status":"completed","type":"assistant_message","messageId":"m1","text":"$words","streaming":false}}]}}
+        """])
+}
+
+test "every request is read, twelve working sessions are followed, and a result is read once" {
+    let f = Few.of()
+    tend(mut f.s)
+    assert f.s.peeks.all.len() == MOST + 4 && f.s.peeks.all[0].session == "s5" && f.s.peeks.all[1].session == "s19"
+    f.say("s22", "The cookie is read first. Then the rest.")
+    assert f.s.peeks.all.len() == MOST + 3 && result(f.s, f.s.sessions[22]) == "The cookie is read first. Then the rest."
+    tend(mut f.s)
+    assert !f.s.peeks.all.any { p => p.session == "s22" }
+    f.s.sessions[22].finished = 2000
+    f.s.refresh()
+    tend(mut f.s)
+    assert f.s.peeks.all.any({ p => p.session == "s22" }) && result(f.s, f.s.sessions[22]) == ""
+}
+
+test "an open session's result is read again when its words arrive later" {
+    let f = Few.of()
+    let _ = f.s.desk.open("s20", "p")
+    f.s.arrange()
+    let i = f.s.tiles.find_index({ t => t.session == "s20" }) ?? 99
+    f.s.tiles[i].thread.loaded = true
+    tend(mut f.s)
+    assert result(f.s, f.s.sessions[20]) == ""
+    f.s.hear(.Thread { id: "s20", items: [] })
+    let read = try blud.thread.decode(std.json.Cursor.new("""
+        {"kind":"snapshot","snapshotSequence":4,"projection":{"thread":{"id":"s20"},"visibleTurnItems":[{"visibility":"local","item":
+         {"id":"i1","runId":"r","ordinal":1,"status":"completed","type":"assistant_message","messageId":"m1","text":"Noted the second one for you.","streaming":false}}]}}
+        """))
+    if move read is .Ok(.Some(e)) { f.s.hear(.Thread { id: "s20", items: [move e] }) }
+    tend(mut f.s)
+    assert result(f.s, f.s.sessions[20]) == "Noted the second one for you."
+}
+
+test "a session that finishes under a peek needs no second reading" {
+    let f = Few.of()
+    tend(mut f.s)
+    f.say("s19", "Every retry waits a little longer now. Four tests pass.")
+    f.s.sessions[19].run = .Completed
+    f.s.sessions[19].live = .None
+    f.s.sessions[19].finished = 6000
+    f.s.refresh()
+    tend(mut f.s)
+    assert result(f.s, f.s.sessions[19]) == "Every retry waits a little longer now."
+    f.say("s19", "Uploads now try again after a server error.")
+    assert result(f.s, f.s.sessions[19]) == "Uploads now try again after a server error."
+    f.s.now += LATE + 1
+    tend(mut f.s)
+    assert !f.s.peeks.all.any { p => p.session == "s19" }
+}

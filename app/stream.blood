@@ -7,7 +7,10 @@ pub enum What {
     Theme { session: str, light: bool }
     Output { session: str, item: str }
     Folder(str)
+    Peek(str)
     Tabs
+    Git(blud.git.Run)
+    Setup(str)
 }
 
 pub struct Held {
@@ -32,22 +35,24 @@ pub fn What.call(w: What) -> blud.commands.Call {
         }
         .Output { session, item } => blud.commands.watch_output(session, item)
         .Folder(folder) => blud.commands.watch_folder(folder)
+        .Peek(session) => blud.commands.peek(session)
         .Tabs => blud.commands.Call { tag: "subscribePreviewEvents", payload: "{}" }
+        .Git(run) => blud.commands.run_git(run)
+        .Setup(session) => blud.commands.watch_setup(session)
     }
 }
 
-priv fn stays(w: What) -> i64 { if w is .Output { .. } { 0 } else { LINGER } }
+pub fn What.once(w: What) -> bool { w is .Git(_) }
+
+priv fn stays(w: What) -> i64 { if w is .Output { .. } | .Peek(_) | .Git(_) { 0 } else { LINGER } }
 
 priv fn in_view(s: blud.State) -> Vec<u64> {
     let out: Vec<u64> = []
     if s.desk.spaces.is_empty() || s.over.open || s.here.away(s.now) { return out }
     let f = s.frame()
-    let w = s.desk.spaces[s.desk.at]
-    let free = w.mode is .Canvas
     for p in s.places() {
-        if s.hand.solo && s.desk.focused() != .Some(p.tile) { continue }
-        let x = if free { p.x } else { p.x - w.strip.scroll }
-        if x >= f.w || x + p.w <= 0.0 || p.y >= f.h || p.y + p.h <= 0.0 { continue }
+        if s.scene.solo && s.desk.focused() != .Some(p.tile) { continue }
+        if p.x >= f.w || p.x + p.w <= 0.0 || p.y >= f.h || p.y + p.h <= 0.0 { continue }
         if s.tile_at(p.tile) is .Some(i) { out.push(i) }
     }
     out
@@ -82,15 +87,20 @@ priv fn wanted(s: blud.State) -> Vec<What> {
     for i in in_view(s) {
         let t = s.tiles[i]
         if s.starting(t.session) is .Some(_) { continue }
+        if blud.trees.watches(s, t.session) { out.push(.Setup(t.session.clone())) }
         if s.host.does("htmlPreviewTheme") { out.push(.Theme { session: t.session.clone(), light: s.look.theme is .Light }) }
         if s.host.does("commandOutputStreaming") {
             for c in at_work(t, s.desk.focused() == .Some(t.id)) { out.push(.Output { session: c.0.clone(), item: c.1.clone() }) }
         }
     }
     if !s.here.away(s.now) {
-        let folder = s.folder(s.open_session())
-        if folder != "" { out.push(.Folder(folder)) }
+        let seen: Vec<str> = [s.folder(s.open_session())]
+        for i in in_view(s) { seen.push(s.folder(s.tiles[i].session)) }
+        for id in blud.changes.homes(s) { seen.push(s.folder(id)) }
+        for folder in seen { if folder != "" && !out.contains(.Folder(folder.clone())) { out.push(.Folder(folder.clone())) } }
     }
+    out.append_move(blud.peek.wanted(s))
+    for run in blud.git.streams(s) { out.push(.Git(run.clone())) }
     out
 }
 
@@ -150,11 +160,14 @@ pub fn heard(mut s: blud.State, id: u64, fresh: bool, items: Vec<str>) {
     let .Some(i) = s.streams.held.find_index({ h => h.id == id }) else { return }
     match s.streams.held[i].what.clone() {
         .Theme { .. } => {}
+        .Peek(session) => { if !blud.peek.heard(mut s, session, fresh, items) { s.out.push(.Hold { id, what: .Peek(session) }) } }
         .Tabs => {
             if fresh { blud.shared.anew(mut s) }
             for one in items { let _ = try blud.shared.event(mut s, one) }
         }
         .Output { session, item } => show(mut s, i, session, item, fresh, items)
+        .Git(run) => blud.git.progress(mut s, run, items)
+        .Setup(session) => blud.trees.progress(mut s, session, items)
         .Folder(folder) => {
             let r = if s.repos.get_view_str(folder) is .Some(was) { was.to_owned() } else { blud.repo.Repo {} }
             for one in items { r.hear(one) }
@@ -163,8 +176,13 @@ pub fn heard(mut s: blud.State, id: u64, fresh: bool, items: Vec<str>) {
     }
 }
 
-pub fn over(mut s: blud.State, id: u64, why: str) {
+pub fn over(mut s: blud.State, id: u64, tag: str, why: str) {
     let .Some(i) = s.streams.held.find_index({ h => h.id == id }) else { return }
+    if s.streams.held[i].what.clone() is .Git(run) { blud.git.over(mut s, run, tag, why) }
     s.streams.held[i].over = true
     s.streams.held[i].why = why.clone()
+    if s.streams.held[i].what.clone() is .Peek(session) {
+        let _ = s.streams.held.swap_remove(i) ?? return
+        blud.peek.over(mut s, session)
+    }
 }

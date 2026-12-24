@@ -24,6 +24,7 @@ pub struct Coming {
     pub side: bool = false
     pub ready: bool = false
     pub until: i64 = 0
+    pub rev: u64 = 0
 }
 
 priv fn blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
@@ -55,8 +56,7 @@ pub fn parse(said: str) -> Option<Slash> {
 }
 
 priv fn refuse(mut s: blud.State, i: u64, words: str) -> bool {
-    let (x, y) = blud.menu.header_at(s, s.tiles[i].id)
-    blud.menu.say_sorry(mut s, words, x, y)
+    blud.menu.say_in(mut s, s.tiles[i].id, words)
     true
 }
 
@@ -119,13 +119,14 @@ priv fn clear(mut s: blud.State, i: u64) -> bool {
 }
 
 priv fn branch_off(mut s: blud.State, i: u64, move c: Coming, move act: blud.commands.Act) {
-    empty(mut s, i)
+    if c.parcel.text != "" { empty(mut s, i) }
     c.until = s.now + WAIT
+    c.rev = s.tiles[i].draft.rev
     let ticket = s.expect(.Fork(move c))
     s.out.push(.Act { ticket, act: move act })
 }
 
-priv fn fork(mut s: blud.State, i: u64) -> bool {
+priv fn fork(mut s: blud.State, i: u64, typed: str) -> bool {
     let home = s.tiles[i].session.clone()
     let .Some(n) = s.session(home) else { return refuse(mut s, i, "this session can't be forked yet") }
     let .Some(from) = last_answer(s.tiles[i].thread) else { return refuse(mut s, i, "there is no finished answer to fork from") }
@@ -133,12 +134,31 @@ priv fn fork(mut s: blud.State, i: u64) -> bool {
     if to == "" { return refuse(mut s, i, "that did not work, try again") }
     let source = if from.0 == "" { home.clone() } else { from.0.clone() }
     let title = "${s.sessions[n].title} fork"
-    let parcel = blud.attach.Parcel { home, text: "/fork" }
+    let parcel = blud.attach.Parcel { home, text: typed.clone() }
     branch_off(mut s, i, Coming { id: to.clone(), parcel }, .Fork { from: source, to, run: from.1.clone(), title })
     true
 }
 
-priv fn side(mut s: blud.State, i: u64, prompt: str) -> bool {
+pub fn last_part(path: str) -> str {
+    let from = std.text.rskip_bytes(path, path.len()) { b => b != '/' }
+    path[from..].clone()
+}
+
+pub fn may_fork(s: blud.State, session: str) -> bool { s.session(session) is .Some(n) && s.sessions[n].kin is .Own | .Fork | .Hidden && s.starting(session) is .None }
+
+pub fn fork_at(mut s: blud.State, i: u64, source: str, run: str) {
+    let home = s.tiles[i].session.clone()
+    let .Some(n) = s.session(home) else { return }
+    let to = std.mem.take(mut s.spare)
+    if to == "" || run == "" { return }
+    let from = if source == "" { home.clone() } else { source.clone() }
+    let title = "${s.sessions[n].title} fork"
+    let ticket = s.expect(.Fork(Coming { id: to.clone(), parcel: blud.attach.Parcel { home }, until: s.now + WAIT }))
+    s.out.push(.Act { ticket, act: .Fork { from, to, run: run.clone(), title } })
+    s.read.tell(s.tiles[i].id, "forking from this answer")
+}
+
+priv fn side(mut s: blud.State, i: u64, prompt: str, typed: bool) -> bool {
     let home = s.tiles[i].session.clone()
     let .Some(n) = s.session(home) else { return refuse(mut s, i, "a side chat starts after the first message") }
     if s.sessions[n].kin is .Hidden { return refuse(mut s, i, "a side chat can't start another side chat") }
@@ -147,8 +167,11 @@ priv fn side(mut s: blud.State, i: u64, prompt: str) -> bool {
     if s.starting(home) is .Some(_) || s.tiles[i].thread.lines.is_empty() { return refuse(mut s, i, "a side chat starts after the first message") }
     let to = std.mem.take(mut s.spare)
     if to == "" { return refuse(mut s, i, "that did not work, try again") }
-    let shots = blud.attach.lift(mut s, home)
-    let parcel = blud.attach.Parcel { home: home.clone(), text: s.tiles[i].draft.text.trim(), shots }
+    let parcel = blud.attach.Parcel { home: home.clone() }
+    if typed {
+        parcel.shots = blud.attach.lift(mut s, home)
+        parcel.text = s.tiles[i].draft.full().trim()
+    }
     branch_off(mut s, i, Coming { id: to.clone(), parcel, prompt: prompt.clone(), side: true }, .Side { from: home, to })
     true
 }
@@ -165,11 +188,11 @@ priv fn feedback(mut s: blud.State, i: u64, reason: str) -> bool {
 }
 
 pub fn take(mut s: blud.State, i: u64) -> bool {
-    let .Some(what) = parse(s.tiles[i].draft.text) else { return false }
+    let .Some(what) = parse(s.tiles[i].draft.full()) else { return false }
     if s.tiles[i].asking.front.key != "" && !(what is .Side(_)) { return false }
     let shots = blud.attach.any(s, s.tiles[i].session)
     match what {
-        .Side(prompt) => side(mut s, i, prompt)
+        .Side(prompt) => side(mut s, i, prompt, true)
         .Feedback(reason) => if shots { false } else { feedback(mut s, i, reason) }
         .Alone(word) => refuse(mut s, i, "$word takes no words after it")
         .Model(name) => {
@@ -183,9 +206,43 @@ pub fn take(mut s: blud.State, i: u64) -> bool {
         }
         _ if shots => refuse(mut s, i, "take the pictures off first, ${split(s.tiles[i].draft.text.trim()).0} goes on its own")
         .Clear => clear(mut s, i)
-        .Fork => fork(mut s, i)
+        .Fork => fork(mut s, i, "/fork")
         .Usage => usage(mut s, i)
     }
+}
+
+pub fn offers(s: blud.State, i: u64) -> Vec<blud.menu.Do> {
+    let id = s.tiles[i].session.clone()
+    let out: Vec<blud.menu.Do> = []
+    let .Some(n) = s.session(id) else { return out }
+    let x = s.sessions[n]
+    let begun = !s.tiles[i].thread.lines.is_empty() && s.starting(id) is .None && x.archived_at == 0
+    if begun && x.kin is .Own | .Fork && s.host.does("sideChats") { out.push(.Side) }
+    if begun && may_fork(s, id) && last_answer(s.tiles[i].thread) is .Some(_) { out.push(.Fork) }
+    if begun && blud.under.squeezes(s, id) { out.push(.Compact) }
+    if begun && s.host.does("freshContext") { out.push(.Fresh) }
+    if s.host.limits_of(x.instance) is .Some(l) && !l.windows.is_empty() { out.push(.Usage) }
+    out
+}
+
+pub fn choose(mut s: blud.State, session: str, what: blud.menu.Do) {
+    let .Some(i) = s.tiles.find_index { t => t.session == session } else { return }
+    let kept = s.tiles[i].draft.clone()
+    let _ = match what {
+        .Fork => fork(mut s, i, "")
+        .Side => side(mut s, i, "", false)
+        .Fresh => clear(mut s, i)
+        .Usage => usage(mut s, i)
+        .Compact => {
+            blud.under.squeeze(mut s, s.tiles[i].id)
+            true
+        }
+        _ => false
+    }
+    if s.tiles[i].draft.text == kept.text { return }
+    s.tiles[i].draft = kept
+    s.tiles[i].fit(s.desk.focused() == .Some(s.tiles[i].id))
+    s.keep_draft(i)
 }
 
 pub fn too_soon(said: str) -> str {
@@ -206,8 +263,15 @@ pub fn forked(mut s: blud.State, move c: Coming) {
 
 pub fn lost(mut s: blud.State, move c: Coming, tag: str, why: str) { s.unsent(c.parcel, tag, why) }
 
+priv fn go_to(mut s: blud.State, c: Coming) {
+    let home = c.parcel.home.clone()
+    let waits = !s.sheet.open && !s.palette.open && s.open_session() == home && s.tiles.any({ t => t.session == home && t.draft.rev == c.rev })
+    if waits { return s.calls.push(.Open(c.id.clone())) }
+    s.read.tell(s.desk.focused() ?? 0, if c.side { "your side chat is ready, it is under the title of its session" } else { "your fork is ready, it is in the inbox" })
+}
+
 priv fn arrive(mut s: blud.State, move c: Coming) {
-    if !c.side || (blank_text(c.prompt) && c.parcel.shots.is_empty()) { return s.calls.push(.Open(c.id.clone())) }
+    if !c.side || (blank_text(c.prompt) && c.parcel.shots.is_empty()) { return go_to(mut s, c) }
     let files = blud.attach.files(c.parcel.shots)
     let (thread, text) = (c.id.clone(), c.prompt.clone())
     let ticket = s.expect(.Side(move c))
@@ -229,13 +293,18 @@ pub fn tend(mut s: blud.State) {
 
 pub fn sent(mut s: blud.State, move c: Coming) {
     blud.attach.let_go(mut s, c.parcel.shots)
-    s.calls.push(.Open(c.id.clone()))
+    go_to(mut s, c)
 }
 
 pub fn unsent(mut s: blud.State, move c: Coming, tag: str, why: str) {
     let ticket = s.expect(.Quiet)
     if tag != "lost" && tag != "timeout" { s.out.push(.Act { ticket, act: .Unused(c.id.clone()) }) }
     s.unsent(c.parcel, tag, why)
+}
+
+pub fn parent(s: blud.State, session: str) -> str {
+    let .Some(n) = s.session(session) else { return "" }
+    if s.sessions[n].side { s.sessions[n].parent.clone() } else { "" }
 }
 
 pub fn closed(mut s: blud.State, session: str) {
@@ -279,30 +348,33 @@ pub fn height(t: blud.Tile) -> f32 {
 priv fn say(mut v: ui.View<blud.Msg>, key: str, words: str, face: u8, color: ui.Color) { v.text(key, words, v.style(blud.look.ink(face, 13.0, color))) }
 
 pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile) {
-    let card = v.style(ui.Style { bg: .Some(s.look.raised), hover_bg: .Some(s.look.selected), radius: blud.look.RADIUS, pad: ui.Insets.xy(12.0, 8.0) })
+    let room = t.w - blud.look.PAD * 2.0
+    let bare = v.style(ui.Style { pad: ui.Insets { left: 6.0, top: 8.0, bottom: 8.0 } })
     if t.aside.head != "" {
-        v.col("said", ui.Box { style: card }) { mut v =>
-            v.on_click(.Slash(.Shut(t.id)))
+        v.col("said", ui.Box { w: .Fixed(room + 6.0), h: .Hug, style: bare }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(LINE), align: .Center }) { mut v =>
-                say(mut v, "h", t.aside.head, blud.look.STRONG, s.look.text)
+                say(mut v, "h", t.aside.head, blud.look.SIDE, s.look.text)
                 v.space()
-                say(mut v, "x", "close", blud.look.SIDE, s.look.faint)
+                v.row("x", ui.Box { w: .Hug, h: .Fixed(LINE), align: .Center }) { mut v =>
+                    v.on_click(.Slash(.Shut(t.id)))
+                    v.text("t", "close", v.style(blud.look.bright(blud.look.SIDE, 13.0, s.look.quiet, s.look.text)))
+                }
             }
             for k in 0..t.aside.lines.len() {
                 v.row_ix(k, ui.Box { h: .Fixed(LINE), align: .Center, gap: 16.0 }) { mut v =>
-                    say(mut v, "n", t.aside.lines[k].0, blud.look.TEXT, s.look.quiet)
-                    v.space()
-                    say(mut v, "v", t.aside.lines[k].1, blud.look.TEXT, s.look.text)
+                    v.row("k", ui.Box { w: .Fixed(std.num.min(220.0, room * 0.45)), h: .Hug }) { mut v => say(mut v, "n", t.aside.lines[k].0, blud.look.SIDE, s.look.faint) }
+                    say(mut v, "v", t.aside.lines[k].1, blud.look.SIDE, s.look.body)
                 }
             }
         }
     }
     if t.aside.fresh {
-        v.row("fresh", ui.Box { h: .Fixed(36.0), align: .Center, gap: 12.0, style: card }) { mut v =>
-            v.on_click(.Slash(.Keep(t.id)))
-            say(mut v, "t", if t.w < 620.0 { "your next message starts fresh" } else { "your next message starts fresh, without what came before" }, blud.look.TEXT, s.look.text)
-            v.space()
-            say(mut v, "k", "keep the session", blud.look.SIDE, s.look.quiet)
+        v.row("fresh", ui.Box { w: .Fixed(room + 6.0), h: .Fixed(36.0), align: .Center, gap: 14.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+            say(mut v, "t", if room < 560.0 { "your next message starts fresh" } else { "your next message starts fresh, without what came before" }, blud.look.SIDE, s.look.text)
+            v.row("k", ui.Box { w: .Hug, h: .Fixed(LINE), align: .Center }) { mut v =>
+                v.on_click(.Slash(.Keep(t.id)))
+                v.text("t", "keep the session", v.style(blud.look.bright(blud.look.SIDE, 13.0, s.look.quiet, s.look.text)))
+            }
         }
     }
 }

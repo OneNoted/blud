@@ -1,0 +1,531 @@
+namespace blud.diff
+
+const TAB: u64 = 4
+const LONGEST: u64 = 2000
+const DEEPEST: u64 = 30_000
+const TOKENS: u64 = 160
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Same, Plus, Minus, Fold }
+
+@derive(Copy, Eq, Show)
+pub struct Row {
+    pub kind: Kind = .Same
+    pub old: u64 = 0
+    pub new: u64 = 0
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub raw: u64 = 0
+    pub end: u64 = 0
+    pub cells: u64 = 0
+    pub flat: bool = true
+    pub ink_from: u64 = 0
+    pub ink_to: u64 = 0
+    pub mark_from: u64 = 0
+    pub mark_to: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ink {
+    pub from: u64
+    pub to: u64
+    pub role: blud.prose.Role
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Eq, Show)
+pub struct File {
+    pub path: str = ""
+    pub was: str = ""
+    pub note: str = ""
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub inked: bool = false
+}
+
+pub struct Patch {
+    pub source: str = ""
+    pub text: str = ""
+    pub files: Vec<File> = []
+    pub rows: Vec<Row> = []
+    pub inks: Vec<Ink> = []
+    pub marks: Vec<Mark> = []
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    pub digits: u64 = 1
+    pub cut: bool = false
+}
+
+priv struct Reader {
+    old: u64 = 0
+    new: u64 = 0
+    old_left: u64 = 0
+    new_left: u64 = 0
+    git: bool = false
+    named: bool = false
+}
+
+priv fn clean(mut into: str, line: str) -> (u64, bool) {
+    let b: [u8] = line
+    let flat = true
+    let odd = false
+    for c in b {
+        if c < 32 || c == 127 { odd = true }
+        if c >= 128 { flat = false }
+    }
+    if !odd {
+        into.push(line)
+        return (if flat { b.len() } else { line.str_width() }, flat)
+    }
+    let start = into.len()
+    let col: u64 = 0
+    for c in line.chars() {
+        if c == '\t' {
+            let gap = TAB - col % TAB
+            for _ in 0..gap { into.push(" ") }
+            col += gap
+            continue
+        }
+        if c < 32 || c == 127 {
+            into.push("?")
+            col += 1
+            continue
+        }
+        let one = std.text.from_scalar(c)
+        col += one.str_width()
+        into.push(one)
+    }
+    let n = into.len()
+    (if flat { n - start } else { into[start..n].str_width() }, flat)
+}
+
+priv fn Patch.file(mut p: Patch, move f: File, at: u64) {
+    p.close(at)
+    f.from = p.rows.len()
+    f.to = f.from
+    f.start = at
+    p.files.push(f)
+}
+
+priv fn Patch.close(mut p: Patch, at: u64) {
+    let n = p.files.len()
+    if n == 0 { return }
+    p.files[n - 1].to = p.rows.len()
+    p.files[n - 1].end = at
+    p.added += p.files[n - 1].added
+    p.removed += p.files[n - 1].removed
+}
+
+priv fn Patch.line(mut p: Patch, kind: Kind, old: u64, new: u64, raw: u64, end: u64) {
+    let from = p.text.len()
+    let line = p.source[raw..end].clone()
+    let (cells, flat) = clean(mut p.text, line)
+    p.rows.push(Row { kind, old, new, from, to: p.text.len(), raw, end, cells, flat })
+    p.digits = std.num.max(p.digits, std.text.decimal_len(std.num.max(old, new)))
+}
+
+priv fn Patch.fold(mut p: Patch, old: u64, new: u64, hidden: u64, place: str) {
+    let from = p.text.len()
+    let words = place.trim()
+    let (_, flat) = clean(mut p.text, words)
+    p.rows.push(Row { kind: .Fold, old, new, from, to: p.text.len(), cells: hidden, flat })
+}
+
+priv fn Patch.head(mut p: Patch, mut r: Reader, line: str, at: u64) {
+    let n = p.files.len()
+    if line.starts_with("diff --git ") {
+        p.file(File { path: blud.prose.git_name(line[11..]) }, at)
+        r = Reader { git: true }
+        return
+    }
+    if line.starts_with("--- ") {
+        let was = blud.prose.plain_name(line[4..])
+        if n == 0 || !r.git || r.named {
+            p.file(File {}, at)
+            r = Reader { git: r.git }
+        }
+        let k = p.files.len() - 1
+        if was.is_empty() { p.files[k].note = "new" } else if p.files[k].was == "" { p.files[k].was = was }
+        return
+    }
+    if n == 0 { return }
+    let k = n - 1
+    if line.starts_with("+++ ") {
+        let name = blud.prose.plain_name(line[4..])
+        r.named = true
+        if name.is_empty() {
+            p.files[k].note = "deleted"
+            if p.files[k].path == "" { p.files[k].path = p.files[k].was.clone() }
+        } else {
+            p.files[k].path = name
+        }
+    } else if line.starts_with("rename from ") {
+        p.files[k].was = blud.prose.unquote(line[12..])
+    } else if line.starts_with("rename to ") {
+        p.files[k].path = blud.prose.unquote(line[10..])
+        p.files[k].note = "renamed"
+    } else if line.starts_with("new file") {
+        p.files[k].note = "new"
+    } else if line.starts_with("deleted file") {
+        p.files[k].note = "deleted"
+    } else if line.starts_with("new mode") {
+        if p.files[k].note == "" { p.files[k].note = "mode changed" }
+    } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+        p.files[k].note = if p.files[k].note == "" { "binary" } else { "${p.files[k].note}, binary" }
+    }
+}
+
+priv fn Patch.body(mut p: Patch, mut r: Reader, at: u64, end: u64) -> bool {
+    let c = if at == end { ' ' } else { p.source.byte(at) }
+    if c == '\\' { return true }
+    let k = p.files.len() - 1
+    let raw = std.num.min(at + 1, end)
+    if c == '+' && r.new_left > 0 {
+        p.line(.Plus, 0, r.new, raw, end)
+        p.files[k].added += 1
+        r.new += 1
+        r.new_left -= 1
+    } else if c == '-' && r.old_left > 0 {
+        p.line(.Minus, r.old, 0, raw, end)
+        p.files[k].removed += 1
+        r.old += 1
+        r.old_left -= 1
+    } else if c == ' ' && r.old_left > 0 && r.new_left > 0 {
+        p.line(.Same, r.old, r.new, raw, end)
+        r.old += 1
+        r.new += 1
+        r.old_left -= 1
+        r.new_left -= 1
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn read(move source: str) -> Patch {
+    let n = blud.prose.uncut(source)
+    let cut = n < source.len()
+    let p = Patch { source, cut }
+    let r = Reader {}
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(p.source, at, n, '\n')
+        let stop = if end > at && p.source.byte(end - 1) == '\r' { end - 1 } else { end }
+        let inside = r.old_left + r.new_left > 0 && !p.files.is_empty()
+        if inside && p.body(mut r, at, stop) {
+            at = end + 1
+            continue
+        }
+        let line = p.source[at..stop].clone()
+        if line.starts_with("@@") {
+            if p.files.is_empty() { p.file(File {}, at) }
+            let past = (r.old, r.new)
+            r.named = true
+            if blud.prose.hunk(line) is .Some(h) {
+                let start = if h.new_left == 0 { h.new + 1 } else { h.new }
+                let from = std.num.max(past.1, 1)
+                let hidden = if start > from { start - from } else { 0 }
+                let place = line[h.end..].clone()
+                if hidden > 0 { p.fold(if past.0 == 0 { 1 } else { past.0 }, from, hidden, place) }
+                r.old = if h.old_left == 0 { h.old + 1 } else { h.old }
+                r.new = start
+                r.old_left = h.old_left
+                r.new_left = h.new_left
+            }
+        } else {
+            r.old_left = 0
+            r.new_left = 0
+            p.head(mut r, line, at)
+        }
+        at = end + 1
+    }
+    p.close(std.num.min(at, p.source.len()))
+    p
+}
+
+pub fn Patch.under(mut p: Patch, from: u64, folder: str) {
+    if folder == "" || folder == "." { return }
+    for i in from..p.files.len() {
+        p.files[i].path = "$folder/${p.files[i].path}"
+        if p.files[i].was != "" { p.files[i].was = "$folder/${p.files[i].was}" }
+    }
+}
+
+pub fn Patch.add(mut p: Patch, more: Patch) {
+    let text = p.text.len()
+    let source = p.source.len()
+    let rows = p.rows.len()
+    p.text.push(more.text)
+    p.source.push(more.source)
+    for r in more.rows { p.rows.push(Row { from: r.from + text, to: r.to + text, raw: r.raw + source, end: r.end + source, ink_from: 0, ink_to: 0, mark_from: 0, mark_to: 0, ..r }) }
+    for f in more.files { p.files.push(File { from: f.from + rows, to: f.to + rows, start: f.start + source, end: f.end + source, inked: false, ..f.clone() }) }
+    p.added += more.added
+    p.removed += more.removed
+    p.digits = std.num.max(p.digits, more.digits)
+    p.cut = p.cut || more.cut
+}
+
+pub fn Patch.words(p: Patch, row: u64) -> view str from { p } { p.text[p.rows[row].from..p.rows[row].to] }
+
+pub fn Patch.raw(p: Patch, row: u64) -> view str from { p } { p.source[p.rows[row].raw..p.rows[row].end] }
+
+pub fn Patch.file_of(p: Patch, row: u64) -> u64 {
+    let low: u64 = 0
+    let high = p.files.len()
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if p.files[mid].from <= row { low = mid } else { high = mid }
+    }
+    while low + 1 < p.files.len() && p.files[low].to <= row { low += 1 }
+    low
+}
+
+pub fn Patch.ink(mut p: Patch, at: u64) {
+    if at >= p.files.len() || p.files[at].inked { return }
+    p.files[at].inked = true
+    let (from, to) = (p.files[at].from, p.files[at].to)
+    if to - from > DEEPEST { return }
+    let before = blud.prose.lexer(blud.prose.ending(p.files[at].path))
+    let after = before
+    let toks: Vec<syntax.Span> = []
+    for i in from..to {
+        let r = p.rows[i]
+        if r.kind is .Fold {
+            before.reset()
+            after.reset()
+            continue
+        }
+        if r.to - r.from > LONGEST { continue }
+        let line = p.text[r.from..r.to].clone()
+        match r.kind {
+            .Minus => syntax.lex_line(mut before, line, mut toks)
+            .Plus => syntax.lex_line(mut after, line, mut toks)
+            _ => {
+                let level = before == after
+                if !level { syntax.lex_line(mut before, line, mut toks) }
+                syntax.lex_line(mut after, line, mut toks)
+                if level { before = after }
+            }
+        }
+        let first = p.inks.len()
+        let start: u64 = 0
+        for t in toks {
+            let n = p.inks.len()
+            let role = blud.prose.tone(t.tone)
+            if n > first && (t.tone is .Space || p.inks[n - 1].role == role) { p.inks[n - 1].to = t.end } else { p.inks.push(Ink { from: start, to: t.end, role }) }
+            start = t.end
+        }
+        p.rows[i].ink_from = first
+        p.rows[i].ink_to = p.inks.len()
+    }
+    p.pair_up(from, to)
+}
+
+priv fn Patch.pair_up(mut p: Patch, from: u64, to: u64) {
+    let i = from
+    while i < to {
+        if !(p.rows[i].kind is .Minus) {
+            i += 1
+            continue
+        }
+        let a = i
+        while i < to && p.rows[i].kind is .Minus { i += 1 }
+        let b = i
+        while i < to && p.rows[i].kind is .Plus { i += 1 }
+        for k in 0..std.num.min(b - a, i - b) { p.compare(a + k, b + k) }
+    }
+}
+
+priv fn Patch.compare(mut p: Patch, a: u64, b: u64) {
+    if p.rows[a].to - p.rows[a].from > LONGEST || p.rows[b].to - p.rows[b].from > LONGEST { return }
+    let (gone, came) = changed(p.words(a).to_owned(), p.words(b).to_owned())
+    for side in [(a, gone.clone()), (b, came.clone())] {
+        let first = p.marks.len()
+        for m in side.1 { p.marks.push(m) }
+        p.rows[side.0].mark_from = first
+        p.rows[side.0].mark_to = p.marks.len()
+    }
+}
+
+priv fn class(c: u8) -> u8 { if c == ' ' { 0 } else if c >= 128 || c == '_' || std.text.is_ascii_alnum(c) { 1 } else { 2 } }
+
+priv fn tokens(s: str) -> Vec<Mark> {
+    let b: [u8] = s
+    let out: Vec<Mark> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let kind = class(b[at])
+        let end = at + 1
+        if kind != 2 { while end < b.len() && class(b[end]) == kind { end += 1 } }
+        out.push(Mark { from: at, to: end })
+        at = end
+    }
+    out
+}
+
+pub fn changed(a: str, b: str) -> (Vec<Mark>, Vec<Mark>) {
+    let none: (Vec<Mark>, Vec<Mark>) = ([], [])
+    if a.trim_view() == b.trim_view() { return none }
+    let x = tokens(a)
+    let y = tokens(b)
+    let head: u64 = 0
+    while head < x.len() && head < y.len() && a[x[head].from..x[head].to] == b[y[head].from..y[head].to] { head += 1 }
+    let tail: u64 = 0
+    while tail < x.len() - head && tail < y.len() - head {
+        let (m, n) = (x[x.len() - 1 - tail], y[y.len() - 1 - tail])
+        if a[m.from..m.to] != b[n.from..n.to] { break }
+        tail += 1
+    }
+    let n = x.len() - head - tail
+    let m = y.len() - head - tail
+    if n > TOKENS || m > TOKENS { return none }
+    let wide = m + 1
+    let best: Vec<u64> = Vec.with_capacity((n + 1) * wide)
+    for _ in 0..(n + 1) * wide { best.push(0) }
+    for i in 0..n {
+        let k = n - 1 - i
+        for j in 0..m {
+            let q = m - 1 - j
+            let (s, t) = (x[head + k], y[head + q])
+            best[k * wide + q] = if a[s.from..s.to] == b[t.from..t.to] { best[(k + 1) * wide + q + 1] + s.to - s.from } else { std.num.max(best[(k + 1) * wide + q], best[k * wide + q + 1]) }
+        }
+    }
+    let shared = best[0]
+    for k in 0..head { shared += x[k].to - x[k].from }
+    for k in 0..tail { shared += x[x.len() - 1 - k].to - x[x.len() - 1 - k].from }
+    let blank: u64 = 0
+    for t in x { if class(a.byte(t.from)) == 0 { blank += t.to - t.from } }
+    let most = std.num.max(a.len(), b.len())
+    if (shared - std.num.min(shared, blank)) * 3 < most - std.num.min(most, blank) { return none }
+    let gone: Vec<Mark> = []
+    let came: Vec<Mark> = []
+    let (k, q) = (0u64, 0u64)
+    while k < n || q < m {
+        if k < n && q < m {
+            let (s, t) = (x[head + k], y[head + q])
+            if a[s.from..s.to] == b[t.from..t.to] {
+                k += 1
+                q += 1
+                continue
+            }
+        }
+        if q == m || (k < n && best[(k + 1) * wide + q] >= best[k * wide + q + 1]) {
+            put(mut gone, x[head + k], a)
+            k += 1
+        } else {
+            put(mut came, y[head + q], b)
+            q += 1
+        }
+    }
+    (gone, came)
+}
+
+priv fn put(mut into: Vec<Mark>, t: Mark, s: str) {
+    let n = into.len()
+    if n > 0 && s[into[n - 1].to..t.from].trim_view().is_empty() { into[n - 1].to = t.to } else { into.push(t) }
+}
+
+pub fn Patch.open(mut p: Patch, row: u64, lines: Vec<str>) -> bool {
+    if row >= p.rows.len() || !(p.rows[row].kind is .Fold) { return false }
+    let f = p.rows[row]
+    let first = f.new
+    let last = first + f.cells
+    if last > lines.len() + 1 { return false }
+    if row + 1 < p.rows.len() && p.rows[row + 1].kind is .Same {
+        let after = p.rows[row + 1].new
+        if after > lines.len() || after == 0 || lines[after - 1] != p.raw(row + 1) { return false }
+    }
+    let at = p.file_of(row)
+    if row > p.files[at].from && p.rows[row - 1].kind is .Same && p.rows[row - 1].new > 0 {
+        if lines[p.rows[row - 1].new - 1] != p.raw(row - 1) { return false }
+    }
+    let rest = p.rows.slice(row + 1, p.rows.len())
+    p.rows.truncate(row)
+    for k in 0..f.cells {
+        let raw = p.source.len()
+        p.source.push(lines[first - 1 + k])
+        p.line(.Same, f.old + k, first + k, raw, p.source.len())
+    }
+    for r in rest { p.rows.push(r) }
+    p.files[at].to += f.cells - 1
+    p.files[at].inked = false
+    for i in at + 1..p.files.len() {
+        p.files[i].from += f.cells - 1
+        p.files[i].to += f.cells - 1
+    }
+    true
+}
+
+pub fn Patch.cuts(p: Patch, row: u64, cols: u64) -> Vec<(u64, u64)> {
+    let r = p.rows[row]
+    if r.kind is .Fold || r.cells <= cols { return [(0, r.to - r.from)] }
+    [(c.0, c.1) for c in blud.prose.cuts(p.text[r.from..r.to].clone(), cols)]
+}
+
+pub fn Patch.lines(p: Patch, row: u64, cols: u64) -> u64 { if p.rows[row].kind is .Fold || p.rows[row].cells <= cols { 1 } else { p.cuts(row, cols).len() } }
+
+pub fn byte_at(s: str, col: u64) -> u64 {
+    let at: u64 = 0
+    let cells: u64 = 0
+    while at < s.len() {
+        let c = s.cluster_in(at, s.len())
+        if cells + c.width > col { break }
+        cells += c.width
+        at = c.end
+    }
+    at
+}
+
+pub fn Patch.quote(p: Patch, from: u64, to: u64) -> str {
+    let out: Vec<str> = []
+    for i in from..to { if !(p.rows[i].kind is .Fold) { out.push(p.raw(i).to_owned()) } }
+    std.text.join(out, "\n")
+}
+
+pub fn Patch.span(p: Patch, from: (u64, u64), to: (u64, u64)) -> str {
+    let out: Vec<str> = []
+    for i in from.0..to.0 + 1 {
+        if i >= p.rows.len() || p.rows[i].kind is .Fold { continue }
+        let r = p.rows[i]
+        let n = r.to - r.from
+        let a = if i == from.0 { std.num.min(from.1, n) } else { 0 }
+        let b = if i == to.0 { std.num.min(to.1, n) } else { n }
+        if a == 0 && b == n { out.push(p.raw(i).to_owned()) } else { out.push(p.text[r.from + a..r.from + b].clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn place(f: File, r: Row, last: Row) -> str {
+    let from = if r.kind is .Minus { r.old } else { r.new }
+    let to = if last.kind is .Minus { last.old } else { last.new }
+    if from == to || to < from { "${f.path}:$from" } else { "${f.path}:$from-$to" }
+}
+
+pub fn Patch.note(p: Patch, from: u64, to: u64, said: str) -> str {
+    let f = p.files[p.file_of(from)]
+    let (r, last) = (p.rows[from], p.rows[to])
+    let gone = true
+    for i in from..to + 1 { if !(p.rows[i].kind is .Minus | .Fold) { gone = false } }
+    let where = place(f, r, last)
+    let lead = if !gone { where } else if from == to { "$where (a removed line)" } else { "$where (removed lines)" }
+    let code = p.quote(from, to + 1)
+    let ticks = "`"
+    while code.contains(ticks) { ticks.push("`") }
+    let quoted = if from == to && ticks.len() < 3 {
+        let one = code.trim()
+        if one == "" { "" } else if ticks == "`" { " `$one`" } else { " $ticks $one $ticks" }
+    } else {
+        let fence = if ticks.len() < 3 { "```" } else { ticks }
+        "\n$fence${blud.prose.ending(f.path)}\n$code\n$fence"
+    }
+    "$lead$quoted\n${said.trim()}"
+}

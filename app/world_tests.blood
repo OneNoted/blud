@@ -1,0 +1,272 @@
+namespace blud.world
+
+const MS: u64 = 1_000_000
+
+priv struct Dice { at: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut d: Dice, most: u64) -> u64 {
+    d.at = d.at * 6364136223846793005 + 1442695040888963407
+    (d.at >> 33) % most
+}
+
+priv fn Dice.span(mut d: Dice, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * d.next(10001).to_f32() / 10000.0 }
+
+priv struct Row { columns: Vec<blud.plan.Column>, needs: Vec<bool>, on: u64 = 0, recent: Vec<u64> = [] }
+
+priv fn row(n: u64) -> Row { Row { columns: [blud.plan.Column { tiles: [i + 1] } for i in 0..n], needs: [false for _ in 0..n] } }
+
+priv fn Row.slots(r: Row) -> Vec<Slot> { [Slot { tiles: r.columns[k].tiles.clone(), wide: r.columns[k].wide, needs: r.needs[k] } for k in 0..r.columns.len()] }
+
+priv fn Row.kinds(r: Row, w: f32) -> Vec<Kind> { r.laid(w).1 }
+
+priv fn Row.laid(r: Row, w: f32) -> (Vec<Slot>, Vec<Kind>) {
+    let slots = r.slots()
+    let kinds = forms(mut slots, r.on, r.recent, w)
+    (slots, kinds)
+}
+
+priv fn Row.wants(r: Row, w: f32, h: f32) -> Vec<Want> {
+    let (slots, kinds) = r.laid(w)
+    strip(slots, r.columns, r.on, kinds, w, h)
+}
+
+priv fn Row.go(mut r: Row, to: u64) {
+    r.on = to
+    let id = r.columns[to].tiles[0]
+    r.recent.retain { x => x != id }
+    r.recent.insert(0, id) ?? ()
+}
+
+priv fn close_to(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+
+priv fn same(a: Spot, b: Spot, by: f32) -> bool { close_to(a.x, b.x, by) && close_to(a.y, b.y, by) && close_to(a.w, b.w, by) && close_to(a.h, b.h, by) }
+
+priv fn scattered(mut d: Dice, n: u64) -> Vec<Want> {
+    let out: Vec<Want> = []
+    for id in 1..n + 1 { out.push(Want { id, at: Spot { x: d.span(-900.0, 2600.0), y: d.span(-700.0, 1500.0), w: d.span(150.0, 700.0), h: d.span(60.0, 700.0) }, kind: [Kind.Full, .Card, .Slim, .Leaf][d.next(4)], brow: 90.0, grips: Sides { left: true, right: true, top: true, bottom: true } }) }
+    out
+}
+
+priv fn act(mut w: World, mut d: Dice, now: u64) {
+    match d.next(9) {
+        0 | 1 | 2 => w.settle(scattered(mut d, d.next(9)), now)
+        3 => w.pan(d.span(-300.0, 300.0), d.span(-300.0, 300.0), now)
+        4 => w.coast(d.span(-4000.0, 4000.0), d.span(-4000.0, 4000.0), now)
+        5 => w.zoom(d.span(0.6, 1.6), d.span(0.0, w.w), d.span(0.0, w.h), now)
+        6 => w.nudge(d.span(-200.0, 200.0), d.span(-200.0, 200.0), now)
+        7 => w.look_to(blud.desk.Eye { x: d.span(-500.0, 900.0), y: d.span(-500.0, 900.0), zoom: d.span(0.3, 1.4) }, now)
+        _ => {
+            let x = d.span(0.0, w.w)
+            let y = d.span(0.0, w.h)
+            let .Some(h) = w.hit(x, y, now) else { return }
+            w.grab(h, x, y, now)
+            for k in 1..5u64 {
+                let .Some(by) = w.pull(x + d.span(-400.0, 400.0), y + d.span(-300.0, 300.0), now + k * 8 * MS) else { continue }
+                let .Some(hold) = w.hold else { continue }
+                w.place_at(h.id, Spot { x: hold.from.x + by.0, y: hold.from.y + by.1, ..hold.from })
+            }
+            w.hold = .None
+            if w.want(h.id) is .Some(a) { w.let_go(h.id, a.at, d.span(-900.0, 900.0), d.span(-900.0, 900.0), now + 40 * MS) }
+        }
+    }
+}
+
+test "every spring arrives where it was sent, whatever happened on the way" {
+    for seed in 0..60u64 {
+        let d = Dice { at: seed * 7919 + 1 }
+        let w = World { w: d.span(700.0, 3400.0), h: d.span(500.0, 1400.0), free: true }
+        let now = 10 * MS
+        for _ in 0..40u64 {
+            act(mut w, mut d, now)
+            now += d.next(400) * MS
+            let _ = w.sweep(now)
+        }
+        let end = w.until()
+        assert end < now + 4200 * MS
+        let after = std.num.max(end, now)
+        let _ = w.sweep(after)
+        assert w.sheets.len() == w.wants.len()
+        for want in w.wants {
+            let i = w.find(want.id) ?? 999
+            assert same(w.rect(i, after), want.at, 0.001)
+            assert w.sheets[i].faces.len() == 1 && w.sheets[i].faces[0].kind == want.kind && w.kind(i) == want.kind
+        }
+        assert w.eye(after) == w.eye(after + 1000 * MS)
+    }
+}
+
+test "zooming about a point keeps it still for the whole move" {
+    for seed in 0..200u64 {
+        let d = Dice { at: seed * 15485863 + 5 }
+        let w = World { w: 2400.0, h: 1200.0, free: true }
+        w.settle(scattered(mut d, 6), MS)
+        let now = 5000 * MS
+        w.pan(d.span(-900.0, 900.0), d.span(-500.0, 500.0), now)
+        let x = d.span(0.0, 2400.0)
+        let y = d.span(0.0, 1200.0)
+        let under = w.eye(now).world(x, y)
+        for k in 0..12u64 {
+            w.zoom(d.span(0.8, 1.25), x, y, now)
+            for t in 0..4u64 {
+                let at = w.eye(now + t * 5 * MS).screen(Spot { x: under.0, y: under.1, w: 0.0, h: 0.0 })
+                assert close_to(at.x, x, 0.6) && close_to(at.y, y, 0.6)
+            }
+            now += (k + 1) * 6 * MS
+        }
+    }
+}
+
+test "what is under the pointer is what is drawn there" {
+    for seed in 0..60u64 {
+        let d = Dice { at: seed * 32452843 + 11 }
+        let w = World { w: 2000.0, h: 1100.0, free: true }
+        let now = 10 * MS
+        for _ in 0..12u64 {
+            act(mut w, mut d, now)
+            now += d.next(120) * MS
+            for _ in 0..40u64 {
+                let x = d.span(0.0, w.w)
+                let y = d.span(0.0, w.h)
+                let top: u64 = 0
+                for s in w.look(now) { if s.at.holds(x, y) && !w.sheets[s.sheet].leaving { top = s.id } }
+                let got = w.hit(x, y, now)
+                let on = if got is .Some(h) { h.id } else { 0 }
+                assert on == top || got is .Some(h) && h.part is .Edge(_)
+            }
+        }
+    }
+}
+
+test "a sheet under the hand follows it exactly" {
+    let r = row(5)
+    let w = World { w: 2000.0, h: 1000.0 }
+    w.settle(r.wants(2000.0, 1000.0), 0)
+    let now = 2000 * MS
+    let all = w.look(now)
+    let at = all[all.len() - 1].at
+    let h = w.hit(at.x + 40.0, at.y + 10.0, now) ?? { fail std.NotFound {} }
+    assert h.part == .Head
+    w.grab(h, at.x + 40.0, at.y + 10.0, now)
+    for k in 0..60u64 {
+        let t = now + k * 6 * MS
+        let y = at.y + 10.0 + k.to_f32()
+        if w.pull(at.x + 40.0 - k.to_f32() * 14.0, y, t) is .Some(_) {
+            assert w.lifted() == h.id
+            let got = w.eye(t).screen(w.rect(w.find(h.id) ?? 0, t))
+            assert got.x < at.x + 40.0 - k.to_f32() * 14.0 && got.right() > at.x + 40.0 - k.to_f32() * 14.0
+            assert close_to(got.y, y - h.y, 0.05)
+        }
+    }
+}
+
+test "turning around half way keeps the place and the speed" {
+    let r = row(6)
+    let w = World { w: 1600.0, h: 900.0 }
+    r.go(1)
+    w.settle(r.wants(1600.0, 900.0), 0)
+    let now = 3000 * MS
+    r.go(3)
+    w.settle(r.wants(1600.0, 900.0), now)
+    let mid = now + 90 * MS
+    let was = [w.rect(i, mid) for i in 0..w.sheets.len()]
+    let sped = [s.x.sample(mid).v for s in w.sheets]
+    r.go(5)
+    w.settle(r.wants(1600.0, 900.0), mid)
+    for i in 0..w.sheets.len() {
+        assert same(w.rect(i, mid), was[i], 0.01)
+        if w.sheets[i].x.is_active(mid) { assert close_to(w.sheets[i].x.sample(mid).v, sped[i], 1.0) }
+    }
+}
+
+test "a small window opens one sheet with near ones beside it, a wide one opens more" {
+    let r = row(9)
+    r.go(6)
+    r.go(4)
+    let small = r.kinds(1200.0)
+    assert small[4] is .Full && small[3] is .Near && small[5] is .Near && small[1] is .Slim && small[7] is .Slim
+    assert [k for k in small if k is .Full].len() == 1
+    assert [k for k in r.kinds(3100.0) if k is .Full].len() >= 2
+}
+
+test "a session that needs you is never slim, however many there are" {
+    for seed in 0..200u64 {
+        let d = Dice { at: seed * 6151 + 7 }
+        let r = row(1 + d.next(20))
+        for k in 0..r.needs.len() { r.needs[k] = d.next(3) == 0 }
+        for _ in 0..4u64 { r.go(d.next(r.columns.len())) }
+        let kinds = r.kinds(d.span(320.0, 3400.0))
+        assert kinds[r.on] is .Full
+        for k in 0..kinds.len() { if r.needs[k] { assert kinds[k] is .Full | .Near } }
+    }
+}
+
+test "going back and forth between two open sheets folds nothing" {
+    let r = row(8)
+    r.go(2)
+    r.go(3)
+    let before = r.wants(3130.0, 1400.0)
+    r.go(2)
+    let after = r.wants(3130.0, 1400.0)
+    assert [a.id for a in before if a.kind is .Full] == [a.id for a in after if a.kind is .Full]
+}
+
+priv fn apart(all: Vec<Spot>) -> bool {
+    for i in 0..all.len() { for k in 0..i { if all[i].apart(all[k]) < -0.01 { return false } } }
+    true
+}
+
+test "packing and making room never lay one sheet over another" {
+    for seed in 0..200u64 {
+        let d = Dice { at: seed * 24593 + 13 }
+        let sizes = [(d.span(140.0, 700.0), d.span(40.0, 600.0)) for _ in 0..1 + d.next(14)]
+        let at = fill(sizes, d.span(0.7, 2.6), 36.0, 34.0)
+        let rest = [Spot { x: at[i].0, y: at[i].1, w: sizes[i].0, h: sizes[i].1 } for i in 0..sizes.len()]
+        assert apart(rest)
+        let on = d.next(rest.len())
+        let grown = rest.clone()
+        grown[on].w += d.span(0.0, 500.0)
+        grown[on].h += d.span(0.0, 400.0)
+        let made = clear(grown, rest, .Some(on), 36.0, 34.0)
+        assert apart(made) && made[on] == grown[on]
+        let (x, y) = beside(rest, 300.0, 200.0, rest[on], 36.0, 34.0)
+        let one = Spot { x, y, w: 300.0, h: 200.0 }
+        for o in rest { assert o.apart(one) > -0.01 }
+    }
+}
+
+test "a sheet that grows and shrinks again leaves the others where they were" {
+    let rest: Vec<Spot> = [Spot { x: 0.0, y: 0.0, w: 284.0, h: 200.0 }, Spot { x: 320.0, y: 0.0, w: 284.0, h: 200.0 }, Spot { x: 0.0, y: 234.0, w: 284.0, h: 90.0 }]
+    assert clear(rest, rest, .Some(0), 36.0, 34.0) == rest
+    let grown = rest.clone()
+    grown[0].w = 560.0
+    let made = clear(grown, rest, .Some(0), 36.0, 34.0)
+    assert made[0] == grown[0] && made[1].x >= 560.0 + 36.0 - 0.6 && made[1].y == 0.0 && made[2] == rest[2]
+}
+
+test "the strip never shows a sliver of a session while a whole one would fit" {
+    for room in [560.0f32, 700.0, 832.0, 888.0, 1050.0, 1208.0, 1500.0] {
+        let r = row(6)
+        let w = World { w: room, h: 800.0 }
+        for on in [0u64, 1, 2, 3, 4, 5, 4, 3, 2, 1, 0] {
+            r.go(on)
+            w.settle(r.wants(room, 800.0), 0)
+            w.reveal(on + 1, 0)
+            let on_screen = [a.at for a in w.wants if a.at.right() > w.strip_x + GAP && a.at.x < w.strip_x + room - GAP]
+            let whole = [a for a in on_screen if a.x >= w.strip_x && a.right() <= w.strip_x + room]
+            let .Some(it) = w.want(on + 1) else { assert false }
+            assert it.at.x >= w.strip_x && it.at.right() <= w.strip_x + room
+            assert whole.len() >= 2 || on_screen.len() == 1
+        }
+    }
+}
+
+test "a wide window opens the next session too, however many are folded" {
+    let r = row(24)
+    let kinds = r.kinds(3048.0)
+    assert kinds[0] is .Full && kinds[1] is .Full && [k for k in kinds if k is .Full].len() == 2
+    r.go(10)
+    let mid = r.kinds(3048.0)
+    assert mid[10] is .Full && mid[11] is .Full && [k for k in mid if k is .Full].len() == 2
+    assert [k for k in r.kinds(1208.0) if k is .Full].len() == 1
+}
