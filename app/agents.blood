@@ -67,6 +67,7 @@ pub struct Crew {
     pub w: f32 = 560.0
     pub h: f32 = 640.0
     pub now: i64 = 0
+    pub offset: i64 = 0
     pub title: str = ""
     pub nodes: Vec<blud.graph.Node> = []
     pub facts: Vec<Fact> = []
@@ -637,7 +638,7 @@ pub fn Crew.words(c: Crew, cells: u64 = 200) -> str {
     if all == 0 { return "no agents yet" }
     let out: Vec<str> = [
         if all == 1 { "1 agent" } else { "$all agents" }
-        if t.running > 0 { "${t.running} running" } else { "" }
+        if t.running > 0 { "${t.running} working" } else { "" }
         if t.asking == 0 { "" } else if t.asking == 1 { "1 waits on you" } else { "${t.asking} wait on you" }
         if t.failed > 0 { "${t.failed} failed" } else { "" }
         if c.span() > 0 { blud.clock.lasting(c.span()) } else { "" }
@@ -658,27 +659,36 @@ priv fn listed(parts: Vec<str>) -> str {
 }
 
 pub fn needs(need: Option<u64>) -> str {
-    match need {
-        .Some(0) => "waits for your approval"
-        .Some(1) => "asks you a question"
-        .Some(3) => "has a plan for you to read"
-        _ => "waits on you"
+    blud.mark.needs(match need {
+        .Some(0) => .Approval
+        .Some(1) => .Answer
+        .Some(3) => .Plan
+        _ => .Action
+    })
+}
+
+pub fn Crew.state(c: Crew, i: u64) -> (str, str) {
+    let n = c.nodes[i]
+    let f = c.facts[i]
+    let took = if n.took(c.now) is .Some(ms) { blud.clock.lasting(ms) } else { "" }
+    let ended = if n.finished > 0 { blud.clock.finished(n.finished, c.now, c.offset) } else { "" }
+    match n.state {
+        .Queued => ("not started", "")
+        .Running => ("working", took)
+        .Waiting => ("on hold", took)
+        .Asking => (needs(f.need), if f.since > 0 { blud.clock.lasting(c.now - f.since) } else { "" })
+        .Done => ("done", ended)
+        .Failed => ("failed", ended)
+        .Stopped => ("stopped", ended)
     }
 }
 
 priv fn Crew.sentence(c: Crew, i: u64) -> str {
     let n = c.nodes[i]
     let f = c.facts[i]
-    let time = if n.took(c.now) is .Some(ms) { blud.clock.lasting(ms) } else { "" }
-    let out = match n.state {
-        .Queued => "not started"
-        .Running => if time == "" { "running" } else { "running $time" }
-        .Waiting => joined("waiting", time)
-        .Asking => if f.since > 0 { "${needs(f.need)}, ${blud.clock.lasting(c.now - f.since)}" } else { needs(f.need) }
-        .Done => if time == "" { "done" } else { "done in $time" }
-        .Failed => if time == "" { "failed" } else { "failed after $time" }
-        .Stopped => if time == "" { "stopped" } else { "stopped after $time" }
-    }
+    let (word, time) = c.state(i)
+    let out = blud.mark.joined(word, time)
+    if n.state.over() && n.took(c.now) is .Some(ms) { out.push(" after ${blud.clock.lasting(ms)}") }
     if n.model != "" { out.push(", ${n.model}") }
     if f.machine != "" { out.push(", on ${f.machine}") }
     if f.native { out.push(", read only") }
@@ -688,7 +698,7 @@ priv fn Crew.sentence(c: Crew, i: u64) -> str {
 
 pub fn tally_words(t: blud.graph.Tally) -> str {
     let out: Vec<str> = []
-    if t.done > 0 { out.push("${t.done} finished") }
+    if t.done > 0 { out.push("${t.done} done") }
     if t.failed > 0 { out.push("${t.failed} failed") }
     if t.stopped > 0 { out.push("${t.stopped} stopped") }
     std.text.join(out, ", ")
@@ -741,15 +751,12 @@ priv fn Pen.name(p: Pen, state: blud.graph.State, chosen: bool) -> ui.Color {
     if p.on && (chosen || !state.over()) { p.look.text } else { p.look.quiet }
 }
 
-pub fn drop_of(state: blud.graph.State, beat: u8) -> blud.halftone.Drop {
-    match state {
-        .Queued | .Stopped => .Empty
-        .Running => .Level(beat)
-        .Waiting => .Level(1)
-        .Asking => .Calling
-        .Done => .Dry
-        .Failed => .Cut
-    }
+priv fn Pen.state(p: Pen, state: blud.graph.State, chosen: bool) -> ui.Color {
+    if state is .Asking | .Failed { p.look.red } else if chosen || state is .Running | .Waiting { p.look.quiet } else { p.look.faint }
+}
+
+priv fn Pen.joint(p: Pen, mut v: ui.View<blud.Msg>, x: f32, y: f32, state: blud.graph.State) {
+    p.fill(mut v, x + blud.mark.SIDE * 0.5 - 2.5, y - 2.5, 5.0, 5.0, if state is .Asking { p.look.stamp } else { p.vein() }, 2.5)
 }
 
 priv fn fits(s: str, cells: u64) -> bool { s.str_width() <= cells }
@@ -775,48 +782,32 @@ pub fn wrap(s: str, cells: u64) -> Vec<str> {
 
 priv fn joined(a: str, b: str) -> str { if a == "" { b.clone() } else if b == "" { a.clone() } else { "$a, $b" } }
 
-priv struct Label { title: Vec<str>, meta: str, wide: f32, tall: f32 }
+priv struct Label { title: Vec<str>, says: str, more: str = "", wide: f32, tall: f32 }
 
-priv fn meta(n: blud.graph.Node, f: Fact, now: i64, cells: u64) -> str {
-    if f.kind is .Stage { return if n.note == "" { "not started" } else { n.note.clone() } }
-    if n.state is .Asking { return if f.since > 0 { blud.clock.lasting(now - f.since) } else { "" } }
-    let time = if n.took(now) is .Some(ms) { blud.clock.lasting(ms) } else { "" }
-    let word = match n.state {
-        .Queued => "queued"
-        .Waiting => "waiting"
-        .Failed => "failed"
-        .Stopped => "stopped"
-        _ => ""
-    }
-    let some = joined(word, time)
-    let all = joined(joined(word, n.model), time)
-    if fits(all, cells) { return all }
-    if fits(some, cells) { some } else { time }
+priv fn Crew.meta(c: Crew, i: u64, cells: u64) -> (str, str) {
+    let n = c.nodes[i]
+    if c.facts[i].kind is .Stage { return (if n.note == "" { "not started" } else { n.note.clone() }, "") }
+    let (word, time) = c.state(i)
+    let says = blud.mark.joined(word, time)
+    if !fits(says, cells) { return (if fits(word, cells) { word } else { trim(word, cells) }, "") }
+    let more = if n.model != "" && says.str_width() + 2 + n.model.str_width() <= cells { n.model.clone() } else { "" }
+    (says, more)
 }
 
 priv fn Crew.label(c: Crew, s: blud.graph.Spot) -> Label {
-    if s.depth == 0 { return Label { title: [], meta: "", wide: blud.art.BIG, tall: blud.art.BIG } }
-    let cells = cells_in(s.at.w)
+    if s.depth == 0 { return Label { title: [], says: "", wide: blud.mark.SIDE, tall: blud.mark.SIDE } }
     let small = ((s.at.w - TEXT_AT) / SMALL_CELL).floor().to_u64()
     if s.fold is .Some(f) {
         let words = tally_words(c.tree.folds[f].tally)
-        let dots = c.dots(s)
-        let long = length(words) * SMALL_CELL
-        if dots + 8.0 + long <= s.at.w { return Label { title: [], meta: words, wide: dots + 8.0 + long, tall: blud.art.BIG } }
-        return Label { title: [], meta: words, wide: std.num.max(dots, long), tall: 40.0 }
+        return Label { title: [], says: words, wide: TEXT_AT + length(words) * SMALL_CELL, tall: blud.mark.SIDE }
     }
+    let cells = cells_in(s.at.w)
     let title: Vec<str> = if s.at.h > NODE { wrap(c.nodes[s.node].title, cells) } else { [trim(c.nodes[s.node].title, cells)] }
-    let note = meta(c.nodes[s.node], c.facts[s.node], c.now, small)
-    let need = c.facts[s.node].need
-    let wide = length(note) * SMALL_CELL + (if need is .Some(m) { blud.art.stamp_width(m) + 6.0 } else { 0.0 })
+    let (says, more) = c.meta(s.node, small)
+    let wide = (length(says) + (if more == "" { 0.0 } else { length(more) + 2.0 })) * SMALL_CELL
     for t in title { wide = std.num.max(wide, length(t) * CELL) }
-    let tall = title.len().to_f32() * STEP + (if need is .Some(_) { 19.0 } else { 16.0 })
-    Label { title, meta: note, wide: TEXT_AT + wide, tall }
-}
-
-priv fn Crew.dots(c: Crew, s: blud.graph.Spot) -> f32 {
-    let .Some(f) = s.fold else { return 0.0 }
-    std.num.min(c.tree.folds[f].members.len().to_f32(), (s.at.w / 12.0).floor()) * 12.0 - 1.0
+    let tall = title.len().to_f32() * STEP + 16.0
+    Label { title, says, more, wide: TEXT_AT + wide, tall }
 }
 
 priv fn pt(p: blud.graph.Pt, c: Crew) -> ui.canvas.Pt { ui.canvas.Pt { x: p.x - c.x, y: p.y - c.y } }
@@ -871,14 +862,12 @@ pub fn Crew.hush(c: Crew, s: blud.State) -> str {
 }
 
 priv fn Crew.draw_none(c: Crew, mut v: ui.View<blud.Msg>, s: blud.State, words: str) {
-    let state: blud.graph.State = if c.nodes.is_empty() { .Queued } else { c.nodes[0].state }
-    v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
-        v.image("d", ui.Size { w: blud.art.BIG, h: blud.art.BIG }, s.art.drop(drop_of(state, s.beat), false))
+    v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.text("w", words, v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.faint)))
     }
 }
 
-priv fn Crew.draw_tree(c: Crew, mut v: ui.View<blud.Msg>, s: blud.State, p: Pen) {
+priv fn Crew.draw_tree(c: Crew, mut v: ui.View<blud.Msg>, p: Pen) {
     let h = c.room()
     let on = c.tree.find(c.chosen)
     let labels = [c.label(x) for x in c.tree.spots]
@@ -891,23 +880,20 @@ priv fn Crew.draw_tree(c: Crew, mut v: ui.View<blud.Msg>, s: blud.State, p: Pen)
         let top = mid - l.tall * 0.5
         let chosen = on == .Some(i)
         if chosen || c.hover == x.key {
-            let above = if x.fold is .Some(_) { 14.0 } else { l.tall * 0.5 + 4.0 }
-            p.fill(mut v, left - 5.0, mid - above, l.wide + 10.0, above + l.tall * 0.5 + 4.0, if chosen { p.look.selected } else { p.look.raised }, blud.look.RADIUS)
+            p.fill(mut v, left - 5.0, mid - l.tall * 0.5 - 4.0, l.wide + 10.0, l.tall + 8.0, if chosen { p.look.selected } else { p.look.raised }, blud.look.RADIUS)
         }
-        let soft = if chosen { p.look.quiet } else { p.look.faint }
+        let state = c.nodes[x.node].state
         if x.fold is .Some(_) {
-            let beside = l.tall == blud.art.BIG
-            p.put(mut v, l.meta, if beside { left + c.dots(x) + 8.0 } else { left }, if beside { mid - 8.0 } else { mid + 7.0 }, blud.look.SIDE, 12.0, soft)
+            p.joint(mut v, left, mid, .Done)
+            p.put(mut v, l.says, left + TEXT_AT, mid - 8.0, blud.look.SIDE, 12.0, if chosen { p.look.quiet } else { p.look.faint })
             continue
         }
+        if !(state is .Running) { p.joint(mut v, left, mid, state) }
         let face = if c.facts[x.node].kind is .Stage { blud.look.NOTE } else if chosen { blud.look.SIDE_STRONG } else { blud.look.SIDE }
-        for k in 0..l.title.len() { p.put(mut v, l.title[k], left + TEXT_AT, top + k.to_f32() * STEP - 1.0, face, 13.0, p.name(c.nodes[x.node].state, chosen)) }
+        for k in 0..l.title.len() { p.put(mut v, l.title[k], left + TEXT_AT, top + k.to_f32() * STEP - 1.0, face, 13.0, p.name(state, chosen)) }
         let under = top + l.title.len().to_f32() * STEP
-        if c.facts[x.node].need is .Some(m) {
-            p.put(mut v, l.meta, left + TEXT_AT + blud.art.stamp_width(m) + 6.0, under + 2.0, blud.look.SIDE, 12.0, soft)
-        } else {
-            p.put(mut v, l.meta, left + TEXT_AT, under, blud.look.SIDE, 12.0, soft)
-        }
+        p.put(mut v, l.says, left + TEXT_AT, under, blud.look.SIDE, 12.0, p.state(state, chosen))
+        p.put(mut v, l.more, left + TEXT_AT + (length(l.says) + 2.0) * SMALL_CELL, under, blud.look.SIDE, 12.0, p.look.faint)
     }
     let edges = [e for e in c.tree.edges() if c.seen(e)]
     for k in 0..(edges.len() + EDGES - 1) / EDGES {
@@ -919,30 +905,9 @@ priv fn Crew.draw_tree(c: Crew, mut v: ui.View<blud.Msg>, s: blud.State, p: Pen)
         let x = c.tree.spots[i]
         let left = x.at.x - c.x
         let mid = x.at.middle() - c.y
-        if left > c.w || left + blud.art.BIG <= 0.0 || mid - x.at.h > h || mid - blud.art.BIG * 0.5 + blud.art.BIG <= 0.0 { continue }
-        if x.fold is .Some(f) {
-            let most = (x.at.w / 12.0).floor().to_u64()
-            let all = c.tree.folds[f].members
-            v.col_at("fold", i, blud.sidebar.at(left, mid - blud.art.SMALL * 0.5, x.at.w, blud.art.SMALL)) { mut v =>
-                v.row("dots", ui.Box { w: .Fixed(x.at.w), h: .Fixed(blud.art.SMALL), gap: 1.0 }) { mut v =>
-                    for n in 0..std.num.min(all.len(), most) {
-                        v.col_ix(n, ui.Box { w: .Hug }) { mut v =>
-                            v.image("d", ui.Size { w: blud.art.SMALL, h: blud.art.SMALL }, s.art.drop(drop_of(c.nodes[all[n]].state, s.beat), true))
-                        }
-                    }
-                }
-            }
-            continue
-        }
-        let state = c.nodes[x.node].state
-        v.col_at("drop", i, blud.sidebar.at(left, mid - blud.art.BIG * 0.5, blud.art.BIG, blud.art.BIG)) { mut v =>
-            v.image("d", ui.Size { w: blud.art.BIG, h: blud.art.BIG }, s.art.drop(drop_of(state, s.beat), false))
-        }
-        if c.facts[x.node].need is .Some(m) && x.depth > 0 {
-            let under = mid - labels[i].tall * 0.5 + labels[i].title.len().to_f32() * STEP + 1.0
-            if under + blud.art.BIG <= 0.0 { continue }
-            v.col_at("need", i, blud.sidebar.at(left + TEXT_AT, under, blud.art.stamp_width(m), blud.art.BIG)) { mut v => blud.sidebar.stamp(mut v, s, m) }
-        }
+        if left > c.w || left + blud.mark.SIDE <= 0.0 || mid - x.at.h > h || mid + blud.mark.SIDE * 0.5 <= 0.0 { continue }
+        if x.fold is .Some(_) || !(c.nodes[x.node].state is .Running) { continue }
+        v.col_at("mark", i, blud.sidebar.at(left, mid - blud.mark.SIDE * 0.5, blud.mark.SIDE, blud.mark.SIDE)) { mut v => blud.mark.ring(mut v, p.look, blud.mark.SIDE, p.active) }
     }
 }
 
@@ -989,7 +954,7 @@ priv fn Crew.lane(c: Crew, mut v: ui.View<blud.Msg>, p: Pen, b: u64, near: bool,
     let face = if f.kind is .Stage { blud.look.NOTE } else if chosen { blud.look.SIDE_STRONG } else { blud.look.SIDE }
     p.put(mut v, trim(n.title, cells), x, y + 5.0, face, 13.0, if p.on && (chosen || near) { p.look.text } else { p.name(n.state, chosen) })
     if bar.extent is .Unknown {
-        p.put(mut v, "not started", t.left, y + 5.0, blud.look.SIDE, 12.0, if chosen { p.look.quiet } else { p.look.faint })
+        p.put(mut v, "not started", t.left, y + 5.0, blud.look.SIDE, 12.0, p.state(.Queued, chosen))
         return
     }
     let top = bar.at.y - t.top - c.down
@@ -1002,14 +967,18 @@ priv fn Crew.lane(c: Crew, mut v: ui.View<blud.Msg>, p: Pen, b: u64, near: bool,
     } else if bar.extent is .Running {
         p.fill(mut v, bar.at.x + bar.at.w - 2.0, top - 2.0, 2.0, bar.at.h + 4.0, p.look.text, 0.0)
     }
-    let took = if n.took(c.now) is .Some(ms) { blud.clock.lasting(ms) } else { "" }
-    let wide = took.str_width().to_f32() * SMALL_CELL
-    let after = bar.at.x + bar.at.w + 7.0
-    let before = bar.at.x - 7.0 - wide
-    if c.crossed(b, after, wide) is .Some(x) { after = x + 7.0 }
-    if c.crossed(b, before, wide) is .Some(x) { before = x - 7.0 - wide }
-    let at = if after + wide <= c.w - t.chart.pad { after } else if before >= t.left { before } else { return }
-    p.put(mut v, took, at, y + 5.0, blud.look.SIDE, 12.0, if chosen { p.look.quiet } else { p.look.faint })
+    if stage { return }
+    let (word, time) = c.state(bar.node)
+    for says in [blud.mark.joined(word, time), if n.state is .Asking | .Failed { word } else { time }] {
+        let wide = says.str_width().to_f32() * SMALL_CELL
+        let after = bar.at.x + bar.at.w + 7.0
+        let before = bar.at.x - 7.0 - wide
+        if c.crossed(b, after, wide) is .Some(x) { after = x + 7.0 }
+        if c.crossed(b, before, wide) is .Some(x) { before = x - 7.0 - wide }
+        let at = if after + wide <= c.w - t.chart.pad { after } else if before >= t.left { before } else { continue }
+        p.put(mut v, says, at, y + 5.0, blud.look.SIDE, 12.0, p.state(n.state, chosen))
+        return
+    }
 }
 
 priv fn Crew.links(c: Crew, mut g: ui.canvas.Ctx, p: Pen) {
@@ -1024,7 +993,7 @@ priv fn Crew.links(c: Crew, mut g: ui.canvas.Ctx, p: Pen) {
     }
 }
 
-priv fn Crew.draw_time(c: Crew, mut v: ui.View<blud.Msg>, s: blud.State, p: Pen) {
+priv fn Crew.draw_time(c: Crew, mut v: ui.View<blud.Msg>, p: Pen) {
     let t = c.time
     let on = t.find(c.chosen)
     let lanes = std.num.max(c.room() - t.top, 0.0)
@@ -1048,10 +1017,8 @@ priv fn Crew.draw_time(c: Crew, mut v: ui.View<blud.Msg>, s: blud.State, p: Pen)
             for b in from..to {
                 let bar = t.bars[b]
                 let y = b.to_f32() * t.chart.row - c.down + 5.0
-                if y + blud.art.BIG <= 0.0 { continue }
-                v.col_at("drop", b, blud.sidebar.at(t.chart.pad + bar.depth.to_f32() * INDENT, y, blud.art.BIG, blud.art.BIG)) { mut v =>
-                    v.image("d", ui.Size { w: blud.art.BIG, h: blud.art.BIG }, s.art.drop(drop_of(c.nodes[bar.node].state, s.beat), false))
-                }
+                if y + blud.mark.SIDE <= 0.0 || !(c.nodes[bar.node].state is .Running) { continue }
+                v.col_at("mark", b, blud.sidebar.at(t.chart.pad + bar.depth.to_f32() * INDENT, y, blud.mark.SIDE, blud.mark.SIDE)) { mut v => blud.mark.ring(mut v, p.look, blud.mark.SIDE, p.active) }
             }
         }
     }
@@ -1109,7 +1076,7 @@ pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State, c: Crew, focused: bool) {
     v.col("crew", ui.Box { w: .Fixed(c.w), h: .Fixed(c.h), style }) { mut v =>
         header(mut v, s.look, c, focused, if hush == "loading" { "agents" } else { "" }, blud.stage.free(s))
         v.stack("view", ui.Box { h: .Fixed(c.room()), style: clip }) { mut v =>
-            if hush != "" { c.draw_none(mut v, s, hush) } else if c.mode is .Tree { c.draw_tree(mut v, s, p) } else { c.draw_time(mut v, s, p) }
+            if hush != "" { c.draw_none(mut v, s, hush) } else if c.mode is .Tree { c.draw_tree(mut v, p) } else { c.draw_time(mut v, p) }
             v.space()
         }
         v.on_input() { move e => if c.verb(e) is .Some(act) { .Send(.Crew { tile: c.tile, act: act.clone() }) } else { .Pass } }
@@ -1147,9 +1114,15 @@ pub fn card(mut v: ui.View<blud.Msg>, s: blud.State, c: Crew, w: f32, h: f32, fo
                 let node = c.nodes[n]
                 let inset = (std.num.max(c.facts[n].depth, 1) - 1).to_f32() * INDENT
                 let left = std.num.max((w - 48.0 - inset) / CELL, 1.0).floor().to_u64()
+                let (word, time) = c.state(n)
+                let long = blud.mark.joined(word, time)
+                let says = if left >= long.str_width() + 16 { long } else if left >= word.str_width() + 12 { word } else { "" }
+                let busy = node.state is .Running
                 v.row_ix(k, ui.Box { h: .Fixed(ROW), gap: 8.0, align: .Center, pad: ui.Insets { left: inset } }) { mut v =>
-                    v.image("d", ui.Size { w: blud.art.BIG, h: blud.art.BIG }, s.art.drop(drop_of(node.state, s.beat), false))
-                    v.text("n", trim(node.title, left), v.style(blud.look.ink(blud.look.SIDE, 13.0, if node.state.over() { s.look.quiet } else { s.look.text })))
+                    if busy { blud.mark.ring(mut v, s.look, blud.mark.SIDE, s.active) } else { v.spacer("none", .Fixed(blud.mark.SIDE), .Fixed(blud.mark.SIDE)) }
+                    v.text("n", trim(node.title, left - (if says == "" { 0 } else { says.str_width() + 2 })), v.style(blud.look.ink(blud.look.SIDE, 13.0, if node.state.over() { s.look.quiet } else { s.look.text })))
+                    v.space()
+                    v.text("s", says, v.style(blud.look.ink(blud.look.SIDE, 13.0, if node.state is .Asking | .Failed { s.look.red } else { s.look.faint })))
                 }
             }
         }
