@@ -36,6 +36,16 @@ priv struct Taken {
     mates: Vec<u64>
     places: Vec<blud.strip.Place>
     closed: bool = false
+    n: u64 = 0
+}
+
+@derive(Eq, Show)
+priv struct Layout {
+    space: u64
+    n: u64
+    strip: blud.strip.Strip
+    places: Vec<blud.strip.Place>
+    nudged: u64 = 0
 }
 
 pub struct Desk {
@@ -45,11 +55,13 @@ pub struct Desk {
     priv next: u64
     priv past: Vec<Spot>
     priv taken: Vec<Taken>
+    priv layouts: Vec<Layout>
+    priv steps: u64
 }
 
 const KEPT: u64 = 50
 
-pub fn Desk.new() -> Desk { Desk { spaces: [], at: 0, known: Map.new(), next: 1, past: [], taken: [] } }
+pub fn Desk.new() -> Desk { Desk { spaces: [], at: 0, known: Map.new(), next: 1, past: [], taken: [], layouts: [], steps: 0 } }
 
 pub fn Desk.handle(mut d: Desk, session: str) -> u64 { d.known.ensure_str(session, ()) + 1 }
 
@@ -225,7 +237,52 @@ priv fn Desk.take(mut d: Desk, move tiles: Vec<u64>) -> Option<Taken> {
 
 priv fn Desk.keep(mut d: Desk, move t: Taken) {
     if d.taken.len() >= KEPT { let _ = d.taken.try_remove(0) }
+    d.steps += 1
+    t.n = d.steps
     d.taken.push(t)
+}
+
+pub fn Desk.log(mut d: Desk, move strip: blud.strip.Strip, move places: Vec<blud.strip.Place>, nudged: u64 = 0) {
+    if d.spaces.is_empty() { return }
+    let n = d.layouts.len()
+    if nudged > 0 && n > 0 && d.layouts[n - 1].nudged == nudged && d.layouts[n - 1].n == d.steps { return }
+    if n >= KEPT { let _ = d.layouts.try_remove(0) }
+    d.steps += 1
+    d.layouts.push(Layout { space: d.spaces[d.at].id, n: d.steps, strip, places, nudged })
+}
+
+pub fn Desk.note(mut d: Desk, nudged: u64 = 0) {
+    if d.spaces.is_empty() { return }
+    d.log(d.spaces[d.at].strip.clone(), d.spaces[d.at].canvas.tiles.clone(), nudged)
+}
+
+pub fn Workspace.lay(mut w: Workspace, move strip: blud.strip.Strip, places: Vec<blud.strip.Place>) -> bool {
+    strip.only(w.tiles())
+    let changed = strip.columns.len() != w.strip.columns.len()
+    if !changed {
+        for i in 0..strip.columns.len() {
+            let (a, b) = (strip.columns[i].clone(), w.strip.columns[i].clone())
+            if a.tiles != b.tiles || a.width != b.width || a.shares != b.shares { changed = true }
+        }
+    }
+    for p in places {
+        let .Some(i) = w.canvas.find(p.tile) else { continue }
+        if w.canvas.tiles[i] == p { continue }
+        w.canvas.tiles[i] = p
+        changed = true
+    }
+    let on = w.focused()
+    w.strip = strip
+    if on is .Some(t) { let _ = w.focus_tile(t) }
+    changed
+}
+
+priv fn Desk.relay(mut d: Desk) -> bool {
+    let .Some(t) = d.layouts.try_pop() else { return false }
+    let .Some(i) = d.space_at(t.space) else { return false }
+    if !d.spaces[i].lay(t.strip.clone(), t.places) { return false }
+    d.go(i)
+    true
 }
 
 pub fn Desk.close(mut d: Desk, tile: u64) -> bool {
@@ -259,7 +316,7 @@ priv fn Workspace.put_back(mut w: Workspace, move t: Taken) {
     if w.mode is .Canvas { for n in tiles { w.canvas.open(n) } }
     for m in t.mates {
         let .Some(at) = w.strip.find(m) else { continue }
-        w.strip.columns[at.0].tiles.insert(std.num.min(t.row, w.strip.columns[at.0].tiles.len()), tile) ?? ()
+        w.strip.put(tile, .Row { column: at.0, row: t.row }, .Half)
         let _ = w.focus_tile(tile)
         return
     }
@@ -267,11 +324,23 @@ priv fn Workspace.put_back(mut w: Workspace, move t: Taken) {
     let _ = w.focus_tile(tile)
 }
 
+priv fn Desk.laid_last(d: Desk) -> bool {
+    let n = d.layouts.len()
+    let m = d.taken.len()
+    n > 0 && (m == 0 || d.layouts[n - 1].n > d.taken[m - 1].n)
+}
+
 pub fn Desk.undo(mut d: Desk) -> Option<u64> {
-    while d.taken.try_pop() is .Some(t) {
+    loop {
+        if d.laid_last() {
+            if d.relay() { return d.focused() }
+            continue
+        }
+        let .Some(t) = d.taken.try_pop() else { return .None }
         let tiles = [n for n in t.shape.tiles if d.space_of(n).is_none() == t.closed]
         if tiles.is_empty() { continue }
         for n in tiles { if d.space_of(n) is .Some(i) { d.spaces[i].drop(n) } }
+        if tiles.len() != t.shape.tiles.len() { t.shape.shares = [] }
         t.shape.focus = std.num.min(t.shape.focus, tiles.len() - 1)
         t.shape.tiles = tiles
         if d.space_at(t.home.id) is .None { d.spaces.insert(std.num.min(t.at, d.spaces.len()), t.home.clone()) ?? () }
@@ -280,7 +349,6 @@ pub fn Desk.undo(mut d: Desk) -> Option<u64> {
         d.go(i)
         return d.focused()
     }
-    .None
 }
 
 pub fn Desk.flip(mut d: Desk, f: blud.strip.Frame) {
@@ -332,6 +400,7 @@ pub fn Desk.walk(mut d: Desk, dir: blud.canvas.Dir) {
 
 pub fn Desk.shift(mut d: Desk, dir: blud.canvas.Dir) {
     let .Some(tile) = d.focused() else { return }
+    d.note(tile)
     if d.spaces[d.at].mode is .Canvas {
         d.spaces[d.at].canvas.nudge(dir)
         return
@@ -375,7 +444,8 @@ pub fn Desk.restore(mut d: Desk, move w: Workspace) {
         let tiles: Vec<u64> = []
         for t in c.tiles { if !d.session(t).is_empty() && d.space_of(t) is .None && seen.insert(t) { tiles.push(t) } }
         if tiles.is_empty() { continue }
-        columns.push(blud.strip.Column { focus: std.num.min(c.focus, tiles.len() - 1), width: c.width, tiles })
+        let shares: Vec<f32> = if tiles.len() == c.tiles.len() { c.shares.clone() } else { [] }
+        columns.push(blud.strip.Column { focus: std.num.min(c.focus, tiles.len() - 1), width: c.width, tiles, shares })
     }
     let same: Option<u64> = if w.project.is_empty() { .None } else { d.spaces.find_index({ s => s.project == w.project }) }
     if same is .Some(i) {

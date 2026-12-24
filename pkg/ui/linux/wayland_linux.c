@@ -444,9 +444,30 @@ static const struct wl_keyboard_listener kbd_l = {
     .key = kbd_key, .modifiers = kbd_mods, .repeat_info = kbd_repeat,
 };
 
+UI_LINUX_INTERNAL uint64_t wayland_show_cursor(LinuxShell *s) {
+    static const uint32_t shapes[] = {
+        [UI_CURSOR_DEFAULT] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+        [UI_CURSOR_POINTER] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+        [UI_CURSOR_TEXT] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
+        [UI_CURSOR_RESIZE_EW] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
+        [UI_CURSOR_RESIZE_NS] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
+        [UI_CURSOR_RESIZE_NWSE] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE,
+        [UI_CURSOR_RESIZE_NESW] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE,
+        [UI_CURSOR_GRABBING] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING,
+    };
+    if (!s->shape_mgr || !s->wl_ptr || !s->ptr_serial) return 0u;
+    if (!s->shape_dev) s->shape_dev = wp_cursor_shape_manager_v1_get_pointer(s->shape_mgr, s->wl_ptr);
+    if (!s->shape_dev) return 0u;
+    wp_cursor_shape_device_v1_set_shape(s->shape_dev, s->ptr_serial, shapes[s->cursor_kind]);
+    wl_display_flush(s->wl_dpy);
+    return 1u;
+}
+
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)p; (void)ser; (void)sf;
+    (void)p; (void)sf;
     LinuxShell *s = d;
+    s->ptr_serial = ser;
+    (void)wayland_show_cursor(s);
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
@@ -498,6 +519,7 @@ static void release_wl_keyboard(LinuxShell *s) {
 
 static void release_wl_pointer(LinuxShell *s) {
     if (!s->wl_ptr) return;
+    if (s->shape_dev) { wp_cursor_shape_device_v1_destroy(s->shape_dev); s->shape_dev = NULL; }
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
     else wl_pointer_destroy(s->wl_ptr);
     s->wl_ptr = NULL;
@@ -714,6 +736,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !s->deco_mgr) {
         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
+    } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->shape_mgr) {
+        s->shape_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
 #if UI_LINUX_HAS_TEXT_INPUT
     } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
         s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
@@ -791,6 +815,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     s->out_n = 0;
     s->active_out = 0;
     s->has_active_out = false;
+    if (s->shape_mgr) { wp_cursor_shape_manager_v1_destroy(s->shape_mgr); s->shape_mgr = NULL; }
     if (s->deco_mgr) { zxdg_decoration_manager_v1_destroy(s->deco_mgr); s->deco_mgr = NULL; }
     if (s->xdg_base) { xdg_wm_base_destroy(s->xdg_base); s->xdg_base = NULL; }
     if (s->wl_comp) { wl_compositor_destroy(s->wl_comp); s->wl_comp = NULL; }
