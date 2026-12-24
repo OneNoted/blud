@@ -444,12 +444,45 @@ static const struct wl_keyboard_listener kbd_l = {
     .key = kbd_key, .modifiers = kbd_mods, .repeat_info = kbd_repeat,
 };
 
+// https://wayland.app/protocols/cursor-shape-v1
+static const struct wl_interface shape_dev_if;
+static const struct wl_interface *shape_types[] = { &shape_dev_if, &wl_pointer_interface, NULL, NULL };
+static const struct wl_message shape_mgr_requests[] = {
+    { "destroy", "", shape_types + 2 }, { "get_pointer", "no", shape_types },
+};
+static const struct wl_message shape_dev_requests[] = {
+    { "destroy", "", shape_types + 2 }, { "set_shape", "uu", shape_types + 2 },
+};
+static const struct wl_interface shape_mgr_if = { "wp_cursor_shape_manager_v1", 1, 2, shape_mgr_requests, 0, NULL };
+static const struct wl_interface shape_dev_if = { "wp_cursor_shape_device_v1", 1, 2, shape_dev_requests, 0, NULL };
+
+static void wayland_show_cursor(LinuxShell *s) {
+    static const uint32_t shapes[] = { 1u, 4u, 9u, 26u, 27u };
+    if (!s->shape_mgr || !s->wl_ptr || !s->ptr_serial) return;
+    if (!s->shape_dev) s->shape_dev = wl_proxy_marshal_flags(s->shape_mgr, 1, &shape_dev_if, 1, 0, NULL, s->wl_ptr);
+    if (s->shape_dev) (void)wl_proxy_marshal_flags(s->shape_dev, 1, NULL, 1, 0, s->ptr_serial, shapes[s->cursor_kind]);
+}
+
+UI_LINUX_INTERNAL bool wayland_set_cursor(LinuxShell *s, uint32_t kind) {
+    if (!s->shape_mgr) return false;
+    s->cursor_kind = kind;
+    wayland_show_cursor(s);
+    return true;
+}
+
+static void drop_shape(struct wl_proxy **p) {
+    if (*p) (void)wl_proxy_marshal_flags(*p, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    *p = NULL;
+}
+
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)p; (void)ser; (void)sf;
+    (void)p; (void)sf;
     LinuxShell *s = d;
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
+    s->ptr_serial = ser;
+    wayland_show_cursor(s);
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) { (void)d; (void)p; (void)ser; (void)sf; }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
@@ -498,6 +531,8 @@ static void release_wl_keyboard(LinuxShell *s) {
 
 static void release_wl_pointer(LinuxShell *s) {
     if (!s->wl_ptr) return;
+    drop_shape(&s->shape_dev);
+    s->ptr_serial = 0u;
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
     else wl_pointer_destroy(s->wl_ptr);
     s->wl_ptr = NULL;
@@ -718,6 +753,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
         s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
 #endif
+    } else if (strcmp(iface, shape_mgr_if.name) == 0 && !s->shape_mgr) {
+        s->shape_mgr = wl_registry_bind(reg, name, &shape_mgr_if, 1);
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         WlClipState *cs = wl_clip_find(s);
         if (cs && !cs->mgr) {
@@ -791,6 +828,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     s->out_n = 0;
     s->active_out = 0;
     s->has_active_out = false;
+    drop_shape(&s->shape_mgr);
     if (s->deco_mgr) { zxdg_decoration_manager_v1_destroy(s->deco_mgr); s->deco_mgr = NULL; }
     if (s->xdg_base) { xdg_wm_base_destroy(s->xdg_base); s->xdg_base = NULL; }
     if (s->wl_comp) { wl_compositor_destroy(s->wl_comp); s->wl_comp = NULL; }

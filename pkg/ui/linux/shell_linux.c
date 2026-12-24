@@ -1865,7 +1865,8 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
     if (kind > UI_CURSOR_RESIZE_NS) return 0u;
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
-    return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
+    if (s->kind == UI_SURFACE_HEADLESS) return 1u;
+    return s->wl_dpy && wayland_set_cursor(s, kind) ? 1u : 0u;
 }
 
 uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_t rects_len, uint64_t blocking_len) {

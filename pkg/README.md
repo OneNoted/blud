@@ -11,6 +11,7 @@ Carry these over when updating to a newer Blood release, unless it already has t
 | File | Change |
 |---|---|
 | `ui/linux/wayland_linux.c`, `x11_linux.c`, `shell_linux.c`, `shell_linux.h`, `ui/ui_host_abi.h` | Right and middle buttons, sideways scrolling, and modifier keys on clicks and scrolling |
+| `ui/linux/wayland_linux.c`, `shell_linux.c`, `shell_linux.h` | The pointer changes shape on Wayland, so `Window.set_cursor` works |
 | `ui/linux/shell_linux.c`, `shell_linux.h` | Dead keys, so é and ` can be typed |
 | `ui/view.blood`, `ui/step.blood` | Raw input says when a key repeats, and focus waits for a tile that is still sliding into view |
 | `ui/package.blood` and the other manifests | Test batches and the test-only `verify` dependency are left out |

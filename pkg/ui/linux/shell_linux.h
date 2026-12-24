@@ -131,6 +131,10 @@ typedef struct LinuxShell {
     uint32_t              wl_seat_ver;
     struct wl_keyboard   *wl_kbd;
     struct wl_pointer    *wl_ptr;
+    struct wl_proxy      *shape_mgr;
+    struct wl_proxy      *shape_dev;
+    uint32_t              ptr_serial;
+    uint32_t              cursor_kind;
     struct wl_output     *wl_out[MAX_OUTPUTS];
     int32_t               out_x[MAX_OUTPUTS];
     int32_t               out_y[MAX_OUTPUTS];
