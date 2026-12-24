@@ -1,0 +1,208 @@
+namespace blud.attach
+
+priv fn shaded(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h { for x in 0..w { for b in [(x % 256).to_u8(), (y % 256).to_u8(), 90, 255] { pixels.push(b) } } }
+    image.Image { w, h, pixels }
+}
+
+priv fn why(move raw: Vec<u8>) -> str {
+    let got = try prepare(1, move raw, Fit { w: 64, h: 44 })
+    if move got is .Err(e) { e.why.clone() } else { "" }
+}
+
+test "a picture goes up as it is, with a small print of it" {
+    let raw = image.png_encode(shaded(300, 200))?
+    let r = prepare(7, raw.clone(), Fit { w: 64, h: 44 })?
+    assert r.mime == "image/png" && r.bytes == raw
+    assert r.print.key == "shot:7" && r.print.w == 64 && r.print.h == 43 && r.print.rgba.len() == 64 * 43 * 4
+    assert r.print.full == Fit { w: 300, h: 200 }
+}
+
+test "a picture over 2000 points a side is made smaller, like the web app does" {
+    let r = prepare(7, image.png_encode(shaded(2400, 30))?, Fit { w: 64, h: 44 })?
+    let head = image.inspect(r.bytes, image.Caps {})?
+    assert head.w == 2000 && head.h == 25 && head.format is .Png
+    let j = prepare(7, image.jpeg_encode(shaded(30, 2400), 90)?, Fit { w: 64, h: 44 })?
+    assert j.mime == "image/jpeg" && image.inspect(j.bytes, image.Caps {})?.h == 2000
+}
+
+test "a picture t3 code can not take is refused in plain words" {
+    let gif = image.gif_encode(image.Image { w: 1, h: 1, pixels: [255, 0, 0, 255] })?
+    let small = gif.clone()
+    for _ in 0..LARGEST { gif.push(0) }
+    assert why(small) == ""
+    assert why(gif) == "this picture is 10.0 MB, and t3 code takes up to 10.0 MB"
+    assert why(image.bmp_encode(shaded(4, 4))?) == "t3 code takes png, jpeg, webp and gif pictures only"
+    assert why(std.bytes.of_str("not a picture")) != ""
+}
+
+test "the clipboard offers the first kind t3 code takes" {
+    assert choose("text/html\nimage/gif\nimage/png\n") == .Kind("image/png")
+    assert choose("image/bmp\ntext/html") == .Odd("image/bmp")
+    assert choose("text/html\nSAVE_TARGETS") == .None
+    assert tool(true, "") == ["wl-paste", "--list-types"] && tool(true, "image/png") == ["wl-paste", "--no-newline", "--type", "image/png"]
+    assert tool(false, "") == ["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"]
+}
+
+test "sizes read as people write them" {
+    assert size(90) == "90 B" && size(61_122) == "59 KB" && size(2_936_013) == "2.8 MB"
+}
+
+struct Room { state: blud.State }
+
+priv fn drawn(r: Room, mut v: ui.View<blud.Msg>) {
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        v.row("main", ui.Box { h: .Fill }) { mut v => blud.stage.draw(mut v, r.state) }
+        blud.start.draw(mut v, r.state)
+        draw(mut v, r.state)
+    }
+    blud.keys(mut v, r.state)
+}
+
+priv fn heard(mut r: Room, move m: blud.Msg, move cmds: ui.Cmds<blud.Msg>) -> ui.Cmds<blud.Msg> {
+    blud.on(mut r.state, move m, mut cmds)
+    move cmds
+}
+
+priv fn demo() -> Room {
+    let s = blud.State { look: blud.look.Look.of(.Dark), w: 1140.0 + blud.look.SIDEBAR + blud.look.GAP, h: 900.0, net: .Open }
+    blud.demo.fill(mut s)
+    s.out = []
+    Room { state: move s }
+}
+
+priv fn asked(s: blud.State) -> u64 {
+    for e in s.out { if e is .Place { ticket, .. } { return ticket } }
+    0
+}
+
+priv fn attach(mut s: blud.State, tile: u64) -> u64 {
+    look_for(mut s, tile)
+    let shot = s.tickets
+    s.hear(.Shot(.Found(shot)))
+    s.hear(.Shot(.Print(Pixels { key: shot_key(shot), w: 1, h: 1, full: Fit { w: 300, h: 200 }, rgba: [1, 2, 3, 4] })))
+    s.hear(.Shot(.Read { shot, bytes: 61_122, mime: "image/png" }))
+    shot
+}
+
+priv fn upload(mut s: blud.State, shot: u64) {
+    s.hear(.Reply { ticket: asked(s), body: r#"{"attachmentId":"pending-1","relativeUrl":"/api/attachments/upload/x.y","expiresAt":1}"# })
+    s.hear(.Shot(.Put(shot)))
+}
+
+test "ctrl v, a click on remove and escape work with real input" {
+    provide { std.sys.Host } {
+        let r = demo()
+        let t = r.state.desk.focused() ?? 0
+        let i = r.state.tile_at(t) ?? 99
+        let home = r.state.tiles[i].session.clone()
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<blud.Msg>(4096, 1140.0, 900.0)
+        w.input_with(mut r, .Tick { now_ns: 1_000_000_000 }, drawn, heard)
+        let _ = w.step_with(r, mut sh, ui.OutlineText {}, drawn)
+        ui.dispatch_with(mut w, mut r, .Focus(t), drawn, heard)
+        let _ = w.step_with(r, mut sh, ui.OutlineText {}, drawn)
+        w.input_with(mut r, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } }, drawn, heard)
+        assert r.state.out.contains(.Paste(t))
+        let before = r.state.tiles[i].room(true)
+        let shot = attach(mut r.state, t)
+        assert any(r.state, home) && r.state.tiles[i].room(true) == before - TALL - blud.look.GAP
+        r.state.pics.prints.insert(shot_key(shot), Print { image: ui.ImageId { raw: 9 }, full: Fit { w: 300, h: 200 }, here: true })
+        ui.dispatch_with(mut w, mut r, .Tick, drawn, heard)
+        let _ = w.step_with(r, mut sh, ui.OutlineText {}, drawn)
+        let p = r.state.places()[0]
+        let y = blud.stage.BAR + p.y + p.h - blud.look.GAP - r.state.tiles[i].draft.height(r.state.tiles[i].box(true)) - blud.look.GAP - TALL
+        w.input_with(mut r, .Down { x: p.x + 40.0, y: y + 20.0 }, drawn, heard)
+        w.input_with(mut r, .Up { x: p.x + 40.0, y: y + 20.0 }, drawn, heard)
+        assert r.state.pics.shown is .Some(x) && x.key == shot_key(shot)
+        let _ = w.step_with(r, mut sh, ui.OutlineText {}, drawn)
+        w.input_with(mut r, .Key { key: .Escape }, drawn, heard)
+        assert r.state.pics.shown is .None && r.state.desk.focused() == .Some(t)
+        let _ = w.step_with(r, mut sh, ui.OutlineText {}, drawn)
+        w.input_with(mut r, .Down { x: p.x + 100.0, y: y + 32.0 }, drawn, heard)
+        w.input_with(mut r, .Up { x: p.x + 100.0, y: y + 32.0 }, drawn, heard)
+        assert !any(r.state, home) && r.state.tiles[i].room(true) == before
+        assert r.state.pics.spent == [ui.ImageId { raw: 9 }] && r.state.out.contains(.Shot(.Drop(shot)))
+    }
+}
+
+test "a message waits for its picture, goes out with it, and comes back whole when it fails" {
+    let r = demo()
+    let t = r.state.desk.focused() ?? 0
+    let i = r.state.tile_at(t) ?? 99
+    let home = r.state.tiles[i].session.clone()
+    let shot = attach(mut r.state, t)
+    r.state.tiles[i].draft.write("look at this")
+    r.state.post(i, true)
+    assert !r.state.out.any { e => e is .Send { .. } }
+    upload(mut r.state, shot)
+    let ticket: u64 = 0
+    for e in r.state.out {
+        if e is .Send { thread, text, steer, ticket: n, files } {
+            assert thread == home && text == "look at this" && steer
+            assert files == [blud.commands.File { id: "pending-1", name: "image.png", mime: "image/png", bytes: 61_122 }]
+            ticket = n
+        }
+    }
+    assert ticket > 0 && !any(r.state, home) && r.state.tiles[i].draft.text == ""
+    r.state.out = []
+    r.state.hear(.Failure { ticket, tag: "timeout", why: "T3 Code did not answer in time." })
+    assert r.state.tiles[i].draft.text == "look at this" && any(r.state, home) && !busy(r.state, home)
+    let .Some(f) = shelf_of(r.state, home) else { fail std.NotFound {} }
+    assert f.trouble.contains("check whether it arrived")
+    r.state.post(i, false)
+    assert r.state.out.any { e => e is .Send { files, .. } && files.len() == 1 }
+}
+
+test "many pictures never push the reply box away" {
+    let r = demo()
+    let t = r.state.desk.focused() ?? 0
+    let home = home_of(r.state, t)
+    for _ in 0..MOST { let _ = attach(mut r.state, t) }
+    assert height(r.state, home, 542.0) == DEEP.to_f32() * (TALL + blud.look.GAP) + LINE + blud.look.GAP
+    look_for(mut r.state, t)
+    assert shelf_of(r.state, home) is .Some(f) && f.shots.len() == MOST && f.trouble == "one message takes up to 20 pictures"
+}
+
+test "a failed upload keeps the picture and says why, and a second try can work" {
+    let r = demo()
+    let t = r.state.desk.focused() ?? 0
+    let home = home_of(r.state, t)
+    let shot = attach(mut r.state, t)
+    r.state.hear(.Failure { ticket: asked(r.state), tag: "offline", why: "blud is not connected to T3 Code." })
+    assert blocked(mut r.state, home) && any(r.state, home)
+    r.state.out = []
+    let cmds: ui.Cmds<blud.Msg> = ui.Cmds.new()
+    let _ = on(mut r.state, .Again(shot), mut cmds)
+    upload(mut r.state, shot)
+    assert !busy(r.state, home) && !blocked(mut r.state, home)
+}
+
+test "a new session starts with its picture and gets it back when it is refused" {
+    let r = demo()
+    r.state.sheet.project = "api"
+    r.state.sheet.open = true
+    let shot = attach(mut r.state, 0)
+    upload(mut r.state, shot)
+    let sent = blud.start.Sent { session: "x", project: "api", text: "Draw this", choice: blud.start.Choice {}, shots: lift(mut r.state, "new") }
+    assert !any(r.state, "new") && files(sent.shots)[0].id == "pending-1"
+    blud.start.refused(mut r.state, sent, "nope", "No agent is ready.")
+    assert any(r.state, "new") && r.state.sheet.draft.text == "Draw this" && r.state.sheet.trouble == "No agent is ready"
+}
+
+test "pictures in a message take room below its words and load once" {
+    let r = demo()
+    let t = r.state.desk.focused() ?? 0
+    let i = r.state.tile_at(t) ?? 99
+    let b = blud.transcript.Block { key: "k", rev: 1, lines: 3, body: .Todo(0) }
+    let one = blud.thread.Attached { id: "a1", name: "image.png", mime: "image/png" }
+    b.hang([one, blud.thread.Attached { id: "a2", mime: "text/plain" }], 60)
+    assert b.hung == ROWS && b.lines == 3 + ROWS
+    r.state.pics.prints.insert("a1", Print {})
+    found(mut r.state, "a1", false, r#"{"relativeUrl":"/api/assets/t/image.png"}"#)
+    assert r.state.out.any { e => e is .Shot(.Get { key, path, big, .. }) && key == "a1" && path == "/api/assets/t/image.png" && !big }
+    found(mut r.state, "a1", false, r#"{"relativeUrl":"http://elsewhere/x"}"#)
+    assert r.state.pics.prints.get_cloned_str("a1") is .Some(p) && p.lost
+    assert r.state.tiles[i].shelf == 0.0
+}

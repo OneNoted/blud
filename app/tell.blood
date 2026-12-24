@@ -1,0 +1,247 @@
+namespace blud.tell
+
+const BURST: i64 = 1200
+const LINES: u64 = 4
+const LIVE: u64 = 8
+const BEAT: u64 = 250_000_000
+
+@derive(Eq, Show)
+pub struct Word {
+    pub session: str = ""
+    pub title: str = ""
+    pub body: str = ""
+}
+
+pub struct Bell {
+    pub on: bool = true
+    pub wanted: str = ""
+    pub began: i64 = 0
+    pub ready: bool = false
+    pub known: Map<str, str> = Map.new()
+    pub due: Vec<str> = []
+    pub since: i64 = 0
+}
+
+pub fn wants(x: blud.session.Session) -> str {
+    match x.state() {
+        .Needs(.Approval) => "needs your approval"
+        .Needs(.Answer) => "has a question for you"
+        .Needs(.Action) => "needs you to do something"
+        .Needs(.Plan) => "has a plan for you to read"
+        .Failed => "failed"
+        .Limited => "hit its usage limit"
+        .Fresh => "finished"
+        _ => ""
+    }
+}
+
+priv fn calls(x: blud.session.Session) -> bool { x.state() is .Needs(_) }
+
+priv fn mark(x: blud.session.Session) -> str {
+    let what = wants(x)
+    if what == "" { return "" }
+    let ask = if x.ask is .Some(a) { a.id.clone() } else { "" }
+    if calls(x) { "$what $ask" } else { "$what ${x.finished}" }
+}
+
+priv fn since(x: blud.session.Session) -> i64 {
+    if x.ask is .Some(a) && calls(x) { return a.at }
+    x.finished
+}
+
+pub fn synced(mut s: blud.State) { s.bell.ready = true }
+
+pub fn notice(mut s: blud.State, id: str) {
+    let .Some(i) = s.session(id) else { return }
+    let now = mark(s.sessions[i])
+    let was = s.bell.known.get_cloned_str(id) ?? ""
+    s.bell.known.insert(id.clone(), now.clone())
+    if !s.bell.ready || !s.bell.on || s.active || now == "" || now == was { return }
+    let at = since(s.sessions[i])
+    if at > 0 && at < s.bell.began { return }
+    if !s.bell.due.contains(id) { s.bell.due.push(id.clone()) }
+    if s.bell.since == 0 { s.bell.since = s.now }
+}
+
+priv fn some(n: u64, one: str, more: str) -> str { if n == 1 { "1 session $one" } else { "$n sessions $more" } }
+
+priv fn ended(all: Vec<(str, str, bool)>) -> str {
+    for a in all { if !a.2 && a.1 != "finished" { return "stopped" } }
+    "finished"
+}
+
+pub fn compose(all: Vec<(str, str, bool)>) -> (str, str) {
+    if all.len() == 1 { return (all[0].0.clone(), all[0].1.clone()) }
+    let need: u64 = 0
+    for a in all { if a.2 { need += 1 } }
+    let rest = all.len() - need
+    let title = if rest == 0 { some(need, "needs you", "need you") } else if need == 0 { some(rest, ended(all), ended(all)) } else { "${some(need, "needs you", "need you")}, $rest ${ended(all)}" }
+    let lines = ["${a.0} ${a.1}" for a in all]
+    if lines.len() > LINES {
+        let more = lines.len() - LINES + 1
+        lines.truncate(LINES - 1)
+        lines.push("and $more more")
+    }
+    (title, std.text.join(lines, "\n"))
+}
+
+pub fn take(mut s: blud.State) -> Option<Word> {
+    if s.bell.since == 0 || s.now < s.bell.since + BURST { return .None }
+    s.bell.since = 0
+    let due = std.mem.take(mut s.bell.due)
+    if s.active || !s.bell.on { return .None }
+    let first: Vec<(str, str, bool)> = []
+    let rest: Vec<(str, str, bool)> = []
+    let session = ""
+    let backup = ""
+    for id in due {
+        let .Some(i) = s.session(id) else { continue }
+        let x = s.sessions[i]
+        let what = wants(x)
+        if what == "" || !x.listed() || x.settled || x.asleep(s.now) { continue }
+        if calls(x) {
+            if session == "" { session = id.clone() }
+            first.push((x.title.clone(), what, true))
+        } else {
+            if backup == "" { backup = id.clone() }
+            rest.push((x.title.clone(), what, false))
+        }
+    }
+    if first.is_empty() && rest.is_empty() { return .None }
+    let one = first.len() + rest.len() == 1
+    first.append_move(move rest)
+    let (title, body) = compose(first)
+    let to = if session == "" { backup } else { session }
+    if one {
+        let .Some(i) = s.session(to) else { return .None }
+        let place = s.project_name(s.sessions[i].project)
+        if place != "" { body = "$body, in $place" }
+    }
+    .Some(Word { session: to, title, body })
+}
+
+pub fn title(s: blud.State) -> str {
+    let n = s.lists.waiting.len()
+    if n == 0 { "blud" } else { "blud, $n waiting" }
+}
+
+pub fn entry(s: blud.State) -> blud.palette.Entry {
+    blud.palette.Entry { id: "a:notices", group: .Action, title: if s.bell.on { "turn notifications off" } else { "turn notifications on" }, hint: "" }
+}
+
+pub fn safe(body: str) -> str { body.replace("\\", "\\\\").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+pub fn words(w: Word, plain: bool) -> Vec<str> {
+    let out: Vec<str> = ["--app-name=blud"]
+    if !plain { out.push("--action=default=open it") }
+    out.push("--")
+    out.push(w.title.clone())
+    out.push(safe(w.body))
+    out
+}
+
+priv fn command(w: Word, plain: bool) -> std.sys.Command {
+    let cmd = std.sys.command("notify-send")
+    for a in words(w, plain) { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+priv linear struct Rung {
+    child: std.sys.PipeChild
+    word: Word
+    said: std.bytes.Bytes
+}
+
+priv enum Heard { Quiet(Rung), Over { clicked: bool, broken: bool, word: Word } }
+
+priv fn listen(move r: Rung) -> Heard needs { std.sys.Process } {
+    let Rung { child, word, said } = move r
+    let got = try child.read_within(mut said, 0)
+    match got {
+        .Ok(n) => if n > 0 { return .Quiet(Rung { child: move child, word, said }) }
+        .Err(e) => if e.kind is .TimedOut { return .Quiet(Rung { child: move child, word, said }) }
+    }
+    let out = try std.sys.PipeChild.close(move child)
+    let clicked = (said.to_str() ?? "").trim() == "default"
+    let fine = if out is .Ok(o) { o.status is .Code(0) } else { false }
+    .Over { clicked, broken: !fine && !clicked, word }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Desktop { Sway, Hyprland, Other }
+
+pub fn desktop() -> Desktop needs { std.sys.Env } {
+    if (std.sys.Env.var("SWAYSOCK") ?? "") != "" { return .Sway }
+    if (std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "") != "" { .Hyprland } else { .Other }
+}
+
+priv fn raise(on: Desktop, pid: u32) needs { std.sys.Process } {
+    match on {
+        .Sway => { let _ = run(["swaymsg", "[pid=$pid] focus"]) }
+        .Hyprland => { if !run(["hyprctl", "dispatch", "hl.dsp.focus({ window = \"pid:$pid\" })"]) { let _ = run(["hyprctl", "dispatch", "focuswindow", "pid:$pid"]) } }
+        .Other => {}
+    }
+}
+
+priv fn run(all: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(all[0])
+    for a in all[1..] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 5_000_000_000
+    let out = try std.sys.Process.run_status(cmd)
+    if out is .Ok(o) { o.status is .Code(0) } else { false }
+}
+
+priv fn ring(mut open: Vec<Rung>, word: Word, plain: bool) needs { std.sys.Process } {
+    if plain {
+        let cmd = command(word, true)
+        cmd.timeout_ns = 5_000_000_000
+        let _ = try std.sys.Process.run_status(cmd)
+        return
+    }
+    let made = try std.sys.spawn_stdin(command(word, false))
+    match move made {
+        .Ok(child) => open.push_linear(Rung { child: move child, word: word.clone(), said: std.bytes.Bytes.new() })
+        .Err(_) => {}
+    }
+}
+
+priv fn quit(move r: Rung) needs { std.sys.Process } {
+    let Rung { child, .. } = move r
+    std.sys.PipeChild.abort(move child)
+}
+
+pub fn serve(link: blud.link.Link, jobs: std.sync.Channel<Word>, on: Desktop, pid: u32) needs { std.sys.Process, blud.link.UiWake } {
+    let open: Vec<Rung> = Vec.new_linear()
+    let plain = false
+    loop {
+        let got = jobs.recv_timeout(if open.is_empty_linear() { 3_600_000_000_000 } else { BEAT })
+        match move got {
+            .Ok(word) => ring(mut open, word, plain)
+            .Err(e) => if e is .Closed { break }
+        }
+        let still: Vec<Rung> = Vec.new_linear()
+        let over = open.len_linear()
+        while (try open.pop_linear()).ok() is .Some(r) {
+            if over > LIVE && still.len_linear() + 1 == LIVE {
+                quit(move r)
+                continue
+            }
+            match move listen(move r) {
+                .Quiet(r) => still.push_linear(move r)
+                .Over { clicked, broken, word } => {
+                    if clicked {
+                        link.tell(.Rung(word.session.clone()))
+                        raise(on, pid)
+                    }
+                    if broken {
+                        plain = true
+                        ring(mut open, word, true)
+                    }
+                }
+            }
+        }
+        while (try still.pop_linear()).ok() is .Some(r) { open.push_linear(move r) }
+        std.Vec.drain_with(move still) { move r => quit(move r) }
+    }
+    std.Vec.drain_with(move open) { move r => quit(move r) }
+}

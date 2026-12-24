@@ -12,12 +12,13 @@ fn draw(_w: Win, s: blud.State, mut v: ui.View<blud.Msg>) {
         }
         if s.palette.open { blud.palette.draw(mut v, s.palette, s.look, s.art, s.beat) { move e => .Search(move e) } }
         blud.start.draw(mut v, s)
+        blud.attach.draw(mut v, s)
     }
     blud.keys(mut v, s)
 }
 
 fn shell(s: blud.State, mut sh: ui.app.Shell<Win, blud.Msg>) {
-    sh.window(.Main, "blud", 1440.0, 900.0)
+    sh.window(.Main, blud.tell.title(s), 1440.0, 900.0)
     sh.on_change { info => .Size(info) }
     sh.every("tick", std.time.millis(1000), .Tick)
     if s.active && !s.lists.working.is_empty() { sh.every("beat", std.time.millis(125), .Beat) }
@@ -25,11 +26,12 @@ fn shell(s: blud.State, mut sh: ui.app.Shell<Win, blud.Msg>) {
 
 priv fn call(s: blud.State, e: blud.Effect) -> Option<blud.commands.Call> needs { std.sys.Random } fails { std.os.Errno } {
     match e {
-        .Send { thread, text, steer } => .Some(blud.commands.send(blud.commands.Message {
+        .Send { thread, text, steer, files, .. } => .Some(blud.commands.send(blud.commands.Message {
             thread: thread.clone()
             id: blud.commands.new_id()?
             text: text.clone()
             delivery: if steer { .Auto } else { .Queue }
+            files: files.clone()
         })?)
         .Decide { thread, request, decision } => .Some(blud.commands.decide(thread, request, blud.commands.Decision.parse(decision) ?? .Decline)?)
         .Answer { thread, request, answers } => .Some(blud.commands.answer(thread, request, answers)?)
@@ -41,11 +43,22 @@ priv fn call(s: blud.State, e: blud.Effect) -> Option<blud.commands.Call> needs 
         .Visit { thread, seen } => .Some(blud.commands.visit(thread, seen, true)?)
         .Launch { launch, .. } => .Some(blud.commands.launch(blud.commands.Launch { message: blud.commands.new_id()?, ..launch.clone() })?)
         .Refs { folder, query, .. } => .Some(blud.commands.refs(folder, query))
+        .Place { mime, bytes, .. } => .Some(blud.commands.upload(blud.attach.named(mime), mime, bytes))
+        .Asset { file, .. } => .Some(blud.commands.asset(file))
+        .Toss(file) => .Some(blud.commands.toss(file))
         _ => .None
     }
 }
 
-priv fn perform(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.history.Ask>, mut s: blud.State, mut r: ui.app.Runner<Win, blud.Msg>) needs { std.sys.Random, ui.WindowHost } {
+priv struct Hands { shots: std.sync.Channel<blud.attach.Job>, bells: std.sync.Channel<blud.tell.Word> }
+
+priv fn Hands.release(move h: Hands) {
+    let Hands { shots, bells } = move h
+    std.sync.Channel.release(move shots)
+    std.sync.Channel.release(move bells)
+}
+
+priv fn perform(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.history.Ask>, hands: Hands, mut s: blud.State, mut r: ui.app.Runner<Win, blud.Msg>) needs { std.sys.Random, ui.WindowHost } {
     for e in std.mem.take(mut s.out) {
         match e {
             .Watch(id) => { if link is .Some(l) { l.ask(.Watch(id.clone())) } }
@@ -59,13 +72,21 @@ priv fn perform(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.h
                 if text != "" {
                     s.paste(tile, text)
                     r.invalidate(.Main)
+                } else if link is .Some(_) {
+                    blud.attach.look_for(mut s, tile)
+                    r.invalidate(.Main)
                 }
             }
+            .Shot(job) => { let _ = hands.shots.try_send(job.clone()) }
+            .Tell(word) => { let _ = hands.bells.try_send(word.clone()) }
             _ => {
                 let ticket = match e {
                     .Launch { ticket, .. } => ticket
                     .Refs { ticket, .. } => ticket
                     .Item { ticket, .. } => ticket
+                    .Send { ticket, .. } if ticket > 0 => ticket
+                    .Place { ticket, .. } => ticket
+                    .Asset { ticket, .. } => ticket
                     _ => s.ticket()
                 }
                 let made = try call(s, e)
@@ -99,11 +120,11 @@ priv fn Snap.read() -> Snap needs { std.sys.Env } {
     }
 }
 
-priv fn run(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.history.Ask>, jobs: std.sync.Channel<str>, move memory: blud.memory.Memory, light: bool, forced: f32, fonts: str, snap: Snap) needs { std.sys.Clock, std.sys.Random, ui.WindowHost } {
+priv fn run(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.history.Ask>, hands: Hands, jobs: std.sync.Channel<str>, move memory: blud.memory.Memory, light: bool, forced: f32, fonts: str, snap: Snap) needs { std.sys.Clock, std.sys.Random, ui.WindowHost } {
     let r = ui.app.Runner.open<Win, blud.Msg>()
     defer r.close()
     for cut in blud.look.CUTS { r.font(cut.0, "$fonts/OpenMonoKinky-${cut.1}.ttf") }
-    let s = blud.State { look: blud.look.Look.of(if light { .Light } else { .Dark }), now: wall(), since: wall() }
+    let s = blud.State { look: blud.look.Look.of(if light { .Light } else { .Dark }), now: wall(), since: wall(), bell: blud.tell.Bell { began: wall() } }
     s.offset = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0) * 1000
     s.spare = blud.commands.new_id() ?? ""
     if link is .None {
@@ -145,6 +166,14 @@ priv fn run(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.histo
                 for n in move notes { s.hear(move n) }
                 r.invalidate(.Main)
             }
+            blud.attach.tend(mut s)
+            if blud.tell.take(mut s) is .Some(word) { s.out.push(.Tell(word)) }
+            let wanted = std.mem.take(mut s.bell.wanted)
+            if wanted != "" { let _ = r.send(mut s, .Main, .Raise(wanted), blud.on) }
+        }
+        if !s.pics.fresh.is_empty() || !s.pics.spent.is_empty() {
+            let _ = r.with_window(.Main, { mut w => blud.attach.bake(mut s, mut w) })
+            r.invalidate(.Main)
         }
         if snap.path != "" {
             let gone = wall() - began
@@ -164,9 +193,10 @@ priv fn run(link: Option<view blud.link.Link>, asks: std.sync.Channel<blud.histo
                 return
             }
         }
-        perform(link, asks, mut s, mut r)
+        perform(link, asks, hands, mut s, mut r)
         if s.spare == "" { s.spare = blud.commands.new_id() ?? "" }
         let scale = if forced > 0.0 { forced } else if r.window(.Main) is .Some(info) { info.scale } else { 0.0 }
+        if scale > 0.0 { s.pics.scale = scale }
         let pale = s.look.theme is .Light
         if scale == 0.0 || (scale == baked && pale == dyed) { continue }
         if r.with_window(.Main, { mut w => s.art = blud.art.Art.make(mut w, scale, pale) }) {
@@ -196,9 +226,11 @@ pub fn main() -> u8 {
         if std.sys.Env.var("BLUD_DEMO") is .Some(_) {
             let none: std.sync.Channel<str> = std.sync.Channel.new(1)
             let asks: std.sync.Channel<blud.history.Ask> = std.sync.Channel.new(8)
-            run(.None, asks, none, blud.memory.Memory {}, light, forced, fonts, Snap.read())
+            let hands = Hands { shots: std.sync.Channel.new(1), bells: std.sync.Channel.new(1) }
+            run(.None, asks, hands, none, blud.memory.Memory {}, light, forced, fonts, Snap.read())
             std.sync.Channel.release(move asks)
             std.sync.Channel.release(move none)
+            hands.release()
             return 0
         }
         let places = blud.auth.Places.find()
@@ -219,22 +251,33 @@ pub fn main() -> u8 {
         let jobs: std.sync.Channel<str> = std.sync.Channel.new(8)
         let troubles: std.sync.Channel<std.sys.IoError> = std.sync.Channel.new(8)
         let asks: std.sync.Channel<blud.history.Ask> = std.sync.Channel.new(32)
+        let hands = Hands { shots: std.sync.Channel.unbounded(), bells: std.sync.Channel.new(16) }
         let write = save_to is .Some(_)
+        let wayland = (std.sys.Env.var("WAYLAND_DISPLAY") ?? "") != ""
+        let desktop = blud.tell.desktop()
+        let pid = std.sys.Process.pid()
         scope {
             let net = fork { blud.net.serve(link, places) }
             let keeper = fork { if write { blud.memory.keep(file, jobs, troubles) } }
             let past = fork { blud.history.serve(link, asks, places) }
-            run(.Some(link), asks, jobs, move memory, light, forced, fonts, snap)
+            let eyes = fork { blud.attach.serve(link, hands.shots, places, wayland) }
+            let voice = fork { blud.tell.serve(link, hands.bells, desktop, pid) }
+            run(.Some(link), asks, hands, jobs, move memory, light, forced, fonts, snap)
             link.shut()
             jobs.close()
             asks.close()
+            hands.shots.close()
+            hands.bells.close()
             std.tasks.Task.join_ok(move net)
             std.tasks.Task.join_ok(move keeper)
             std.tasks.Task.join_ok(move past)
+            std.tasks.Task.join_ok(move eyes)
+            std.tasks.Task.join_ok(move voice)
         }
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move asks)
         std.sync.Channel.release(move troubles)
+        hands.release()
         link.finish()
     }
     0
