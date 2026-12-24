@@ -88,6 +88,7 @@ pub struct Sent {
     pub project: str
     pub text: str
     pub choice: Choice
+    pub shots: Vec<blud.attach.Shot> = []
 }
 
 pub struct Sheet {
@@ -618,12 +619,20 @@ priv fn blocked(s: blud.State) -> str {
     ""
 }
 
+pub fn resume(mut s: blud.State) {
+    if !s.sheet.open || !s.sheet.eager || (s.sheet.choice.tree && s.sheet.refs.ground is .Asking) { return }
+    s.sheet.eager = false
+    s.sheet.called = true
+    let _ = launch(mut s)
+}
+
 priv fn launch(mut s: blud.State) -> Act {
-    if s.sheet.draft.is_blank() { return .Stay }
+    if s.sheet.draft.is_blank() && !blud.attach.any(s, NEW) { return .Stay }
+    if blud.attach.blocked(mut s, NEW) { return .Stay }
     s.sheet.trouble = blocked(s)
     if s.sheet.trouble != "" { return .Stay }
     let c = s.sheet.choice.clone()
-    if c.tree && s.sheet.refs.ground is .Asking {
+    if (c.tree && s.sheet.refs.ground is .Asking) || blud.attach.busy(s, NEW) {
         s.sheet.eager = true
         return .Stay
     }
@@ -634,7 +643,8 @@ priv fn launch(mut s: blud.State) -> Act {
         .Root
     }
     keep(mut s)
-    let sent = Sent { session: std.mem.take(mut s.spare), project: s.sheet.project.clone(), text: s.sheet.draft.take(), choice: c.clone() }
+    let shots = blud.attach.lift(mut s, NEW)
+    let sent = Sent { session: std.mem.take(mut s.spare), project: s.sheet.project.clone(), text: s.sheet.draft.take(), choice: c.clone(), shots }
     save(mut s)
     let title = blud.commands.title(sent.text)
     s.sessions.push(blud.session.Session {
@@ -653,7 +663,7 @@ priv fn launch(mut s: blud.State) -> Act {
     let ticket = s.expect(.Launch(sent.clone()))
     s.out.push(.Launch {
         ticket
-        launch: blud.commands.Launch { thread: sent.session.clone(), message: "", project: sent.project.clone(), prompt: sent.text.clone(), model, runtime: c.runtime, place }
+        launch: blud.commands.Launch { thread: sent.session.clone(), message: "", project: sent.project.clone(), prompt: sent.text.clone(), model, runtime: c.runtime, place, files: blud.attach.files(sent.shots) }
     })
     s.refresh()
     s.sheet.open = false
@@ -664,7 +674,9 @@ priv fn launch(mut s: blud.State) -> Act {
     .Settle
 }
 
-pub fn started(mut s: blud.State, session: str) {
+pub fn started(mut s: blud.State, sent: Sent) {
+    let session = sent.session.clone()
+    blud.attach.let_go(mut s, sent.shots)
     if s.tiles.any({ t => t.session == session }) { s.out.push(.Watch(session.clone())) }
 }
 
@@ -685,6 +697,7 @@ pub fn refused(mut s: blud.State, sent: Sent, tag: str, why: str) {
     s.sheet.eager = false
     aim(mut s, sent.project)
     s.sheet.choice = sent.choice.clone()
+    if !sent.shots.is_empty() { blud.attach.put_back(mut s, NEW, sent.shots, if why.contains("ttachment") { first(why) } else { "" }) }
     s.sheet.trouble = if tag == "lost" || tag == "timeout" { "${first(why)}, so look for it on the left before you start it again" } else { first(why) }
     s.sheet.called = true
 }
@@ -808,7 +821,14 @@ priv fn write(mut s: blud.State, e: ui.InputEvent) -> Act {
     save(mut s)
     if e.kind is .Focus | .Blur { return .Stay }
     if e.kind is .Down { .. } { s.sheet.menu = .None }
-    if act is .Changed { s.sheet.eager = false }
+    if act is .Changed {
+        s.sheet.eager = false
+        blud.attach.hush(mut s, NEW)
+    }
+    if act is .Nothing && s.sheet.draft.text == "" && e.kind is .Key { key, repeat } && !repeat && !e.mods.shift {
+        if key is .Backspace { let _ = blud.attach.drop_last(mut s, NEW) }
+        if key is .Enter { return launch(mut s) }
+    }
     match act {
         .Send | .SendOther => launch(mut s)
         .Leave => back(mut s)
@@ -921,12 +941,12 @@ priv fn trouble_height(s: blud.State) -> f32 { if s.sheet.trouble == "" { 0.0 } 
 priv fn top_of(s: blud.State) -> f32 { std.num.max(s.h * 0.14, EDGE) }
 
 priv fn most_lines(s: blud.State) -> u64 {
-    let room = s.h - top_of(s) - trouble_height(s) - BAND - FIND - EDGE * 4.0 - blud.look.ROW * 3.0
+    let room = s.h - top_of(s) - trouble_height(s) - blud.attach.height(s, NEW, width(s) - SIDES * 2.0) - BAND - FIND - EDGE * 4.0 - blud.look.ROW * 3.0
     std.num.clamp(room / LINE, 3.0, MOST.to_f32()).floor().to_u64()
 }
 
 priv fn message_height(s: blud.State) -> f32 {
-    std.num.max(s.sheet.draft.height(frame(s)), std.num.min(LEAST, most_lines(s).to_f32() * LINE))
+    std.num.max(s.sheet.draft.height(frame(s)), std.num.min(LEAST, most_lines(s).to_f32() * LINE)) + blud.attach.height(s, NEW, width(s) - SIDES * 2.0)
 }
 
 pub fn frame(s: blud.State) -> blud.composer.Frame {
@@ -972,7 +992,7 @@ priv fn chips(mut v: ui.View<blud.Msg>, s: blud.State, wide: f32) {
     let all = slots(s)
     let words = [label(s, slot) for slot in all]
     let cells = ((wide - EDGE * 2.0 - all.len().to_f32() * (INSET * 2.0 + 2.0)) / CELL).floor().to_u64()
-    let hint = if s.sheet.eager { "reading the branches" } else if s.sheet.menu is .Some(_) { "enter picks it" } else { "enter starts it" }
+    let hint = if s.sheet.eager { if blud.attach.busy(s, NEW) { "uploading the picture" } else { "reading the branches" } } else if s.sheet.menu is .Some(_) { "enter picks it" } else { "enter starts it" }
     shorten(mut words, cells)
     let used = words.fold(0) { a, w => a + w.str_width() }
     v.row("choices", ui.Box { h: .Fixed(BAND), align: .Center, gap: 2.0, pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
@@ -1077,6 +1097,9 @@ priv fn message(mut v: ui.View<blud.Msg>, s: blud.State, wide: f32) {
     let look = if s.sheet.menu is .Some(_) { blud.look.Look { text: s.look.quiet, ..s.look } } else { s.look }
     let paper = v.style(ui.Style { bg: .Some(s.look.raised), radius: blud.look.RADIUS, clip_children: true })
     v.col("message", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: paper }) { mut v =>
+        if blud.attach.any(s, NEW) || blud.attach.height(s, NEW, wide - SIDES * 2.0) > 0.0 {
+            v.col("above", ui.Box { h: .Hug, pad: ui.Insets { left: SIDES, right: SIDES, top: SIDES } }) { mut v => blud.attach.shelf(mut v, s, NEW, wide - SIDES * 2.0) }
+        }
         blud.composer.draw(mut v, "text", s.sheet.draft, look, f) { move e => .Send(.Start(.Write(move e))) }
         v.rect("rest", ui.Box { h: .Fill })
         v.on_click(.Start(.Message))
