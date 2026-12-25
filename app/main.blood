@@ -36,12 +36,14 @@ fn frame(s: blud.State, mut v: ui.View<blud.Msg>, tell: (blud.scene.Event) -> ui
             blud.files.draw(mut v, s)
             blud.viewer.draw(mut v, s)
         }
+        if !s.over.open { blud.loans.draw(mut v, s) }
         blud.figures.draw(mut v, s)
         blud.host.draw(mut v, s)
         blud.pages.draw(mut v, s)
         blud.shared.draw(mut v, s)
         blud.work.draw(mut v, s)
         blud.menu.draw(mut v, s)
+        blud.moves.draw(mut v, s)
         if s.share.open { blud.share.draw(mut v, s) } else if s.settings != .Closed { blud.settings.draw(mut v, s) } else { blud.usage.draw(mut v, s) }
         blud.projects.draw(mut v, s)
         blud.carry.draw(mut v, s)
@@ -57,6 +59,7 @@ fn shell(s: blud.State, mut sh: ui.app.Shell<Win, blud.Msg>) {
     sh.window_with(.Main, if s.sized { blud.tell.title(s) } else { "blud" }, ui.app.WindowSpec { motion: if s.ink.still { .Reduced } else { .Full }, ..ui.app.WindowSpec.standard(1440.0, 900.0) })
     sh.on_change { info => .Size(info) }
     sh.every("tick", std.time.millis(s.pause()), .Tick)
+    if blud.loans.watching(s) { sh.every("local copies", std.time.millis(600), .Loan(.Check)) }
     if s.blinks() { sh.every("cursor", std.time.millis(530), .Blink) }
     if s.scene.lull > 0 { sh.at("lull", s.scene.lull * s.scene.slow, .World(.Rest(s.scene.count))) }
     if blud.inbox.busy(s) { sh.every("beat", std.time.millis(blud.inbox.beat_ms()), .Inbox(.Beat)) }
@@ -86,7 +89,13 @@ priv fn give(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub>, 
 }
 
 priv fn perform(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub>, asks: std.sync.Channel<blud.history.Ask>, hands: Hands, mut s: blud.State, mut r: ui.app.Runner<Win, blud.Msg>) needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, blud.here.Eyes } {
-    for e in std.mem.take(mut s.out) {
+    for e in move std.mem.take(mut s.out) {
+        if e is .Take { .. } {
+            let .Take { serial, id, name, urls, credential } = move e else { continue }
+            if hub is .Some(h) { h.ask(.Take { serial, id, name, urls, credential }) }
+            else { credential.zeroize(); blud.connect.finish(mut s, serial, "connect to t3 code first") }
+            continue
+        }
         if e is .Stop(id) { s.halted.insert(id.clone(), s.now) }
         let far = blud.hosts.whither(s, e)
         match e {
@@ -96,7 +105,7 @@ priv fn perform(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub
             .Links { ticket, id } => {
                 if link is .Some(l) {
                     let c = if id == "" { blud.commands.Call { tag: "peerLinks.list", payload: "{}" } } else { blud.commands.read("peerLinks.pairClient") { mut w => w.field_str("environmentId", id) } }
-                    l.ask(.Call { ticket, tag: c.tag, payload: c.payload, keeps: false })
+                    give(link, hub, far, .Call { ticket, tag: c.tag, payload: c.payload, keeps: false })
                 } else {
                     s.hear(.Reply { ticket, body: r#"{"links":[]}"# })
                     r.invalidate(.Main)
@@ -107,9 +116,6 @@ priv fn perform(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub
                     blud.connect.finish(mut s, serial, "connect to t3 code first")
                     r.invalidate(.Main)
                 }
-            }
-            .Take { serial, id, name, urls, credential } => {
-                if hub is .Some(h) { h.ask(.Take { serial, id: id.clone(), name: name.clone(), urls: urls.clone(), credential: credential.clone() }) }
             }
             .Forget(id) => { if hub is .Some(h) { h.ask(.Forget(id.clone())) } }
             .Again(id) => give(link, hub, id, .Retry)
@@ -167,7 +173,7 @@ priv fn perform(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub
                 blud.ways.fetch(mut s, tile, folder, path)
                 r.invalidate(.Main)
             }
-            .Edit(path) if blud.editor.takes(s) => {
+            .Edit(path) if blud.editor.takes(s) || s.far_of(s.open_session()) != "" => {
                 blud.editor.open(mut s, s.open_session(), path, 0)
                 r.invalidate(.Main)
             }
@@ -185,18 +191,32 @@ priv fn perform(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub
             .Drop(id) => give(link, hub, s.streams.aims.remove(id) ?? "", .Drop(id))
             .Rest(id) => give(link, hub, far, .Rest(id.clone()))
             .Wake(id) => give(link, hub, far, .Wake(id.clone()))
-            .Fly { ticket, tag, payload } => give(link, hub, far, .Call { ticket, tag: tag.clone(), payload: blud.hosts.strip(payload, far), keeps: true })
+            .Fly { ticket, tag, payload } => give(link, hub, far, .Call { ticket, tag: tag.clone(), payload: if tag is "projects.writeFile" | "projects.readFile" { payload.clone() } else { blud.hosts.strip(payload, far) }, keeps: true })
             .Recall(ticket) => give(link, hub, far, .Recall(ticket))
             .Retry => {
                 if !(s.net is .Open) { give(link, hub, "", .Retry) }
                 for p in s.far { if p.net is .Lost(_) | .Starting { give(link, hub, p.id, .Retry) } }
             }
             .Rights(_) => { let _ = asks.try_send(if far == "" { .Rights } else { .RightsAt { far: far.clone() } }) }
-            .Invite { serial, reachable } => {
-                if link is .Some(_) { let _ = asks.try_send(.Invite { serial, reachable }) } else { blud.share.sample(mut s, serial) }
+            .Invite { serial, reachable, far } => {
+                if link is .None { blud.share.sample(mut s, serial) }
+                else if asks.try_send(.Invite { serial, reachable, far: far.clone() }) is .Err(_) {
+                    blud.share.learn(mut s, .Refused { serial, why: "busy. try again" })
+                }
                 r.invalidate(.Main)
             }
             .Uninvite(id) => { let _ = asks.try_send(.Uninvite(id.clone())) }
+            .UninviteAt { id, far } => { let _ = asks.try_send(.UninviteAt { id: id.clone(), far: far.clone() }) }
+            .Bond(job) => {
+                if asks.try_send(.Bond(job.clone())) is .Err(_) { s.hear(.Failure { ticket: job.ticket, tag: "busy", why: "busy, try again" }) }
+            }
+            .Port(job) => if hub is .Some(h) { h.ask(.Port(job.clone())) }
+            .Loan(job) => {
+                blud.loans.perform(mut s, job)
+                if !s.out.is_empty() { r.wake_now() }
+                r.invalidate(.Main)
+            }
+            .Left(.Save) => blud.left.save(mut s)
             .Draw(order) => hands.pages.ask(order.clone())
             .View(order) => hands.views.ask(order.clone())
             .Choose(pick) => { let _ = hands.picks.try_send(pick.clone()) }
@@ -222,7 +242,7 @@ priv fn perform(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub
                 match move made {
                     .Ok(.Some(c)) => {
                         if link is .Some(_) {
-                            let to = if far == "" { blud.hosts.aim(s, c.payload) } else { far }
+                            let to = if far == "" && !(e is .Ask { job: .MoveTo { .. }, .. }) { blud.hosts.aim(s, c.payload) } else { far }
                             if to != "" {
                                 if s.peer(to) is .None {
                                     s.hear(.Failure { ticket, tag: "offline", why: "this computer is not connected to blud any more" })
@@ -253,6 +273,7 @@ priv fn perform(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub
 }
 
 priv fn tend(mut s: blud.State, visible: bool) {
+    blud.bonds.tend(mut s)
     s.here.see(visible, s.now)
     blud.slash.tend(mut s)
     blud.start.tend(mut s)
@@ -261,6 +282,7 @@ priv fn tend(mut s: blud.State, visible: bool) {
     blud.visits.tend(mut s)
     blud.here.tend(mut s)
     blud.work.tend(mut s)
+    blud.left.tend(mut s)
 }
 
 priv fn lights(s: blud.State) -> Vec<blud.glance.Run> {
@@ -437,6 +459,7 @@ priv fn run(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub>, a
         }
     } else {
         s.recall(move memory)
+        blud.loans.start(mut s)
         s.shows = blud.auth.shown_calls(blud.auth.Places.find())
         s.here.touched = s.now
         if s.here.id == "" {
@@ -492,6 +515,7 @@ priv fn run(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub>, a
             s.now = wall()
             l.attach(r.window_handle(.Main))
             if s.due.take(s.now) {
+                s.out.push(.Left(.Save))
                 if jobs.try_send(s.remember()) is .Err(_) { s.due.touch(s.now) }
             }
             let loud = false
@@ -503,13 +527,18 @@ priv fn run(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub>, a
                 for n in move news {
                     match move n {
                         .Note { host, note } => { if take(mut s, mut r, move note, host) { loud = true } }
+                        .Port { target, url, result } => { blud.ports.ready(mut s, target, url, result); loud = true }
                         .Known(all) => {
                             blud.hosts.known(mut s, all)
                             blud.usage.computers(mut s)
                             blud.pulls.known(mut s)
                             loud = true
                         }
-                        .Joined { serial, .. } => { blud.connect.finish(mut s, serial, ""); loud = true }
+                        .Joined { serial, host } => {
+                            if s.settings == .Computers && s.connect.serial == serial && s.connect.target == "" { s.bonds.newly = host }
+                            blud.connect.finish(mut s, serial, "")
+                            loud = true
+                        }
                         .Barred { serial, why } => { blud.connect.finish(mut s, serial, why); loud = true }
                     }
                 }
@@ -624,6 +653,7 @@ priv fn run(link: Option<view blud.link.Link>, hub: Option<view blud.far.Hub>, a
     }
     if link is .Some(_) {
         s.left_at = wall()
+        blud.left.save(mut s)
         let _ = jobs.try_send(s.remember())
     }
     true
@@ -696,7 +726,7 @@ pub fn main() -> u8 {
         scope {
             let net = fork { blud.net.serve(link, places) }
             let keeper = fork { if write { blud.memory.keep(file, jobs, troubles) } }
-            let past = fork { blud.history.serve(link, asks, places) }
+            let past = fork { blud.history.serve(link, hub, asks, places) }
             let eyes = fork { blud.attach.serve(link, hands.shots, places, wayland) }
             let voice = fork { blud.tell.serve(link, hands.bells, desktop, pid) }
             let pen = fork { blud.cdp.serve(link, hands.pages, places, setup) }

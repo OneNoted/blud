@@ -24,7 +24,7 @@ final class Shell {
     private static final int COPY = 1, BUZZ = 2, WAKE = 3, SHARE = 4, LOG = 5, AGE = 6, SPAWN = 7, DIAL = 8, WAKE_UI = 9,
             DYE = 10, GUARD = 11, BROWSE = 12, PICTURE = 14, CHOOSE = 15, READ = 16, UPLOAD = 17, FORGET = 18,
             WRITE = 19, ZOOM = 20, WEB = 21, WEB_AT = 22, WEB_SHUT = 23, SHARE_PICTURE = 25,
-            WEB_POST = 28, GIVE_PAGE = 29, KEEP = 30, WEB_PEEK = 31, PASTE = 32, COUNT = 33, JOT = 34, SHOWN = 35, TELL_ALL = 36, SPAWN_CORE = 50, NEAR = 51, TURN = 52, DROP_CORE = 53, PUT_FILE = 54, RING = 55, SWEEP = 56, FIGURE = 60, PLATE = 61, POSTER = 62, WEB_SNAP = 63, DENSE = 64, PULL = 65, LET_GO = 66, FENCE = 67, SCAN = 68, LOOK = 69, PROBE_PEER = 76;
+            WEB_POST = 28, GIVE_PAGE = 29, KEEP = 30, WEB_PEEK = 31, PASTE = 32, COUNT = 33, JOT = 34, SHOWN = 35, TELL_ALL = 36, SPAWN_CORE = 50, NEAR = 51, TURN = 52, DROP_CORE = 53, PUT_FILE = 54, RING = 55, SWEEP = 56, FIGURE = 60, PLATE = 61, POSTER = 62, WEB_SNAP = 63, DENSE = 64, PULL = 65, LET_GO = 66, FENCE = 67, SCAN = 68, LOOK = 69, PROBE_PEER = 76, WEB_LOCAL = 80, WEB_NAV = 81;
     static final int CORE_OWES = 39, CORE_DIAL = 40, CORE_WRITE = 41, CORE_CLOSE = 42, CORE_KEEP = 43, CORE_ADD = 44, CORE_SIGN = 45, CORE_DOOR = 46, CORE_WAY = 47, CORE_STIR = 48, CORE_BELL = 49;
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static volatile BloodView view;
@@ -120,6 +120,8 @@ final class Shell {
             case SWEEP: Core.sweep(text(data)); break;
             case PUT_FILE: return Core.put(data) ? 1 : 0;
             case ZOOM: ui(on -> on.resize((int)n)); break;
+            case WEB_LOCAL: ui(on -> Web.local(on, text(data))); break;
+            case WEB_NAV: ui(on -> Web.navigate(n)); break;
             case WEB: ui(on -> Web.open(on, text(data), 0, 0)); break;
             case WEB_PEEK: ui(on -> Web.open(on, text(data), (int)(n >>> 32), (int)n)); break;
             case WEB_AT: ui(on -> Web.place(text(data))); break;
@@ -142,9 +144,9 @@ final class Shell {
 
     private static void probe(long serial, String origin) {
         String body = "";
-        javax.net.ssl.HttpsURLConnection connection = null;
+        java.net.HttpURLConnection connection = null;
         try {
-            connection = (javax.net.ssl.HttpsURLConnection)new java.net.URL(origin + "/.well-known/t3/environment").openConnection();
+            connection = (java.net.HttpURLConnection)new java.net.URL(origin + "/.well-known/t3/environment").openConnection();
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
             connection.setConnectTimeout(3000);

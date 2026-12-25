@@ -1,0 +1,91 @@
+namespace blud.far
+
+priv struct Probe {
+    target: blud.ports.Target
+    serial: u64
+    stop: std.sync.Shared<Atomic<u32>>
+}
+
+priv fn cancel_probe(move p: Probe) {
+    let Probe { stop, .. } = move p
+    stop.with { x => x.store(1, .SeqCst) }
+    stop.release_atomic()
+}
+
+priv fn cancel_probes(mut f: Fleet, far: str, port: u16) {
+    while f.probes.find_index({ p => p.target.far == far && (port == 0 || p.target.port == port) }) is .Some(i) {
+        let p = f.probes.remove(i) ?? break
+        cancel_probe(move p)
+    }
+}
+
+priv fn close_port(mut f: Fleet, k: u64) needs { std.sys.Net, std.sys.Poll } {
+    let l = f.listeners.remove(k) ?? return
+    l.close(mut f.poll)
+}
+
+priv fn full(f: Fleet) -> bool { f.previews >= 64 || f.busy + 4 >= f.limit }
+
+priv fn port_order(mut f: Fleet, hub: Hub, q: Queue, places: blud.auth.Places, job: blud.ports.Job)
+    needs { blud.link.UiWake, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if job is .Close(target) {
+        cancel_probes(mut f, target.far, target.port)
+        if f.listeners.find_index({ l => l.target == target }) is .Some(k) { close_port(mut f, k) }
+        return
+    }
+    let .Start { target, url } = job else { return }
+    let port = target.port
+    let blocked = port == 0 || port == (blud.auth.port(places) ?? 0) || f.peers.any({ p => p.door.port == port })
+    if blocked || full(f) {
+        return hub.tell(.Port { target: target.clone(), url: url.clone(), result: .Err(if blocked { .Blocked } else { .Busy }) })
+    }
+    for p in f.peers {
+        if p.id != target.far || p.access.is_none() { continue }
+        let .Some(access) = p.access else { continue }
+        f.busy += 1
+        f.previews += 1
+        let stop = std.sync.Shared.new_atomic(0)
+        f.generation += 1
+        f.probes.push(Probe { target: target.clone(), serial: f.generation, stop: stop.share() })
+        enqueue(q, .Preview { target: target.clone(), serial: f.generation, url: url.clone(), access: access.clone(), stop, client: .None })
+        return
+    }
+    hub.tell(.Port { target: target.clone(), url: url.clone(), result: .Err(.Offline) })
+}
+
+priv fn accept_port(mut f: Fleet, serial: u64, q: Queue) needs { std.sys.Net, std.sys.Poll } {
+    let k = f.listeners.find_index({ l => l.serial == serial }) ?? return
+    let l = f.listeners[k]
+    let fd = std.sys.Net.accept_nonblocking(l.fd) ?? return
+    let i = f.peers.find_index { p => p.id == l.target.far }
+    if !full(f) && i is .Some(n) && f.peers[n].access is .Some(access) && !f.peers.any({ p => p.door.port == l.target.port }) {
+        f.busy += 1
+        f.previews += 1
+        enqueue(q, .Preview { target: l.target.clone(), serial, url: "", access: access.clone(), stop: l.stop.share(), client: .Some(move fd) })
+    } else { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn port_done(mut f: Fleet, hub: Hub, target: blud.ports.Target, serial: u64, url: str, result: Result<(), blud.ports.Trouble>)
+    needs { std.sys.Net, std.sys.Poll, blud.link.UiWake } {
+    let current = f.listeners.find_index { l => l.target == target }
+    if url == "" {
+        if current is .Some(i) && f.listeners[i].serial == serial && result is .Err(e) {
+            hub.tell(.Port { target: target.clone(), url: "", result: .Err(e) })
+        }
+        return
+    }
+    let index = f.probes.find_index({ p => p.serial == serial }) ?? return
+    let probe = f.probes.remove(index) ?? return
+    cancel_probe(move probe)
+    let answer: Result<u16, blud.ports.Trouble> = try {
+        if result is .Err(e) { fail e }
+        if current is .Some(i) { f.listeners[i].local } else {
+            f.generation += 1
+            let l = blud.door.listen(target, mut f.poll, f.generation)?
+            let port = l.local
+            f.listeners.push(move l)
+            port
+        }
+    }
+    hub.tell(.Port { target: target.clone(), url: url.clone(), result: answer })
+}

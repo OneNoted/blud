@@ -1,0 +1,428 @@
+namespace blud.bonds
+
+@derive(Eq)
+pub enum Act {
+    Choose(str)
+    Link { id: str, full: bool }
+    Ask(str)
+    Unlink(str)
+    Accept(str)
+    Decline(str)
+    Close
+}
+
+@derive(Eq)
+pub enum Due {
+    Names { source: str, ticket: u64 }
+    List { source: str, ticket: u64 }
+    Check { id: str, back: bool, full: bool }
+    Link { id: str, back: bool, full: bool }
+    Unlink { id: str, back: bool }
+}
+
+@derive(Eq)
+pub struct Job {
+    pub ticket: u64
+    pub source: str
+    pub target: str
+    pub expected: str
+    pub name: str
+    pub ways: Vec<str>
+    pub full: bool
+}
+
+pub struct Offer {
+    pub id: str
+    pub name: str
+    pub source: str = ""
+}
+
+pub struct Bonds {
+    pub declined: Vec<str> = []
+    pub names: Vec<Offer> = []
+    pub choosing: str = ""
+    pub asking: str = ""
+    pub busy: str = ""
+    pub issues: Map<str, str> = Map.new()
+    pub checking: Map<str, u64> = Map.new()
+    pub trouble: Map<str, str> = Map.new()
+    pub pending: Option<blud.connect.Peer> = .None
+    pub error: Map<str, str> = Map.new()
+    pub newly: str = ""
+    due: Map<str, i64> = Map.new()
+    serial: Map<str, u64> = Map.new()
+    until: i64 = 0
+}
+
+priv fn owner(id: str, back: bool) -> str { if back { id.clone() } else { "" } }
+
+priv fn other(s: blud.State, id: str, back: bool) -> str { if back { s.host.id.clone() } else { id.clone() } }
+
+pub fn label(s: blud.State, id: str) -> str {
+    let name = s.named(id)
+    if name == "" { "this computer" } else { name }
+}
+
+priv fn route(s: blud.State, id: str) -> Option<line.route.Address> {
+    let i = s.peer(id)?
+    let p = s.far[i]
+    blud.connect.address(if p.way != "" { p.way } else { p.ways.get_cloned(0) ?? "" })
+}
+
+pub fn protected(s: blud.State, id: str) -> bool { id == "" || (route(s, id) is .Some(a) && a.for_pairing()) }
+
+pub fn limit(s: blud.State, source: str) -> str {
+    let h = s.host_at(source)
+    let name = label(s, source)
+    if !s.up(source) { return "connect to $name first" }
+    if h.links_disabled { return "links are turned off by policy on $name" }
+    if h.version != "" && !h.does("peerLinks") { return "update t3 code on $name to use links" }
+    if !h.may("access:read") { return "blud can’t see links on $name" }
+    ""
+}
+
+priv fn may_pair(s: blud.State, source: str) -> bool {
+    let h = s.host_at(source)
+    s.up(source) && h.does("peerLinks") && h.does("linkClientPairing") && !h.links_disabled && h.may("access:write") && h.may("orchestration:read") && (s.hand.on || protected(s, source))
+}
+
+pub fn offer(s: blud.State) -> Option<Offer> {
+    for o in s.bonds.names {
+        if o.id == s.host.id || s.peer(o.id).is_some() || s.bonds.declined.contains(o.id) || !may_pair(s, o.source) { continue }
+        return .Some(o.clone())
+    }
+    .None
+}
+
+priv fn ask(mut s: blud.State, source: str, move due: Due, tag: str, payload: str = "{}") {
+    let ticket = match due {
+        .Names { ticket, .. } | .List { ticket, .. } => ticket
+        _ => s.ticket()
+    }
+    s.asked.insert(ticket, .Bond(move due))
+    s.toward.insert(ticket, source.clone())
+    s.out.push(.Fly { ticket, tag: tag.clone(), payload: payload.clone() })
+}
+
+priv fn read_names(body: str, source: str) -> Vec<Offer> fails { std.json.Bad } {
+    let out: Vec<Offer> = []
+    let each = std.json.Cursor.new(body).field("links")?
+    while each.next_elem()? is .Some(item) {
+        let id = item.field("environmentId")?.as_str()?
+        if !blud.computers.safe(id) || out.any({ o => o.id == id }) { continue }
+        let name = line.pairing.tidy(item.str_or("label", "")?).trim()
+        out.push(Offer { id, name: if name == "" { "another computer" } else { name }, source: source.clone() })
+    }
+    out
+}
+
+priv fn known(mut s: blud.State, source: str, move all: Vec<Offer>) {
+    s.bonds.names.retain { o => o.source != source }
+    s.bonds.names.append_move(move all)
+    s.bonds.names.sort_by { a, b => a.source.cmp(b.source) }
+}
+
+pub fn refresh(mut s: blud.State) { s.bonds.due.clear() }
+
+pub fn synced(mut s: blud.State, far: str) {
+    let _ = s.bonds.due.remove(far)
+    if s.hand.on || s.settings != .Computers { return }
+    if far != "" { page(mut s, far) }
+    else if s.connect.listing == 0 { blud.connect.list(mut s) }
+}
+
+pub fn discover(mut s: blud.State, source: str = "") {
+    if !s.up(source) {
+        let _ = s.bonds.due.remove(source)
+        return
+    }
+    if (s.bonds.due.get_cloned_str(source) ?? 0) > s.now || !may_pair(s, source) { return }
+    let serial = s.ticket()
+    s.bonds.serial.insert(source.clone(), serial)
+    s.bonds.due.insert(source.clone(), s.now + 180_000)
+    ask(mut s, source, .Names { source: source.clone(), ticket: serial }, "peerLinks.names")
+}
+
+pub fn page(mut s: blud.State, source: str) {
+    if s.settings != .Computers || !s.up(source) || source == "" { return }
+    let why = limit(s, source)
+    if why != "" { s.bonds.trouble.insert(source.clone(), why); return }
+    let serial = s.ticket()
+    s.bonds.checking.insert(source.clone(), serial)
+    let _ = s.bonds.trouble.remove(source)
+    ask(mut s, source, .List { source: source.clone(), ticket: serial }, "peerLinks.list")
+}
+
+pub fn tend(mut s: blud.State) {
+    if s.bonds.busy != "" && s.now > s.bonds.until {
+        for entry in s.asked.entries() {
+            if entry.1 is .Bond(.Check { .. }) | .Bond(.Link { .. }) | .Bond(.Unlink { .. }) {
+                let _ = s.asked.remove(entry.0)
+                let _ = s.toward.remove(entry.0)
+            }
+        }
+        return stop(mut s, "no answer. check the links again")
+    }
+    if s.bonds.newly != "" && s.up(s.bonds.newly) && !waiting(s, s.bonds.newly) && s.bonds.checking.contains(s.bonds.newly) {
+        let id = std.mem.take(mut s.bonds.newly)
+        if s.settings == .Computers && s.connect.trouble == "" && !s.bonds.trouble.contains(id) && status(s, id, false) == "" && status(s, id, true) == "" && blocked(s, id, false, false) == "" {
+            s.bonds.choosing = id
+        }
+    }
+    if !s.active { return }
+    discover(mut s)
+    for i in 0..s.far.len() {
+        let id = s.far[i].id.clone()
+        discover(mut s, id)
+        if s.settings == .Computers && s.up(id) && !s.bonds.checking.contains(id) && !s.bonds.trouble.contains(id) { page(mut s, id) }
+    }
+}
+
+priv fn status(s: blud.State, id: str, back: bool) -> str {
+    let source = owner(id, back)
+    let target = other(s, id, back)
+    for r in s.connect.rows { if r.source == source && r.id == target { return r.status.clone() } }
+    ""
+}
+
+priv fn summary(s: blud.State, id: str) -> str {
+    let first = status(s, id, false)
+    let back = status(s, id, true)
+    let both = first == "reachable" && back == "reachable"
+    if both {
+        let limited = s.connect.rows.any { r => ((r.source == "" && r.id == id) || (r.source == id && r.id == s.host.id)) && r.access != "full-access" }
+        return if limited { "linked both ways, your phone needs a code" } else { "linked both ways, full access" }
+    }
+    let why = if first == "expired" || back == "expired" { "link expired" } else if first == "unreachable" || back == "unreachable" { "link unavailable" } else { "" }
+    if first == "reachable" || back == "reachable" {
+        return if why == "" { "linked one way" } else { "linked one way, other $why" }
+    }
+    if why != "" { why } else { "not linked" }
+}
+
+priv fn waiting(s: blud.State, id: str) -> bool { s.connect.listing != 0 || (s.bonds.checking.get_cloned_str(id) ?? 0) != 0 }
+
+priv fn blocked(s: blud.State, id: str, full: bool, unlink: bool) -> str {
+    if s.peer(id).is_none() || s.host.id == "" || s.host.id == id || s.host_at(id).id != id { return "check that both computers are connected" }
+    for source in ["", id.clone()] {
+        let why = limit(s, source)
+        if why != "" { return why }
+        let name = label(s, source)
+        let h = s.host_at(source)
+        if !h.does("peerLinks") { return "update t3 code on $name to use links" }
+        if !h.may("access:write") { return "sign in again with permission to manage links on $name" }
+        if unlink { continue }
+        if !h.does("peerLinkPairingCodes") { return "update t3 code on $name to make link codes" }
+        if full && !h.does("linkClientPairing") { return "update t3 code on $name to connect other devices" }
+        if full && h.limited { return "full access is turned off by policy on $name" }
+    }
+    if !unlink && route(s, id) is .Some(a) && a.loopback() && s.peer(id) is .Some(i) {
+        let saved = s.far[i].ways.any { url => blud.connect.address(url) is .Some(e) && e.for_pairing() && !e.loopback() }
+        if !saved && !s.host_at(id).endpoints.any({ e => e.for_pairing() && !e.loopback() }) {
+            return "use a tailscale or https address that the other computer can reach"
+        }
+    }
+    if !unlink && !protected(s, id) { return "connect over https or tailscale to send a link code" }
+    ""
+}
+
+priv fn stop(mut s: blud.State, why: str) {
+    let id = std.mem.take(mut s.bonds.busy)
+    if why != "" { s.bonds.issues.insert(id, why.clone()) }
+    refresh(mut s)
+    if s.settings == .Computers { blud.connect.list(mut s) }
+}
+
+priv fn check(mut s: blud.State, id: str, back: bool, full: bool) {
+    let source = owner(id, back)
+    if s.settings != .Computers { return stop(mut s, "open computers to finish linking") }
+    s.bonds.until = s.now + 45_000
+    ask(mut s, source, .Check { id: id.clone(), back, full }, "peerLinks.list")
+}
+
+priv fn linked(mut s: blud.State, id: str, back: bool, full: bool) {
+    if back { return stop(mut s, "") }
+    check(mut s, id, true, full)
+}
+
+priv fn remove(mut s: blud.State, id: str, back: bool) {
+    if status(s, id, back) == "" {
+        if back { return stop(mut s, "") }
+        return remove(mut s, id, true)
+    }
+    let source = owner(id, back)
+    let payload = blud.commands.read("peerLinks.unlink") { mut w => w.field_str("environmentId", other(s, id, back)) }.payload
+    s.bonds.until = s.now + 45_000
+    ask(mut s, source, .Unlink { id: id.clone(), back }, "peerLinks.unlink", payload)
+}
+
+pub fn close(mut s: blud.State) {
+    s.bonds.choosing = ""
+    s.bonds.asking = ""
+    s.bonds.newly = ""
+}
+
+pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    s.tip.hush()
+    let decline = act is .Decline(_)
+    match move act {
+        .Accept(id) | .Decline(id) => {
+            let .Some(o) = offer(s) else { return }
+            if o.id != id || s.connect.serial != 0 { return }
+            if decline {
+                s.bonds.declined.push(id)
+                s.due.touch(s.now)
+            } else { blud.connect.accept(mut s, o) }
+        }
+        .Close => close(mut s)
+        _ if s.settings != .Computers || s.bonds.busy != "" => {}
+        .Choose(id) => {
+            close(mut s)
+            s.connect.confirm = ""
+            s.bonds.choosing = id
+        }
+        .Ask(id) => {
+            close(mut s)
+            s.connect.confirm = ""
+            s.bonds.asking = id
+        }
+        .Link { id, full } => {
+            if s.bonds.choosing != id || waiting(s, id) || blocked(s, id, full, false) != "" { return }
+            close(mut s)
+            let _ = s.bonds.issues.remove(id)
+            s.bonds.busy = id.clone()
+            check(mut s, id, false, full)
+        }
+        .Unlink(id) => {
+            if s.bonds.asking != id || waiting(s, id) || blocked(s, id, false, true) != "" { return }
+            close(mut s)
+            let _ = s.bonds.issues.remove(id)
+            s.bonds.busy = id.clone()
+            remove(mut s, id, false)
+        }
+    }
+}
+
+priv fn address(mut ways: Vec<str>, a: line.route.Address) {
+    if a.for_pairing() && !a.loopback() && !ways.contains(a.origin()) { ways.push(a.origin()) }
+}
+
+priv fn mint(mut s: blud.State, id: str, back: bool, full: bool) {
+    let source = owner(id, back)
+    let target = owner(id, !back)
+    let why = blocked(s, id, full, false)
+    if why != "" { return stop(mut s, why) }
+    let ways: Vec<str> = []
+    if !back && route(s, id) is .Some(a) { address(mut ways, a) }
+    for a in s.host_at(target).endpoints { address(mut ways, a) }
+    if !back && s.peer(id) is .Some(i) {
+        for url in s.far[i].ways { if blud.connect.address(url) is .Some(a) { address(mut ways, a) } }
+    }
+    let ticket = s.ticket()
+    s.bonds.until = s.now + 45_000
+    s.asked.insert(ticket, .Bond(.Link { id: id.clone(), back, full }))
+    s.out.push(.Bond(Job { ticket, source, expected: other(s, id, back), name: label(s, target), target, ways, full }))
+}
+
+pub fn heard(mut s: blud.State, move due: Due, body: str, why: str, far: str) {
+    match move due {
+        .Names { source, ticket } => {
+            if source != far || s.bonds.serial.get_cloned_str(source) != .Some(ticket) { return }
+            if why == "" { known(mut s, source, read_names(body, source) ?? []) }
+        }
+        .List { source, ticket } => {
+            if s.bonds.checking.get_cloned_str(source) != .Some(ticket) { return }
+            s.bonds.checking.insert(source.clone(), 0)
+            if source != far || why != "" { s.bonds.trouble.insert(source, "couldn’t check links. try again"); return }
+            let rows = blud.connect.peers(body, source) ?? { s.bonds.trouble.insert(source, "couldn’t read links. try again"); return }
+            s.connect.rows.retain { r => r.source != source }
+            s.connect.rows.append_move(move rows)
+        }
+        .Check { id, back, full } => {
+            if s.bonds.busy != id { return }
+            if far != owner(id, back) || why != "" { return stop(mut s, "couldn’t check existing links. try again") }
+            let rows = blud.connect.peers(body, far) ?? return stop(mut s, "couldn’t read links. try again")
+            let expected = other(s, id, back)
+            for r in rows {
+                if r.id != expected { continue }
+                if r.status == "reachable" { return linked(mut s, id, back, full) }
+                if !(r.status is "expired" | "unreachable") { return stop(mut s, "couldn’t check the old link. try again") }
+            }
+            mint(mut s, id, back, full)
+        }
+        .Link { id, back, full } => {
+            if s.bonds.busy != id { return }
+            if why != "" {
+                let reason = if why == "no address" { "turn on t3 connect or tailscale so the other computer can reach this one" } else if why.contains("answered") { "another computer answered. check the address" } else if why.contains("address") { "check the address and try again" } else if why.contains("code") { "couldn’t make a link code. check permissions and try again" } else { "couldn’t reach the other computer. check its connection and try again" }
+                return stop(mut s, reason)
+            }
+            let c = std.json.Cursor.new(body)
+            if far != owner(id, back) || (c.str_or("environmentId", "") ?? "") != other(s, id, back) { return stop(mut s, "another computer answered. check the address") }
+            linked(mut s, id, back, full)
+        }
+        .Unlink { id, back } => {
+            if s.bonds.busy != id { return }
+            if far != owner(id, back) || why != "" || (try std.json.Cursor.new(body).field("removed")).is_err() { return stop(mut s, "couldn’t unlink. check both computers and try again") }
+            if back { return stop(mut s, "") }
+            remove(mut s, id, true)
+        }
+    }
+}
+
+priv fn access(full: bool) -> str { if full { "full-access" } else { "approval-required" } }
+
+priv fn request(full: bool) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("label", "blud link")
+        w.field_str("access", access(full))
+        w.field_str("purpose", "peer-link")
+    }
+    w.finish()
+}
+
+priv fn payload(job: Job, ways: Vec<str>, body: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    if ways.is_empty() || c.str_or("purpose", "")? != "peer-link" || c.str_or("access", "")? != access(job.full) { return "" }
+    let code = c.field("credential")?.as_str()?
+    defer code.zeroize()
+    if code == "" || code.len() > 256 { return "" }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("url", ways[0])
+        w.field_array("alternateUrls") { mut w => for i in 1..ways.len() { w.str(ways[i]) } }
+        w.field_str("expectedEnvironmentId", job.expected)
+        w.field_str("expectedLabel", job.name)
+        w.field_str("pairingCode", code)
+        w.field_str("access", access(job.full))
+    }
+    w.finish()
+}
+
+priv fn order(p: blud.auth.Places, job: Job) -> blud.link.Order needs { std.sys.Fs, http.Client } fails { blud.share.Trouble } {
+    let ways = job.ways.clone()
+    if job.target == "" {
+        let tunnel = blud.auth.tunnel(p)
+        if tunnel != "" && (try line.route.Address.read("https://$tunnel")) is .Ok(a) { address(mut ways, a) }
+    }
+    if ways.is_empty() { fail blud.share.Trouble { why: "no address" } }
+    let denied = blud.share.Trouble { why: "no code" }
+    let r = blud.share.post(p, "/api/auth/pairing-token", request(job.full), job.target)?
+    if r.status != 200 { fail denied.clone() }
+    let body = r.text() ?? fail denied.clone()
+    defer body.zeroize()
+    let data = payload(job, ways, body) ?? ""
+    if data == "" {
+        let id = std.json.Cursor.new(body).str_or("id", "") ?? ""
+        if id != "" { blud.share.uninvite(p, id, job.target) }
+        fail denied
+    }
+    .Call { ticket: job.ticket, tag: "peerLinks.link", payload: data, keeps: false }
+}
+
+pub fn send(link: blud.link.Link, hub: blud.far.Hub, p: blud.auth.Places, job: Job) needs { std.sys.Fs, http.Client, blud.link.UiWake } {
+    match move try order(p, job) {
+        .Ok(call) => if job.source == "" { link.ask(move call) } else { hub.ask(.Ask { host: job.source.clone(), order: move call }) }
+        .Err(e) => link.tell(.Failure { ticket: job.ticket, tag: "link", why: e.why })
+    }
+}

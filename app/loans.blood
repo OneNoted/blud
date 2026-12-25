@@ -1,0 +1,390 @@
+namespace blud.loans
+
+const LIMIT: u64 = 1_048_576
+const DAY: i64 = 86_400_000
+const MARK: str = "\u{feff}"
+
+@derive(Eq)
+pub enum Act { Check, Mine(u64), Theirs(u64), Read(u64), Retry(u64) }
+
+@derive(Eq)
+pub enum Due { Open(u64), Check(u64), Write(u64) }
+
+@derive(Eq)
+pub enum Job { Check, Stage(u64), Launch(u64), Write(u64), Replace(u64), Record(u64) }
+
+@derive(Eq, std.Json)
+pub struct Copy {
+    pub far: str
+    pub name: str
+    pub session: str
+    pub folder: str
+    pub path: str
+    pub base: str = ""
+}
+
+pub struct Loan {
+    pub copy: Copy
+    pub line: u64 = 0
+    pub dir: str = ""
+    pub mine: str = ""
+    pub other: Option<str> = .None
+    pub seen: Option<std.sys.Stat> = .None
+    pub ready: i64 = 0
+    pub busy: bool = false
+    pub active: bool = false
+    pub allow: bool = false
+    pub problem: str = ""
+    pub waiting: bool = false
+    pub notice: str = ""
+    pub until: i64 = 0
+}
+
+pub struct Loans {
+    pub root: str = ""
+    pub all: Vec<Loan> = []
+}
+
+pub fn watching(s: blud.State) -> bool { s.loans.all.any({ a => a.active || a.until > 0 }) }
+
+priv fn label(a: Loan) -> str { blud.ways.name_of(a.copy.path) }
+
+priv fn notify(mut a: Loan, text: str, now: i64) {
+    a.notice = text.clone()
+    a.until = now + 3800
+}
+
+priv fn safe(path: str) -> bool {
+    if path == "" || path.starts_with("~") || path.contains("\\") || path.contains("\x00") || path.contains(":") { return false }
+    path.split("/").all({ p => p != "" && p != "." && p != ".." })
+}
+
+priv fn local(a: Loan) -> str {
+    let name = a.copy.name.replace("/", "_").replace("\\", "_")
+    let folder = blud.ways.name_of(a.copy.folder.replace("\\", "/"))
+    "${a.dir}/$name-${a.copy.far}/${if folder == "" || folder == ".." { "project" } else { folder }}/${a.copy.path}"
+}
+
+priv fn read(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, LIMIT) ?? return .None
+    let text = bytes.to_str() ?? return .None
+    if text.contains("\x00") { .None } else { .Some(text) }
+}
+
+priv fn save(a: Loan) needs { std.sys.Fs } fails { std.sys.IoError } {
+    blud.memory.save("${a.dir}/record.json", std.json.encode(a.copy))?
+}
+
+pub fn restore(mut s: blud.State, root: str) needs { std.sys.Fs } {
+    s.loans.root = root.clone()
+    if !root.starts_with("/") { s.loans.root = ""; return }
+    let st = std.sys.Fs.stat(root) ?? return
+    if !(st.kind is .Dir) || st.mode & 0o077 != 0 { return }
+    let entries = std.sys.Fs.list(root) ?? return
+    let names: Vec<str> = []
+    for d in entries {
+        if !(d.kind is .Dir) || !d.name.starts_with("copy-") { continue }
+        let dir = "$root/${d.name}"
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/record.json", LIMIT * 7) ?? continue
+        let c = std.json.decode<Copy>(raw.to_str() ?? continue) ?? continue
+        if !blud.computers.safe(c.far) || !safe(c.path) { continue }
+        let a = Loan { copy: c, dir }
+        let path = local(a)
+        let stat = std.sys.Fs.stat(path) ?? { names.push("${label(a)} on ${a.copy.name}"); continue }
+        let text = read(path)
+        if text is .Some(t) && t == a.copy.base {
+            if stat.modified.ns / 1_000_000 < s.now - DAY {
+                let _ = try std.sys.Fs.remove(path)
+                let _ = try std.sys.Fs.remove("${a.dir}/record.json")
+                let parent = std.path.parent(path) ?? ""
+                while parent.starts_with("${a.dir}/") {
+                    let _ = try std.sys.Fs.remove(parent)
+                    parent = std.path.parent(parent) ?? break
+                }
+                let _ = try std.sys.Fs.remove(a.dir)
+                continue
+            }
+            a.seen = .Some(stat)
+            a.active = true
+            s.loans.all.push(move a)
+            continue
+        }
+        names.push("${label(a)} on ${a.copy.name}")
+        a.active = true
+        a.waiting = true
+        s.loans.all.push(move a)
+    }
+    if !names.is_empty() { s.read.tell(s.desk.focused() ?? 0, "found unsaved changes to ${std.text.join(names, ", ")}") }
+}
+
+pub fn start(mut s: blud.State) needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? return
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    let dir = if cache.starts_with("/") { cache } else { "$home/.cache" }
+    restore(mut s, "$dir/blud/editor")
+}
+
+priv fn stage(mut a: Loan, root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(root)? {
+        std.sys.Fs.make_dir_all(std.path.parent(root) ?? "/")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+    }
+    let st = std.sys.Fs.stat(root)?
+    if !(st.kind is .Dir) || st.mode & 0o077 != 0 { fail std.sys.IoError { path: root.clone(), kind: .Other { code: 13 } } }
+    let seed = std.sys.Fs.temp_seed("copy")
+    a.dir = "$root/copy-${seed.0}-${seed.1}"
+    std.sys.Fs.create_dir_mode(a.dir, 0o700)?
+    blud.memory.save(local(a), a.copy.base)?
+    save(a)?
+    a.seen = .Some(std.sys.Fs.stat(local(a))?)
+    a.active = true
+}
+
+priv fn call(mut s: blud.State, i: u64, move due: Due) {
+    let c = s.loans.all[i].copy
+    let far = c.far.clone()
+    let req = if due is .Write(_) {
+        blud.commands.read("projects.writeFile") { mut w =>
+            w.field_str("cwd", c.folder)
+            w.field_str("relativePath", c.path)
+            w.field_str("contents", s.loans.all[i].mine)
+        }
+    } else { blud.commands.read_file(if c.folder == "" { "~/" } else { c.folder }, c.path) }
+    s.loans.all[i].busy = true
+    let ticket = s.expect(.Loan(move due))
+    s.toward.insert(ticket, far)
+    s.out.push(.Fly { ticket, tag: req.tag, payload: req.payload })
+}
+
+pub fn open(mut s: blud.State, session: str, path: str, line: u64) {
+    let far = s.far_of(session)
+    let folder = blud.hosts.bare(s.folder(session))
+    let bare = if path.starts_with("$far~") { blud.hosts.bare(path) } else { path.clone() }
+    let rel = blud.ways.near(folder, bare)
+    if far == "" || !blud.computers.safe(far) { return }
+    if s.loans.all.find_index({ a => (a.active || a.busy) && a.copy.far == far && a.copy.path == rel && a.copy.folder == folder }) is .Some(i) {
+        s.loans.all[i].line = line
+        s.loans.all[i].copy.session = session.clone()
+        if s.loans.all[i].active { s.out.push(.Loan(.Launch(i))) }
+        return
+    }
+    let tile = s.desk.tile(session) ?? 0
+    if !s.up(far) { return s.read.tell(tile, "${s.named(far)} is offline. open the file again when it is back") }
+    let name = s.named(far)
+    let i = s.loans.all.len()
+    s.loans.all.push(Loan { copy: Copy { far, name, session: session.clone(), folder, path: rel }, line })
+    call(mut s, i, .Open(i))
+}
+
+priv fn decode(body: str) -> (str, str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let text = c.field("contents")?.as_str()?
+    let size = c.field("byteLength")?.as_u64()?
+    if c.field("truncated")?.as_bool()? || size > LIMIT { return (text, "over 1 mb") }
+    if c.bool_or("readOnly", false)? { return (text, "read only") }
+    if size == text.len() + 3 { return ("$MARK$text", "") }
+    if size != text.len() || text.contains("\x00") { return (text, "not plain text") }
+    (text, "")
+}
+
+priv fn reader(mut s: blud.State, i: u64, text: str, why: str) {
+    let a = s.loans.all[i]
+    let session = a.copy.session.clone()
+    let path = blud.ways.whole(a.copy.folder, a.copy.path)
+    let line = a.line
+    s.loans.all[i].problem = why.clone()
+    if text.len() <= blud.viewer.LONGEST { blud.viewer.words(mut s, session, path, text, line) }
+    else { blud.figures.read_file(mut s, session, path, line) }
+}
+
+pub fn reason(s: blud.State, session: str, path: str) -> str {
+    let n = s.loans.all.len()
+    while n > 0 {
+        n -= 1
+        let a = s.loans.all[n]
+        if a.copy.session == session && blud.ways.whole(a.copy.folder, a.copy.path) == path {
+            return if a.active { "" } else { a.problem.clone() }
+        }
+    }
+    ""
+}
+
+priv fn done(mut s: blud.State, i: u64) {
+    let a = s.loans.all[i].copy.name.clone()
+    s.loans.all[i].copy.base = std.mem.take(mut s.loans.all[i].mine)
+    s.loans.all[i].other = .None
+    s.loans.all[i].allow = false
+    s.loans.all[i].busy = false
+    s.loans.all[i].waiting = false
+    s.loans.all[i].ready = 0
+    notify(mut s.loans.all[i], "saved on $a", s.now)
+    s.out.push(.Loan(.Record(i)))
+}
+
+pub fn heard(mut s: blud.State, move due: Due, body: str, why: str, far: str) {
+    let i = match due { .Open(n) | .Check(n) | .Write(n) => n }
+    if i >= s.loans.all.len() || s.loans.all[i].copy.far != far { return }
+    s.loans.all[i].busy = false
+    let a = s.loans.all[i]
+    let tile = s.desk.tile(a.copy.session) ?? 0
+    if why != "" || body == "" {
+        if due is .Open(_) {
+            let path = blud.ways.whole(a.copy.folder, a.copy.path)
+            let session = a.copy.session.clone()
+            let line = a.line
+            let binary = std.text.lower(why).contains("binary")
+            if binary { return blud.viewer.note(mut s, session, blud.ways.name_of(path), "binary file, no text to edit") }
+            s.loans.all[i].problem = "could not open in your editor. ${blud.start.first(why)}"
+            blud.figures.read_file(mut s, session, path, line)
+            return s.read.tell(tile, s.loans.all[i].problem.clone())
+        }
+        if !s.up(far) || why.contains("offline") || why.contains("connection") || why.contains("timeout") || why.contains("lost") {
+            s.loans.all[i].waiting = true
+            s.loans.all[i].ready = s.now + 3000
+        } else { s.loans.all[i].problem = "copy kept here. ${blud.start.first(why)}" }
+        return
+    }
+    if due is .Write(_) { return done(mut s, i) }
+    let (text, reason) = decode(body) ?? ("", "not readable as text")
+    if due is .Open(_) {
+        if reason != "" { return reader(mut s, i, text, reason) }
+        if a.copy.folder == "" || !safe(a.copy.path) { return reader(mut s, i, text, "outside the project") }
+        if !s.host_at(far).may("filesystem:write") { return reader(mut s, i, text, "read only on ${a.copy.name}") }
+        s.loans.all[i].copy.base = text
+        s.loans.all[i].busy = true
+        return s.out.push(.Loan(.Stage(i)))
+    }
+    if reason != "" { s.loans.all[i].problem = "$reason on ${a.copy.name}. your copy is here"; return }
+    if text == a.mine { return done(mut s, i) }
+    let expected = if a.allow && a.other is .Some(t) { t } else { a.copy.base }
+    if text != expected {
+        s.loans.all[i].other = .Some(text)
+        s.loans.all[i].allow = false
+        return
+    }
+    s.loans.all[i].busy = true
+    s.out.push(.Loan(.Write(i)))
+}
+
+priv fn poll(mut s: blud.State, i: u64) needs { std.sys.Fs } {
+    if s.loans.all[i].until <= s.now { s.loans.all[i].until = 0 }
+    let a = s.loans.all[i]
+    if !a.active || a.busy { return }
+    let path = local(a)
+    let stat = std.sys.Fs.stat(path) ?? return
+    if a.seen != .Some(stat) {
+        s.loans.all[i].seen = .Some(stat)
+        s.loans.all[i].allow = false
+        s.loans.all[i].ready = s.now + 1000
+        s.loans.all[i].problem = ""
+        return
+    }
+    if a.ready == 0 || a.ready > s.now || a.problem != "" { return }
+    if !s.up(a.copy.far) { s.loans.all[i].waiting = true; return }
+    if !(stat.kind is .File) || stat.nlink > 1 { s.loans.all[i].problem = "save a regular file here to try again"; return }
+    let text = read(path) ?? { s.loans.all[i].problem = "only text up to 1 mb can be saved. your copy is here"; return }
+    if a.other is .Some(_) && !a.allow {
+        s.loans.all[i].mine = text
+        s.loans.all[i].ready = 0
+        return
+    }
+    if text == a.copy.base && !a.allow {
+        s.loans.all[i].ready = 0
+        s.loans.all[i].waiting = false
+        return
+    }
+    if text == "" || text == MARK { s.loans.all[i].problem = "empty file kept here. add text to save it"; return }
+    s.loans.all[i].mine = text
+    s.loans.all[i].waiting = false
+    call(mut s, i, .Check(i))
+}
+
+priv fn launch(mut s: blud.State, i: u64) needs { std.sys.Env, std.sys.Process } {
+    let a = s.loans.all[i]
+    let path = local(a)
+    if blud.editor.takes(s) {
+        let j = blud.editor.Job { session: a.copy.session.clone(), target: path, line: a.line, editor: blud.editor.first(s) }
+        return blud.work.ask(mut s, .Editor(j))
+    }
+    let editor = std.sys.Env.var("BLUD_EDITOR") ?? ""
+    let words = blud.open.command(path, a.line, editor)
+    if (try blud.open.run(words)).is_err() { s.loans.all[i].problem = "${words[0]} would not start. open the file again" }
+}
+
+pub fn perform(mut s: blud.State, job: Job) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match job {
+        .Check => for i in 0..s.loans.all.len() { poll(mut s, i) }
+        .Stage(i) => {
+            s.loans.all[i].busy = false
+            if s.loans.root == "" || (try stage(mut s.loans.all[i], s.loans.root)).is_err() { return reader(mut s, i, s.loans.all[i].copy.base.clone(), "could not save a private copy") }
+            launch(mut s, i)
+        }
+        .Launch(i) => launch(mut s, i)
+        .Write(i) => {
+            s.loans.all[i].busy = false
+            let a = s.loans.all[i]
+            if !(read(local(a)) is .Some(text) && text == a.mine) || (try std.sys.Fs.stat(local(a))).ok() != a.seen { s.loans.all[i].seen = .None; return }
+            if !s.up(a.copy.far) { s.loans.all[i].waiting = true; return }
+            call(mut s, i, .Write(i))
+        }
+        .Replace(i) => {
+            let a = s.loans.all[i]
+            let .Some(other) = a.other.clone() else { return }
+            if !(read(local(a)) is .Some(text) && text == a.mine) { return s.loans.all[i].problem = "your copy changed again. check it first" }
+            if (try blud.memory.save(local(a), other)).is_err() { return s.loans.all[i].problem = "could not replace your copy" }
+            s.loans.all[i].copy.base = other
+            s.loans.all[i].other = .None
+            s.loans.all[i].mine = ""
+            s.loans.all[i].problem = ""
+            s.out.push(.Loan(.Record(i)))
+            notify(mut s.loans.all[i], "your copy now has their changes. reload it in your editor", s.now)
+        }
+        .Record(i) => if (try save(s.loans.all[i])).is_err() { s.loans.all[i].problem = "check the free space on this computer" }
+    }
+}
+
+pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    if act is .Check { return s.out.push(.Loan(.Check)) }
+    let i = match act { .Mine(n) | .Theirs(n) | .Read(n) | .Retry(n) => n, _ => return }
+    if i >= s.loans.all.len() || s.loans.all[i].busy { return }
+    let a = s.loans.all[i]
+    match act {
+        .Read(_) => blud.viewer.words(mut s, a.copy.session.clone(), a.copy.path.clone(), a.other.clone() ?? "", a.line)
+        .Theirs(_) => s.out.push(.Loan(.Replace(i)))
+        .Mine(_) | .Retry(_) => {
+            s.loans.all[i].allow = act is .Mine(_)
+            s.loans.all[i].problem = ""
+            s.loans.all[i].ready = std.num.max(s.loans.all[i].ready, s.now)
+        }
+        _ => {}
+    }
+}
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
+    for p in s.panes.visible {
+        let id = s.desk.session(p.id)
+        let .Some(i) = s.loans.all.find_index({ a => a.active && a.copy.session == id && (a.other is .Some(_) || a.problem != "" || a.waiting || a.until > s.now) }) else { continue }
+        let a = s.loans.all[i]
+        let conflict = a.other is .Some(_) && !a.allow
+        let name = label(a)
+        let words = if a.problem != "" { "$name: ${a.problem}" } else if conflict { "$name changed on ${a.copy.name} since you opened it" } else if a.waiting { "$name will save when ${a.copy.name} is back" } else { a.notice.clone() }
+        let w = p.at.w - 24.0
+        let h: f32 = if conflict || a.problem != "" { 72.0 } else { 36.0 }
+        v.col_at("loan", p.id, blud.sidebar.at(s.side() + p.at.x + 12.0, s.h - s.frame().h + p.body.y + 6.0, w, h)) { mut v =>
+            v.col("in", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.xy(12.0, 8.0), style: v.style(ui.Style { bg: .Some(s.look.raised), radius: 6.0, blocks_input: true }) }) { mut v =>
+                v.row("status", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v =>
+                    v.text("words", ui.tokens.fit(words, std.num.max(8.0, (w - 24.0) / 8.2).to_u64(), .Right), v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.text)))
+                }
+                if conflict || a.problem != "" {
+                    v.row("choice", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 2.0, align: .Center }) { mut v =>
+                        if conflict {
+                            blud.files.button(mut v, s, "keep mine", .Loan(.Mine(i)), false, "save your copy over theirs")
+                            blud.files.button(mut v, s, "take theirs", .Loan(.Theirs(i)), false, "replace your copy with theirs")
+                            blud.files.button(mut v, s, "read theirs", .Loan(.Read(i)), false, "open their version here")
+                        } else { blud.files.button(mut v, s, "try again", .Loan(.Retry(i)), false, "check their version and try again") }
+                    }
+                }
+            }
+        }
+    }
+}

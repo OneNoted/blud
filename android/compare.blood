@@ -1,0 +1,241 @@
+namespace droid
+
+pub fn Phone.review_options(p: Phone) -> Vec<Piece> {
+    let c = p.work.compare
+    let out: Vec<Piece> = []
+    if c.menu is .Options | .Closed {
+        for r in REACHES {
+            out.push(.Row { key: r.1.clone(), name: r.1.clone(), end: if p.work.reach == r.0 { .Tick } else { .Bare }, msg: .Reach(r.0) })
+        }
+        out.push(.Row { key: "branch", name: "against a branch", end: if p.work.reach is .Branch { .Tick } else { .Bare }, msg: .Reach(.Branch) })
+        out.push(.Row { key: "base", name: "choose a base", says: if c.base == "" { "automatic" } else { c.base.clone() }, end: .Next, msg: .Compare(.Menu(.Bases)) })
+        out.push(.Row { key: "commit", name: "one commit", end: .Next, msg: .Compare(.Menu(.Commits)) })
+        out.push(.Row { key: "spaces", name: "hide whitespace changes", end: .Switch(c.ignore), msg: .Compare(.Ignore) })
+        return out
+    }
+    let bases = c.menu is .Bases
+    if bases { out.push(.Row { key: "auto", name: "automatic base", end: if c.base == "" { .Tick } else { .Bare }, msg: .Compare(.Base("")) }) }
+    if c.empty() != "" { out.push(.Note { words: c.empty(), red: c.why != "" }) }
+    if c.why != "" { out.push(.Plain { key: "retry", words: "try again", msg: .Compare(.Menu(c.menu)) }) }
+    for i in 0..c.rows.len() {
+        let r = c.rows[i]
+        let on = r.key == (if bases { c.base } else { c.commit })
+        out.push(.Row { key: "item$i", name: r.label.clone(), says: r.age.clone(), end: if on { .Tick } else { .Bare }, msg: .Compare(if bases { .Base(r.key.clone()) } else { .Commit(r.clone()) }) })
+    }
+    if bases && c.more { out.push(.Plain { key: "more", words: "more branches", msg: .Compare(.Page(1)) }) }
+    out
+}
+
+pub fn Phone.change_reach(mut p: Phone, reach: blud.changes.Reach, refresh: bool = false) {
+    if p.over is .Some(.Compare) { p.close(); p.work.compare.start(.Closed); p.work.menu_ticket = 0 }
+    if !refresh && p.work.reach == reach { return }
+    let base = p.s.work.review.bases.get_cloned_str(p.on) ?? ""
+    let c = p.work.compare
+    p.work = Work { reach, compare: blud.changes.Compare { base, ignore: c.ignore, commit: c.commit.clone(), subject: c.subject.clone() } }
+    p.ask_changes()
+}
+
+priv fn Phone.request_choices(mut p: Phone) {
+    let folder = p.s.folder(p.on)
+    p.work.menu_ticket = 0
+    if !p.online() || folder == "" {
+        p.work.compare.why = if folder == "" { "no project folder" } else { "computer offline" }
+        return
+    }
+    p.work.menu_ticket = p.s.ticket()
+    p.work.compare.asking = "${p.work.menu_ticket}"
+    p.calls.push((p.work.menu_ticket, p.work.compare.list(folder)))
+}
+
+pub fn Phone.compare(mut p: Phone, move a: blud.changes.Select) {
+    match a {
+        .Menu(m) => {
+            p.work.compare.start(m)
+            p.work.menu_ticket = 0
+            if m is .Bases { p.seek.set("", 0, 0) }
+            if m is .Bases | .Commits { p.request_choices() }
+            p.raise(.Compare)
+        }
+        .Search(q) => {
+            p.work.compare.start(.Bases, q)
+            p.request_choices()
+        }
+        .Page(_) => p.request_choices()
+        .Split => {
+            p.s.work.review.split = !p.s.work.review.split
+            p.s.due.touch(p.s.now)
+            p.pair_file()
+        }
+        .Load(i) => {
+            if i >= p.work.patch.files.len() || p.work.file_ticket > 0 { return }
+            let file = p.work.patch.files[i].clone()
+            p.work.compare.loading = file.path.clone()
+            p.work.file_ticket = p.s.ticket()
+            p.work.trouble = ""
+            p.calls.push((p.work.file_ticket, blud.changes.preview(p.s.folder(p.on), p.work.reach, p.work.compare, .Some(file))))
+        }
+        _ => {
+            let reach = p.work.compare.choose(a.clone(), mut p.s.work.review, p.on, p.work.reach)
+            p.s.due.touch(p.s.now)
+            p.change_reach(reach, true)
+        }
+    }
+}
+
+pub fn Phone.review_reply(mut p: Phone, ticket: u64, body: str, why: str) -> bool {
+    if ticket == 0 { return false }
+    if ticket == p.work.menu_ticket {
+        p.work.menu_ticket = 0
+        p.work.compare.asking = ""
+        if why != "" { p.work.compare.why = blud.start.first(why) }
+        else if (try p.work.compare.receive(body, p.s.now)).is_err() { p.work.compare.why = "could not read the list" }
+        return true
+    }
+    if ticket == p.work.file_ticket {
+        p.work.file_ticket = 0
+        let path = std.mem.replace(mut p.work.compare.loading, "")
+        if why != "" { p.work.trouble = blud.start.first(why); return true }
+        let next = blud.changes.read_preview(body, p.work.reach, mut p.work.compare, true) ?? { p.work.trouble = "could not read the file"; return true }
+        if !blud.changes.loaded(mut p.work.patch, path, move next) { p.work.trouble = "the file changed. try again"; return true }
+        if p.top() is .Changes && p.work.patch.files.find_index({ f => f.path == path }) is .Some(i) { p.open_file(i) }
+        return true
+    }
+    false
+}
+
+priv fn Work.reading(w: Work, n: u64) -> u64 {
+    let past = std.num.max(w.down / DIFF_LINE, 0.0).floor().to_u64()
+    if w.split && !w.pairs.is_empty() {
+        let pair = w.pairs[blud.changes.first_pair(w.pairs, past)]
+        return std.num.min(pair.left, pair.right)
+    }
+    w.patch.files[n].from + past
+}
+
+pub fn Phone.refresh_diff(mut p: Phone, body: str) {
+    if p.work.paper != "" {
+        p.work.take(body)
+        p.work.down = std.num.clamp(p.work.down, 0.0, p.work_most())
+        return
+    }
+    if p.work.mark.is_some() {
+        p.work.stamp = ""
+        p.work.asked = ""
+        p.work.ticket = 0
+        return
+    }
+    let .File(n) = p.top() else { return p.work.take(body) }
+    if n >= p.work.patch.files.len() { return p.work.take(body) }
+    let path = p.work.patch.files[n].path.clone()
+    let row = p.work.reading(n)
+    let was = p.work.patch.rows.get_cloned(row)
+    p.work.take(body)
+    let .Some(i) = p.work.patch.files.find_index({ f => f.path == path }) else {
+        let _ = p.step_back()
+        return
+    }
+    p.pages[p.pages.len() - 1] = .File(i)
+    p.work.patch.ink(i)
+    p.work.split = false
+    if was is .Some(old) {
+        let file = p.work.patch.files[i]
+        for j in file.from..file.to {
+            let r = p.work.patch.rows[j]
+            if r.kind == old.kind && (if r.kind is .Minus { old.old == r.old } else { old.new == r.new }) {
+                p.work.down = (j - file.from).to_f32() * DIFF_LINE
+                break
+            }
+        }
+    }
+    p.pair_file()
+    p.work.down = std.num.clamp(p.work.down, 0.0, p.work_most())
+}
+
+pub fn Phone.pair_file(mut p: Phone) {
+    let .File(n) = p.top() else { return }
+    if n >= p.work.patch.files.len() || p.work.paper != "" { return }
+    let f = p.work.patch.files[n]
+    let split = p.leaf_w() >= 840.0 && p.s.work.review.split
+    let old = p.work.split
+    let row = p.work.reading(n)
+    p.work.split = split
+    p.work.pairs = []
+    if !split {
+        if old { p.work.down = row.saturating_sub(f.from).to_f32() * DIFF_LINE }
+        return
+    }
+    p.work.aside = 0.0
+    p.work.cols = cells(p.leaf_w() * 0.5 - p.work.patch.digits.to_f32() * SLIM - 24.0, SLIM)
+    let top: u64 = 0
+    for i in f.from..f.to {
+        let pair = blud.changes.pair_at(p.work.patch, i, true, p.work.cols, top) ?? continue
+        if row == pair.left || row == pair.right { p.work.down = top.to_f32() * DIFF_LINE }
+        p.work.pairs.push(pair)
+        top += pair.lines
+    }
+}
+
+pub fn Work.file_lines(w: Work, n: u64) -> u64 {
+    if w.split && !w.pairs.is_empty() {
+        let last = w.pairs[w.pairs.len() - 1]
+        return last.top + last.lines
+    }
+    w.patch.files[n].to - w.patch.files[n].from
+}
+
+priv fn split_file(mut v: ui.View<Msg>, p: Phone, y0: f32, w: f32, room: f32) {
+    let l = p.s.look
+    let gutter = p.work.patch.digits.to_f32() * SLIM + 12.0
+    let half = w * 0.5
+    let first = blud.changes.first_pair(p.work.pairs, std.num.max(0.0 - y0 / DIFF_LINE, 0.0).floor().to_u64())
+    for i in first..p.work.pairs.len() {
+        let pair = p.work.pairs[i]
+        let y = y0 + pair.top.to_f32() * DIFF_LINE
+        if y >= room { break }
+        let h = pair.lines.to_f32() * DIFF_LINE
+        for side in [blud.changes.Side.Old, blud.changes.Side.New] {
+            let row = pair.at(side)
+            if row == blud.changes.GAP { continue }
+            let r = p.work.patch.rows[row]
+            let x = if side is .Old { 0.0 } else { half }
+            if r.kind is .Fold {
+                fill(mut v, 0.0, y, w, h, l.raised)
+                slim(mut v, "${r.cells} unchanged lines", l.quiet, gutter, y)
+                tap(mut v, "fold$i", 0.0, y, w, h, "show unchanged lines", .Mark(row))
+                continue
+            }
+            if r.kind is .Minus | .Plus { fill(mut v, x, y, half, h, if side is .Old { l.minus_wash } else { l.plus_wash }) }
+            if p.work.side == side && p.remarks() is .Some(m) && row >= m.0 && row <= m.1 { fill(mut v, x, y, half, h, l.picked()) }
+            else if p.work.noted.contains(row) { fill(mut v, x, y, 3.0, h, l.go) }
+            let num = if side is .Old { r.old } else { r.new }
+            slim(mut v, "$num", l.faint, x + 5.0, y)
+            let cuts = p.work.patch.cuts(row, p.work.cols)
+            for k in 0..cuts.len() {
+                let top = y + k.to_f32() * DIFF_LINE
+                if top + DIFF_LINE < 0.0 || top > room { continue }
+                code_part(mut v, p, row, cuts[k].0, cuts[k].1, x + gutter, top)
+            }
+            tap(mut v, "row$i$side", x, y, half, h, "line $num", .MarkSide(row, side))
+        }
+    }
+    fill(mut v, half, 0.0, 1.0, room, l.line)
+}
+
+priv fn code_part(mut v: ui.View<Msg>, p: Phone, k: u64, from: u64, to: u64, x: f32, y: f32) {
+    let r = p.work.patch.rows[k]
+    let l = p.s.look
+    let words = p.work.patch.words(k)
+    for i in r.mark_from..r.mark_to {
+        let m = p.work.patch.marks[i]
+        let (a, b) = (std.num.max(m.from, from), std.num.min(m.to, to))
+        if a >= b { continue }
+        let ink = if r.kind is .Plus { l.plus } else { l.red }
+        fill(mut v, x + words[from..a].str_width().to_f32() * SLIM, y, words[a..b].str_width().to_f32() * SLIM, DIFF_LINE, ink.with_alpha(0.22))
+    }
+    if r.ink_from == r.ink_to { return put(mut v, words[from..to].clone(), blud.look.SIDE, 13.0, l.body, x, y, DIFF_LINE) }
+    for q in r.ink_from..r.ink_to {
+        let ink = p.work.patch.inks[q]
+        let (a, b) = (std.num.max(ink.from, from), std.num.min(ink.to, to))
+        if b > a { piece(mut v, p, r.from + from, r.from + a, r.from + b, role(l, ink.role), x, y) }
+    }
+}

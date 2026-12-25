@@ -1,0 +1,142 @@
+namespace blud.loans
+
+priv fn setup() -> blud.State {
+    let s = blud.State { look: blud.look.Look.of(.Dark), now: 50_000, w: 1200.0, h: 800.0 }
+    s.far.push(blud.hosts.Post { id: "c2", name: "bamboo", net: .Open })
+    s.sessions = [blud.session.Session { id: "t", host: "c2", worktree: "c2~/work/harbour" }]
+    s.refresh()
+    s
+}
+
+priv fn reply(text: str) -> str {
+    let call = blud.commands.read("") { mut w =>
+        w.field_str("contents", text)
+        w.field_u64("byteLength", text.len())
+        w.field_bool("truncated", false)
+    }
+    call.payload
+}
+
+test "text stays byte for byte including a mark, line endings and no final newline" {
+    let (text, why) = decode(r#"{"byteLength":8,"truncated":false,"contents":"a\r\nö"}"#)?
+    assert why == "" && text == "\u{feff}a\r\nö"
+    assert decode(r#"{"byteLength":2,"truncated":true,"contents":"xx"}"#)?.1 != ""
+    assert decode(r#"{"byteLength":2,"readOnly":true,"truncated":false,"contents":"xx"}"#)?.1 != ""
+    assert decode(r#"{"byteLength":2,"truncated":false,"contents":"x\u0000"}"#)?.1 != ""
+    for path in ["../away", "a/../away", "/away", "x\\..\\away", ".", "x/", "~/away"] { assert !safe(path) }
+    assert safe("lib/a space.ts")
+}
+
+test "editor and links use the same project relative path and line" {
+    let s = setup()
+    blud.editor.open(mut s, "t", "c2~/work/harbour/lib/a space.ts", 4)
+    assert s.loans.all.len() == 1 && s.loans.all[0].line == 4
+    let a = s.loans.all[0].copy
+    assert a.folder == "/work/harbour" && a.path == "lib/a space.ts"
+    assert s.out.any({ e => e is .Fly { tag, .. } && tag == "projects.readFile" && blud.hosts.whither(s, e) == "c2" })
+    open(mut s, "t", "lib/a space.ts", 8)
+    assert s.loans.all.len() == 1 && s.loans.all[0].line == 8
+}
+
+test "several writes, an outage and a conflict never overwrite a newer copy" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = setup()
+        let root = temp.join("editor")?
+        open(mut s, "t", "a space.ts", 0)
+        s.out = []
+        heard(mut s, .Open(0), reply("old"), "", "c2")
+        s.out = []
+        stage(mut s.loans.all[0], root)?
+        s.loans.all[0].busy = false
+        let path = local(s.loans.all[0])
+        assert path.ends_with("bamboo-c2/harbour/a space.ts")
+        assert (std.sys.Fs.stat(root)?.mode & 0o777) == 0o700
+        for word in ["", "mi", "mine"] {
+            std.sys.write_text(path, word)?
+            s.now += 600
+            poll(mut s, 0)
+            assert s.out.is_empty()
+        }
+        s.far[0].net = .Lost("offline")
+        s.now += 1600
+        poll(mut s, 0)
+        assert s.loans.all[0].waiting && s.out.is_empty()
+        s.far[0].net = .Open
+        poll(mut s, 0)
+        assert s.out.len() == 1 && s.out[0] is .Fly { tag, .. } && tag == "projects.readFile"
+        s.out = []
+        heard(mut s, .Check(0), reply("theirs"), "", "c2")
+        assert s.loans.all[0].other == .Some("theirs") && s.out.is_empty()
+        let cmds = ui.Cmds.new<blud.Msg>()
+        on(mut s, .Mine(0), mut cmds)
+        poll(mut s, 0)
+        s.out = []
+        heard(mut s, .Check(0), reply("changed again"), "", "c2")
+        assert s.loans.all[0].other == .Some("changed again") && s.out.is_empty()
+        on(mut s, .Mine(0), mut cmds)
+        poll(mut s, 0)
+        s.out = []
+        heard(mut s, .Check(0), reply("changed again"), "", "c2")
+        assert s.out[0] is .Loan(.Write(0))
+        s.out = []
+        perform(mut s, .Write(0))
+        assert s.out[0] is .Fly { tag, payload, .. } && tag == "projects.writeFile" && std.json.Cursor.new(payload).field("contents")?.as_str()? == "mine"
+        heard(mut s, .Write(0), "{}", "", "c2")
+        save(s.loans.all[0])?
+        assert s.loans.all[0].notice == "saved on bamboo"
+        let soon = setup()
+        soon.now = std.sys.Clock.wall().ns / 1_000_000 + 5000
+        restore(mut soon, root)
+        assert soon.loans.all.len() == 1 && watching(soon) && soon.read.notice == ""
+        let next = setup()
+        next.now = std.sys.Clock.wall().ns / 1_000_000 + DAY + 5000
+        std.sys.write_text(path, "later")?
+        restore(mut next, root)
+        assert next.loans.all.len() == 1 && next.read.notice.contains("a space.ts")
+        std.sys.write_text(path, "mine")?
+        let last = setup()
+        last.now = next.now
+        restore(mut last, root)
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "the local editor gets the line as an argument and the real file name" {
+    assert blud.open.command("/home/you/a space.ts", 12, "nvim --headless") == ["nvim", "--headless", "+12", "/home/you/a space.ts"]
+    assert blud.open.command("/home/you/a space.ts", 12, "zed") == ["zed", "/home/you/a space.ts:12"]
+}
+
+test "empty saves, replaced files and fresh edits during the check are never forwarded" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("editor")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = setup()
+        let root = temp.join("editor")?
+        let a = Loan { copy: Copy { far: "c2", name: "bamboo", session: "t", folder: "/work", path: "a", base: "old" } }
+        stage(mut a, root)?
+        let path = local(a)
+        s.loans.all.push(move a)
+        for word in ["", "middle"] {
+            blud.memory.save(path, word)?
+            poll(mut s, 0)
+            s.now += 1300
+            poll(mut s, 0)
+            if word == "" { assert s.out.is_empty() && s.loans.all[0].problem.contains("empty") }
+        }
+        assert s.out.len() == 1
+        heard(mut s, .Check(0), reply("old"), "", "c2")
+        s.out = []
+        blud.memory.save(path, "newest")?
+        perform(mut s, .Write(0))
+        assert s.out.is_empty()
+        poll(mut s, 0)
+        s.now += 1300
+        poll(mut s, 0)
+        heard(mut s, .Check(0), reply("from bamboo"), "", "c2")
+        perform(mut s, .Replace(0))
+        assert std.sys.Fs.read_text(path)? == "from bamboo"
+        assert !s.out.any({ e => e is .Fly { tag, .. } && tag == "projects.writeFile" })
+    }
+}

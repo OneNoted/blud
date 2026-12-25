@@ -11,8 +11,9 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **You know who needs you.** The list puts every request on top with a red stamp, and you can approve or answer it right there. Below are results you haven't read, with their first sentence, and what is being worked on right now.
 - **You find it by typing.** `Ctrl K` goes to the search box above the list. Write a few letters, also with a typing slip, or combine filters: `project:web is:waiting`, `by:codex has:pr since:monday`. It suggests them as you type, `Tab` takes one, and a minus in front leaves something out.
 - **You tell things apart before you read.** Each row shows its project's icon, the kind of agent, the branch, the pull request with its checks, and the lines changed. Your own messages stand on the right in the project's colour. Group the list by project, and give a project an icon that T3 Code shows as well.
-- **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first.
+- **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first. Words you typed and didn't send are offered on your phone.
 - **All your computers are in one list.** Connect another machine that runs T3 Code with a pairing link, or with one press when the two are already linked there. Its sessions stand beside your own and do everything yours do: start, answer, terminal, files, changes, pictures. Put them side by side or on the same canvas. When a machine is off, its panes say so and your messages wait for it.
+- **Work moves between them.** Link two computers and a session can go on on the other one, with its conversation and the code you haven't pushed or committed. Your phone then offers the new computer as well. A page on the other machine's localhost opens in your own browser, and its files open in your own editor and are saved back.
 - **You can follow the work.** A light shows what the agent does right now, in words: thinking, running a command, paused, waiting for a limit to end. Its thinking can be read in full, and nothing jumps while you read further up. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
 - **A session keeps everything in its own pane.** Its conversation, terminal, files, changes, agents and pull request are tabs in it, and a picture grows out of its message over the view. Nothing you open moves or covers the session next to it.
 - **You drag things where you want them.** Take a row from the list and drop it left, right or on top of a session: the place lights up and says what will happen. Move a session by its title, or drop it on the list to put it away while it keeps running.
@@ -20,7 +21,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **It has a real terminal.** `Ctrl J` opens it in the session's folder, with every terminal T3 Code already has there, also the ones an agent or a project script started. fish, vim and top work as they should, and lines you select go into your reply.
 - **You look through the project.** `Alt F` shows its files as a tree, finds them by name or by what is in them, and quotes the lines you choose.
 - **Pull requests have a page.** `Ctrl Shift P` lists them for all your projects, what waits for you first. Read the description, the checks, the discussion and the changes, then comment, review or merge.
-- **You read what changed beside the conversation.** `Alt E` shows this session's changes, the last turn's or everything uncommitted. Click a line and what you say about it goes into your reply with its file and line. Commit, push, pull and open a pull request from the same place. A commit takes only what this session changed, unless you tick more, and says what it will do first.
+- **You read what changed beside the conversation.** `Alt E` shows this session's changes, the last turn's, everything uncommitted, the whole branch or one commit, in one column or side by side. Click a line and what you say about it goes into your reply with its file and line. Commit, push, pull and open a pull request from the same place. A commit takes only what this session changed, unless you tick more, and says what it will do first.
 - **You see the whole crew.** `Alt G` opens a session's sub-agents beside the conversation, one lane each over time, starting with the one that waits for you. The one you pick is right below, to read, to answer and to talk to.
 - **You know what you have left.** `Ctrl U` shows what your agents used and cost over a day, a week, a month or a quarter, by model, provider or day, sorted by any column, and the limits of every account, when they reset and whether they run out before that. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
 - **Agents can show you things.** Pictures, films, diagrams and maths sit in the message that brings them, and a page an agent publishes is live inside its session. The browser and the Android device it shares with you float in a small window, which you can move, enlarge, take over and give back.
@@ -59,7 +60,7 @@ blud pair
 blud
 ```
 
-To add another computer, click this computer's name at the bottom of the list and paste a pairing link from the other one. blud talks to it directly over https, Tailscale or your own network, with a key that never leaves this machine.
+To add another computer, click this computer's name at the bottom of the list and paste a pairing link from the other one. blud talks to it directly over https, Tailscale or your own network, with a key that never leaves this machine. The same page links two computers. It says what a link allows before you make one, and nothing is linked until you choose.
 
 Just looking? `BLUD_DEMO=1 blud` opens it with made-up sessions and doesn't need T3 Code.
 
@@ -103,7 +104,7 @@ Then choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it s
 | `Ctrl N` | Start a session |
 | `Alt A`, `Alt D` | Go to the longest wait, or the oldest unread result |
 | `Alt Y`, `Alt N` | Approve or decline, also from the changes beside the conversation. With agents open that is the one you read. `Alt 1` to `Alt 9` pick an answer, `Page Up` and `Page Down` read a long command. A question never takes the reply box while you write: `Enter` still sends your message, and `Alt Y` gives the box to the question |
-| `Alt E` | What changed. `1` `2` `3` pick the reach, `N` and `P` go through the files, `Ctrl Enter` commits from the commit card |
+| `Alt E` | What changed. `1` to `5` pick what is compared, `S` puts it side by side, `N` and `P` go through the files, `Ctrl Enter` commits from the commit card |
 | `Alt G` | Sub-agents. `Down` and `Up` go through them while the reply box is empty. A click on an agent's name in the messages opens it as well |
 | `Ctrl J` | Terminal. In it every key belongs to the program, `Ctrl J` leaves it again |
 | `Alt F` | Files of the session's folder |
@@ -146,7 +147,7 @@ Then choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it s
 
 ## Not there yet
 
-The desktop app is Linux only. The Android app is still being tested and has no download yet. Files are dropped on the window under Wayland only, and iOS simulators open in T3 Code. Pairing lasts 30 days, then you run `blud pair` again. It gives blud the rights of T3 Code's own window on this machine, such as changing settings and committing, but not the ones for remote access. Another computer stays connected as long as you use it once a month. Files of another computer are read in blud, not in your own editor.
+The desktop app is Linux only. The Android app is still being tested and has no download yet. Files are dropped on the window under Wayland only, and iOS simulators open in T3 Code. Pairing lasts 30 days, then you run `blud pair` again. It gives blud the rights of T3 Code's own window on this machine, such as changing settings and committing, but not the ones for remote access. Another computer stays connected as long as you use it once a month. Words you typed on the phone and didn't send stay on the phone.
 
 ## Reading the code
 

@@ -1,0 +1,217 @@
+namespace blud.bonds
+
+const EMPTY: str = r#"{"links":[]}"#
+const LIST: str = r#"{"links":[{"environmentId":"b","label":"bamboo","access":"full-access","urls":["https://bamboo.example"],"status":"reachable"}]}"#
+const NAMES: str = r#"{"links":[{"environmentId":"a","label":"acacia"},{"environmentId":"b","label":"bamboo"},{"environmentId":"c","label":"harbour"},{"environmentId":"c","label":"duplicate"}]}"#
+
+priv fn machine(id: str) -> blud.host.Host {
+    blud.host.Host { id: id.clone(), version: "1", can: ["peerLinks", "peerLinkPairingCodes", "linkClientPairing"], rights: .Some(["access:read", "access:write", "orchestration:read"]) }
+}
+
+priv fn desk() -> blud.State {
+    let s = blud.State { net: .Open, active: true, host: machine("a"), now: 1000, look: blud.look.Look.of(.Dark), settings: .Computers }
+    s.own.name = "acacia"
+    s.far.push(blud.hosts.Post { id: "b", name: "bamboo", net: .Open, host: machine("b"), way: "https://bamboo.example", ways: ["http://10.0.0.1", "https://bamboo.example"] })
+    s
+}
+
+priv fn press(mut s: blud.State, move a: Act) {
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, move a, mut cmds)
+}
+
+priv fn reply(mut s: blud.State, body: str, far: str) {
+    let .Some(e) = s.out.get_view(s.out.len() - 1) else { return }
+    let ticket = match e { .Fly { ticket, .. } => ticket, .Bond(j) => j.ticket, .Links { ticket, .. } => ticket, _ => 0 }
+    assert ticket > 0
+    s.hear(.Reply { ticket, body: body.clone() }, far)
+}
+
+priv fn begin(mut s: blud.State, full: bool) {
+    press(mut s, .Choose("b"))
+    assert s.out.is_empty() && s.escape() == .Some(.Bond(.Close))
+    press(mut s, .Link { id: "b", full })
+}
+
+test "a link needs a press for access and one fresh code for each missing direction" {
+    let s = desk()
+    press(mut s, .Link { id: "b", full: true })
+    assert s.out.is_empty()
+    begin(mut s, true)
+    assert s.out[0] is .Fly { tag, .. } && tag == "peerLinks.list"
+    reply(mut s, EMPTY, "")
+    let .Bond(first) = s.out[1] else { fail std.NotFound {} }
+    assert first.target == "b" && first.source == "" && first.expected == "b" && first.name == "bamboo" && first.ways == ["https://bamboo.example"]
+    assert request(first.full).contains("peer-link") && request(first.full).contains("full-access")
+    let body = r#"{"purpose":"peer-link","access":"full-access","credential":"sample-code"}"#
+    let sent = payload(first, first.ways, body)?
+    let c = std.json.Cursor.new(sent)
+    assert c.field("expectedEnvironmentId")?.as_str()? == "b" && c.field("expectedLabel")?.as_str()? == "bamboo" && c.field("pairingCode")?.as_str()? == "sample-code"
+    assert payload(first, first.ways, body.replace("full-access", "approval-required"))? == ""
+    assert payload(first, first.ways, body.replace("peer-link", "different"))? == ""
+    assert !s.remember().contains("sample-code")
+    reply(mut s, r#"{"environmentId":"b"}"#, "")
+    assert blud.hosts.whither(s, s.out[2]) == "b"
+    reply(mut s, EMPTY, "b")
+    assert s.out[3] is .Bond(job) && job.source == "b" && job.expected == "a" && job.target == "" && job.name == "acacia"
+    reply(mut s, r#"{"environmentId":"a"}"#, "b")
+    assert s.bonds.busy == "" && s.bonds.issues.is_empty()
+}
+
+test "do not replace a working direction even when the page was stale" {
+    let s = desk()
+    begin(mut s, false)
+    reply(mut s, LIST, "")
+    assert s.out.len() == 2 && blud.hosts.whither(s, s.out[1]) == "b"
+    reply(mut s, LIST.replace("\"b\"", "\"a\""), "b")
+    assert !s.out.any({ e => e is .Bond(_) }) && s.bonds.busy == ""
+    let t = desk()
+    begin(mut t, false)
+    reply(mut t, LIST.replace("reachable", "expired"), "")
+    assert t.out[1] is .Bond(job) && !job.full && request(job.full).contains("approval-required")
+}
+
+test "a failed return leaves the first link intact and the next press only repairs the missing side" {
+    let s = desk()
+    begin(mut s, true)
+    reply(mut s, LIST, "")
+    reply(mut s, EMPTY, "b")
+    let .Bond(job) = s.out[2] else { fail std.NotFound {} }
+    s.hear(.Failure { ticket: job.ticket, tag: "link", why: "no address" })
+    assert !s.out.any({ e => e is .Fly { tag, .. } && tag == "peerLinks.unlink" })
+    assert (s.bonds.issues.get_cloned_str("b") ?? "").contains("reach")
+    reply(mut s, LIST, "")
+    assert summary(s, "b") == "linked one way"
+    s.connect.rows = blud.connect.peers(LIST.replace("reachable", "expired"))?
+    assert summary(s, "b") == "link expired"
+    s.connect.rows = blud.connect.peers(LIST.replace("reachable", "unreachable"))?
+    assert summary(s, "b") == "link unavailable"
+}
+
+test "wrong machine, policy and old versions do not lead to another link" {
+    let s = desk()
+    begin(mut s, true)
+    reply(mut s, EMPTY, "")
+    reply(mut s, r#"{"environmentId":"harbour"}"#, "")
+    assert (s.bonds.issues.get_cloned_str("b") ?? "").contains("another computer") && s.bonds.busy == ""
+    let t = desk()
+    t.far[0].host.hear(r#"{"environment":{"environmentId":"b","serverVersion":"1","capabilities":{"peerLinks":true}},"managedPolicy":{"limits":{"linkedEnvironments":false}}}"#)
+    assert blocked(t, "b", false, false).contains("policy")
+    begin(mut t, false)
+    assert t.out.is_empty()
+    t.far[0].host = machine("b")
+    for missing in ["peerLinkPairingCodes", "peerLinks", "linkClientPairing"] {
+        t.host = machine("a")
+        t.host.can.retain { cap => cap != missing }
+        assert blocked(t, "b", true, false).contains("update")
+        if missing == "linkClientPairing" { assert blocked(t, "b", false, false) == "" }
+    }
+    t.host = machine("a")
+    t.far[0].host.hear(r#"{"managedPolicy":{"limits":{"maxRuntimeMode":"approval-required"}}}"#)
+    assert blocked(t, "b", true, false).contains("policy") && blocked(t, "b", false, false) == ""
+    t.far[0].way = "http://192.168.1.2"
+    assert blocked(t, "b", false, false).contains("tailscale")
+}
+
+test "a second press unlinks each existing direction and escape cancels" {
+    let s = desk()
+    s.connect.rows = blud.connect.peers(LIST)?
+    s.connect.rows.append_move(blud.connect.peers(LIST.replace("\"b\"", "\"a\""), "b")?)
+    press(mut s, .Ask("b"))
+    press(mut s, .Close)
+    press(mut s, .Unlink("b"))
+    assert s.out.is_empty()
+    press(mut s, .Ask("b"))
+    press(mut s, .Unlink("b"))
+    assert s.out[0] is .Fly { tag, payload, .. } && tag == "peerLinks.unlink" && payload.contains("\"b\"")
+    reply(mut s, r#"{"removed":true}"#, "")
+    assert s.out[1] is .Fly { tag, payload, .. } && tag == "peerLinks.unlink" && payload.contains("\"a\"") && blud.hosts.whither(s, s.out[1]) == "b"
+    reply(mut s, r#"{"removed":true}"#, "b")
+    assert s.bonds.busy == ""
+}
+
+test "only names are polled and declining a new computer is remembered across all sources" {
+    let s = desk()
+    s.settings = .Closed
+    tend(mut s)
+    assert s.out.len() == 2 && s.out.all({ e => e is .Fly { tag, .. } && tag == "peerLinks.names" })
+    reply(mut s, NAMES, "b")
+    assert offer(s) is .Some(o) && o.name == "harbour" && o.source == "b"
+    s.now += 120_000
+    tend(mut s)
+    assert s.out.len() == 2
+    press(mut s, .Decline("c"))
+    assert offer(s).is_none() && blud.memory.Memory.from_json(s.remember())?.declined == ["c"]
+    refresh(mut s)
+    tend(mut s)
+    assert s.out.len() == 4
+    reply(mut s, NAMES, "b")
+    assert offer(s).is_none()
+}
+
+test "one press connects through the computer offering the link and only spends a matching private code" {
+    let s = desk()
+    s.settings = .Closed
+    s.net = .Lost("")
+    discover(mut s, "b")
+    reply(mut s, NAMES, "b")
+    press(mut s, .Accept("c"))
+    let code = r#"{"type":"credential","environmentId":"c","credential":"sample-code","urls":["http://10.0.0.2","http://harbour.tail.ts.net/mcp"],"expiresAt":"2030-01-01T00:00:00Z"}"#
+    assert s.out[1] is .Links { id, .. } && id == "c" && blud.hosts.whither(s, s.out[1]) == "b"
+    reply(mut s, code, "")
+    assert s.connect.serial == 0 && !s.out.any({ e => e is .Take { .. } })
+    press(mut s, .Accept("c"))
+    reply(mut s, code, "b")
+    assert s.out[3] is .Take { id, urls, .. } && id == "c" && urls == ["http://harbour.tail.ts.net"]
+    assert !s.remember().contains("sample-code")
+    s.far[0].net = .Lost("")
+    assert offer(s).is_none()
+}
+
+test "the first visit after adding a computer offers a choice once and never picks a level" {
+    let s = desk()
+    s.bonds.newly = "b"
+    blud.connect.list(mut s)
+    assert s.out.len() == 2 && s.out[0] is .Fly { .. }
+    let .Fly { ticket, .. } = s.out[0] else { fail std.NotFound {} }
+    reply(mut s, EMPTY, "")
+    tend(mut s)
+    assert s.bonds.choosing == ""
+    s.hear(.Reply { ticket, body: EMPTY.clone() }, "b")
+    tend(mut s)
+    assert s.bonds.choosing == "b" && s.bonds.newly == "" && !s.out.any({ e => e is .Bond(_) })
+    press(mut s, .Close)
+    tend(mut s)
+    assert s.bonds.choosing == "" && s.bonds.busy == ""
+}
+
+test "one usable route per computer remains when home is limited and another computer can help" {
+    let s = desk()
+    let other = LIST.replace("\"b\"", "\"c\"")
+    s.connect.rows = blud.connect.peers(other.replace("full-access", "approval-required"))?
+    s.connect.rows.append_move(blud.connect.peers(other, "b")?)
+    assert blud.connect.choices(s) == [1]
+    let cmds = ui.Cmds.new<blud.Msg>()
+    blud.connect.on(mut s, .Link(""), mut cmds)
+    assert s.out.len() == 1 && blud.hosts.whither(s, s.out[0]) == "b"
+    reply(mut s, r#"{"type":"unsupported","environmentId":"c","reason":"link_access"}"#, "b")
+    assert s.connect.serial == 0 && s.connect.rows[1].error == "needs full access"
+}
+
+test "a late link check cannot spend a code after timeout or during the next try" {
+    let s = desk()
+    begin(mut s, false)
+    let .Fly { ticket, .. } = s.out[0] else { fail std.NotFound {} }
+    s.now += 46_000
+    tend(mut s)
+    assert s.bonds.busy == "" && s.bonds.issues.contains("b")
+    reply(mut s, EMPTY, "")
+    let .Fly { ticket: far, .. } = s.out[1] else { fail std.NotFound {} }
+    s.hear(.Reply { ticket: far, body: EMPTY.clone() }, "b")
+    press(mut s, .Choose("b"))
+    press(mut s, .Link { id: "b", full: true })
+    s.hear(.Reply { ticket, body: EMPTY.clone() })
+    assert s.bonds.busy == "b" && !s.out.any({ e => e is .Bond(_) })
+    reply(mut s, EMPTY, "")
+    assert s.out.any({ e => e is .Bond(job) && job.full })
+}

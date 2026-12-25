@@ -1,0 +1,242 @@
+namespace blud.ports
+
+@derive(Eq, Show)
+pub struct Target { pub far: str, pub port: u16 }
+
+@derive(Eq, Show)
+pub struct Server {
+    pub port: u16
+    pub pid: u64 = 0
+    pub name: str = ""
+    pub url: str
+    pub thread: str = ""
+    pub terminal: str = ""
+}
+
+@derive(Eq)
+pub enum Act {
+    Open { far: str, url: str }
+    Close(Target)
+    Check { target: Target, pid: u64 }
+    Cancel
+    Stop { target: Target, pid: u64 }
+    Retry(str)
+    Scroll { tile: u64, by: f32, most: f32 }
+}
+
+@derive(Eq)
+pub enum Due { Stop(Target) }
+
+@derive(Eq)
+pub enum Job { Start { target: Target, url: str }, Close(Target) }
+
+@derive(Copy, Eq, Show)
+pub enum Trouble { Off, Blocked, Absent, Old, Offline, Busy, Denied, Dropped }
+
+pub struct Open { pub target: Target, pub local: u16, pub url: str }
+
+pub struct List {
+    pub all: Vec<Server> = []
+    pub why: str = ""
+    pub waiting: bool = true
+    pub since: i64 = 0
+}
+
+pub struct Ports {
+    pub mobile: bool = false
+    pub shown: Vec<u64> = []
+    pub lists: Map<str, List> = Map.new()
+    pub roll: Map<u64, f32> = Map.new()
+    pub check: Option<(Target, u64)> = .None
+    pub busy: Vec<Target> = []
+    pub open: Vec<Open> = []
+    pub note: Map<str, str> = Map.new()
+}
+
+pub fn address(url: str) -> Option<(line.route.Address, str)> {
+    if !blud.open.web(url) || url.contains("\\") { return .None }
+    let from: u64 = if url.starts_with("https://") { 8 } else { 7 }
+    let end = std.text.skip_bytes(url, from) { b => b != '/' && b != '?' && b != '#' }
+    let authority = std.text.ascii_lower_str(url[..end].clone()).replace(".:", ":")
+    if authority.ends_with(".") { authority = authority[..authority.len() - 1].clone() }
+    let a = (try line.route.Address.read(authority)).ok()?
+    if !(a.host is "localhost" | "0.0.0.0" | "[::1]" | "[::]" || a.host.ends_with(".localhost") ||
+        ((try std.sys.IpAddr.parse(a.host)) is .Ok(.V4(ip)) && ip.bits() >> 24 == 127)) { return .None }
+    .Some((a, url[end..].clone()))
+}
+
+pub fn here(url: str, local: u16) -> str {
+    let (a, path) = address(url) ?? return ""
+    let host = if a.host == "localhost" || a.host.ends_with(".localhost") { a.host.clone() } else { "127.0.0.1" }
+    let at = line.route.Address { host, port: local, tls: a.tls }
+    "${at.origin()}$path"
+}
+
+pub fn direct(url: str, way: str) -> Option<str> {
+    let (a, path) = address(url)?
+    let there = (try line.route.Address.read(way)).ok()?
+    if there.reach() is .Far || address(way).is_some() || there.port == a.port { return .None }
+    let at = line.route.Address { host: there.host.clone(), port: a.port, tls: a.tls }
+    .Some("${at.origin()}$path")
+}
+
+pub fn visit(mut s: blud.State, far: str, url: str) {
+    if far == "" || s.hand.on { return s.out.push(.Browse(url.clone())) }
+    let .Some((a, _)) = address(url) else {
+        if blud.hosts.loops(url) { return say(mut s, far, "check the localhost address and port") }
+        return s.out.push(.Browse(url.clone()))
+    }
+    let target = Target { far: far.clone(), port: a.port }
+    if !s.up(far) { return say(mut s, far, why(.Offline, s.named(far), a.port)) }
+    let _ = s.ports.note.remove(far)
+    s.out.push(.Port(.Start { target, url: url.clone() }))
+}
+
+priv fn say(mut s: blud.State, far: str, words: str) {
+    s.ports.note.insert(far.clone(), words.clone())
+    if s.desk.focused().is_none() || blud.panes.covered(s) || s.over.open {
+        blud.menu.say_sorry(mut s, words, s.w * 0.5, s.h * 0.25)
+    } else { s.read.tell(s.desk.focused() ?? 0, words) }
+}
+
+pub fn why(e: Trouble, name: str, port: u16) -> str {
+    match e {
+        .Off => "$name does not let other devices open its pages. in t3 code there, open settings, sharing & access and switch on the preview tunnel"
+        .Blocked => "t3 code uses port $port. choose another port"
+        .Absent => "start the server on port $port on $name and try again"
+        .Old => "update t3 code on $name to open localhost pages"
+        .Offline => "check the connection to $name and try again"
+        .Busy => "close a few pages and try again"
+        .Denied => "check terminal access in t3 code on $name and reconnect"
+        .Dropped => "lost the connection to $name. reload the page to try again"
+    }
+}
+
+pub fn ready(mut s: blud.State, target: Target, url: str, result: Result<u16, Trouble>) {
+    let i = s.peer(target.far) ?? return
+    let far = target.far.clone()
+    if result is .Err(e) {
+        let words = why(e, s.named(far), target.port)
+        if e == .Off && url != "" && direct(url, s.far[i].way) is .Some(to) {
+            words.push(". trying the direct address")
+            s.out.push(.Browse(to.clone()))
+        }
+        return say(mut s, far, words)
+    }
+    let .Ok(local) = result else { return }
+    if url == "" {
+        if s.ports.open.any({ o => o.target == target }) { let _ = s.ports.note.remove(far) }
+        return
+    }
+    let _ = s.ports.note.remove(far)
+    s.ports.open.retain { o => o.target != target }
+    s.ports.open.push(Open { target: target.clone(), local, url: url.clone() })
+    s.out.push(.Browse(here(url, local)))
+}
+
+pub fn read(body: str) -> Vec<Server> fails { std.json.Bad } {
+    let rows = std.json.Cursor.new(body).field("servers")?
+    let all: Vec<Server> = []
+    while rows.next_elem()? is .Some(r) {
+        let url = r.field("url")?.as_str()?
+        let .Some((a, _)) = address(url) else { continue }
+        if r.field("port")?.as_u64()? != a.port.to_u64() { continue }
+        let x = Server { url, port: a.port, name: r.str_or("processName", "")?, pid: r.u64_or("pid", 0)? }
+        if r.opt_field("terminal")? is .Some(t) {
+            x.thread = t.str_or("threadId", "")?
+            x.terminal = t.str_or("terminalId", "")?
+        } else if r.opt_field("agent")? is .Some(agent) { x.thread = agent.str_or("threadId", "")? }
+        all.push(move x)
+    }
+    all
+}
+
+pub fn servers(s: blud.State, far: str, thread: str) -> Vec<Server> {
+    let .Some(list) = s.ports.lists.get_view_str(far) else { return [] }
+    let all = list.all.clone()
+    all.sort_by { a, b =>
+        if (a.thread == thread) == (b.thread == thread) { a.port.cmp(b.port) } else if a.thread == thread { .Less } else { .Greater }
+    }
+    all
+}
+
+pub fn source(s: blud.State, x: Server, thread: str) -> str {
+    if x.thread == "" { return "started outside a session" }
+    let who = "agent"
+    if x.terminal != "" {
+        let label = s.terminal.label(blud.terminal.Key { thread: x.thread.clone(), id: x.terminal.clone() })
+        who = if x.terminal.starts_with("term-") && label == "terminal" { "terminal ${x.terminal[5..]}" } else { label }
+    }
+    if x.thread == thread { return "$who in this session" }
+    if s.session(x.thread) is .Some(i) { return "$who in ${s.sessions[i].title}" }
+    "$who in another session"
+}
+
+pub fn receive(mut s: blud.State, far: str, body: str) {
+    let list = match move try read(body) {
+        .Ok(all) => List { all, waiting: false }
+        .Err(_) => List { why: "could not read the server list", waiting: false }
+    }
+    if s.ports.check is .Some((t, pid)) && t.far == far && !list.all.any({ x => x.port == t.port && x.pid == pid }) { s.ports.check = .None }
+    s.ports.lists.insert(far.clone(), move list)
+}
+
+pub fn status(s: blud.State, far: str) -> str {
+    if !s.up(far) { return "waiting for the computer to reconnect" }
+    if s.ports.note.get_view_str(far) is .Some(n) { return n.to_owned() }
+    let .Some(list) = s.ports.lists.get_view_str(far) else { return "looking for servers" }
+    if list.why != "" { return list.why.clone() }
+    if list.waiting { return if s.now > list.since + 15_000 { "the computer took too long to answer" } else { "looking for servers" } }
+    if list.all.is_empty() && !s.ports.open.any({ o => o.target.far == far }) { "no servers found. start one in a terminal" } else { "" }
+}
+
+pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match move act {
+        .Open { far, url } => visit(mut s, far, url)
+        .Close(t) => {
+            s.ports.open.retain { o => o.target != t }
+            let _ = s.ports.note.remove(t.far)
+            s.out.push(.Port(.Close(t)))
+        }
+        .Check { target, pid } => s.ports.check = .Some((target, pid))
+        .Cancel => s.ports.check = .None
+        .Stop { target, pid } => {
+            if s.ports.check.take() != .Some((target.clone(), pid)) || pid == 0 || !s.up(target.far) || s.ports.busy.contains(target) { return }
+            let list = s.ports.lists.get_view_str(target.far) ?? return
+            if !list.all.any({ x => x.port == target.port && x.pid == pid }) { return }
+            let ticket = s.ticket()
+            if target.far != "" { s.toward.insert(ticket, target.far.clone()) }
+            s.ports.busy.push(target.clone())
+            s.asked.insert(ticket, .Port(.Stop(target.clone())))
+            s.out.push(.Fly { ticket, tag: "preview.stopLocalServer", payload: "{\"pid\":$pid,\"port\":${target.port}}" })
+        }
+        .Retry(far) => {
+            let _ = s.ports.note.remove(far)
+            let what = blud.stream.What.Servers(far.clone())
+            if s.streams.held.find_index({ h => h.what == what }) is .Some(i) {
+                s.out.push(.Drop(s.streams.held[i].id))
+                let _ = try s.streams.held.swap_remove(i)
+            }
+            if !s.up(far) { cmds.send(.Retry) }
+        }
+        .Scroll { tile, by, most } => s.ports.roll.insert(tile, std.num.clamp((s.ports.roll.get_cloned(tile) ?? 0.0) + by, 0.0, most))
+    }
+}
+
+pub fn heard(mut s: blud.State, move due: Due, body: str, why: str, far: str) {
+    let .Stop(target) = due
+    s.ports.busy.retain { t => t != target }
+    if why != "" { say(mut s, target.far, "could not stop port ${target.port}. check its terminal") }
+}
+
+pub fn entries(s: blud.State, mut out: Vec<blud.palette.Entry>, query: str) {
+    let raw = std.text.split_whitespace(query)
+    for word in raw {
+        let url = if word.contains("://") { word.clone() } else { "http://$word" }
+        if address(url).is_none() { continue }
+        for p in s.far {
+            out.push(blud.palette.Entry { id: "v:${p.id} $url", title: "open $word on ${p.name}", group: .Action, icon: "monitor" })
+        }
+        return
+    }
+}

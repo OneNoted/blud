@@ -11,6 +11,7 @@ pub struct Peer {
 
 pub struct Peers {
     pub source: str = ""
+    pub offer: bool = false
     pub rows: Vec<Peer> = []
     pub serial: u64 = 0
     pub loading: bool = false
@@ -32,7 +33,7 @@ priv fn secure_ways(c: std.json.Cursor) -> Vec<line.route.Address> fails { std.j
     let ways: Vec<line.route.Address> = []
     let each = c.field("urls")?
     while each.next_elem()? is .Some(one) {
-        if pair_address(one.as_str()?) is .Some(a) && a.tls && !ways.contains(a) { ways.push(a) }
+        if pair_address(one.as_str()?) is .Some(a) && a.for_pairing() && !ways.contains(a) { ways.push(a) }
     }
     ways
 }
@@ -56,7 +57,7 @@ pub fn read_peers(c: std.json.Cursor) -> Vec<Peer> fails { std.json.Bad } {
         let why = match one.str_or("status", "")? {
             "expired" => EXPIRED.clone()
             "unreachable" => "T3 Code can’t reach it"
-            "reachable" => if one.str_or("access", "")? != "full-access" { LIMITED.clone() } else if ways.is_empty() { "no https address" } else { "" }
+            "reachable" => if one.str_or("access", "")? != "full-access" { LIMITED.clone() } else if ways.is_empty() { "use https or tailscale" } else { "" }
             _ => "unknown link state"
         }
         rows.push(Peer { id, name: if name == "" { "unnamed computer" } else { name }, ways, progress: if why == "" { .Ready } else { .Blocked(why) } })
@@ -94,9 +95,11 @@ pub fn peer_answer(id: str, body: str, now: i64) -> PeerAnswer fails { std.json.
         "unsupported" => denied(c.str_or("reason", "")?)
         "credential" => {
             if line.list.millis(c.str_or("expiresAt", "")?) <= now { return .Denied("code expired") }
-            let code = c.str_or("credential", "")?.trim()
-            if code == "" || code.len() > 256 { return .Denied("invalid code") }
-            .Code(line.pairing.Invite { environment: id.clone(), addresses: secure_ways(c)?, code, transient: true })
+            let addresses = secure_ways(c)?
+            if addresses.is_empty() { return .Denied("use https or tailscale") }
+            let code = c.str_or("credential", "")?
+            if code == "" || code.len() > 256 { code.zeroize(); return .Denied("invalid code") }
+            .Code(line.pairing.Invite { environment: id.clone(), addresses, code, transient: true })
         }
         _ => .Denied("unexpected answer")
     }
@@ -119,7 +122,7 @@ pub fn Phone.peer_saved(p: Phone, id: str) -> str {
 
 pub fn Phone.peer_limit(p: Phone) -> str {
     if !up(p.stance) { return "connect to ${p.places.name()} first" }
-    if !(p.stance.way is .Some(a) && a.is_private()) { return INSECURE.clone() }
+    if !(p.stance.way is .Some(a) && a.for_pairing()) { return INSECURE.clone() }
     if !p.s.host.may("access:read") { return "this phone can’t list links" }
     if p.s.host.links_disabled { return "links disabled by policy" }
     if p.s.host.version != "" && !p.s.host.does("peerLinks") { return "update T3 Code on ${p.places.name()} to list links" }
@@ -152,12 +155,15 @@ pub fn Phone.finish_peer(mut p: Phone, why: str) {
     let .Some(i) = p.places.peers.current() else { return }
     p.places.peers.rows[i].progress = if why == "" { .Ready } else { .Failed(why.clone()) }
     p.places.peers.deadline = 0
-    p.places.peers.invite = .None
+    if move std.mem.replace(mut p.places.peers.invite, .None) is .Some(old) { old.code.zeroize() }
     p.places.busy = p.places.peers.rows.any { r => r.progress is .Waiting }
 }
 
 pub fn Phone.peer_reply(mut p: Phone, serial: u64, move answer: PeerAnswer) {
-    if p.places.peers.serial != serial || p.places.peers.source != p.places.on { return }
+    if p.places.peers.serial != serial || (!p.places.peers.offer && p.places.peers.source != p.places.on) {
+        if move answer is .Code(c) { c.code.zeroize() }
+        return
+    }
     if p.places.peers.loading {
         p.places.peers.loading = false
         p.places.peers.deadline = 0
@@ -175,8 +181,15 @@ pub fn Phone.peer_reply(mut p: Phone, serial: u64, move answer: PeerAnswer) {
         .Denied(why) => p.finish_peer(why)
         .List(_) => p.finish_peer("unexpected answer")
         .Code(code) => {
-            if code.environment != r.id || !code.addresses.contains(r.ways[0]) { return p.finish_peer("the address changed") }
-            p.places.peers.invite = .Some(line.pairing.Invite { name: r.name.clone(), addresses: [r.ways[0].clone()], ..code })
+            code.addresses.retain { a => a.for_pairing() }
+            if code.environment != r.id || code.addresses.is_empty() || (!p.places.peers.offer && (r.ways.is_empty() || !code.addresses.contains(r.ways[0]))) {
+                code.code.zeroize()
+                return p.finish_peer("the address changed")
+            }
+            if !p.places.peers.offer { code.addresses = [r.ways[0].clone()] }
+            code.name = r.name.clone()
+            code.transient = true
+            p.places.peers.invite = .Some(move code)
         }
     }
 }
@@ -198,6 +211,9 @@ pub fn Phone.probed(mut p: Phone, serial: u64, body: str) {
 }
 
 pub fn Phone.next_peer(mut p: Phone) -> Option<PeerJob> {
+    if p.places.peers.offer && p.places.busy { return p.offer_job() }
+    if p.places.peers.offer && !(p.top() is .Places) { return .None }
+    if p.places.peers.offer { p.places.peers = Peers { serial: p.places.peers.serial } }
     let visible = p.top() is .Places && !p.at_home() && p.s.active
     let q = p.places.peers
     if q.source == "" && !visible { return .None }
@@ -231,11 +247,7 @@ pub fn Phone.next_peer(mut p: Phone) -> Option<PeerJob> {
         return .None
     }
     if r.progress is .Asking {
-        if std.mem.replace(mut p.places.peers.invite, .None) is .Some(invite) {
-            p.places.peers.rows[i].progress = .Joining
-            p.places.peers.deadline = 0
-            return .Some(.Pair(invite.clone()))
-        }
+        if p.places.peers.invite.is_some() { return p.pair_peer(i) }
         if p.places.peers.deadline != 0 { return .None }
         let id = p.places.peers.rows[i].id.clone()
         p.places.peers.serial += 1
@@ -248,4 +260,98 @@ pub fn Phone.next_peer(mut p: Phone) -> Option<PeerJob> {
     p.places.peers.deadline = p.s.now + 10_000
     p.places.peers.rows[i].progress = .Checking
     .Some(.Probe { serial: p.places.peers.serial, address })
+}
+
+priv fn can_offer(s: blud.State, stance: droid.core.Standing) -> bool {
+    up(stance) && stance.way is .Some(a) && a.for_pairing() && s.host.does("peerLinks") && s.host.does("linkClientPairing") && s.host.may("access:write") && !s.host.links_disabled
+}
+
+priv fn Phone.offer_from(p: Phone, source: str, s: blud.State, stance: droid.core.Standing) -> Option<blud.bonds.Offer> {
+    if !can_offer(s, stance) { return .None }
+    for o in s.bonds.names {
+        if o.id == s.host.id || p.places.declined.contains(o.id) || p.peer_saved(o.id) != "" { continue }
+        return .Some(blud.bonds.Offer { source: source.clone(), name: o.name.clone(), id: o.id.clone() })
+    }
+    .None
+}
+
+pub fn Phone.offer(p: Phone) -> Option<blud.bonds.Offer> {
+    if p.places.on == "" { return .None }
+    if p.offer_from(p.places.on, p.s, p.stance) is .Some(o) { return .Some(o.clone()) }
+    for d in p.sides { if p.offer_from(d.id, d.s, d.stance) is .Some(o) { return .Some(o.clone()) } }
+    .None
+}
+
+pub fn Phone.discover(mut p: Phone, again: bool = false) {
+    if !p.s.active || p.sample { return }
+    if again { blud.bonds.refresh(mut p.s) }
+    blud.bonds.discover(mut p.s)
+    for d in mut p.sides {
+        d.s.now = p.s.now
+        if again { blud.bonds.refresh(mut d.s) }
+        blud.bonds.discover(mut d.s)
+    }
+}
+
+pub fn Phone.answer_offer(mut p: Phone, id: str, accept: bool) {
+    if p.places.busy { return }
+    let .Some(o) = p.offer() else { return }
+    if id != o.id { return }
+    if !accept {
+        p.places.declined.push(id.clone())
+        p.acts.push(.SavePlaces)
+        return
+    }
+    let row = Peer { id: id.clone(), name: o.name.clone(), ways: [], progress: .Asking }
+    p.places.peers = Peers { source: o.source.clone(), serial: p.places.peers.serial, offer: true, rows: [row] }
+    p.places.busy = true
+}
+
+pub fn Phone.peer_source(p: Phone) -> u64 {
+    let source = p.places.peers.source
+    if source == p.places.on { return p.near }
+    if p.side(source) is .Some(k) { p.sides[k].near } else { 0 }
+}
+
+priv fn Phone.offer_job(mut p: Phone) -> Option<PeerJob> {
+    let q = p.places.peers
+    let i = q.current()?
+    let r = q.rows[i]
+    if r.progress is .Joining { return .None }
+    let live = if q.source == p.places.on { can_offer(p.s, p.stance) }
+        else { p.side(q.source) is .Some(k) && can_offer(p.sides[k].s, p.sides[k].stance) }
+    if !live || p.peer_saved(r.id) != "" || !p.s.active { p.finish_peer("connect again"); return .None }
+    if q.deadline > 0 && p.s.now >= q.deadline { p.finish_peer("no answer. try again"); return .None }
+    if q.invite.is_some() { return p.pair_peer(i) }
+    if q.deadline != 0 { return .None }
+    let id = r.id.clone()
+    p.places.peers.serial += 1
+    p.places.peers.deadline = p.s.now + 30_000
+    .Some(.Request { serial: p.places.peers.serial, id })
+}
+
+priv fn Phone.pair_peer(mut p: Phone, i: u64) -> Option<PeerJob> {
+    let invite = std.mem.replace(mut p.places.peers.invite, .None)?
+    p.places.peers.rows[i].progress = .Joining
+    p.places.peers.deadline = 0
+    .Some(.Pair(move invite))
+}
+
+pub fn draw_offer(mut v: ui.View<Msg>, p: Phone, o: blud.bonds.Offer, y: f32, w: f32) {
+    let left = p.edges.left + SIDE
+    let l = p.s.look
+    let room = w - left - SIDE
+    let n = cells(std.num.max(room - wide(" is linked to ", SLIM), 0.0) * 0.5, SLIM)
+    let name = ui.tokens.fit(o.name, n, .Right)
+    let source = ui.tokens.fit(p.places.name_of(o.source), n, .Right)
+    slim(mut v, "$name is linked to $source", l.body, left, y)
+    let q = p.places.peers
+    if q.offer && q.rows.get_view(0) is .Some(r) && r.id == o.id {
+        if r.progress is .Failed(why) {
+            slim(mut v, ui.tokens.fit(if why == LIMITED { "use a code from $name instead" } else { why.clone() }, cells(room, SLIM), .Right), l.red, left, y + 20.0)
+        } else if p.places.busy { return slim(mut v, "connecting", l.quiet, left, y + 23.0) }
+    }
+    let at = if q.offer && q.rows.any({ r => r.id == o.id && r.progress is .Failed(_) }) { y + 44.0 } else { y + 24.0 }
+    press(mut v, l, "accept", "connect", left, at, 98.0, .Plain, !p.places.busy, .Take(.Accept(o.id.clone())), 44.0)
+    press(mut v, l, "decline", "not now", left + 106.0, at, 98.0, .Word, !p.places.busy, .Take(.Decline(o.id.clone())), 44.0)
 }

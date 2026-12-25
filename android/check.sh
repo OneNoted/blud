@@ -5,6 +5,8 @@ blud=$here/java/io/github/onenoted/blud
 jar=$(ls -d "${ANDROID_HOME:-$HOME/Android/Sdk}"/platforms/android-*/android.jar | sort -V | tail -1)
 out=$(mktemp -d "${TMPDIR:-/tmp}/blud-check.XXXXXX")
 trap 'rm -rf "$out"' EXIT
+javac -nowarn -d "$out/preview" "$blud/PreviewSocket.java" "$here/checks/PreviewCheck.java"
+java -cp "$out/preview" io.github.onenoted.blud.PreviewCheck
 javac -nowarn -d "$out/lines" "$blud/Lines.java" "$here/checks/LinesCheck.java"
 java -cp "$out/lines" io.github.onenoted.blud.LinesCheck
 javac -nowarn -d "$out/tally" "$blud/Tally.java" "$here/checks/TallyCheck.java"

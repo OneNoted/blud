@@ -1,0 +1,568 @@
+namespace blud.moves
+
+pub const TITLE: str = "continue on another computer"
+pub const EXPLAIN: str = "the conversation and code move together, including unpushed commits and uncommitted changes. this copy becomes read-only"
+pub const LINK: str = "link the two computers first"
+pub const NORMAL: str = "make it a normal session"
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Here, Waiting, Moving, Moved, Failed }
+
+@derive(Eq, Show)
+pub struct Trip {
+    pub phase: Phase = .Here
+    pub id: str = ""
+    pub target: str = ""
+    pub name: str = ""
+    pub next: str = ""
+    pub why: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Route {
+    pub trip: Trip = Trip {}
+    pub blocked: bool = false
+    pub limited: bool = false
+    pub hidden: bool = false
+}
+
+@derive(Eq)
+pub enum Act {
+    Open { thread: str, x: f32, y: f32 }
+    Pick(str)
+    Project(str)
+    Add
+    Start
+    Close
+    Computers
+    Cancel { thread: str, id: str }
+    Adopt(str)
+    Scroll(f32)
+}
+
+@derive(Eq)
+pub enum Due {
+    Options { thread: str, ticket: u64 }
+    Start { thread: str, name: str }
+    Cancel { thread: str, id: str }
+    Adopt(str)
+    Family { thread: str, generation: u64 }
+}
+
+pub struct Panel {
+    pub request: str = ""
+    pub thread: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub scroll: f32 = 0.0
+    pub ticket: u64 = 0
+    pub why: str = ""
+    pub choices: Vec<blud.card.Machine> = []
+    pub picked: str = ""
+    pub project: str = ""
+}
+
+pub struct Moves {
+    pub panel: Panel = Panel {}
+    pub adding: Panel = Panel {}
+    pub mine: Map<str, str> = Map.new()
+    pub errors: Map<str, str> = Map.new()
+    pub gone: Vec<(str, str)> = []
+    pub checked: Vec<(str, str)> = []
+    pub generation: Map<str, u64> = Map.new()
+}
+
+pub fn read(c: std.json.Cursor) -> Trip fails { std.json.Bad } {
+    if !(c.kind()? is .Object) { return Trip {} }
+    Trip {
+        phase: match c.str_or("state", "")? {
+            "pending" => .Waiting
+            "departing" => .Moving
+            "departed" => .Moved
+            "failed" => .Failed
+            _ => .Here
+        }
+        id: c.str_or("handoffId", "")?
+        target: c.str_or("environmentId", "")?
+        name: c.str_or("label", "")?
+        next: c.str_or("threadId", "")?
+        why: c.str_or("lastError", "")?
+    }
+}
+
+pub fn Route.absorb(mut r: Route, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.get_field("handoff")? is .Some(h) { r.trip = read(h)?; r.hidden = false }
+    if c.get_field("handoffBlocked")? is .Some(b) { r.blocked = b.kind()? is .Bool && b.as_bool()? }
+    if c.get_field("linkOrigin")? is .Some(o) { r.limited = o.kind()? is .Object && o.str_or("access", "")? != "full-access" && !o.bool_or("adopted", false)? }
+}
+
+pub fn allowed(h: blud.host.Host) -> bool { h.does("peerLinks") && !h.links_disabled && h.may("orchestration:operate") }
+
+pub fn offered(s: blud.State, x: blud.session.Session) -> bool {
+    x.route.trip.phase is .Here | .Failed && allowed(s.host_for(x.id)) && s.starting(x.id) is .None
+}
+
+pub fn obstacle(x: blud.session.Session) -> str {
+    if x.archived_at > 0 { return "bring it back first" }
+    if x.route.limited { return "make it a normal session" }
+    if !(x.route.trip.phase is .Here | .Failed) { return "this session is already moving" }
+    if (x.live ?? x.run).busy() { return "wait for this turn to end" }
+    if x.chores.any({ c => c.kind == "subagent" }) { return "a helper is still at work" }
+    if x.route.blocked { return "finish the waiting turn" }
+    ""
+}
+
+pub fn closed(s: blud.State, id: str) -> bool { s.session(id) is .Some(i) && s.sessions[i].route.trip.phase is .Moving | .Moved }
+
+pub fn destination(s: blud.State, env: str) -> Option<str> {
+    if env == "" { return .None }
+    if s.host.id == env { return .Some("") }
+    for p in s.far { if p.id == env || p.host.id == env { return .Some(p.id.clone()) } }
+    .None
+}
+
+pub fn reason(why: str) -> str {
+    let said = std.text.lower(blud.start.first(why))
+    if said.contains("expired") { return "the link expired. link the computers again" }
+    if said.contains("read-only") { return "the link only allows reading" }
+    if said.contains("did not answer") || said.contains("not answering") || said.contains("unreachable") || said.contains("timed out") { return "no answer. check the connection and try again" }
+    if said.contains("not found") { return "could not find the session. reconnect and try again" }
+    if said.contains("not a git repository") { return "choose a git folder with at least one commit" }
+    if said.contains("running a turn") { return "wait for this turn to end" }
+    if said.contains("subagent") { return "a helper is still at work" }
+    said.replace("thread", "session").replace("environment", "computer")
+}
+
+pub fn available(m: blud.card.Machine) -> bool { m.id != "" && (m.reason == "" || m.asks) }
+
+pub fn preferred(all: Vec<blud.card.Machine>, hint: str) -> str {
+    let ids = [m.id.clone() for m in all if available(m)]
+    if ids.contains(hint) { hint.clone() } else if ids.len() == 1 { ids[0].clone() } else { "" }
+}
+
+pub fn Panel.chosen(p: Panel) -> Option<view blud.card.Machine> {
+    let n = p.choices.find_index({ m => m.id == p.picked && available(m) })?
+    p.choices.get_view(n)
+}
+
+pub fn choices(s: blud.State, body: str) -> Vec<blud.card.Machine> {
+    let all = blud.card.machines(body, "")
+    for i in 0..all.len() {
+        let m = all[i]
+        if !m.asks { continue }
+        let .Some(far) = destination(s, m.id) else { continue }
+        for p in s.projects {
+            if p.archived || p.host != far || all[i].projects.any({ x => x.0 == p.id }) { continue }
+            all[i].projects.push((p.id.clone(), "${p.title}  ${blud.hosts.bare(p.folder)}"))
+        }
+    }
+    all
+}
+
+priv fn request(mut s: blud.State, move due: Due, far: str, move call: blud.commands.Call) -> u64 {
+    let ticket = s.ticket()
+    let want = if due is .Options { thread, .. } { Due.Options { thread: thread.clone(), ticket } } else { move due }
+    s.asked.insert(ticket, .Move(move want))
+    s.toward.insert(ticket, far.clone())
+    s.out.push(.Fly { ticket, tag: call.tag, payload: call.payload })
+    ticket
+}
+
+pub fn busy(s: blud.State, thread: str) -> bool {
+    for w in s.asked.values_view() {
+        if w is .Move(d) {
+            match d {
+                .Start { thread: id, .. } | .Adopt(id) | .Cancel { thread: id, .. } => if id == thread { return true }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+pub fn open(mut s: blud.State, thread: str, x: f32, y: f32) {
+    let i = s.session(thread) ?? return
+    if !offered(s, s.sessions[i]) { return }
+    let h = s.sessions[i].route.trip
+    let far = s.far_of(thread)
+    let p = Panel { thread: thread.clone(), x, y, picked: h.target.clone(), why: obstacle(s.sessions[i]) }
+    if !s.up(far) { p.why = "connect to ${s.named(far)} and try again" }
+    if p.why == "" {
+        p.ticket = request(mut s, .Options { thread: thread.clone(), ticket: 0 }, far, blud.commands.moves(thread))
+    }
+    s.moves.panel = move p
+}
+
+pub fn start(mut s: blud.State, p: Panel, project: str) {
+    let i = s.session(p.thread) ?? return
+    let m = p.chosen() ?? return
+    let x = s.sessions[i]
+    if !offered(s, x) || busy(s, p.thread) { return }
+    if p.request == "" && (obstacle(x) != "" || !s.up_for(p.thread)) { return open(mut s, p.thread, p.x, p.y) }
+    if m.asks && project == "" { return }
+    let call = blud.commands.move_to(p.thread, p.request, m.id, project)
+    let _ = s.moves.errors.shift_remove(p.thread)
+    let _ = request(mut s, .Start { thread: p.thread.clone(), name: m.name.clone() }, s.far_of(p.thread), move call)
+    s.moves.panel = Panel {}
+}
+
+pub fn adopt(mut s: blud.State, id: str, far: str) {
+    if !s.up(far) || !s.host_at(far).may("orchestration:operate") || busy(s, id) { return }
+    let call = blud.commands.read("threadHandoff.adopt") { mut w => w.field_str("threadId", id) }
+    let _ = request(mut s, .Adopt(id.clone()), far, move call)
+}
+
+pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match act {
+        .Open { thread, x, y } => {
+            open(mut s, thread, x, y)
+            if !s.hand.on { cmds.focus(ui.key("root").child("move").child("panel")) }
+        }
+        .Close => { s.moves.panel = Panel {}; s.settle_in(mut cmds) }
+        .Computers => { s.moves.panel = Panel {}; s.calls.push(.Settings(.Computers)) }
+        .Pick(id) => {
+            if !s.moves.panel.choices.any({ m => m.id == id && available(m) }) { return }
+            s.moves.panel.picked = id.clone()
+            s.moves.panel.project = ""
+        }
+        .Project(id) => {
+            if s.moves.panel.chosen() is .Some(m) && m.projects.any({ x => x.0 == id }) { s.moves.panel.project = id.clone() }
+        }
+        .Start => {
+            let p = s.moves.panel.clone()
+            start(mut s, p, p.project)
+            if !s.hand.on && s.moves.panel.thread == "" { s.settle_in(mut cmds) }
+        }
+        .Add => {
+            let .Some(m) = s.moves.panel.chosen() else { return }
+            let far = destination(s, m.id) ?? return
+            if !m.asks || !s.up(far) || s.work.project.busy { return }
+            s.work.project = blud.projects.Form { open: true, mode: .Clone }
+            blud.projects.on(mut s, .On(far))
+            s.moves.adding = std.mem.replace(mut s.moves.panel, Panel {})
+        }
+        .Cancel { thread, id } => {
+            let i = s.session(thread) ?? return
+            let h = s.sessions[i].route.trip
+            if id == "" && h.phase is .Here { let _ = s.moves.errors.shift_remove(thread); return }
+            if h.id != id || !(h.phase is .Waiting | .Failed) || busy(s, thread) || !s.host_for(thread).may("orchestration:operate") { return }
+            let call = blud.commands.read("threadHandoff.cancel") { mut w =>
+                w.field_str("threadId", thread)
+                w.field_str("handoffId", id)
+            }
+            let _ = request(mut s, .Cancel { thread: thread.clone(), id: id.clone() }, s.far_of(thread), move call)
+        }
+        .Adopt(id) => if s.session(id) is .Some(i) && awaits(s.sessions[i]) { adopt(mut s, id, s.far_of(id)) }
+        .Scroll(by) => s.moves.panel.scroll = std.num.max(0.0, s.moves.panel.scroll + by)
+    }
+}
+
+pub fn awaits(x: blud.session.Session) -> bool { x.id.starts_with("thread:import:") && x.route.limited }
+
+pub fn added(mut s: blud.State, id: str) -> bool {
+    if s.moves.adding.thread == "" { return false }
+    if s.hand.on { s.work.project.done = id.clone() } else {
+        let p = std.mem.replace(mut s.moves.adding, Panel {})
+        start(mut s, p, id)
+    }
+    true
+}
+
+pub fn accepted(mut s: blud.State, thread: str, body: str) {
+    let h = read(std.json.Cursor.new(body)) ?? return
+    if h.id == "" || h.phase is .Here { return }
+    let i = s.session(thread) ?? return
+    let old = s.sessions[i].route.trip
+    if old.phase is .Moved && h.id != old.id { return }
+    if old.id != h.id && old.phase is .Moving | .Waiting { return }
+    if h.phase is .Moved | .Waiting | .Moving { s.moves.mine.insert(thread.clone(), h.id.clone()) }
+    if old.phase is .Here | .Failed || h.phase is .Moved { s.sessions[i].route.trip = h }
+    s.refresh()
+    s.arrange()
+}
+
+pub fn heard(mut s: blud.State, move due: Due, body: str, why: str, far: str) {
+    match due {
+        .Options { thread, ticket } => {
+            if s.moves.panel.ticket != ticket || s.moves.panel.thread != thread { return }
+            s.moves.panel.ticket = 0
+            if why != "" { return s.moves.panel.why = reason(why) }
+            if !((try std.json.Cursor.new(body).field("options")) is .Ok(list) && (try list.kind()) is .Ok(.Array)) { return s.moves.panel.why = "could not read the list. try again" }
+            let all = choices(s, body)
+            s.moves.panel.picked = preferred(all, s.moves.panel.picked)
+            s.moves.panel.choices = move all
+        }
+        .Start { thread, name } => {
+            if why == "" { return accepted(mut s, thread, body) }
+            let words = "could not move to $name. ${reason(why)}"
+            if s.desk.tile(thread) is .None { blud.menu.say_by(mut s, thread, words) }
+            s.moves.errors.insert(thread.clone(), words)
+        }
+        .Cancel { thread, id } => {
+            if why != "" { return blud.menu.say_in(mut s, s.desk.tile(thread) ?? 0, reason(why)) }
+            let i = s.session(thread) ?? return
+            if s.sessions[i].route.trip.id == id && s.sessions[i].route.trip.phase is .Waiting | .Failed {
+                s.sessions[i].route.trip = Trip {}
+                let _ = s.moves.errors.shift_remove(thread)
+                let _ = s.moves.mine.shift_remove(thread)
+            }
+        }
+        .Adopt(thread) => {
+            if why != "" { return blud.menu.say_in(mut s, s.desk.tile(thread) ?? 0, reason(why)) }
+            if s.session(thread) is .Some(i) { s.sessions[i].route.limited = false }
+        }
+        .Family { thread, generation } => {
+            if why != "" || !s.up(far) || generation != (s.moves.generation.get_cloned_str(far) ?? 0) { return }
+            let list = std.json.Cursor.new(body).field("threads") ?? return
+            if !((try list.kind()) is .Ok(.Array)) { return }
+            let family = blud.lanes.family(body)
+            if family.find_index({ x => x.id == thread }) is .Some(i) {
+                if s.session(thread) is .None {
+                    let x = family[i].clone()
+                    if far != "" { blud.hosts.bring(far, mut x) }
+                    s.sessions.push(move x)
+                }
+            } else if s.session(thread) is .None { s.moves.gone.push((far.clone(), thread.clone())) }
+            s.refresh()
+            s.arrange()
+        }
+    }
+}
+
+pub fn reset(mut s: blud.State, far: str) {
+    s.moves.checked.retain { pair => pair.0 != far }
+    s.moves.gone.retain { pair => pair.0 != far }
+    let next = (s.moves.generation.get_cloned_str(far) ?? 0) + 1
+    s.moves.generation.insert(far.clone(), next)
+}
+
+pub fn removed(mut s: blud.State, far: str, gone: Vec<str>, told: Vec<str>) {
+    s.moves.gone.retain { pair => pair.0 != far || !told.contains(pair.1) }
+    for id in gone {
+        if id.starts_with("thread:import:") && !s.moves.gone.contains((far.clone(), id.clone())) { s.moves.gone.push((far.clone(), id.clone())) }
+    }
+}
+
+pub fn missing(mut s: blud.State, far: str, thread: str) -> bool {
+    if !s.up(far) || thread == "" { return false }
+    let pair = (far.clone(), thread.clone())
+    if s.moves.gone.contains(pair) { return true }
+    if !s.moves.checked.contains(pair) {
+        s.moves.checked.push(pair)
+        let generation = s.moves.generation.get_cloned_str(far) ?? 0
+        let _ = request(mut s, .Family { thread: thread.clone(), generation }, far, blud.commands.family(thread))
+    }
+    false
+}
+
+pub fn put_words(mut s: blud.State, to: str, words: str) {
+    if words == "" { return }
+    let had = s.drafts.get_cloned_str(to) ?? ""
+    let text = if had == "" { words.clone() } else { "$had\n\n$words" }
+    s.drafts.insert(to.clone(), text.clone())
+    if s.tiles.find_index({ t => t.session == to }) is .Some(i) {
+        if s.tiles[i].asking.owner == "" { s.tiles[i].draft = blud.composer.Draft.of(text) }
+        else { s.tiles[i].asking.kept = text }
+    }
+    s.due.rush(s.now)
+}
+
+priv fn carry(mut s: blud.State, from: str, to: str) {
+    if s.drafts.shift_remove(from) is .Some(words) { put_words(mut s, to, words) }
+    for w in mut s.doubts { if w.home == from { w.home = to.clone() } }
+    if s.pics.shelves.any({ f => f.home == from && !f.shots.is_empty() }) {
+        let shots = blud.attach.lift(mut s, from)
+        if !shots.is_empty() {
+            blud.attach.put_back(mut s, to, shots, "")
+            blud.attach.moved(mut s, to)
+        }
+    }
+    let id = s.desk.redirect(from, to) ?? return
+    if s.tiles.any({ t => t.session == from }) {
+        s.out.push(.Unwatch(from.clone()))
+        s.tiles.retain { t => t.session != from }
+    }
+    s.scene.unroll(id)
+    s.crews.retain { c => c.root != from }
+    s.panes.changes.retain { t => t != id }
+    s.panes.terminals.retain { t => t != id }
+    s.panes.trees.retain { t => t != id }
+    s.panes.pulls.retain { t => t != id }
+    s.panes.file.retain { t => t != id }
+    if s.read.pick is .Some(p) && p.tile == id { s.read.pick = .None }
+    if s.read.seek is .Some(q) && q.tile == id { s.read.seek = .None }
+    if s.over.on == from { s.over.on = to.clone() }
+    s.due.rush(s.now)
+}
+
+pub fn continuation(s: blud.State, from: str) -> str {
+    let at = from.clone()
+    for _ in 0..s.sessions.len() {
+        let .Some(n) = s.session(at) else { break }
+        let h = s.sessions[n].route.trip
+        if !(h.phase is .Moved) || h.next == "" { break }
+        let .Some(far) = destination(s, h.target) else { break }
+        let .Some(i) = s.session(h.next) else { break }
+        if s.sessions[i].host != far || s.sessions[i].archived_at > 0 { break }
+        at = h.next.clone()
+        if at == from { return from.clone() }
+    }
+    at
+}
+
+pub fn copy(s: blud.State, x: blud.session.Session) -> bool {
+    if x.route.hidden { return true }
+    let h = x.route.trip
+    if !(h.phase is .Moved) || h.next == "" { return false }
+    let far = destination(s, h.target) ?? return false
+    if s.session(h.next) is .Some(i) { return s.sessions[i].host == far }
+    s.up(far) && s.moves.gone.contains((far, h.next.clone()))
+}
+
+pub fn follow(mut s: blud.State) {
+    if s.hand.on { return }
+    for i in 0..s.sessions.len() {
+        if !(s.sessions[i].route.trip.phase is .Moved) { continue }
+        let from = s.sessions[i].id.clone()
+        let h = s.sessions[i].route.trip.clone()
+        if s.moves.panel.thread == from { s.moves.panel = Panel {} }
+        s.sessions[i].route.hidden = false
+        let .Some(far) = destination(s, h.target) else { continue }
+        if h.next == "" || h.next == from { continue }
+        if s.up(far) && s.moves.mine.get_cloned_str(from) == .Some(h.id.clone()) {
+            let _ = s.moves.mine.shift_remove(from)
+            adopt(mut s, h.next, far)
+        }
+        let .Some(n) = s.session(h.next) else {
+            let gone = missing(mut s, far, h.next)
+            s.sessions[i].route.hidden = gone
+            if gone && s.desk.tile(from) is .Some(_) { let _ = s.desk.prune { id => id != from } }
+            continue
+        }
+        if s.sessions[n].host != far { continue }
+        s.sessions[i].route.hidden = true
+        if s.sessions[n].archived_at > 0 { let _ = s.desk.prune { id => id != from }; continue }
+        let to = continuation(s, from)
+        if to != from { carry(mut s, from, to) }
+    }
+}
+
+namespace blud.desk
+
+pub fn Desk.redirect(mut d: Desk, from: str, to: str) -> Option<u64> {
+    let old = d.known.index_of_str_opt(from)? + 1
+    if d.known.index_of_str_opt(to) is .Some(k) {
+        let next = k + 1
+        if !d.panes.contains(old) && !d.other.contains(old) && !d.saved.any({ c => c.tile == old }) && !d.closed.any({ c => c.tile == old }) { return .None }
+        if d.panes.contains(next) && d.panes.contains(old) { d.remove(old) }
+        if d.other.contains(next) { d.other.retain { t => t != old }; d.elsewhere.retain { t => t != old } }
+        for id in mut d.panes { if id == old { id = next } }
+        for id in mut d.other { if id == old { id = next } }
+        for id in mut d.recent { if id == old { id = next } }
+        for id in mut d.elsewhere { if id == old { id = next } }
+        for id in mut d.history { if id == old { id = next } }
+        for id in mut d.past { if id == old { id = next } }
+        for c in mut d.saved { if c.tile == old { c.tile = next } }
+        for c in mut d.closed { if c.tile == old { c.tile = next } }
+        if d.board.at(next) is .Some(_) { d.board.places.retain { p => p.id != old } }
+        for p in mut d.board.places { if p.id == old { p.id = next } }
+        if d.board.seek == old { d.board.seek = next }
+        return .Some(old)
+    }
+    let names = std.mem.replace(mut d.known, Map.new())
+    for name in names.keys_view() { d.known.insert(if name == from { to.clone() } else { name.clone() }, ()) }
+    .Some(old)
+}
+
+namespace blud.moves
+
+pub struct Notice {
+    pub words: str = ""
+    pub buttons: Vec<(str, Act)> = []
+}
+
+pub fn notice(s: blud.State, thread: str, x: f32, y: f32) -> Notice {
+    let .Some(n) = s.session(thread) else { return Notice {} }
+    let one = s.sessions[n]
+    let h = one.route.trip
+    let name = h.name
+    let note = Notice {}
+    let may = s.host_for(thread).may("orchestration:operate") && !busy(s, thread)
+    match h.phase {
+        .Waiting => {
+            note.words = "moving to $name when this turn ends. sending a message keeps it here"
+            if may { note.buttons.push(("keep it here", .Cancel { thread: thread.clone(), id: h.id.clone() })) }
+        }
+        .Moving => note.words = "moving to $name"
+        .Moved => {
+            note.words = "this session continues on $name"
+            note.buttons.push(("connect", .Computers))
+        }
+        .Failed => {
+            note.words = "could not move to $name. ${reason(h.why)}"
+            if may {
+                if offered(s, one) { note.buttons.push(("try again", .Open { thread: thread.clone(), x, y })) }
+                note.buttons.push(("dismiss", .Cancel { thread: thread.clone(), id: h.id.clone() }))
+            }
+        }
+        .Here => {
+            if awaits(one) {
+                note.words = "this session came over a limited link"
+                if may { note.buttons.push((NORMAL, .Adopt(thread.clone()))) }
+            } else if s.moves.errors.get_view_str(thread) is .Some(why) {
+                note.words = why.to_owned()
+                if may {
+                    note.buttons.push(("try again", .Open { thread: thread.clone(), x, y }))
+                    note.buttons.push(("dismiss", .Cancel { thread: thread.clone(), id: "" }))
+                }
+            } else {
+                for w in s.asked.values_view() {
+                    if w is .Move(.Start { thread: id, name: to }) && id == thread { note.words = "asking $to to take this session" }
+                }
+            }
+        }
+    }
+    note
+}
+
+pub struct Row {
+    pub words: str
+    pub act: Option<Act> = .None
+    pub picked: bool = false
+    pub primary: bool = false
+}
+
+pub fn rows(s: blud.State, can_add: bool) -> Vec<Row> {
+    let p = s.moves.panel
+    let out: Vec<Row> = []
+    let .Some(i) = s.session(p.thread) else { return [Row { words: "this session is no longer available" }] }
+    let why = if !offered(s, s.sessions[i]) { "a move is no longer available" } else if p.why == "" { obstacle(s.sessions[i]) } else { p.why.clone() }
+    if why != "" {
+        out.push(Row { words: why })
+        if offered(s, s.sessions[i]) { out.push(Row { words: "try again", act: .Some(.Open { thread: p.thread.clone(), x: p.x, y: p.y }) }) }
+        return out
+    }
+    if p.ticket != 0 { return [Row { words: "asking the linked computers" }] }
+    if p.choices.is_empty() { return [Row { words: LINK }, Row { words: "computers", act: .Some(.Computers), primary: true }] }
+    out.push(Row { words: EXPLAIN })
+    for m in p.choices {
+        if available(m) {
+            out.push(Row { words: m.name.clone(), act: .Some(.Pick(m.id.clone())), picked: m.id == p.picked })
+        } else { out.push(Row { words: "${m.name}  ${reason(m.reason)}" }) }
+    }
+    let .Some(m) = p.chosen() else {
+        if !p.choices.any({ one => available(one) }) { out.push(Row { words: "try again", act: .Some(.Open { thread: p.thread.clone(), x: p.x, y: p.y }) }) }
+        return out
+    }
+    if m.asks {
+        out.push(Row { words: if m.projects.is_empty() { "add this project on ${m.name} first" } else { "choose a project on ${m.name}" } })
+        for q in m.projects { out.push(Row { words: q.1.clone(), act: .Some(.Project(q.0.clone())), picked: p.project == q.0 }) }
+        if p.project == "" {
+            if can_add { out.push(Row { words: "add the project and move", act: .Some(.Add), primary: true }) }
+            else { out.push(Row { words: "connect to ${m.name} to add a project", act: .Some(.Computers) }) }
+            return out
+        }
+    }
+    out.push(Row { words: "move to ${m.name}", act: .Some(.Start), primary: true })
+    out
+}

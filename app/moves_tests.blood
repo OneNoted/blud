@@ -1,0 +1,271 @@
+namespace blud.moves
+
+const NEXT: str = "thread:import:harbour"
+const LEFT: str = r#"{"state":"departed","handoffId":"h","environmentId":"b","label":"bamboo","threadId":"thread:import:harbour"}"#
+const CHOOSE: str = r#"{"options":[{"environmentId":"a","label":"acacia","reason":"Not answering right now."},{"environmentId":"b","label":"bamboo","reason":"Choose the destination project for this thread.","projectSelectionRequired":true}]}"#
+
+priv fn pair() -> blud.State {
+    let s = blud.State { look: blud.look.Look.of(.Dark), w: 1600.0, h: 900.0, now: 1_000_000, saves: true }
+    blud.hosts.known(mut s, [blud.far.Computer { id: "b", name: "bamboo", ways: ["https://bamboo.test"] }])
+    s.host = blud.host.Host { id: "a", can: ["peerLinks"] }
+    s.far[0].host = blud.host.Host { id: "b", can: ["peerLinks"] }
+    s.hear(.Opened)
+    s.hear(.Sessions { reset: true, projects: [], sessions: [blud.session.Session { id: "one", title: "harbour" }, blud.session.Session { id: "two", title: "notes" }], gone: [], gone_projects: [] })
+    s.hear(.Synced)
+    s.hear(.Opened, "b")
+    s.hear(.Sessions { reset: true, projects: [blud.session.Project { id: "p", title: "harbour", folder: "/harbour" }], sessions: [], gone: [], gone_projects: [] }, "b")
+    s.hear(.Synced, "b")
+    s.out = []
+    s
+}
+
+priv fn arrive(mut s: blud.State, archived: i64 = 0) {
+    s.hear(.Sessions { reset: false, projects: [], sessions: [blud.session.Session { id: NEXT, project: "p", title: "harbour", route: Route { limited: true }, archived_at: archived }], gone: [], gone_projects: [] }, "b")
+}
+
+priv fn depart(mut s: blud.State) {
+    let x = s.sessions[0].clone()
+    x.route.trip = read(std.json.Cursor.new(LEFT)) ?? return
+    s.hear(.Sessions { reset: false, projects: [], sessions: [x], gone: [], gone_projects: [] })
+}
+
+test "partial session updates preserve the move until it is explicitly cleared" {
+    let r = Route {}
+    r.absorb(std.json.Cursor.new(r#"{"handoffBlocked":true,"linkOrigin":{"access":"approval-required"},"handoff":{"state":"pending","label":"bamboo","handoffId":"h"}}"#))?
+    r.absorb(std.json.Cursor.new("{}"))?
+    assert r.blocked && r.limited && r.trip.phase is .Waiting && r.trip.id == "h"
+    r.absorb(std.json.Cursor.new(r#"{"handoffBlocked":false,"linkOrigin":{"adopted":true},"handoff":{"state":"departing"}}"#))?
+    assert !r.blocked && !r.limited && r.trip.phase is .Moving
+    r.absorb(std.json.Cursor.new(r#"{"handoff":null,"linkOrigin":null}"#))?
+    assert r == Route {}
+}
+
+test "the menu respects the source computer and keeps temporary obstacles visible" {
+    let s = pair()
+    assert offered(s, s.sessions[0])
+    s.host.rights = .Some(["orchestration:read"])
+    assert !offered(s, s.sessions[0])
+    s.host.rights = .None
+    s.host.hear(r#"{"environment":{"capabilities":{"peerLinks":true}},"managedPolicy":{"limits":{"linkedEnvironments":false}}}"#)
+    assert !offered(s, s.sessions[0])
+    s.host.links_disabled = false
+    s.sessions[0].run = .Running
+    assert blud.menu.rows(s, .Session { id: "one", tile: 0 }).any({ r => r.what is .Move && r.key == "wait for this turn to end" })
+    open(mut s, "one", 1.0, 2.0)
+    assert rows(s, false)[0].words == "wait for this turn to end" && s.out.is_empty()
+    s.sessions[0].run = .Idle
+    s.sessions[0].chores = [blud.session.Chore { kind: "subagent" }]
+    assert obstacle(s.sessions[0]).contains("helper")
+    s.sessions[0].chores = []
+    s.sessions[0].route.blocked = true
+    assert obstacle(s.sessions[0]) != ""
+    s.sessions[0].route.trip.phase = .Waiting
+    assert !offered(s, s.sessions[0])
+    s.sessions[0].route.trip.phase = .Failed
+    assert offered(s, s.sessions[0])
+}
+
+test "a late list cannot replace the current one and a missing link leads to computers" {
+    let s = pair()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    open(mut s, "one", 1.0, 2.0)
+    let first = s.moves.panel.ticket
+    open(mut s, "two", 3.0, 4.0)
+    s.hear(.Reply { ticket: first, body: CHOOSE })
+    assert s.moves.panel.choices.is_empty() && s.moves.panel.ticket != 0
+    s.hear(.Reply { ticket: s.moves.panel.ticket, body: r#"{"options":[]}"# })
+    assert rows(s, false)[0].words == LINK && rows(s, false)[1].act == .Some(.Computers)
+    on(mut s, .Computers, mut cmds)
+    assert s.calls.any({ m => m is .Settings(.Computers) }) && s.moves.panel.thread == ""
+}
+
+test "choosing a project sends its id to the source computer and explains the unavailable computer" {
+    let s = pair()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    open(mut s, "one", 0.0, 0.0)
+    s.hear(.Reply { ticket: s.moves.panel.ticket, body: CHOOSE })
+    assert s.moves.panel.picked == "b" && rows(s, true)[1].words.contains("no answer")
+    assert rows(s, true).any({ r => r.act == .Some(.Add) })
+    on(mut s, .Pick("a"), mut cmds)
+    on(mut s, .Start, mut cmds)
+    assert !busy(s, "one")
+    on(mut s, .Project("p"), mut cmds)
+    on(mut s, .Start, mut cmds)
+    assert busy(s, "one") && s.moves.panel.thread == ""
+    assert s.out.any({ e => e is .Fly { tag, payload, .. } && tag == "threadHandoff.start" && payload.contains("\"projectId\":\"p\"") && !payload.contains("turnItemId") && blud.hosts.whither(s, e) == "" })
+    assert blud.commands.move_to("one", "request", "b", "").payload.contains("\"turnItemId\":\"request\"")
+}
+
+test "a new project on the chosen computer continues the same move" {
+    let s = pair()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    open(mut s, "one", 0.0, 0.0)
+    s.hear(.Reply { ticket: s.moves.panel.ticket, body: CHOOSE })
+    on(mut s, .Add, mut cmds)
+    assert s.work.project.open && s.work.project.mode is .Clone && s.moves.adding.thread == "one"
+    assert added(mut s, "fresh")
+    assert s.out.any({ e => e is .Fly { tag, payload, .. } && tag == "threadHandoff.start" && payload.contains("\"projectId\":\"fresh\"") })
+}
+
+test "pending moves allow messages and only the right move can be cancelled" {
+    let s = pair()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    accepted(mut s, "one", r#"{"state":"pending","handoffId":"h","environmentId":"b","label":"bamboo"}"#)
+    let n = notice(s, "one", 0.0, 0.0)
+    assert !closed(s, "one") && n.words.contains("sending a message keeps it here") && n.buttons[0].0 == "keep it here"
+    on(mut s, .Cancel { thread: "one", id: "old" }, mut cmds)
+    assert !busy(s, "one")
+    on(mut s, n.buttons[0].1.clone(), mut cmds)
+    assert s.out.any({ e => e is .Fly { tag, payload, .. } && tag == "threadHandoff.cancel" && payload.contains("\"handoffId\":\"h\"") })
+    s.hear(.Reply { ticket: s.tickets, body: "null" })
+    assert s.sessions[0].route.trip.phase is .Here && s.moves.mine.is_empty()
+    s.sessions[0].route.trip = read(std.json.Cursor.new(r#"{"state":"failed","label":"bamboo","handoffId":"h","lastError":"Not answering right now."}"#))?
+    let failed = notice(s, "one", 0.0, 0.0)
+    assert failed.words.contains("no answer") && failed.buttons[0].0 == "try again" && failed.buttons[1].0 == "dismiss"
+}
+
+test "an external move replaces a pane in place on both desks with the draft at the end" {
+    for canvas in [false, true] {
+        let s = pair()
+        let other = s.desk.open("two")
+        let tile = s.desk.open("one", true)
+        s.desk.cuts = [0.63]
+        s.arrange()
+        if canvas { s.desk.switch(); let _ = s.desk.open("two"); let _ = s.desk.open("one"); s.arrange() }
+        let places = s.desk.board.places.clone()
+        let panes = s.desk.panes.clone()
+        let cuts = s.desk.cuts.clone()
+        put_words(mut s, "one", "do not send")
+        s.sessions[0].route.trip.phase = .Moving
+        s.paste(tile, "not now")
+        s.post(s.tile_at(tile) ?? 0, true)
+        assert s.drafts.get_cloned_str("one") == .Some("do not send") && !s.out.any({ e => e is .Send { .. } })
+        depart(mut s)
+        assert closed(s, "one") && s.sessions[0].listed() && notice(s, "one", 0.0, 0.0).buttons[0].0 == "connect"
+        arrive(mut s)
+        assert !s.sessions[0].listed() && s.sessions[2].listed() && s.desk.tile(NEXT) == .Some(tile)
+        assert s.desk.panes == panes && s.desk.tile("two") == .Some(other) && s.desk.cuts == cuts
+        assert s.desk.board.places == places && !s.drafts.contains("one") && s.drafts.get_cloned_str(NEXT) == .Some("do not send")
+        assert s.tile_at(tile) is .Some(i) && s.tiles[i].draft.full() == "do not send" && s.tiles[i].flow.stuck
+        assert notice(s, NEXT, 0.0, 0.0).buttons[0].0 == NORMAL && !busy(s, NEXT)
+        assert !s.calls.any({ c => c is .Unhand })
+    }
+}
+
+test "only a move accepted here is adopted automatically even if the shell came first" {
+    let s = pair()
+    arrive(mut s)
+    depart(mut s)
+    assert !busy(s, NEXT)
+    accepted(mut s, "one", r#"{"state":"pending","handoffId":"h","label":"bamboo"}"#)
+    s.refresh()
+    assert s.out.any({ e => e is .Fly { tag, .. } && tag == "threadHandoff.adopt" && blud.hosts.whither(s, e) == "b" })
+    s.hear(.Reply { ticket: s.tickets, body: "null" }, "b")
+    assert !awaits(s.sessions[2])
+}
+
+test "an archive or confirmed removal hides the copy but an unknown continuation does not" {
+    let s = pair()
+    depart(mut s)
+    assert s.sessions[0].listed()
+    let earlier = s.tickets
+    s.hear(.Lost { why: "asleep", retry_ms: 10 }, "b")
+    s.hear(.Synced, "b")
+    s.hear(.Reply { ticket: earlier, body: r#"{"threads":[]}"# }, "b")
+    assert s.sessions[0].listed()
+    let generation = s.moves.generation.get_cloned_str("b") ?? 0
+    heard(mut s, .Family { thread: NEXT, generation }, r#"{"threads":[]}"#, "", "b")
+    assert !s.sessions[0].listed()
+    s.hear(.Lost { why: "asleep", retry_ms: 10 }, "b")
+    assert s.sessions[0].listed()
+    s.hear(.Synced, "b")
+    arrive(mut s, 9)
+    assert !s.sessions[0].listed() && !s.sessions[2].listed()
+    s.hear(.Sessions { reset: false, projects: [], sessions: [], gone: [NEXT], gone_projects: [] }, "b")
+    assert !s.sessions[0].listed()
+}
+
+test "an offline send keeps its original id and is restored once only on refusal" {
+    for arrived in [true, false] {
+        let s = pair()
+        s.net = .Lost("away")
+        let ticket = s.expect(.Send(blud.attach.Parcel { home: "one", text: "waiting", id: "m" }))
+        blud.flight.takes_off(mut s, ticket, .Send { thread: "one", text: "waiting", steer: true, ticket, id: "m" }, "orchestration.dispatchCommand", r#"{"threadId":"one","commandId":"c"}"#)
+        arrive(mut s)
+        depart(mut s)
+        assert s.flights.len() == 1 && s.flights[0].thread == "one" && s.flights[0].id == "m" && s.flights[0].far == ""
+        put_words(mut s, NEXT, "later")
+        if arrived { s.hear(.Reply { ticket, body: "null" }) }
+        else { s.hear(.Failure { ticket, tag: "refused", why: "moved" }) }
+        s.refresh()
+        s.refresh()
+        assert s.flights.is_empty() && !s.out.any({ e => e is .Send { .. } })
+        assert s.drafts.get_cloned_str(NEXT) == .Some(if arrived { "later" } else { "waiting\n\nlater" })
+    }
+}
+
+test "the continuation replaces a pane even if it has been open before" {
+    let s = pair()
+    arrive(mut s)
+    let _ = s.desk.open(NEXT)
+    let _ = s.desk.open("one")
+    let other = s.desk.open("two", true)
+    s.desk.cuts = [0.57]
+    s.arrange()
+    depart(mut s)
+    s.refresh()
+    assert s.desk.panes.len() == 2 && s.desk.panes[1] == other && s.desk.cuts == [0.57]
+    assert s.desk.session(s.desk.panes[0]) == NEXT && s.desk.tile("one") is .None
+}
+
+test "a departed session is absent from search, waiting counts and notifications" {
+    let s = pair()
+    s.sessions[0].run = .Failed
+    s.sessions[0].finished = s.now
+    arrive(mut s)
+    depart(mut s)
+    assert !s.entries().any({ e => e.session == "one" })
+    assert s.entries().any({ e => e.session == NEXT })
+    assert !s.lists.waiting.contains(0) && s.lists.kept == 2
+    s.active = false
+    s.bell.due = ["one"]
+    s.bell.since = 1
+    assert blud.tell.take(mut s) is .None
+}
+
+test "a failed start can be retried or dismissed without cancelling another move" {
+    let s = pair()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    heard(mut s, .Start { thread: "one", name: "bamboo" }, "", "bamboo did not answer at its address", "")
+    let why = notice(s, "one", 0.0, 0.0)
+    assert why.words == "could not move to bamboo. no answer. check the connection and try again"
+    on(mut s, why.buttons[1].1.clone(), mut cmds)
+    assert notice(s, "one", 0.0, 0.0).words == "" && !busy(s, "one")
+    arrive(mut s)
+    let n = notice(s, NEXT, 0.0, 0.0)
+    on(mut s, n.buttons[0].1.clone(), mut cmds)
+    assert busy(s, NEXT)
+    s.hear(.Reply { ticket: s.tickets, body: "null" }, "b")
+    assert notice(s, NEXT, 0.0, 0.0).words == ""
+}
+
+namespace blud.ask
+
+test "a request from the agent keeps its own id while the turn is running" {
+    let s = desk(whole([], []))
+    s.host.can.push("peerLinks")
+    let card = r#""type":"handoff_request","handoffStatus":"pending","continuationPrompt":"read the log""#
+    heard_as(mut s, "s7", whole([local(row("move", 1, card))], []))
+    press(mut s, .Unfold)
+    rest(mut s)
+    let i = at(s)
+    let a = s.tiles[i].asking.front.clone()
+    assert a.kind is .Move
+    s.hear(.Reply { ticket: s.tickets, body: r#"{"options":[{"environmentId":"b","label":"bamboo","projectSelectionRequired":true,"projectChoices":[{"id":"p","title":"harbour","workspaceRoot":"/harbour"}]}]}"# })
+    assert s.tiles[i].asking.machine == "b"
+    press(mut s, .Project { key: a.key.clone(), id: "p" })
+    press(mut s, .Go(a.key.clone()))
+    assert jobs(s).any({ j => j is .MoveTo { row, machine, project, .. } && row == "move" && machine == "b" && project == "p" })
+    s.hear(.Reply { ticket: s.tiles[i].asking.ticket, body: r#"{"state":"pending","handoffId":"h","environmentId":"b","label":"bamboo"}"# })
+    assert blud.moves.notice(s, "s7", 0.0, 0.0).words.contains("when this turn ends")
+}

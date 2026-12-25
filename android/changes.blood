@@ -1,14 +1,18 @@
 namespace droid
 
-@derive(Copy, Eq, Show)
-pub enum DiffReach { Session, Turn, Loose }
-
-const REACHES: [(DiffReach, str); 3] = [(.Session, "this session"), (.Turn, "last turn"), (.Loose, "uncommitted")]
+const REACHES: [(blud.changes.Reach, str); 3] = [(.Session, "this session"), (.Turn, "last turn"), (.Loose, "uncommitted")]
 const CHANGE_ROW: f32 = 44.0
 const DIFF_LINE: f32 = 20.0
 
 pub struct Work {
-    pub reach: DiffReach = .Session
+    pub compare: blud.changes.Compare = blud.changes.Compare {}
+    pub menu_ticket: u64 = 0
+    pub file_ticket: u64 = 0
+    pub pairs: Vec<blud.changes.Pair> = []
+    pub side: blud.changes.Side = .Both
+    pub cols: u64 = 0
+    pub split: bool = false
+    pub reach: blud.changes.Reach = .Session
     pub patch: blud.diff.Patch = blud.diff.Patch {}
     pub stamp: str = ""
     pub asked: str = ""
@@ -32,40 +36,51 @@ pub fn Work.take(mut w: Work, body: str) {
     if w.paper != "" { return w.take_paper(body) }
     w.asked = ""
     w.ready = true
-    let .Ok(all) = try blud.changes.read_diff(body, w.reach is .Loose) else {
-        w.trouble = "t3 code sent the changes in a way blud can not read"
+    let .Ok(patch) = try blud.changes.read_preview(body, w.reach, mut w.compare) else {
+        w.trouble = "could not read these changes"
         return
     }
-    let p = blud.diff.Patch {}
-    for one in all {
-        if one.1 == "" { continue }
-        let more = blud.diff.read(one.1.clone())
-        more.under(0, one.0)
-        more.cut = more.cut || one.2
-        if p.files.is_empty() { p = more } else { p.add(more) }
-    }
-    w.patch = p
+    w.patch = move patch
     w.trouble = ""
+    w.unfolds = 0
+    w.file_ticket = 0
+    w.compare.loading = ""
+    w.noted = []
 }
 
 pub fn Phone.ask_changes(mut p: Phone) {
     let .Some(i) = p.tile() else { return }
+    if p.work.paper != "" || p.work.mark.is_some() { return }
     let turn: u64 = 0
-    for c in p.s.tiles[i].thread.checkpoints { if c.state != "stale" { turn = std.num.max(turn, c.ordinal) } }
+    let mark = ""
+    for c in p.s.tiles[i].thread.checkpoints {
+        if c.state != "stale" && c.ordinal >= turn { turn = c.ordinal; mark = "${c.id} ${c.state}" }
+    }
     let folder = p.s.folder(p.on)
-    let mark = if p.s.repos.get_view_str(folder) is .Some(r) { "${r.files} ${r.added} ${r.removed} ${r.branch}" } else { "" }
-    if turn == 0 && !(p.work.reach is .Loose) { p.work.reach = .Loose }
-    let stamp = match p.work.reach {
-        .Session => "session $turn"
-        .Turn => "turn $turn"
-        .Loose => "loose $mark"
+    let reach = p.work.reach
+    if reach is .Session | .Turn && turn == 0 {
+        p.work.ready = p.s.tiles[i].thread.loaded
+        if p.work.ready { p.work.patch = blud.diff.Patch {} }
+        return
+    }
+    if reach is .Branch | .Commit | .Loose {
+        if folder == "" { p.work.trouble = "no project folder"; return }
+        if p.s.repos.get_view_str(folder) is .Some(r) {
+            if !r.git { p.work.trouble = "this folder is not a git repository"; return }
+            mark = "${r.digest} ${r.files} ${r.added} ${r.removed} ${r.branch} ${r.ahead} ${r.past_default}"
+        }
+    }
+    let stamp = "$reach $mark ${p.work.compare.base} ${p.work.compare.commit} ${p.work.compare.ignore}"
+    if !p.online() {
+        p.work.asked = ""
+        p.work.stamp = ""
+        p.work.ticket = 0
+        return
     }
     if p.work.stamp == stamp || p.work.asked == stamp { return }
-    if p.work.reach is .Loose && folder == "" { return }
-    let call = match p.work.reach {
-        .Session => blud.commands.full_diff(p.on, turn)
-        .Turn => blud.commands.turn_diff(p.on, turn)
-        .Loose => blud.commands.loose_diff(folder)
+    let call = match reach {
+        .Session | .Turn => blud.changes.checkpoint(p.on, reach, turn, p.work.compare.ignore)
+        _ => blud.changes.preview(folder, reach, p.work.compare)
     }
     p.work.asked = stamp.clone()
     p.work.stamp = stamp
@@ -75,12 +90,15 @@ pub fn Phone.ask_changes(mut p: Phone) {
 
 pub fn Phone.open_file(mut p: Phone, n: u64) {
     if n >= p.work.patch.files.len() { return }
+    if p.work.patch.files[n].deferred { return p.compare(.Load(n)) }
     p.unmark()
     p.work.patch.ink(n)
+    p.work.split = false
     p.work.down = 0.0
     p.work.aside = 0.0
     p.file = 0.0
     p.push(.File(n))
+    p.pair_file()
 }
 
 priv fn Phone.file_on(p: Phone) -> u64 { if p.top() is .File(n) { n } else { 0 } }
@@ -96,11 +114,14 @@ pub fn Phone.let_file(mut p: Phone, vx: f32) {
         p.swap.hold(x * (if by == 0 { 1.0 } else { 0.35 }))
         return p.swap.go(0.0, vx, SNAP, p.clock)
     }
+    if p.work.patch.files[to.to_u64()].deferred { return p.stays("load this file from the list") }
     p.unmark()
     p.pages[p.pages.len() - 1] = .File(to.to_u64())
     p.work.patch.ink(to.to_u64())
     p.work.down = 0.0
     p.work.aside = 0.0
+    p.work.split = false
+    p.pair_file()
     p.acts.push(.Buzz(1))
     p.swap.hold(x + w * by.to_f32())
     p.swap.go(0.0, vx, SNAP, p.clock)
@@ -119,7 +140,7 @@ pub fn Phone.work_most(p: Phone) -> f32 {
     let room = p.h - p.work_top() - p.edges.bottom
     if p.top() is .File(n) {
         if n >= p.work.patch.files.len() { return 0.0 }
-        return std.num.max((p.work.patch.files[n].to - p.work.patch.files[n].from).to_f32() * DIFF_LINE + 40.0 + (if p.remarks() is .Some(_) { p.remark_h() + p.low() } else { 0.0 }) - room, 0.0)
+        return std.num.max(p.work.file_lines(n).to_f32() * DIFF_LINE + 40.0 + (if p.remarks() is .Some(_) { p.remark_h() + p.low() } else { 0.0 }) - room, 0.0)
     }
     std.num.max(p.work.patch.files.len().to_f32() * CHANGE_ROW + 40.0 + p.work_foot() - room, 0.0)
 }
@@ -152,7 +173,15 @@ pub fn changes(mut v: ui.View<Msg>, p: Phone, x0: f32) {
         let top = p.edges.top + 102.0
         layer(mut v, "files", 0.0, top, w, p.h - top, ui.Style { clip_children: true }) { mut v =>
             let y = 6.0 - p.work.at + (if p.top() is .Changes { p.sag(true) } else { 0.0 })
-            if p.work.trouble != "" { slim(mut v, p.work.trouble, l.red, pad, y + 6.0) } else if !p.work.ready { slim(mut v, "reading what changed", l.faint, pad, y + 6.0) } else if p.work.patch.files.is_empty() { slim(mut v, "nothing changed", l.quiet, pad, y + 6.0) }
+            let empty = if !p.online() { "computer offline" } else if p.work.trouble != "" { p.work.trouble.clone() } else if !p.work.ready { "reading what changed" } else if !p.work.patch.files.is_empty() { "" } else if p.work.reach is .Branch && p.work.compare.resolved == "" { "no base found. choose a branch" } else { "nothing changed" }
+            if empty != "" {
+                slim(mut v, ui.tokens.fit(empty, cells(w - 2.0 * pad, SLIM), .Right), l.quiet, pad, y + 6.0)
+                y += 32.0
+                if p.work.trouble != "" {
+                    press(mut v, l, "retry", "try again", pad, y, 108.0, .Plain, true, .Compare(.Retry))
+                    y += 48.0
+                }
+            }
             for n in 0..p.work.patch.files.len() {
                 let f = p.work.patch.files[n]
                 if y + CHANGE_ROW > 0.0 && y < p.h - top {
@@ -167,7 +196,7 @@ pub fn changes(mut v: ui.View<Msg>, p: Phone, x0: f32) {
                             let name = if cut == 0 { f.path.clone() } else { f.path[cut + 1..].clone() }
                             let folder = if cut == 0 { "" } else { f.path[..cut].clone() }
                             put(mut v, ui.tokens.fit(name, cells(w - pad * 2.0 - nw - 10.0, BODY), .Right), blud.look.TEXT, 14.0, l.text, pad, 3.0)
-                            slim(mut v, ui.tokens.fit(if folder == "" { f.note } else { folder }, cells(w - pad * 2.0, SLIM), .Left), l.faint, pad, 22.0)
+                            slim(mut v, ui.tokens.fit(if p.work.compare.loading == f.path { "loading" } else if f.deferred { "load file" } else if f.note == "" { folder.clone() } else if folder == "" { f.note.clone() } else { "$folder, ${f.note}" }, cells(w - pad * 2.0, SLIM), .Left), l.faint, pad, 22.0)
                             slim(mut v, plus, l.plus, w - pad - nw, 4.5)
                             slim(mut v, minus, l.red, w - pad - wide(minus, SLIM), 4.5)
                         }
@@ -175,7 +204,7 @@ pub fn changes(mut v: ui.View<Msg>, p: Phone, x0: f32) {
                 }
                 y += CHANGE_ROW
             }
-            if p.work.patch.cut { slim(mut v, "the rest is too long to show here", l.faint, pad, y + 8.0) }
+            if p.work.patch.cut && !p.work.patch.files.any({ f => f.deferred }) { slim(mut v, "the rest is too long to show here", l.faint, pad, y + 8.0) }
         }
         acts(mut v, p, w)
         layer(mut v, "head", 0.0, 0.0, w, top, ui.Style { bg: .Some(l.desk) }) { mut v =>
@@ -189,14 +218,10 @@ pub fn changes(mut v: ui.View<Msg>, p: Phone, x0: f32) {
                 slim(mut v, " -${p.work.patch.removed}", l.red, pad + 34.0 + wide(said, SLIM) + wide(" +${p.work.patch.added}", SLIM), p.edges.top + 33.0)
             }
             tap(mut v, "back", 0.0, p.edges.top, 60.0, 52.0, if p.split() > 0.0 { "back to the inbox" } else { "back to the session" }, .Back)
-            let x = pad
-            for r in REACHES {
-                let on = p.work.reach == r.0
-                slim(mut v, r.1, if on { l.text } else { l.faint }, x, p.edges.top + 66.0)
-                if on { underline(mut v, p.s, "reach", v.spring("reach x", x, blud.GLIDE), p.edges.top + 85.0, wide(r.1, SLIM)) }
-                tap(mut v, r.1, x - 9.0, p.edges.top + 54.0, wide(r.1, SLIM) + 18.0, TARGET, r.1, .Reach(r.0))
-                x += wide(r.1, SLIM) + 20.0
-            }
+            let label = blud.changes.description(p.work.reach, p.work.compare)
+            let shown = if p.work.compare.ignore { "$label, whitespace hidden" } else { label }
+            slim(mut v, ui.tokens.fit(shown, cells(w - pad * 2.0 - 100.0, SLIM), .Right), l.text, pad, p.edges.top + 66.0)
+            press(mut v, l, "compare", "compare", w - pad - 92.0, p.edges.top + 53.0, 92.0, .Plain, true, .Compare(.Menu(.Options)))
         }
     }
 }
@@ -211,6 +236,7 @@ priv fn last_slash(path: str) -> u64 {
 }
 
 pub fn Phone.aside_most(p: Phone) -> f32 {
+    if p.work.split { return 0.0 }
     let .File(n) = p.top() else { return 0.0 }
     if n >= p.work.patch.files.len() { return 0.0 }
     std.num.max(file_cols(p, n).to_f32() * SLIM + 24.0 - (p.leaf_w() - p.work.patch.digits.to_f32() * SLIM - 12.0), 0.0)
@@ -241,6 +267,7 @@ priv fn one_file(mut v: ui.View<Msg>, p: Phone, n: u64, x0: f32, live: bool) {
         let from = std.num.min(f.from + (first / DIFF_LINE).floor().to_u64(), f.to)
         let to = std.num.min(from + (room / DIFF_LINE).ceil().to_u64() + 2, f.to)
         layer(mut v, "code", 0.0, top, w, room, ui.Style { clip_children: true }) { mut v =>
+            if live && p.work.split { return split_file(mut v, p, y0, w, room) }
             for k in from..to {
                 let r = p.work.patch.rows[k]
                 let y = y0 + (k - f.from).to_f32() * DIFF_LINE
@@ -267,30 +294,20 @@ priv fn one_file(mut v: ui.View<Msg>, p: Phone, n: u64, x0: f32, live: bool) {
                         slim(mut v, if p.work.unfolds > 0 && p.work.folded == k { "reading these lines" } else if words == "" { "show unchanged lines" } else { words }, l.quiet, 4.0, y)
                         continue
                     }
-                    if !f.inked || r.ink_to <= r.ink_from {
-                        put(mut v, words, blud.look.SIDE, 13.0, l.body, x, y, DIFF_LINE)
-                        continue
-                    }
-                    let done = r.from
-                    for q in r.ink_from..r.ink_to {
-                        let i = p.work.patch.inks[q]
-                        let (a, b) = (r.from + i.from, std.num.min(r.from + i.to, r.to))
-                        if a > done { piece(mut v, p, r.from, done, a, l.body, x, y) }
-                        piece(mut v, p, r.from, a, b, role(l, i.role), x, y)
-                        done = std.num.max(done, b)
-                    }
-                    if done < r.to { piece(mut v, p, r.from, done, r.to, l.body, x, y) }
+                    code_part(mut v, p, k, 0, words.len(), x, y)
                 }
             }
         }
-        if live && p.work.paper == "" {
+        if live && !p.work.split && p.work.paper == "" {
             layer(mut v, "touch", 0.0, top, w, room, ui.Style { clip_children: true }) { mut v =>
                 for k in from..to { tap(mut v, "line$k", 0.0, y0 + (k - f.from).to_f32() * DIFF_LINE, w, DIFF_LINE, p.work.patch.words(k).to_owned(), .Mark(k)) }
             }
         }
-        if p.work.patch.cut && n + 1 == p.work.patch.files.len() && to == f.to { slim(mut v, "the rest is too long to show here", l.faint, pad, top + y0 + (f.to - f.from).to_f32() * DIFF_LINE + 8.0) }
+        if (f.note.contains("too large") || p.work.patch.cut && !f.deferred && n + 1 == p.work.patch.files.len()) && to == f.to { slim(mut v, "the rest is too long to show here", l.faint, pad, top + y0 + p.work.file_lines(n).to_f32() * DIFF_LINE + 8.0) }
         file_head(mut v, p, f.path, w)
         if p.work.paper != "" { return }
+        if w >= 840.0 { press(mut v, l, "columns", if p.work.split { "one column" } else { "side by side" }, w - pad - 134.0, p.edges.top + 8.0, 134.0, .Plain, true, .Compare(.Split)) }
+        if f.from == f.to { slim(mut v, if f.note == "" { "no text changes" } else { f.note }, l.quiet, pad, top + 8.0) }
         let count = "${n + 1} of ${p.work.patch.files.len()}"
         slim(mut v, count, l.faint, pad + 34.0, p.edges.top + 30.0)
         let x = pad + 34.0 + wide(count, SLIM) + 12.0
@@ -306,7 +323,7 @@ pub fn file_head(mut v: ui.View<Msg>, p: Phone, path: str, w: f32) {
     layer(mut v, "head", 0.0, 0.0, w, p.edges.top + 58.0, ui.Style { bg: .Some(l.desk) }) { mut v =>
         back_sign(mut v, p, pad - 2.0, p.edges.top + 8.0 + 2.0)
         let cut = last_slash(path)
-        let room = w - pad * 2.0 - 34.0 - (if paper { 70.0 } else { 0.0 })
+        let room = w - pad * 2.0 - 34.0 - (if paper { 70.0 } else if w >= 840.0 { 144.0 } else { 0.0 })
         if paper {
             body(mut v, ui.tokens.fit(if cut == 0 { path } else { path[cut + 1..].clone() }, cells(room, BODY), .Right), l.text, pad + 34.0, p.edges.top + 6.0)
             slim(mut v, ui.tokens.fit(if cut == 0 { "in the project" } else { path[..cut].clone() }, cells(room, SLIM), .Left), l.faint, pad + 34.0, p.edges.top + 30.0)

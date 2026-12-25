@@ -1,0 +1,178 @@
+namespace blud.changes
+
+const PAGE: u64 = 6
+
+priv fn choose_msg(c: Sheet, move a: Select) -> blud.Msg { .Work(.Changes { tile: c.tile, act: .Select(a) }) }
+
+priv fn request(mut s: blud.State, i: u64, move purpose: Purpose, stamp: str, move call: blud.commands.Call) {
+    let thread = s.work.changes[i].session.clone()
+    let far = s.far_of(thread)
+    blud.work.ask(mut s, .Changes(.Request { thread, purpose, stamp: stamp.clone(), call }), far)
+}
+
+priv fn list_choices(mut s: blud.State, i: u64) {
+    let session = s.work.changes[i].session.clone()
+    let folder = s.folder(session)
+    if !s.up_for(session) || folder == "" {
+        s.work.changes[i].compare.why = if folder == "" { "no project folder" } else { "computer offline" }
+        return
+    }
+    let stamp = "list ${s.ticket()}"
+    s.work.changes[i].compare.asking = stamp.clone()
+    let call = s.work.changes[i].compare.list(folder)
+    request(mut s, i, .Choices, stamp, call)
+}
+
+priv fn select(mut s: blud.State, i: u64, move a: Select) {
+    let session = s.work.changes[i].session.clone()
+    let reach = s.work.changes[i].reach
+    match a {
+        .Menu(menu) => {
+            s.work.changes[i].compare.start(menu)
+            if menu is .Bases | .Commits { list_choices(mut s, i) }
+        }
+        .Search(q) => {
+            s.work.changes[i].compare.start(.Bases, q)
+            list_choices(mut s, i)
+        }
+        .Page(by) => {
+            let at = s.work.changes[i].compare.at
+            let next = std.num.max(at.to_i64() + by, 0).to_u64()
+            let c = s.work.changes[i].compare
+            if next >= c.rows.len() && !(c.more && c.menu is .Bases) { return }
+            s.work.changes[i].compare.at = next
+            if next >= s.work.changes[i].compare.rows.len() { list_choices(mut s, i) }
+        }
+        .Load(k) => {
+            let c = s.work.changes[i]
+            if k >= c.patch.files.len() || !c.patch.files[k].deferred || c.compare.loading != "" || c.late { return }
+            let f = c.patch.files[k].clone()
+            let call = preview(s.folder(session), reach, c.compare, .Some(f.clone()))
+            let stamp = c.shown.clone()
+            s.work.changes[i].compare.loading = f.path.clone()
+            s.work.changes[i].rev += 1
+            s.work.changes[i].trouble = ""
+            request(mut s, i, .File(f.path.clone()), stamp, call)
+        }
+        .Split => {
+            s.work.changes[i].compare.start(.Closed)
+            let tile = s.work.changes[i].tile.saturating_sub(SHEET)
+            if s.work.review.split && !s.work.changes[i].lay.split && s.panes.widths.contains(tile) {
+                let _ = s.panes.widths.remove(tile)
+                return s.arrange()
+            }
+            s.work.review.split = !s.work.review.split
+            for k in 0..s.work.changes.len() {
+                s.halt_changes(k)
+                reflow(mut s.work.changes[k], s.work.review.split)
+            }
+            s.due.touch(s.now)
+        }
+        _ => {
+            let prefs = std.mem.replace(mut s.work.review, Review {})
+            let to = s.work.changes[i].compare.choose(a.clone(), mut prefs, session, reach)
+            s.work.review = move prefs
+            s.work.changes[i].turn_to(to, s.scene.now)
+            if a is .Base(_) | .Commit(_) { s.work.changes[i].ready = false; s.work.changes[i].late = true; s.work.changes[i].since = s.scene.now }
+            s.work.changes[i].shown = ""
+            s.work.changes[i].asked = ""
+            s.work.changes[i].trouble = ""
+            s.work.changes[i].compare.loading = ""
+            s.due.touch(s.now)
+        }
+    }
+}
+
+priv fn special(mut c: Sheet, j: Job, body: str, why: str, now: i64) -> bool {
+    let .Request { purpose, stamp, .. } = j else { return false }
+    match purpose {
+        .Choices => {
+            if stamp != c.compare.asking { return true }
+            c.compare.asking = ""
+            if why != "" { c.compare.why = blud.start.first(why) }
+            else if (try c.compare.receive(body, now)).is_err() { c.compare.why = "could not read the list" }
+        }
+        .File(path) => {
+            if stamp != c.shown || c.compare.loading != path { return true }
+            c.compare.loading = ""
+            c.rev += 1
+            if why != "" { c.trouble = blud.start.first(why); return true }
+            let next = read_preview(body, c.reach, mut c.compare, true) ?? { c.trouble = "could not read the file"; return true }
+            let patch = std.mem.replace(mut c.patch, blud.diff.Patch {})
+            if !loaded(mut patch, path, move next) {
+                c.trouble = "the file changed. try again"
+                c.patch = move patch
+                return true
+            }
+            c.patch = move patch
+            c.loosen()
+            c.arrange()
+            c.settle()
+        }
+        .Context(_) | .Preview => return false
+    }
+    true
+}
+
+priv fn menu_key(c: Sheet, e: ui.InputEvent) -> Option<Act> {
+    let m = c.compare.menu
+    let query = c.compare.query.clone()
+    match e.kind {
+        .Key { key: .Escape, .. } => .Some(.Select(.Menu(.Closed)))
+        .Key { key: .Backspace, .. } if m is .Bases && query != "" => .Some(.Select(.Search(query[..query.floor_char_boundary(query.len() - 1)].clone())))
+        .Key { key: .Enter, .. } if c.compare.rows.len() > c.compare.at => {
+            let choice = c.compare.rows[c.compare.at]
+            .Some(.Select(if m is .Bases { .Base(choice.key.clone()) } else { .Commit(choice.clone()) }))
+        }
+        .Text { text } if m is .Options && !e.mods.cmd => by_letter(text)
+        .Text { text } if m is .Bases && !e.mods.cmd => .Some(.Select(.Search("$query$text")))
+        .Key { key: .Down, .. } => .Some(.Select(.Page(1)))
+        .Key { key: .Up, .. } => .Some(.Select(.Page(-1)))
+        .Down { .. } => .Some(.Select(.Menu(.Closed)))
+        _ => .None
+    }
+}
+
+priv fn option(mut v: ui.View<blud.Msg>, s: blud.State, c: Sheet, key: str, label: str, detail: str, move act: Act, on: bool = false) {
+    let width = std.num.min(c.w - 52.0, 380.0)
+    let style = v.style(ui.Style { hover_bg: .Some(s.look.raised), radius: 5.0 })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style }) { mut v =>
+        v.on_click(.Work(.Changes { tile: c.tile, act: move act }))
+        v.text("what", ui.tokens.fit(label, cells(width - narrow(detail) - 26.0, WORD), .Right), v.style(blud.look.ink(blud.look.SIDE, 13.0, if on { s.look.literal } else { s.look.text })))
+        v.space()
+        v.text("right", detail, v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.faint)))
+    }
+}
+
+priv fn compare_menu(mut v: ui.View<blud.Msg>, s: blud.State, c: Sheet) {
+    let m = c.compare.menu
+    if m is .Closed { return }
+    let style = v.style(ui.Style { pad: ui.Insets.all(6.0), overlay: true, ..blud.look.sheet(s.look) })
+    v.col("compare", ui.Box { pad: ui.Insets { left: blud.look.PAD - 8.0, top: TITLE + BAR + 2.0 } }) { mut v =>
+        v.col("menu", ui.Box { w: .Fixed(std.num.min(c.w - 28.0, 404.0)), h: .Hug, style }) { mut v =>
+            if m is .Options {
+                for r in REACHES { option(mut v, s, c, r.2, r.1, if r.0 is .Session { "1" } else if r.0 is .Turn { "2" } else { "3" }, .Reach(r.0), c.reach == r.0) }
+                option(mut v, s, c, "branch", "against a branch", "4", .Reach(.Branch), c.reach is .Branch)
+                option(mut v, s, c, "base", "choose a base", ui.tokens.fit(if c.compare.base == "" { "automatic" } else { c.compare.base }, 15, .Right), .Select(.Menu(.Bases)))
+                option(mut v, s, c, "commit", "one commit", "5", .Select(.Menu(.Commits)), c.reach is .Commit)
+                option(mut v, s, c, "ignore", "hide whitespace changes", if c.compare.ignore { "on" } else { "off" }, .Select(.Ignore), c.compare.ignore)
+                return
+            }
+            let bases = m is .Bases
+            let title = if !bases { "one commit" } else if c.compare.query == "" { "type to find a branch" } else { "${c.compare.query}|" }
+            option(mut v, s, c, "back", title, "back", .Select(.Menu(.Options)))
+            if bases { option(mut v, s, c, "auto", "automatic base", "", .Select(.Base("")), c.compare.base == "") }
+            let info = c.compare.empty()
+            if info != "" { option(mut v, s, c, "info", info, if c.compare.why != "" { "try again" } else { "" }, .Select(.Menu(m))) }
+            let at = c.compare.at
+            if at > 0 { option(mut v, s, c, "prev", "previous", "", .Select(.Page(0 - PAGE.to_i64()))) }
+            let end = std.num.min(at + PAGE, c.compare.rows.len())
+            for i in at..end {
+                let row = c.compare.rows[i]
+                let a: Select = if bases { .Base(row.key.clone()) } else { .Commit(row.clone()) }
+                option(mut v, s, c, "row$i", row.label, row.age, .Select(a), row.key == (if bases { c.compare.base } else { c.compare.commit }))
+            }
+            if end < c.compare.rows.len() || bases && c.compare.more { option(mut v, s, c, "next", "more", "", .Select(.Page((end - at).to_i64()))) }
+        }
+    }
+}

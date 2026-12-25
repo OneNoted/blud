@@ -1,0 +1,194 @@
+namespace blud.left
+
+const WEEK: i64 = 604_800_000
+const FILE: str = ".local/state/blud/unsent.json"
+
+@derive(Eq, Show, std.Json)
+pub struct Words { pub session: str, pub environment: str, pub time: i64, pub text: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Seen { pub session: str, pub source: str, pub time: i64 }
+
+@derive(Eq, Show)
+pub struct Offer { pub source: str, pub name: str, pub words: Words }
+
+@derive(Eq)
+pub enum Act { Decide(Offer, bool) }
+
+@derive(Eq)
+pub struct Due { pub source: str, pub name: str, pub session: str, pub environment: str, pub turn: i64 }
+
+@derive(Eq)
+pub enum Job { Save }
+
+pub struct Left {
+    pub session: str = ""
+    pub turn: i64 = 0
+    pub asked: Vec<str> = []
+    pub incoming: Vec<(i64, Offer)> = []
+    pub offer: Option<Offer> = .None
+    pub last: str = ""
+    pub expires: i64 = 0
+}
+
+pub fn typed(mut s: blud.State, id: str, text: str) {
+    if s.hand.on || id == "new" || s.drafts.get_view_str(id) is .Some(old) && old == text { return }
+    s.work.kept.words.retain { w => w.session != id || w.source != "" }
+    if text != "" { s.work.kept.words.push(Seen { session: id.clone(), source: "", time: s.now }) }
+}
+
+priv fn environment(s: blud.State, id: str) -> str {
+    let far = s.far_of(id)
+    if far != "" { far } else { s.host.id.clone() }
+}
+
+priv fn sent(s: blud.State, id: str) -> i64 { if s.session(id) is .Some(i) { s.sessions[i].sent_at } else { 0 } }
+
+pub fn outgoing(mut s: blud.State) -> str {
+    let out: Vec<Words> = []
+    let size: u64 = 2
+    let now = s.now
+    s.work.kept.words.retain { w => w.time > now - WEEK }
+    s.left.expires = 0
+    for w in s.work.kept.words {
+        if w.source != "" || w.time <= sent(s, w.session) { continue }
+        let .Some(text) = s.drafts.get_view_str(w.session) else { continue }
+        let env = environment(s, w.session)
+        if env == "" || text.trim() == "" || text.len() > 65_536 { continue }
+        let words = Words { session: w.session.clone(), environment: env, time: w.time, text: text.to_owned() }
+        size += std.json.encode(words).len() + 1
+        if size > 1_048_576 { break }
+        out.push(move words)
+        if s.left.expires == 0 || w.time + WEEK < s.left.expires { s.left.expires = w.time + WEEK }
+    }
+    std.json.encode(out)
+}
+
+pub fn store(home: str, state: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let normal = std.path.join(home, FILE)
+    let path = if state.starts_with("/") { std.path.join(state, "blud/unsent.json") } else { normal.clone() }
+    blud.memory.save(path, text)?
+    if normal == path || (std.sys.Fs.read_link(normal) ?? "") == path { return }
+    let dir = std.path.parent(normal) ?? return
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? home.clone())?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    }
+    if !std.sys.Fs.exists(normal)? { std.sys.Fs.symlink(path, normal)? }
+}
+
+pub fn save(mut s: blud.State) needs { std.sys.Fs, std.sys.Env } {
+    if s.host.id == "" || s.hand.on { return }
+    let text = outgoing(mut s)
+    if text == s.left.last { return }
+    if text == "[]" && s.left.last == "" {
+        let path = std.path.join(std.path.parent(blud.auth.Places.find().token) ?? return, "unsent.json")
+        if !(std.sys.Fs.exists(path) ?? false) { s.left.last = text; return }
+    }
+    let home = std.sys.Env.var("HOME") ?? return
+    if (try store(home, std.sys.Env.var("XDG_STATE_HOME") ?? "", text)).is_ok() { s.left.last = text } else {
+        s.left.last = "failed"
+        s.left.expires = s.now + 60_000
+    }
+}
+
+pub fn begin(mut s: blud.State, id: str) {
+    if id == s.left.session { return }
+    s.left.session = id.clone()
+    s.left.turn = std.num.max(s.now, s.left.turn + 1)
+    s.left.asked = []
+    s.left.offer = .None
+}
+
+pub fn request(mut s: blud.State, source: str, name: str) -> Option<Due> {
+    let id = s.left.session.clone()
+    if id == "" || s.left.asked.contains(source) { return .None }
+    let env = environment(s, id)
+    if env == "" { return .None }
+    s.left.asked.push(source.clone())
+    .Some(Due { session: id, environment: env, source: source.clone(), name: name.clone(), turn: s.left.turn })
+}
+
+pub fn ask(mut s: blud.State, move due: Due, far: str) {
+    if !s.host_at(far).may("filesystem:read") { return }
+    let ticket = s.expect(.Left(move due))
+    if far != "" { s.toward.insert(ticket, far.clone()) }
+    let c = blud.commands.read_file("~/", "~/$FILE")
+    s.out.push(.Fly { ticket, tag: c.tag, payload: c.payload })
+}
+
+pub fn tend(mut s: blud.State) {
+    if (s.left.last == "" && s.host.id != "") || (s.left.expires > 0 && s.now >= s.left.expires) { s.out.push(.Left(.Save)) }
+    begin(mut s, if s.active { s.open_session() } else { "" })
+    if s.left.session == "" { return }
+    for p in [(p.id.clone(), p.name.clone()) for p in s.far if p.net is .Open] {
+        if request(mut s, p.0, p.1) is .Some(due) { ask(mut s, move due, p.0) }
+    }
+    collect(mut s)
+}
+
+pub fn heard(mut s: blud.State, move due: Due, body: str, why: str, far: str) {
+    if why != "" || (far != "" && due.source != far) { return }
+    let c = std.json.Cursor.new(body)
+    if c.bool_or("truncated", false) ?? true { return }
+    let all = std.json.decode<Vec<Words>>(c.str_or("contents", "") ?? "") ?? return
+    for w in all {
+        if w.session == due.session && w.environment == due.environment && w.text.len() <= 65_536 && w.text.trim() != "" {
+            s.left.incoming.push((due.turn, Offer { source: due.source.clone(), name: due.name.clone(), words: w.clone() }))
+        }
+    }
+}
+
+priv fn current(s: blud.State, o: Offer) -> bool {
+    let w = o.words
+    w.session == s.left.session && w.environment == environment(s, w.session) && w.time > s.now - WEEK && w.time <= s.now + 300_000 && w.time > sent(s, w.session) && !s.work.kept.words.any({ a => a.session == w.session && a.source == o.source && a.time >= w.time })
+}
+
+pub fn collect(mut s: blud.State) {
+    if s.left.offer is .Some(o) && !current(s, o) { s.left.offer = .None }
+    for one in std.mem.take(mut s.left.incoming) {
+        if one.0 != s.left.turn || !current(s, one.1) { continue }
+        if s.left.offer is .Some(old) && old.words.time >= one.1.words.time { continue }
+        s.left.offer = .Some(one.1.clone())
+    }
+}
+
+pub fn offered(s: blud.State, t: blud.Tile) -> Option<view Offer> from { s } {
+    if t.draft.text != "" || t.draft.preedit != "" || t.shelf > 0.0 || t.asking.owner != "" || t.asking.front.key != "" { return .None }
+    if blud.moves.closed(s, t.session) || blud.moves.notice(s, t.session, 0.0, 0.0).words != "" { return .None }
+    if s.left.offer is .Some(o) && o.words.session == t.session && current(s, o) { return .Some(o) }
+    .None
+}
+
+pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    let .Decide(o, use_it) = move act
+    let id = o.words.session.clone()
+    let .Some(i) = s.tiles.find_index({ t => t.session == id }) else { return }
+    let .Some(a) = offered(s, s.tiles[i]) else { return }
+    if a != o { return }
+    s.left.offer = .None
+    let now = s.now
+    s.work.kept.words.retain { w => w.time > now - WEEK && (w.session != id || w.source != o.source) }
+    s.work.kept.words.push(Seen { session: id, source: o.source.clone(), time: o.words.time })
+    if use_it {
+        s.tiles[i].draft.becomes(o.words.text, o.words.text.len())
+        s.keep_draft(i)
+        s.tiles[i].fit(true)
+        if !s.hand.on { cmds.focus(blud.stage.reply_id(s, s.tiles[i].id)) }
+    }
+    s.due.touch(s.now)
+}
+
+pub fn label(o: Offer) -> str { "from ${o.name}: ${blud.transcript.one_line(o.words.text)}" }
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile, x: f32, y: f32) {
+    let .Some(o) = offered(s, t) else { return }
+    let w = blud.attach.inner(t.w)
+    v.col_at("unsent", t.id, blud.sidebar.at(x + blud.look.PAD - 6.0, y - 34.0, w, 34.0)) { mut v =>
+        v.row("line", ui.Box { w: .Fixed(w), h: .Fixed(34.0), align: .Center, gap: 14.0, style: v.style(ui.Style { bg: .Some(s.look.desk), blocks_input: true }) }) { mut v =>
+            v.text("words", ui.tokens.fit(label(o), std.num.max((w - 136.0) / 8.5, 1.0).to_u64(), .Right), v.style(blud.look.bright(blud.look.SIDE, 13.0, s.look.quiet, s.look.text)))
+            blud.changes.word(mut v, s, "use", "use", true, .Left(.Decide(o.to_owned(), true)))
+            blud.changes.word(mut v, s, "later", "not now", false, .Left(.Decide(o.to_owned(), false)))
+        }
+    }
+}

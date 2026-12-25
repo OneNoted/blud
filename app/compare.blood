@@ -1,0 +1,250 @@
+namespace blud.changes
+
+@derive(std.Json)
+pub struct Review {
+    pub split: bool = false
+    pub bases: Map<str, str> = Map.new()
+}
+
+pub struct Compare {
+    pub base: str = ""
+    pub resolved: str = ""
+    pub commit: str = ""
+    pub subject: str = ""
+    pub ignore: bool = false
+    pub menu: Menu = .Closed
+    pub query: str = ""
+    pub at: u64 = 0
+    pub rows: Vec<Choice> = []
+    pub asking: str = ""
+    pub why: str = ""
+    pub more: bool = false
+    pub cursor: u64 = 0
+    pub loading: str = ""
+    pub merge: str = ""
+    pub head: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Menu { Closed, Options, Bases, Commits }
+
+@derive(Eq, Show)
+pub struct Choice { pub key: str, pub label: str, pub age: str = "" }
+
+@derive(Eq, Show)
+pub enum Select { Menu(Menu), Base(str), Commit(Choice), Search(str), Page(i64), Split, Ignore, Load(u64), Retry }
+
+@derive(Eq, Show)
+pub enum Purpose { Preview, Choices, File(str), Context(u64) }
+
+pub fn source(reach: Reach) -> str {
+    match reach { .Branch => "branch-range", .Commit => "commit", .Loose => "working-tree", _ => "" }
+}
+
+pub fn description(reach: Reach, c: Compare) -> str {
+    match reach {
+        .Session => "this session"
+        .Turn => "last turn"
+        .Loose => "uncommitted"
+        .Branch => if c.resolved != "" { "this branch since ${c.resolved}" } else if c.merge == "HEAD" { "no base branch, so what is uncommitted" } else { "against a branch" }
+        .Commit => if c.subject == "" { "one commit" } else { "commit ${c.subject}" }
+    }
+}
+
+pub fn preview(folder: str, reach: Reach, c: Compare, file: Option<blud.diff.File> = .None) -> blud.commands.Call {
+    blud.commands.read("review.getDiffPreview") { mut w =>
+        w.field_str("cwd", folder)
+        if reach is .Commit { w.field_str("commitSha", c.commit) } else { w.field_str("sourceKind", source(reach)) }
+        if reach is .Branch {
+            let base = if file.is_some() && c.resolved != "" { c.resolved.clone() } else { c.base.clone() }
+            if base != "" { w.field_str("baseRef", base) }
+            if file.is_some() && c.merge != "" { w.field_str("mergeBase", c.merge) }
+        }
+        if c.ignore { w.field_bool("ignoreWhitespace", true) }
+        if file is .Some(f) {
+            w.field_object("file") { mut x =>
+                x.field_str("path", f.path)
+                x.field_str("sourceKind", source(reach))
+                if f.change != "" { x.field_str("changeType", f.change) }
+                if f.was != "" && f.was != f.path { x.field_str("previousPath", f.was) } else { x.field_null("previousPath") }
+            }
+        }
+    }
+}
+
+pub fn checkpoint(thread: str, reach: Reach, turn: u64, ignore: bool) -> blud.commands.Call {
+    blud.commands.read(if reach is .Session { "orchestration.getFullThreadDiff" } else { "orchestration.getTurnDiff" }) { mut w =>
+        w.field_str("threadId", thread)
+        if reach is .Turn { w.field_u64("fromTurnCount", turn.saturating_sub(1)) }
+        w.field_u64("toTurnCount", turn)
+        if ignore { w.field_bool("ignoreWhitespace", true) }
+    }
+}
+
+pub fn context_call(folder: str, c: Compare, f: blud.diff.File) -> blud.commands.Call {
+    blud.commands.read("review.getDiffFileContents") { mut w =>
+        w.field_str("cwd", folder)
+        w.field_str("sourceKind", "commit")
+        w.field_str("changeType", if f.change == "" { "change" } else { f.change })
+        w.field_str("headRef", c.commit)
+        w.field_str("baseRef", c.resolved)
+        w.field_str("oldPath", if f.was != "" { f.was } else { f.path })
+        w.field_str("newPath", f.path)
+    }
+}
+
+pub fn Compare.list(c: Compare, folder: str) -> blud.commands.Call {
+    if c.menu is .Bases { return blud.commands.refs(folder, c.query, c.cursor) }
+    blud.commands.read("review.getBranchCommits") { mut w =>
+        w.field_str("cwd", folder)
+        if c.base != "" { w.field_str("baseRef", c.base) }
+    }
+}
+
+pub fn Compare.receive(mut c: Compare, body: str, now: i64) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    c.asking = ""
+    if c.menu is .Bases {
+        let refs = blud.start.Refs.read(root)?
+        if refs.ground is .Plain { c.why = "this folder is not a git repository"; return }
+        c.more = refs.more
+        for r in refs.list {
+            if !r.current && r.name != "" { c.rows.push(Choice { key: r.name.clone(), label: r.name.clone() }) }
+        }
+        c.cursor += refs.list.len()
+        return
+    }
+    let list = root.field("commits")?
+    while list.next_elem()? is .Some(one) {
+        let key = one.field("sha")?.as_str()?
+        let label = one.str_or("subject", "")?
+        let when = one.str_or("committedAt", "")?
+        let at = blud.session.millis(when)
+        let age = if at > 0 { "${blud.clock.lasting(now - at)} ago" } else { when }
+        c.rows.push(Choice { key: key.clone(), label: if label == "" { key } else { label }, age })
+    }
+    c.more = root.bool_or("truncated", false)?
+}
+
+pub fn Compare.empty(c: Compare) -> str {
+    if c.why != "" { return c.why.clone() }
+    if c.asking != "" { return if c.menu is .Bases { "reading branches" } else { "reading commits" } }
+    if c.rows.is_empty() { return if c.menu is .Commits { "this branch has no commits of its own" } else if c.query != "" { "no matching branches" } else { "no other branches" } }
+    if c.more && c.menu is .Commits { return "only the latest commits are available" }
+    ""
+}
+
+pub fn Compare.start(mut c: Compare, menu: Menu, query: str = "") {
+    c.menu = menu
+    c.query = query.clone()
+    c.at = 0
+    c.rows = []
+    c.why = ""
+    c.cursor = 0
+    c.more = false
+    c.asking = ""
+}
+
+pub fn Compare.choose(mut c: Compare, move a: Select, mut review: Review, session: str, reach: Reach) -> Reach {
+    c.start(.Closed)
+    match a {
+        .Base(base) => {
+            c.base = base.clone()
+            if base == "" { let _ = review.bases.remove(session) } else { review.bases.insert(session.clone(), base.clone()) }
+            c.resolved = ""
+            return .Branch
+        }
+        .Commit(row) => { c.commit = row.key.clone(); c.subject = row.label.clone(); return .Commit }
+        .Ignore => c.ignore = !c.ignore
+        .Split => review.split = !review.split
+        _ => {}
+    }
+    reach
+}
+
+pub fn patch_from(all: Vec<(str, str, bool)>) -> blud.diff.Patch {
+    let p = blud.diff.Patch {}
+    for one in all {
+        if one.1 == "" { continue }
+        let more = blud.diff.read(one.1.clone())
+        more.under(0, one.0)
+        more.cut = more.cut || one.2
+        if p.files.is_empty() { p = more } else { p.add(more) }
+    }
+    p
+}
+
+priv fn file_note(change: str) -> str {
+    match change { "rename-pure" | "rename-changed" => "renamed", "new" => "new", "deleted" => "deleted", _ => "" }
+}
+
+pub fn read_preview(body: str, reach: Reach, mut c: Compare, single: bool = false) -> blud.diff.Patch fails { std.json.Bad } {
+    if reach is .Session | .Turn { return patch_from(read_diff(body)?) }
+    let each = std.json.Cursor.new(body).field("sources")?
+    while each.next_elem()? is .Some(one) {
+        if one.str_or("kind", "")? != source(reach) { continue }
+        if !single {
+            c.resolved = one.str_or("baseRef", "")?
+            c.merge = one.str_or("mergeBase", "")?
+            c.head = one.str_or("headRef", "")?
+        }
+        let p = blud.diff.read(one.str_or("diff", "")?)
+        let cut = p.cut || one.bool_or("truncated", false)?
+        p.cut = cut || one.bool_or("patchesDeferred", false)?
+        let .Some(list) = one.opt_field("files")? else {
+            if cut && !p.files.is_empty() {
+                let last = p.files.len() - 1
+                p.files[last].deferred = !single
+                p.files[last].note = if single { "too large to show in full" } else { "cut short" }
+            }
+            return p
+        }
+        let rows = p.rows.len()
+        let names: Map<str, u64> = Map.new()
+        for i in 0..p.files.len() { names.insert(p.files[i].path.clone(), i) }
+        let stats = list
+        while stats.next_elem()? is .Some(stat) {
+            let path = stat.field("path")?.as_str()?
+            let change = stat.str_or("changeType", "")?
+            let added = stat.u64_or("additions", 0)?
+            let removed = stat.u64_or("deletions", 0)?
+            let i = names.get_cloned_str(path) ?? {
+                p.files.push(blud.diff.File { path: path.clone(), was: stat.str_or("previousPath", "")?, note: file_note(change), from: rows, to: rows, deferred: true })
+                p.files.len() - 1
+            }
+            p.files[i].change = change
+            if !p.files[i].deferred && !(cut && (added != p.files[i].added || removed != p.files[i].removed || i + 1 == names.len())) { continue }
+            p.added = p.added - p.files[i].added + added
+            p.removed = p.removed - p.files[i].removed + removed
+            p.files[i].added = added
+            p.files[i].removed = removed
+            p.files[i].deferred = !single
+            let note = if single { "too large to show in full" } else if cut { "cut short" } else { "ready to load" }
+            p.files[i].note = if p.files[i].note == "" { note } else { "${p.files[i].note}, $note" }
+        }
+        if single && cut && !p.files.is_empty() { p.files[0].note = "too large to show in full" }
+        return p
+    }
+    if reach is .Branch { c.resolved = ""; return blud.diff.Patch {} }
+    fail std.json.Bad { at: 0, expected: source(reach), found: .End }
+}
+
+pub fn loaded(mut p: blud.diff.Patch, path: str, move more: blud.diff.Patch) -> bool {
+    let at = p.files.find_index({ f => f.path == path }) ?? return false
+    if more.files.len() != 1 || more.files[0].path != path { return false }
+    let file = p.files[at].clone()
+    let rest = p.rows.slice(file.to, p.rows.len())
+    let later = p.files.slice(at + 1, p.files.len())
+    p.files.truncate(at)
+    p.rows.truncate(file.from)
+    p.added -= file.added
+    p.removed -= file.removed
+    p.add(more)
+    let end = p.rows.len()
+    p.rows.append_move(move rest)
+    for f in later {
+        p.files.push(blud.diff.File { from: end + (f.from - file.to), to: end + (f.to - file.to), ..f.clone() })
+    }
+    p.cut = more.cut || p.files.any({ f => f.deferred || f.note.contains("too large") })
+    true
+}

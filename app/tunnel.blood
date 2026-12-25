@@ -1,0 +1,182 @@
+namespace blud.door
+
+pub struct Listener {
+    pub target: blud.ports.Target
+    pub local: u16
+    pub fd: std.os.Fd
+    pub stop: std.sync.Shared<Atomic<u32>>
+    pub serial: u64
+}
+
+pub fn listen(target: blud.ports.Target, mut poll: std.sys.Poller, serial: u64)
+    -> Listener needs { std.sys.Net, std.sys.Poll } fails { blud.ports.Trouble } {
+    for attempt in 0..9u64 {
+        let port = if attempt == 0 { target.port } else { 0 }
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 64 }) ?? continue
+        let local = std.sys.Net.local_port(fd) ?? 0
+        if local != 0 && ipv6_free(local) && (try std.sys.Net.set_nonblocking(fd, true)).is_ok() &&
+            (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: serial }, std.sys.Interest.of(.Readable))).is_ok() {
+            return Listener { target: target.clone(), local, fd, serial, stop: std.sync.Shared.new_atomic(0) }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    fail .Busy
+}
+
+priv fn ipv6_free(port: u16) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.parse_ip("::1", port) ?? return false
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) ?? return false
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+pub fn Listener.close(move l: Listener, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let Listener { fd, stop, .. } = move l
+    stop.with { x => x.store(1, .SeqCst) }
+    stop.release_atomic()
+    let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn owned(table: str, six: str, inode: str) -> bool {
+    let here = ""
+    let other = ""
+    let uid = ""
+    for row in table.lines() {
+        if !row.contains(inode) { continue }
+        let parts = std.text.split_whitespace(row)
+        if parts.len() < 10 || parts[9] != inode { continue }
+        here = parts[1].clone()
+        other = parts[2].clone()
+        uid = parts[7].clone()
+        break
+    }
+    if here == "" { return false }
+    for i in 0..2u64 {
+        let prefix = if i == 0 { "" } else { "0000000000000000FFFF0000" }
+        let peer = "$prefix$other"
+        let us = "$prefix$here"
+        for row in (if i == 0 { table.lines() } else { six.lines() }) {
+            if !row.contains(peer) { continue }
+            let parts = std.text.split_whitespace(row)
+            if parts.len() >= 10 && parts[1] == peer && parts[2] == us && parts[9] != "0" { return parts[7] == uid }
+        }
+    }
+    false
+}
+
+priv fn ours(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let link = std.sys.Fs.read_link("/proc/self/fd/${fd.borrow().raw_fd()}") ?? return false
+    if !link.starts_with("socket:[") || !link.ends_with("]") { return false }
+    let table = std.sys.Fs.read_text("/proc/net/tcp") ?? return false
+    owned(table, std.sys.Fs.read_text("/proc/net/tcp6") ?? "", link[8..link.len() - 1])
+}
+
+priv fn refusal(r: line.http.Reply) -> blud.ports.Trouble {
+    if r.header("x-t3-tunnel-disabled").is_some() { return .Off }
+    if r.header("x-t3-tunnel-port-refused").is_some() { return if r.status == 403 { .Blocked } else { .Absent } }
+    if r.status == 401 || r.status == 403 { return .Denied }
+    if r.status == 404 || (r.status >= 200 && r.status < 300) { return .Old }
+    .Offline
+}
+
+priv fn ticket(mut c: Contact, mut w: Watch, stop: Atomic<u32>, access: blud.computers.Access, device: blud.computers.Device)
+    -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { blud.ports.Trouble } {
+    for path in ["/api/auth/websocket-ticket/media", "/api/auth/websocket-ticket"] {
+        let now = wall() + c.offset
+        if access.pass.expired(now) { fail .Denied }
+        let proof = proof(device, "POST", "${c.at.origin()}$path", access.pass.token, now) ?? fail .Denied
+        let headers: Vec<(str, str)> = [("Authorization", "DPoP ${access.pass.token}"), ("DPoP", proof)]
+        let req = line.http.request("POST", c.at.authority(), path, headers, []) ?? fail .Offline
+        let rest: Vec<u8> = []
+        let r = c.wire.call(mut w, stop, req, std.sys.Clock.now() + 8 * SECOND, mut rest) ?? fail .Offline
+        if r.status == 404 { continue }
+        if r.status != 200 { fail refusal(r) }
+        let value = std.json.Cursor.new(r.body).str_or("ticket", "") ?? ""
+        if value == "" || !r.goes_on() { fail .Denied }
+        return value
+    }
+    fail .Old
+}
+
+priv fn bridge(fd: std.os.Fd, mut wire: Wire, mut w: Watch, stop: Atomic<u32>, mut socket: line.socket.Socket, mut dice: line.dice.Dice, first: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let down = std.bytes.Bytes.with_capacity(CHUNK)
+    let up: Vec<u8> = Vec.with_capacity(CHUNK + 14)
+    let buf = std.bytes.Bytes.with_capacity(CHUNK)
+    let at: u64 = 0
+    let live = socket.transfer(first, mut down, mut up, mut dice) ?? fail Broken {}
+    let until = std.u64.MAX
+    while stop.load(.SeqCst) == 0 {
+        let busy = false
+        if !live && down.is_empty() {
+            let _ = try std.sys.Net.shutdown_write(fd)
+            return
+        }
+        if live && up.is_empty() && until == std.u64.MAX {
+            buf.clear()
+            let n = try { std.sys.Net.recv_upto(fd, mut buf, CHUNK)?.to_i64() } catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock { -1 } else { return }
+            }
+            if n == 0 { until = std.sys.Clock.now() + 10 * SECOND }
+            if n > 0 { line.socket.frame(mut up, .Binary, buf, dice.mask()); busy = true }
+        }
+        if live && (!up.is_empty() || wire.pending()) {
+            let n = wire.push(up.view_of()[at..])?
+            at += n
+            if at == up.len() { up.clear(); at = 0 }
+            if n > 0 { busy = true }
+        }
+        if live && down.is_empty() && up.len() <= CHUNK + 14 {
+            buf.clear()
+            if wire.pull(mut buf)? > 0 {
+                live = socket.transfer(buf, mut down, mut up, mut dice) ?? fail Broken {}
+                busy = true
+            }
+        }
+        if !down.is_empty() {
+            let n = write(fd, down) ?? return
+            if n > 0 { down.consume(n); busy = true }
+        }
+        if !busy {
+            if std.sys.Clock.now() >= until { return }
+            w.wait(stop, until, wire.raw, live && down.is_empty() && up.len() <= CHUNK + 14, live && (!up.is_empty() || wire.pending()),
+                fd.borrow().raw_fd(), live && up.is_empty() && until == std.u64.MAX, !down.is_empty())?
+        }
+    }
+}
+
+pub fn preview(stop: Atomic<u32>, client: Option<std.os.Fd>, access: blud.computers.Access, device: blud.computers.Device, port: u16, opened: () -> ())
+    needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { blud.ports.Trouble } {
+    if client is .Some(fd) && !ours(fd) { return }
+    let seed: [u8; 32] = [0; 32]
+    let bytes = std.sys.Random.bytes(32) ?? fail .Offline
+    for i in 0..32u64 { seed[i] = bytes[i] }
+    let dice = line.dice.Dice.new(seed)
+    let w = Watch { poll: std.sys.Poll.open() ?? fail .Busy }
+    defer { let _ = try std.sys.Poll.close(mut w.poll) }
+    for attempt in 0..2u64 {
+        let c = contact(mut w, stop, access.host.id, routes(access.host), access.pass.plain) ?? fail .Offline
+        defer c.close()
+        if c.at.port == port && c.at.reach() is .Near { fail .Blocked }
+        let value = ticket(mut c, mut w, stop, access, device)?
+        let path = "/api/preview/tunnel?port=$port&wsTicket="
+        std.url.encode_component(mut path, value)
+        let nonce = dice.nonce()
+        let headers = line.socket.wants(nonce)
+        headers.retain { h => h.0 != "Sec-WebSocket-Extensions" }
+        let req = line.http.request("GET", c.at.authority(), path, headers, []) ?? fail .Offline
+        let rest: Vec<u8> = []
+        let r = c.wire.call(mut w, stop, req, std.sys.Clock.now() + 12 * SECOND, mut rest) ?? fail .Offline
+        if r.status == 401 && attempt == 0 { continue }
+        if r.status != 101 { fail refusal(r) }
+        let socket = line.socket.Socket.open(r, nonce, 1_048_576) ?? fail .Offline
+        if socket.packs() { fail .Offline }
+        if client is .Some(fd) {
+            opened()
+            bridge(fd, mut c.wire, mut w, stop, mut socket, mut dice, rest) ?? fail .Dropped
+        }
+        return
+    }
+    fail .Denied
+}
