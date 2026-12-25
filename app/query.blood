@@ -1,0 +1,269 @@
+namespace blud.query
+
+@derive(Copy, Eq, Show)
+pub enum Key { Any, Title, Project, Branch, By, On, Is, Has, Since, Before }
+
+@derive(Eq, Show)
+pub struct Term { pub key: Key, pub want: str, pub not: bool = false }
+
+@derive(Eq, Show)
+pub struct Hint { pub fill: str, pub note: str, pub mark: Option<blud.icons.Mark> = .None }
+
+const KEYS: [(str, Key, str); 14] = [
+    ("project", .Project, "one project"),
+    ("is", .Is, "waiting, working, new, done, failed, pinned"),
+    ("by", .By, "an agent or a model"),
+    ("title", .Title, "only in titles"),
+    ("branch", .Branch, "a branch"),
+    ("has", .Has, "a pull request, agents, a draft"),
+    ("since", .Since, "today, monday, 3d"),
+    ("before", .Before, "yesterday, 2w"),
+    ("on", .On, "a computer"),
+    ("in", .Project, ""),
+    ("agent", .By, ""),
+    ("model", .By, ""),
+    ("after", .Since, ""),
+    ("state", .Is, ""),
+]
+const STATES: [str; 10] = ["waiting", "working", "new", "done", "failed", "pinned", "unread", "settled", "snoozed", "fork"]
+const HAS: [str; 4] = ["pr", "agents", "draft", "worktree"]
+const DAYS: [str; 5] = ["today", "yesterday", "3d", "week", "month"]
+const WEEK: [str; 7] = ["thursday", "friday", "saturday", "sunday", "monday", "tuesday", "wednesday"]
+const MOST: u64 = 7
+
+priv fn key_of(word: str) -> Option<Key> {
+    for k in KEYS { if k.0 == word { return .Some(k.1) } }
+    .None
+}
+
+priv fn cut(words: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let quoted = false
+    for c in words.chars() {
+        if c == '"' {
+            quoted = !quoted
+            now.push("\"")
+        } else if c == ' ' && !quoted {
+            if now != "" { out.push(std.mem.replace(mut now, "")) }
+        } else { now.push(std.text.from_scalar(c)) }
+    }
+    if now != "" { out.push(now) }
+    out
+}
+
+priv fn bare(word: str) -> str { std.text.lower(word.replace("\"", "").trim()) }
+
+priv fn term(word: str) -> Term {
+    let not = word.len() > 1 && word.starts_with("-")
+    let rest = if not { word[1..].clone() } else { word.clone() }
+    let at = rest.find(":") ?? 0
+    if !rest.starts_with("\"") && at > 0 && key_of(std.text.lower(rest[..at].clone())) is .Some(k) { return Term { key: k, want: bare(rest[at + 1..].clone()), not } }
+    Term { key: .Any, want: bare(rest), not }
+}
+
+pub fn read(words: str) -> Vec<Term> { [term(w) for w in cut(words) if bare(w) != ""] }
+
+pub fn plain(words: str) -> Vec<str> { [t.want.clone() for t in read(words) if t.key is .Any && !t.not] }
+
+priv fn agent_of(s: blud.State, x: blud.session.Session) -> str {
+    let driver = if s.offers.provider(x.instance) is .Some(o) { o.driver.clone() } else { x.instance.clone() }
+    std.text.lower("${blud.icons.Agent.of(driver).name()} ${x.instance} ${x.model}")
+}
+
+priv fn host_of(s: blud.State, x: blud.session.Session) -> str {
+    let i = s.hosts.find_index({ h => h.id == x.host }) ?? return std.text.lower(s.own.name)
+    std.text.lower(s.hosts[i].name)
+}
+
+pub fn since(word: str, now: i64, offset: i64) -> Option<i64> {
+    let start = blud.clock.day(now, offset) * blud.clock.DAY - offset
+    match word {
+        "today" => return .Some(start)
+        "yesterday" => return .Some(start - blud.clock.DAY)
+        "week" => return .Some(start - 7 * blud.clock.DAY)
+        "month" => return .Some(start - 30 * blud.clock.DAY)
+        _ => {}
+    }
+    if word.len() >= 3 {
+        let today = blud.clock.day(now, offset)
+        for back in 1..8i64 { if WEEK[((today - back) % 7).to_u64()].starts_with(word) { return .Some(start - back * blud.clock.DAY) } }
+    }
+    if word.len() < 2 { return .None }
+    let n = std.num.parse_i64(word[..word.len() - 1]) ?? return .None
+    match word.byte(word.len() - 1) {
+        'h' => .Some(now - n * blud.clock.HOUR)
+        'd' => .Some(start - (n - 1) * blud.clock.DAY)
+        'w' => .Some(start - n * 7 * blud.clock.DAY)
+        _ => .None
+    }
+}
+
+priv fn when(x: blud.session.Session) -> i64 { std.num.max(std.num.max(x.finished, x.sent_at), std.num.max(x.live_since, x.created)) }
+
+priv fn stands(s: blud.State, x: blud.session.Session, want: str) -> bool {
+    if want == "" { return true }
+    let state = x.state()
+    for word in STATES {
+        if !word.starts_with(want) { continue }
+        let hit = match word {
+            "waiting" => state is .Needs(_)
+            "working" => state is .Working | .Held
+            "new" | "unread" => state is .Fresh | .Failed | .Limited
+            "done" => state is .Fresh | .Seen | .Quiet && !x.settled
+            "failed" => state is .Failed | .Limited
+            "pinned" => x.pinned_at > 0
+            "settled" => x.settled
+            "snoozed" => x.snoozed_until > s.now
+            _ => x.kin is .Fork
+        }
+        if hit { return true }
+    }
+    ("needs".starts_with(want) && state is .Needs(_)) || ("running".starts_with(want) && state is .Working)
+}
+
+priv fn holds(s: blud.State, x: blud.session.Session, want: str) -> bool {
+    match want {
+        "pr" | "pull" | "pull request" => !x.pulls.is_empty() || x.linked.any({ w => w.url.contains("/pull") })
+        "agents" | "agent" => x.agents > 0
+        "draft" => (s.drafts.get_cloned_str(x.id) ?? "").trim() != ""
+        "worktree" | "tree" => x.worktree != ""
+        _ => want == ""
+    }
+}
+
+pub fn fits(s: blud.State, x: blud.session.Session, terms: Vec<Term>) -> bool {
+    for t in terms {
+        let hit = match t.key {
+            .Title => std.text.lower(x.title).contains(t.want)
+            .Project => std.text.lower(s.project_name(x.project)).contains(t.want)
+            .Branch => std.text.lower(x.branch).contains(t.want)
+            .By => agent_of(s, x).contains(t.want)
+            .On => host_of(s, x).contains(t.want)
+            .Is => stands(s, x, t.want)
+            .Has => holds(s, x, t.want)
+            .Since => if since(t.want, s.now, s.offset) is .Some(at) { when(x) >= at } else { true }
+            .Before => if since(t.want, s.now, s.offset) is .Some(at) { when(x) < at } else { true }
+            .Any => std.text.lower(x.title).contains(t.want) || std.text.lower(s.project_name(x.project)).contains(t.want) || std.text.lower(x.branch).contains(t.want) || agent_of(s, x).contains(t.want)
+        }
+        if hit == t.not { return false }
+    }
+    true
+}
+
+pub fn filled(word: str) -> str { if word.contains(" ") { "\"$word\"" } else { word.clone() } }
+
+pub fn hints(s: blud.State, words: str) -> Vec<Hint> {
+    let out: Vec<Hint> = []
+    let all = cut(words)
+    let typing = !words.ends_with(" ") && !all.is_empty()
+    let last = if typing { all[all.len() - 1].clone() } else { "" }
+    let not = if last.starts_with("-") { "-" } else { "" }
+    let word = if not == "" { last } else { last[1..].clone() }
+    if word == "" {
+        for k in KEYS { if k.2 != "" && !all.any({ w => w.starts_with("${k.0}:") }) && (k.1 != .On || s.hosts.len() > 1) { out.push(Hint { fill: "$not${k.0}:", note: k.2.clone() }) } }
+        out.truncate(MOST)
+        return out
+    }
+    let low = bare(word)
+    let at = word.find(":") ?? 0
+    if at > 0 && key_of(std.text.lower(word[..at].clone())) is .Some(k) {
+        let head = word[..at + 1].clone()
+        let want = bare(word[at + 1..].clone())
+        match k {
+            .Project => projects(s, want, "$not$head", mut out)
+            .By => agents(s, want, "$not$head", mut out)
+            .Is => for w in STATES { if w.starts_with(want) && w != want { out.push(Hint { fill: "$not$head$w", note: "" }) } }
+            .Has => for w in HAS { if w.starts_with(want) && w != want { out.push(Hint { fill: "$not$head$w", note: "" }) } }
+            .Since | .Before => for w in DAYS { if w.starts_with(want) && w != want { out.push(Hint { fill: "$not$head$w", note: "" }) } }
+            .On => for h in s.hosts { if std.text.lower(h.name).starts_with(want) { out.push(Hint { fill: "$not$head${filled(std.text.lower(h.name))}", note: "", mark: .Some(.Host(h.machine)) }) } }
+            _ => {}
+        }
+        out.truncate(MOST)
+        return out
+    }
+    for k in KEYS { if k.2 != "" && k.0.starts_with(low) { out.push(Hint { fill: "$not${k.0}:", note: k.2.clone() }) } }
+    projects(s, low, "${not}project:", mut out)
+    if low.len() >= 2 {
+        for w in STATES { if w.starts_with(low) { out.push(Hint { fill: "${not}is:$w", note: "" }) } }
+        agents(s, low, "${not}by:", mut out)
+    }
+    out.truncate(MOST)
+    out
+}
+
+priv fn projects(s: blud.State, want: str, head: str, mut out: Vec<Hint>) {
+    let all: Vec<(i64, str, str)> = []
+    for p in s.projects {
+        if p.archived || !std.text.lower(p.title).contains(want) || std.text.lower(p.title) == want { continue }
+        let at: i64 = 0
+        for x in s.sessions { if x.project == p.id { at = std.num.max(at, when(x)) } }
+        all.push((at, p.title.clone(), p.id.clone()))
+    }
+    all.sort_by { a, b => b.0.cmp(a.0) }
+    let seen: Vec<str> = []
+    for p in all {
+        if out.len() >= MOST || seen.contains(p.1) { continue }
+        seen.push(p.1.clone())
+        out.push(Hint { fill: "$head${filled(std.text.lower(p.1))}", note: "", mark: .Some(.Project(p.2.clone())) })
+    }
+}
+
+priv fn agents(s: blud.State, want: str, head: str, mut out: Vec<Hint>) {
+    let seen: Vec<str> = []
+    for x in s.sessions {
+        let driver = if s.offers.provider(x.instance) is .Some(o) { o.driver.clone() } else { x.instance.clone() }
+        let a = blud.icons.Agent.of(driver)
+        let name = std.text.lower(a.name())
+        if name == "" || seen.contains(name) || !name.starts_with(want) { continue }
+        seen.push(name.clone())
+        out.push(Hint { fill: "$head${filled(name)}", note: "", mark: .Some(.Agent(a)) })
+    }
+}
+
+pub fn take(words: str, h: Hint) -> str {
+    let all = cut(words)
+    if !words.ends_with(" ") && !all.is_empty() { let _ = all.try_pop() }
+    let head = std.text.join(all, " ")
+    let end = if h.fill.ends_with(":") { "" } else { " " }
+    if head == "" { "${h.fill}$end" } else { "$head ${h.fill}$end" }
+}
+
+priv fn some_sessions() -> blud.State {
+    let s = blud.State { look: blud.look.Look.of(.Dark), now: 1_798_200_000_000 }
+    s.projects = [blud.session.Project { id: "a", title: "harbour api" }, blud.session.Project { id: "w", title: "harbour web" }]
+    let one = blud.session.Session { id: "1", project: "a", title: "Retry uploads on 5xx", instance: "codex", model: "gpt-6.3-astra", run: .Running, live: .Some(.Running), live_since: s.now - 60_000, created: s.now - 60_000 }
+    let two = blud.session.Session { id: "2", project: "w", title: "Fix login redirect", branch: "retry-login", instance: "claudeAgent", model: "claude-opus-5-6", run: .Completed, finished: s.now - 3 * blud.clock.DAY, visited: s.now, created: s.now - 4 * blud.clock.DAY, pinned_at: 5 }
+    s.sessions = [one, two]
+    s
+}
+
+priv fn found(s: blud.State, words: str) -> str {
+    let terms = read(words)
+    std.text.join([x.id.clone() for x in s.sessions if fits(s, x, terms)], " ")
+}
+
+test "words and filters all have to fit, in any order" {
+    let s = some_sessions()
+    assert found(s, "") == "1 2" && found(s, "retry") == "1 2" && found(s, "title:retry") == "1" && found(s, "branch:retry") == "2"
+    assert found(s, "retry project:web") == "2" && found(s, "project:\"harbour api\" retry") == "1" && found(s, "harbour login") == "2"
+    assert found(s, "by:codex") == "1" && found(s, "model:opus") == "2" && found(s, "is:working") == "1" && found(s, "is:pinned harbour") == "2"
+    assert found(s, "-login") == "1" && found(s, "-by:codex") == "2" && found(s, "since:today") == "1" && found(s, "before:today") == "2"
+    assert found(s, "\"login redirect\"") == "2" && found(s, "\"redirect login\"") == "" && found(s, "http://x") == ""
+}
+
+test "a filter that is still being written hides nothing and says what may follow" {
+    let s = some_sessions()
+    assert found(s, "project:") == "1 2" && found(s, "is:") == "1 2" && found(s, "since:") == "1 2" && found(s, "retry is:wor") == "1"
+    assert hints(s, "").any { h => h.fill == "project:" } && hints(s, "is:w").len() == 2 && hints(s, "is:w")[0].fill == "is:waiting"
+    assert hints(s, "retry project:w").len() == 1 && take("retry project:w", hints(s, "retry project:w")[0]) == "retry project:\"harbour web\" "
+    assert hints(s, "harb").any { h => h.fill == "project:\"harbour api\"" } && take("harb", Hint { fill: "project:", note: "" }) == "project:"
+    assert hints(s, "-is:pin")[0].fill == "-is:pinned" && hints(s, "code").any { h => h.fill == "by:codex" }
+}
+
+test "days are counted from midnight where the person is" {
+    let noon: i64 = 1_798_200_000_000
+    assert since("today", noon, 0) is .Some(a) && a <= noon && noon - a < blud.clock.DAY && a % blud.clock.DAY == 0
+    assert since("yesterday", noon, 0) is .Some(b) && since("today", noon, 0) is .Some(a) && a - b == blud.clock.DAY
+    assert since("3h", noon, 0) == .Some(noon - 3 * blud.clock.HOUR) && since("soon", noon, 0) is .None && since("", noon, 0) is .None
+}

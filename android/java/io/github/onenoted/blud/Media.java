@@ -313,6 +313,9 @@ final class Media {
                 }
                 if (big) last = here;
                 pixels(ImageDecoder.createSource(here), parts[1], big, w, h);
+            } catch (OutOfMemoryError full) {
+                Report.add("no memory for a picture, " + w + " by " + h);
+                lost(parts[1], big);
             } catch (IOException | RuntimeException bad) { lost(parts[1], big); }
         });
     }

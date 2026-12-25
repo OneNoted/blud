@@ -9,6 +9,7 @@ pub const LONGEST: u64 = 1_000_000
 const ROWS: u64 = 2000
 
 pub struct Viewer {
+    pub owner: u64 = 0
     pub path: str
     pub tile: blud.Tile
     pub text: str = ""
@@ -28,8 +29,12 @@ pub enum Act {
     Shut
 }
 
-priv fn room(s: blud.State) -> (f32, f32) {
+priv fn room(s: blud.State, id: u64 = 0) -> (f32, f32) {
     if s.hand.on { return (s.hand.w, std.num.max(s.h - 84.0, 80.0)) }
+    if id > 0 && s.panes.visible.find_index({ p => p.id == id }) is .Some(k) {
+        let r = s.panes.visible[k].detail
+        return (r.w, std.num.max(r.h - HEAD, 80.0))
+    }
     (std.num.min(s.w - (if s.w < 640.0 { 8.0 } else { 80.0 }), MOST).floor(), std.num.max(s.h - HEAD - 24.0, 80.0).floor())
 }
 
@@ -104,8 +109,7 @@ pub fn words(mut s: blud.State, thread: str, path: str, text: str, line: u64 = 0
         v.tile.flow.scroll(at.to_f32() * LINE - h * 0.35, h)
         v.tile.flow.stuck = false
     }
-    s.viewer = .Some(v)
-    s.calls.push(.Viewer(.Look))
+    install(mut s, move v)
 }
 
 pub fn Viewer.row(v: Viewer) -> Option<u64> {
@@ -129,8 +133,31 @@ pub fn note(mut s: blud.State, thread: str, title: str, text: str) {
     let v = Viewer { path: title.clone(), tile: blud.Tile { id: OWN, session: thread.clone(), thread: blud.thread.Thread.of_text(thread, title, "", text), flow: paper(s), w, h }, text: text.clone() }
     v.tile.flow.stuck = false
     v.fit()
-    s.viewer = .Some(v)
-    s.calls.push(.Viewer(.Look))
+    install(mut s, move v)
+}
+
+priv fn install(mut s: blud.State, move v: Viewer) {
+    if s.hand.on {
+        s.viewer = .Some(move v)
+        return s.calls.push(.Viewer(.Look))
+    }
+    let id = owner(s, v.tile.session) ?? return
+    v.owner = id
+    v.tile.id = OWN + id
+    s.panes.viewers.retain { x => x.owner != id }
+    s.panes.viewers.push(move v)
+    let _ = s.panes.pages.remove(id)
+    blud.panes.file(mut s, id)
+    s.calls.push(.Pane(.Read { id, act: .Look }))
+}
+
+pub fn owner(s: blud.State, thread: str) -> Option<u64> {
+    if thread == "" { return s.desk.focused() }
+    s.desk.tile(blud.lanes.home(s, thread))
+}
+
+pub fn visible(s: blud.State, id: u64) -> bool {
+    !s.over.open && blud.panes.tab(s, id) == .File && s.panes.visible.any({ p => p.id == id })
 }
 
 pub fn page(mut s: blud.State, thread: str, path: str, film: bool) {
@@ -147,13 +174,18 @@ pub fn Viewer.fit(mut v: Viewer) {
 
 pub fn focus() -> ui.Id { ui.key("root").child("viewer").child("away") }
 
-pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
+pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>, id: u64 = 0) {
     if a is .Kept { id, name, mime, bytes } { return kept(mut s, id, name, mime, bytes) }
-    match move std.mem.replace(mut s.viewer, .None) {
+    let tile = if id > 0 { id } else { s.desk.focused() ?? 0 }
+    let file = if s.hand.on { std.mem.take(mut s.viewer) } else {
+        let i = s.panes.viewers.find_index({ x => x.owner == tile }) ?? return
+        s.panes.viewers.try_remove(i)
+    }
+    match move file {
         .None => {}
         .Some(had) => {
             let v = move had
-            let (w, h) = room(s)
+            let (w, h) = room(s, v.owner)
             v.tile.w = w
             v.tile.h = h
             match a {
@@ -162,7 +194,7 @@ pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
                     let under = v.tile.flow.under(v.tile.thread, x, y, w, h)
                     if under.fold is .Some(f) { v.tile.flow.turn(under.key, "", f.1) }
                     if v.tile.flow.link(under) is .Some(l) {
-                        if l.sort is .Note | .Back { v.tile.flow.jump(under.key, l, h) } else if l.file { s.out.push(.Show { tile: s.desk.focused() ?? 0, folder: v.tile.thread.folder.clone(), path: l.to.clone(), line: l.line }) } else { s.out.push(.Browse(l.to.clone())) }
+                        if l.sort is .Note | .Back { v.tile.flow.jump(under.key, l, h) } else if l.file { s.out.push(.Show { tile, folder: v.tile.thread.folder.clone(), path: l.to.clone(), line: l.line }) } else { s.out.push(.Browse(l.to.clone())) }
                     }
                 }
                 .Copy => {
@@ -171,12 +203,15 @@ pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
                 }
                 .Edit => s.out.push(.Edit(v.path.clone()))
                 .Turn { block, part, spot } => v.tile.flow.turn(block, part, spot)
-                .Look => cmds.focus(focus())
-                .Shut => return s.settle_in(mut cmds)
+                .Look => { if s.hand.on { cmds.focus(focus()) } }
+                .Shut => { if s.hand.on { return s.settle_in(mut cmds) }
+                    blud.panes.choose(mut s, v.owner, .Talk)
+                }
                 .Kept { .. } => {}
             }
             v.fit()
-            s.viewer = .Some(move v)
+            if s.hand.on { s.viewer = .Some(move v) } else { s.panes.viewers.push(move v) }
+            if a is .Look | .Shut && !s.hand.on { s.settle_in(mut cmds) }
         }
     }
 }
@@ -191,26 +226,46 @@ priv fn kept(mut s: blud.State, id: str, name: str, mime: str, bytes: u64) {
 }
 
 pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
-    let .Some(x) = s.viewer else { return }
-    let (w, h) = room(s)
-    let dim = v.style(ui.Style { overlay: true, bg: .Some(s.look.desk), fade_enter: true })
+    if s.over.open || s.slender() && s.at_inbox { return }
+    for p in s.panes.visible {
+        if blud.panes.tab(s, p.id) != .File || s.panes.pages.contains(p.id) { continue }
+        for x in s.panes.viewers { if x.owner == p.id { file(mut v, s, p, x) } }
+    }
+}
+
+pub fn fit(mut s: blud.State, p: blud.panes.Pane) {
+    if p.detail.w <= 0.0 { return }
+    for x in mut s.panes.viewers { x.size(p) }
+}
+
+priv fn Viewer.size(mut x: Viewer, p: blud.panes.Pane) {
+    if x.owner != p.id { return }
+    let h = std.num.max(p.detail.h - HEAD, 80.0)
+    if x.tile.w == p.detail.w && x.tile.h == h { return }
+    x.tile.w = p.detail.w
+    x.tile.h = h
+    x.fit()
+}
+
+priv fn file(mut v: ui.View<blud.Msg>, s: blud.State, p: blud.panes.Pane, x: Viewer) {
+    let (w, h) = room(s, p.id)
     let clip = v.style(ui.Style { clip_children: true })
-    v.stack("viewer", ui.Box { h: .Fill, style: dim }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .Viewer(.Shut))
-        v.key(.PageDown, ui.Mods {}, .Viewer(.Roll(h - LINE * 2.0)))
-        v.key(.PageUp, ui.Mods {}, .Viewer(.Roll(LINE * 2.0 - h)))
-        v.key(.Down, ui.Mods {}, .Viewer(.Roll(LINE * 3.0)))
-        v.key(.Up, ui.Mods {}, .Viewer(.Roll(LINE * -3.0)))
-        v.rect("away", ui.Box { h: .Fill })
-        v.on_click(.Viewer(.Shut))
-        v.decorative()
-        v.col("place", ui.Box { h: .Fill, align: .Center }) { mut v =>
+    let r = p.detail
+    v.col_at("viewer", p.id, blud.sidebar.at(s.side() + r.x, s.h - s.frame().h + r.y, w, r.h)) { mut v =>
+      v.stack("view", ui.Box { w: .Fixed(w), h: .Fixed(r.h), style: clip }) { mut v =>
+        if s.desk.focused() == .Some(p.id) && p.body.w == 0.0 {
+            v.key(.PageDown, ui.Mods {}, .Pane(.Read { id: p.id, act: .Roll(h - LINE * 2.0) }))
+            v.key(.PageUp, ui.Mods {}, .Pane(.Read { id: p.id, act: .Roll(LINE * 2.0 - h) }))
+            v.key(.Down, ui.Mods {}, .Pane(.Read { id: p.id, act: .Roll(LINE * 3.0) }))
+            v.key(.Up, ui.Mods {}, .Pane(.Read { id: p.id, act: .Roll(LINE * -3.0) }))
+        }
+        v.col("place", ui.Box { w: .Fixed(w), h: .Fill, align: .Center }) { mut v =>
             v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(HEAD), align: .Center, gap: 6.0, pad: ui.Insets.xy(blud.look.PAD, 0.0) }) { mut v =>
                 blud.ink.title(mut v, "name", ui.tokens.fit(blud.ways.name_of(x.path), std.num.max((w - 240.0) / 9.7, 8.0).floor().to_u64(), .Right), 17.0, s.look.text, 24.0)
                 v.space()
-                let keys: Vec<blud.toolbar.Key> = [blud.toolbar.Key { key: "copy", sign: .Copy, says: if x.took > 0 { blud.acts.lined(x.text) } else { "copy it all" }, msg: .Viewer(.Copy), done: x.took > 0 && s.now < x.took + 1400 }]
-                if x.path.contains("/") { keys.push(blud.toolbar.Key { key: "edit", sign: .Edit, says: "open in your editor", msg: .Viewer(.Edit) }) }
-                keys.push(blud.toolbar.Key { key: "shut", sign: .Close, says: "close, esc", msg: .Viewer(.Shut) })
+                let keys: Vec<blud.toolbar.Key> = [blud.toolbar.Key { key: "copy", sign: .Copy, says: if x.took > 0 { blud.acts.lined(x.text) } else { "copy it all" }, msg: .Pane(.Read { id: p.id, act: .Copy }), done: x.took > 0 && s.now < x.took + 1400 }]
+                if x.path.contains("/") { keys.push(blud.toolbar.Key { key: "edit", sign: .Edit, says: "open in your editor", msg: .Pane(.Read { id: p.id, act: .Edit }) }) }
+                keys.push(blud.toolbar.Key { key: "shut", sign: .Close, says: "close, esc", msg: .Pane(.Choose { id: p.id, tab: .Talk }) })
                 blud.toolbar.row(mut v, s, "does", keys, "", 200.0, s.look.faint)
             }
             v.stack("flow", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
@@ -222,11 +277,12 @@ pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
                 if x.tile.flow.thumb(w, h) is .Some(b) { let _ = v.paint_rect(ui.PaintRect { at: b, fill: s.look.line, radius: 2.0 }) }
                 v.space()
                 v.on_input() { move e =>
-                    if e.kind is .Wheel { dy, .. } { return .Send(.Viewer(.Roll(dy))) }
+                    if e.kind is .Wheel { dy, .. } { return .Send(.Pane(.Read { id: p.id, act: .Roll(dy) })) }
                     if blud.pages.hears(s, x.tile, h, e) is .Some(said) { return said.clone() }
-                    if e.kind is .Up { .. } { .Send(.Viewer(.Tap { x: e.x, y: e.y })) } else { .Pass }
+                    if e.kind is .Up { .. } { .Send(.Pane(.Read { id: p.id, act: .Tap { x: e.x, y: e.y } })) } else { .Pass }
                 }
             }
         }
+    }
     }
 }

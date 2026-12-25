@@ -88,6 +88,9 @@ final class Figures {
                         throw new Bad("blud can't read this kind of picture", true);
                     }
                 }
+            } catch (OutOfMemoryError full) {
+                Report.add("no memory for a picture, " + w + " by " + h);
+                lost(key, big, false, true, "this phone is short of memory");
             } catch (Bad bad) { lost(key, big, bad.odd, bad.passing, bad.getMessage()); } catch (IOException | RuntimeException bad) { lost(key, big, false, true, at.startsWith("/") ? "t3 code did not send it" : "the web address did not answer"); }
         });
     }

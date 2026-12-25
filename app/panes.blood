@@ -1,0 +1,306 @@
+namespace blud.panes
+
+const TITLE: f32 = 58.0
+const TABS: f32 = 32.0
+const WIDE: f32 = 1100.0
+const MIN: f32 = 300.0
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Talk, Changes, Agents, File }
+
+@derive(Eq)
+pub enum Act {
+    Number(u64)
+    Read { id: u64, act: blud.viewer.Act }
+    Split
+    Choose { id: u64, tab: Tab }
+    Grab { id: u64, inside: bool }
+    Pull(f32)
+    Drop
+}
+
+pub struct Pane {
+    pub id: u64
+    pub at: blud.world.Spot
+    pub body: blud.world.Spot
+    pub detail: blud.world.Spot = blud.world.Spot {}
+    pub files: u64 = 0
+    pub agents: u64 = 0
+    pub working: u64 = 0
+    pub path: str = ""
+}
+
+pub struct Panes {
+    pub visible: Vec<Pane> = []
+    pub changes: Vec<u64> = []
+    pub file: Vec<u64> = []
+    pub widths: Map<u64, f32> = Map.new()
+    pub drag: Option<(u64, bool)> = .None
+    pub beside: bool = false
+    pub pages: Map<u64, str> = Map.new()
+    pub viewers: Vec<blud.viewer.Viewer> = []
+}
+
+pub fn ids(s: blud.State) -> Vec<u64> {
+    s.desk.panes.clone()
+}
+
+pub fn owner(s: blud.State, id: u64) -> u64 {
+    if blud.changes.at(s, id) is .Some(k) { return s.desk.tile(s.work.changes[k].session) ?? 0 }
+    blud.lanes.sheet_of(s, id)
+}
+
+pub fn known(s: blud.State, id: u64) -> bool { !s.hand.on && s.panes.visible.any({ p => p.id == id }) }
+
+pub fn tab(s: blud.State, id: u64) -> Tab {
+    if blud.lanes.on(s, id) is .Some(_) { .Agents }
+    else if s.panes.changes.contains(id) { .Changes }
+    else if s.panes.file.contains(id) { .File }
+    else { .Talk }
+}
+
+pub fn covered(s: blud.State) -> bool {
+    let id = s.desk.focused() ?? return false
+    let at = s.panes.visible.find_index({ p => p.id == id }) ?? return false
+    s.panes.visible[at].body.w == 0.0 && tab(s, id) is .Changes | .File
+}
+
+pub fn choose(mut s: blud.State, id: u64, to: Tab) {
+    if !s.desk.focus_tile(id) { return }
+    let before = tab(s, id)
+    if before is .Agents || to is .Agents { blud.lanes.toggle(mut s) }
+    s.panes.changes.retain { t => t != id }
+    s.panes.file.retain { t => t != id }
+    if before == to { return }
+    if to is .Changes { s.panes.changes.push(id) }
+    if to is .File { s.panes.file.push(id) }
+}
+
+pub fn file(mut s: blud.State, id: u64) {
+    if tab(s, id) == .File { return }
+    let was = s.desk.focused()
+    choose(mut s, id, .File)
+    if was is .Some(t) { let _ = s.desk.focus_tile(t) }
+}
+
+pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match act {
+        .Read { id, act } => return blud.viewer.on(mut s, move act, mut cmds, id)
+        .Number(n) => {
+            let id = ids(s).get_cloned(n) ?? return
+            let _ = s.desk.focus_tile(id)
+            s.inbox.keys = false
+        }
+        .Choose { id, tab } => choose(mut s, id, tab)
+        .Split => {
+            s.panes.beside = true
+            s.inbox.keys = false
+            return blud.inbox.on(mut s, .Reach, mut cmds)
+        }
+        .Grab { id, inside } => return s.panes.drag = .Some((id, inside))
+        .Drop => return s.panes.drag = .None
+        .Pull(x) => {
+            let .Some((id, inside)) = s.panes.drag else { return }
+            let n = s.panes.visible.find_index({ p => p.id == id }) ?? return
+            let p = s.panes.visible[n]
+            let at = x - s.side()
+            if inside {
+                s.panes.widths.insert(id, std.num.max(p.at.right() - at, MIN))
+            } else if n + 1 < s.panes.visible.len() {
+                let next = s.panes.visible[n + 1]
+                s.desk.cuts = [q.at.right() / s.scene.world.w for q in s.panes.visible if q.at.right() < s.scene.world.w]
+                let least = minimum(s.scene.world.w, s.panes.visible.len())
+                s.desk.cuts[n] = std.num.clamp(at, p.at.x + least, next.at.right() - least) / s.scene.world.w
+            }
+            return s.arrange()
+        }
+    }
+    s.settle_in(mut cmds)
+}
+
+priv fn files(s: blud.State, id: u64) -> u64 {
+    let .Some(i) = blud.lanes.own(s, id) else { return 0 }
+    let t = s.tiles[i]
+    if blud.changes.at(s, id + blud.changes.SHEET) is .Some(k) && !s.work.changes[k].late && !s.work.changes[k].patch.files.is_empty() { return s.work.changes[k].patch.files.len() }
+    if blud.git.repo(s, t.session) is .Some(r) && r.files > 0 { return r.files }
+    let paths: Set<str> = []
+    let count: u64 = 0
+    for c in t.thread.checkpoints {
+        if c.state == "stale" { continue }
+        count = std.num.max(count, c.count)
+        for f in c.files { let _ = paths.insert(f.path.clone()) }
+    }
+    std.num.max(count, paths.len())
+}
+
+priv fn pane(s: blud.State, id: u64, at: blud.world.Spot) -> Pane {
+    let p = Pane { id, at, body: at, files: files(s, id) }
+    if s.session(s.desk.session(id)) is .Some(i) {
+        let t = blud.lanes.tally(s, i)
+        p.agents = t.total()
+        p.working = t.running
+    }
+    for x in s.panes.viewers { if x.owner == id { p.path = x.path.clone() } }
+    if s.panes.pages.get_cloned(id) is .Some(key) {
+        p.path = if s.pages.at(key) is .Some(k) { s.pages.leaves[k].sheet.title.clone() } else { "page" }
+    }
+    let which = tab(s, id)
+    let tabs = p.agents > 0 || p.files > 0 || p.path != "" || which != .Talk
+    p.body.y = TITLE + (if tabs { TABS } else { 0.0 })
+    p.body.h = std.num.max(at.h - p.body.y - 12.0, 0.0)
+    if which != .Talk {
+        p.detail = p.body
+        p.body.w = if at.w >= WIDE { std.num.clamp(at.w - (s.panes.widths.get_cloned(id) ?? at.w * 0.44), 560.0, at.w - MIN).round() } else { 0.0 }
+        p.detail.x += p.body.w
+        p.detail.w -= p.body.w
+    }
+    p
+}
+
+priv fn conversation(mut s: blud.State, mut out: Vec<blud.world.Want>, id: u64, at: blud.world.Spot, ink: f32) {
+    let i = s.tile_at(id) ?? return
+    blud.shared.split(mut s, i, at.w, at.h)
+    let a = blud.world.Want { id, at, ink, brow: blud.forms.brow(s, i, s.tiles[i].w) }
+    blud.lanes.fit(mut s, mut a, at.w)
+    out.push(a)
+}
+
+priv fn minimum(w: f32, count: u64) -> f32 { std.num.min(MIN, std.num.max(220.0, w * 0.94 / count.to_f32())) }
+
+pub fn layout(mut s: blud.State, w: f32, h: f32) -> Vec<blud.world.Want> {
+    let out: Vec<blud.world.Want> = []
+    let all = ids(s)
+    let count = all.len()
+    let least = minimum(w, std.num.max(1, count))
+    let x: f32 = 0.0
+    s.panes.visible = []
+    for n in 0..count {
+        let id = all[n]
+        let active = s.desk.focused() == .Some(id)
+        let single = w < count.to_f32() * least
+        if single && !active { continue }
+        let end = if single || n + 1 == count { w } else if s.desk.cuts.len() + 1 == count {
+            std.num.clamp(w * s.desk.cuts[n], x + least, w - (count - n - 1).to_f32() * least).round()
+        } else { (w * (n + 1).to_f32() / count.to_f32()).round() }
+        let p = pane(s, id, blud.world.Spot { x, w: end - x, h })
+        let ink: f32 = if active { 1.0 } else { 0.74 }
+        let which = tab(s, id)
+        if p.body.w > 0.0 && !(which is .Agents) { conversation(mut s, mut out, id, p.body, ink) }
+        if which is .Agents {
+            if p.body.w > 0.0 && blud.lanes.own(s, id) is .Some(i) && s.tiles[i].id != id {
+                conversation(mut s, mut out, s.tiles[i].id, p.body, ink)
+                conversation(mut s, mut out, id, p.detail, ink)
+            } else {
+                conversation(mut s, mut out, id, blud.world.Spot { x, w: p.at.w, ..p.detail }, ink)
+            }
+        }
+        if which is .Changes {
+            let tile = id + blud.changes.SHEET
+            let k = blud.changes.at(s, tile) ?? {
+                s.work.changes.push(blud.changes.Sheet { tile, session: s.desk.session(id).to_owned(), since: s.scene.now })
+                s.work.changes.len() - 1
+            }
+            out.push(blud.world.Want { id: tile, at: p.detail, ink, brow: blud.changes.brow(s, k, p.detail.w) })
+        }
+        if which is .File { blud.viewer.fit(mut s, p) }
+        s.panes.visible.push(move p)
+        x = end
+    }
+    out
+}
+
+pub fn button(mut v: ui.View<blud.Msg>, s: blud.State, name: str, words: str, keys: str, move msg: blud.Msg, loud: bool = false) {
+    let style = v.style(ui.Style { bg: if loud { .Some(s.look.go) } else { .None }, hover_bg: .Some(if loud { s.look.go_lit } else { s.look.selected }), radius: blud.look.RADIUS })
+    v.stack(name, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), style }) { mut v =>
+        v.on_click(msg.clone())
+        blud.icons.draw(mut v, s, .Line { name: name.clone(), ink: .None }, 6.0, 6.0, 18.0, if loud { s.look.go_ink } else { s.look.quiet })
+    }
+    blud.tip.on(mut v, s, words, keys)
+}
+
+pub fn crowd(p: Pane) -> str { if p.working > 0 { "agents ${p.working} working" } else { "agents ${p.agents}" } }
+
+priv fn choice(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, which: Tab, label: str, key: str) {
+    let lit = tab(s, p.id) == which
+    let words = if p.at.w < 320.0 || p.at.w < 420.0 && p.path != "" {
+        match which {
+            .Talk => "chat"
+            .Agents => crowd(p)
+            .Changes => "diff ${files(s, p.id)}"
+            .File => "file"
+        }
+    } else if p.at.w < 430.0 && which is .Talk { "chat" } else { label.clone() }
+    v.row(label, ui.Box { w: .Hug, h: .Fixed(24.0), pad: ui.Insets.xy(7.0, 0.0), align: .Center, style: v.style(ui.Style { bg: if lit { .Some(s.look.selected) } else { .None }, hover_bg: .Some(s.look.raised), radius: 5.0 }) }) { mut v =>
+        v.on_click(.Pane(.Choose { id: p.id, tab: which }))
+        v.text("word", words, v.style(blud.look.ink(blud.look.SIDE, 13.0, if lit { s.look.text } else { s.look.quiet })))
+    }
+    blud.tip.on(mut v, s, label, key)
+}
+
+priv fn divider(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, inside: bool) {
+    let x = if inside { p.detail.x } else { p.at.right() }
+    let top = if inside { p.body.y } else { 0.0 }
+    let h = p.at.h - top
+    v.col_at(if inside { "tab edge" } else { "edge" }, p.id, blud.sidebar.at(x - 3.0, top, 8.0, h)) { mut v =>
+        v.stack("grab", ui.Box { w: .Fixed(8.0), h: .Fixed(h) }) { mut v =>
+            let lit = s.panes.drag == .Some((p.id, inside)) || v.is_hovered(v.last_id())
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 2.0, y: 0.0, w: if lit { 2.0 } else { 1.0 }, h }, fill: if lit { s.look.quiet } else { s.look.line } })
+        }
+        v.on_input() { move e => match e.kind {
+            .Down { .. } => .Send(.Pane(.Grab { id: p.id, inside }))
+            .Move if s.panes.drag is .Some(_) => .Send(.Pane(.Pull(e.rect.x + e.x)))
+            .Up { .. } | .Cancel => .Send(.Pane(.Drop))
+            _ => .Pass
+        } }
+    }
+}
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
+    let many = ids(s).len() > 1
+    for p in s.panes.visible {
+        let id = p.id
+        let key = s.desk.session(id).to_owned()
+        let on = s.desk.focused() == .Some(id)
+        let (w, h) = (p.at.w, p.body.y)
+        v.col_at("header", id, blud.sidebar.at(p.at.x, 0.0, w, h)) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true, opacity: if on { 1.0 } else { 0.76 } }) }) { mut v =>
+                v.on_click(.Focus(id))
+                if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 2.0 }, fill: s.look.red }) }
+                let hidden = s.inbox_shut() && p.at.x == 0.0
+                let left: f32 = if hidden { 50.0 } else { blud.look.PAD }
+                let n = s.session(key)
+                let title = if n is .Some(i) { s.sessions[i].title.clone() } else { "new session" }
+                if n is .Some(i) {
+                    blud.icons.draw(mut v, s, .Project(s.sessions[i].project.clone()), left, 12.0, 18.0, s.look.text)
+                    let words = blud.mark.words(s, s.sessions[i]).line()
+                    let _ = v.paint_text(words, ui.PaintText { at: ui.Rect { x: left + 26.0, y: 32.0, w: w - left - 40.0, h: 20.0 }, color: blud.mark.tone(s.look, s.sessions[i].state()), font: ui.Font.sized(13.0, blud.look.SIDE) })
+                }
+                let room = std.num.max(w - left - 110.0, 12.0)
+                let _ = v.paint_text(ui.tokens.fit(title, (room / 10.6).floor().to_u64(), .Right), ui.PaintText { at: ui.Rect { x: left + 26.0, y: 8.0, w: room, h: 24.0 }, color: s.look.text, font: ui.Font.sized(17.0, blud.look.SIDE) })
+                if hidden { v.col("show", blud.sidebar.at(8.0, 10.0, 30.0, 30.0)) { mut v => button(mut v, s, "panel-left", "show list", "ctrl b", .Side(.Toggle)) } }
+                v.row("buttons", blud.sidebar.at(w - 76.0, 12.0, 60.0, 30.0)) { mut v =>
+                    if !many { button(mut v, s, "columns-2", "open beside", "ctrl enter in list", .Pane(.Split)) }
+                    button(mut v, s, "ellipsis", "more", "alt m", .Menu(.Show { about: blud.menu.about_key(s, key), spot: .Header, x: s.side() + p.at.right() - 236.0, y: blud.stage.BAR + 42.0 }))
+                    if many { button(mut v, s, "x", "close pane", "alt q", .Close(id)) }
+                }
+                if h > TITLE {
+                    v.col("tabs", blud.sidebar.at(blud.look.PAD - 6.0, TITLE, w - blud.look.PAD, TABS)) { mut v =>
+                        v.row("items", ui.Box { w: .Fixed(w - blud.look.PAD), h: .Fixed(TABS), gap: 2.0 }) { mut v =>
+                            choice(mut v, s, p, .Talk, "conversation", "esc")
+                            if p.files > 0 || tab(s, id) is .Changes { choice(mut v, s, p, .Changes, "changes ${files(s, p.id)}", "alt e") }
+                            if p.agents > 0 || tab(s, id) is .Agents { choice(mut v, s, p, .Agents, crowd(p), "alt g") }
+                            if p.path != "" { choice(mut v, s, p, .File, ui.tokens.fit(blud.ways.name_of(p.path), 18, .Right), "") }
+                        }
+                    }
+                }
+            }
+            v.on_input() { move e => match e.kind {
+                .Down { button, .. } if button is .Right => .Send(blud.menu.show_at(s, key, .Header, e))
+                .Down { button, .. } if button is .Middle && many => .Send(.Close(id))
+                _ => .Pass
+            } }
+        }
+        if p.at.right() < s.scene.world.w { divider(mut v, s, p, false) }
+        if p.body.w > 0.0 && p.detail.w > 0.0 { divider(mut v, s, p, true) }
+    }
+}
