@@ -6,6 +6,7 @@ pub enum News {
     Item { id: str, lane: str, state: line.outbox.State, item: Option<line.outbox.Item> }
     Gone(str)
     Unsaved(str)
+    Peer { serial: u64, answer: droid.PeerAnswer }
     Paired
     Pairing(str)
     Strange(str)
@@ -24,6 +25,7 @@ pub struct Standing {
     pub newer: u64 = 0
     pub fault: u64 = 0
     pub pairs: bool = false
+    pub connect: Connect = .Unknown
     pub saves: bool = true
 }
 
@@ -34,6 +36,8 @@ pub enum Order {
     Drop(str)
     Older { session: str, cursor: str }
     Rights
+    LinkState
+    Peers { serial: u64, id: str }
     View(blud.browser.Order)
     Pair(line.pairing.Invite)
     Learn(Vec<line.route.Address>)
@@ -80,6 +84,8 @@ pub struct Host {
     priv dice: line.dice.Dice
     priv key: line.proof.Key
     priv rooms: Vec<Room> = []
+    priv connect: Connect = .Unknown
+    priv peers: Map<u64, (u64, str)> = Map.new()
     priv errands: Map<u64, Errand> = Map.new()
     priv glances: Vec<Glance> = []
     priv last: u64 = 1_099_511_627_776
@@ -355,6 +361,7 @@ priv fn Host.stand(mut h: Host) {
         newer: h.line.from_newer()
         fault: h.fault
         pairs: h.pairs
+        connect: h.connect
         saves: h.saves
     }))
 }
@@ -399,6 +406,18 @@ priv fn Host.hear(mut h: Host, n: line.Note) {
         }
         .Dropped(id) => h.tell(.Gone(id.clone()))
         .Unsaved(id) => h.tell(.Unsaved(id.clone()))
+        .Answer { ticket, value } if h.peers.contains(ticket) => {
+            if h.peers.remove(ticket) is .Some(q) {
+                let answer = droid.peer_answer(q.1, value, h.now.wall + h.line.computer.ahead) ?? droid.PeerAnswer.Denied("unexpected answer")
+                h.tell(.Peer { serial: q.0, answer })
+            }
+        }
+        .Refusal { ticket, exit } if h.peers.contains(ticket) => {
+            if h.peers.remove(ticket) is .Some(q) { h.tell(.Peer { serial: q.0, answer: droid.peer_refusal(exit) }) }
+        }
+        .Unanswered(ticket) if h.peers.contains(ticket) => {
+            if h.peers.remove(ticket) is .Some(q) { h.tell(.Peer { serial: q.0, answer: .Denied("no answer from T3 Code") }) }
+        }
         .Answer { ticket, value } => if h.looks.remove(ticket) is .Some(request) { h.bell.learn(request, value) } else { h.note(.Reply { ticket, body: value.clone() }) }
         .Refusal { ticket, .. } if h.looks.contains(ticket) => {
             if h.looks.remove(ticket) is .Some(request) { h.bell.missed(request) }
@@ -437,6 +456,7 @@ priv fn Host.hear(mut h: Host, n: line.Note) {
 
 priv fn Host.turned(mut h: Host, s: line.Status) {
     let live = s is .Live | .Unsure
+    if !live && h.live { h.connect = .Unknown; h.ways_at = 0 }
     h.stand()
     if s is .Stuck(_) { h.note(.Refused { why: line.words.of_status(s, line.words.Telling { name: h.line.computer.name.clone(), now: h.now }).text }) }
     if live == h.live { return }
@@ -513,10 +533,23 @@ priv fn Host.take_ways(mut h: Host) {
     h.take(.Order(.Learn(std.mem.take(mut h.offered))))
 }
 
-pub fn read_tunnel(body: str) -> Option<line.route.Address> {
+@derive(Copy, Eq, Show)
+pub enum Connect { Unknown, Linked, Revoked, Unlinked }
+
+pub fn link_state(body: str) -> Connect {
     let c = std.json.Cursor.new(body)
-    if !(c.bool_or("linked", false) ?? false) || (c.bool_or("linkRevoked", false) ?? false) { return .None }
-    let host = c.str_or("tunnelHostname", "") ?? ""
+    if (c.bool_or("linkRevoked", false) ?? false) { return .Revoked }
+    let .Ok(linked) = try c.field("linked") else { return .Unknown }
+    match try linked.as_bool() { .Ok(true) => .Linked, .Ok(false) => .Unlinked, _ => .Unknown }
+}
+
+pub fn Connect.words(s: Connect) -> str {
+    match s { .Unknown => "status unavailable", .Revoked => "link revoked", .Linked => "linked", .Unlinked => "not linked" }
+}
+
+pub fn read_tunnel(body: str) -> Option<line.route.Address> {
+    if !(link_state(body) is .Linked) { return .None }
+    let host = std.json.Cursor.new(body).str_or("tunnelHostname", "") ?? ""
     if host == "" { .None } else { (try line.route.Address.read("https://$host")).ok() }
 }
 
@@ -683,6 +716,15 @@ priv fn read_secret(payload: str) -> Option<Telling> fails { std.json.Bad } {
     .Some(Telling { session: c.field("threadId")?.as_str()?, item: c.field("turnItemId")?.as_str()?, values })
 }
 
+priv fn Host.ask_peers(mut h: Host, serial: u64, id: str) {
+    if !h.live || !h.sheltered() { return h.tell(.Peer { serial, answer: .Denied("use an encrypted connection") }) }
+    h.last += 1
+    h.peers.insert(h.last, (serial, id.clone()))
+    let tag = if id == "" { "peerLinks.list" } else { "peerLinks.pairClient" }
+    let payload = if id == "" { "{}" } else { "{\"environmentId\":${std.json.encode(id)}}" }
+    h.take(.Order(.Ask { ticket: h.last, tag, payload, repeat: false }))
+}
+
 priv fn Host.call(mut h: Host, ticket: u64, tag: str, move payload: str) {
     if tag == "secrets.answerRequest" {
         let read = try read_secret(payload)
@@ -713,6 +755,8 @@ pub fn Host.order(mut h: Host, move o: Order) {
         .Confirm(id) => h.take(.Order(.Confirm(id)))
         .Drop(id) => h.take(.Order(.Drop(id)))
         .Older { session, cursor } => h.fetch("GET", blud.commands.history_path(session, cursor), .Older { session, cursor })
+        .Peers { serial, id } => h.ask_peers(serial, id)
+        .LinkState => if h.live { h.fetch("GET", "/api/connect/link-state", .Ways) }
         .Rights => if h.presence is .Front { h.fetch("GET", RIGHTS, .Rights) } else { h.wants_rights = true }
         .View(v) => if v is .Attach(a) { h.fetch("POST", "/api/auth/websocket-ticket/media", .Ticket(a.clone())) } else { h.out.push(.View(move v)) }
         .Pair(invite) => h.take(.Order(.Pair(move invite)))
@@ -769,7 +813,11 @@ priv fn Host.fetched(mut h: Host, e: Errand, status: u64, body: str) {
         }
         .Glance(id) => h.glanced(id, status, body)
         .Look(request) => if status == 200 && (try std.json.Cursor.new(body).field("projection")) is .Ok(p) && (try p.raw()) is .Ok(raw) { h.bell.learn(request, std.text.from_utf8_lossy(raw)) } else { h.bell.missed(request) }
-        .Ways => if status == 200 && h.sheltered() && read_tunnel(body) is .Some(a) { h.take(.Order(.Learn([a]))) }
+        .Ways => {
+            h.connect = if status == 200 { link_state(body) } else { .Unknown }
+            h.stand()
+            if h.connect is .Linked && h.sheltered() && read_tunnel(body) is .Some(a) { h.take(.Order(.Learn([a]))) }
+        }
     }
 }
 

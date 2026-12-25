@@ -17,11 +17,13 @@ pub struct Places {
     pub trouble: str = ""
     pub busy: bool = false
     pub at: f32 = 0.0
+    pub peers: Peers = Peers {}
+    pub detail_at: f32 = 0.0
     pub stored: u64 = 0
 }
 
 @derive(Eq)
-pub enum PlaceAct { Choose(str), Ask(str), Remove(str), Join, Retry, Paste, Scan, Anew, Start(str), Count(str) }
+pub enum PlaceAct { Connect(str), Source(str), Refresh, Browser, Try(str), Manual, Ask(str), Remove(str), Join, Retry, Paste, Scan, Anew, Start(str), Count(str) }
 
 pub fn Places.current(q: Places) -> Option<Place> { q.all.get_cloned(q.all.find_index({ x => x.id == q.on })?) }
 
@@ -66,30 +68,19 @@ priv fn over_way(route: str) -> str {
     }
 }
 
-pub struct PlaceRow { pub id: str, pub name: str, pub machine: blud.hosts.Machine, pub says: str, pub bad: bool, pub again: bool, pub more: Vec<str> }
+priv fn needs_code(q: droid.core.Standing) -> bool { q.state is .Stuck(.SignedOut | .CodeSpent | .NoKey) }
 
-pub fn PlaceRow.tall(r: PlaceRow) -> f32 { PLACE_ROW + r.more.len().to_f32() * 19.0 + (if r.again { 44.0 } else { 0.0 }) }
-
-pub fn Phone.place_rows(p: Phone, w: f32) -> Vec<PlaceRow> {
-    let out: Vec<PlaceRow> = []
-    for x in p.places.all {
-        let own = if x.id == p.places.on { p.s.own.machine() } else if p.side(x.id) is .Some(k) { p.sides[k].s.own.machine() } else { blud.hosts.Machine.Server }
-        let seen = if x.seen > 0 { "last seen ${blud.clock.finished(x.seen, p.s.now, p.s.offset)}" } else { "not used yet" }
-        let r = PlaceRow { id: x.id.clone(), name: x.name.clone(), machine: own, says: seen.clone(), bad: false, again: false, more: [] }
-        if p.stance_of(x.id) is .Some(q) {
-            let route = p.route_of(x)
-            if up(q) { r.says = over_way(route) } else {
-                r.bad = true
-                r.again = q.state is .Stuck(.SignedOut | .CodeSpent | .NoKey)
-                let word = droid.wire.word(q)
-                r.says = if r.again { "needs a new code" } else if q.state is .Pausing { .. } | .Trying(_) | .NoNetwork && x.seen > 0 { "$word, $seen" } else { word }
-            }
-            let also = if up(q) { p.also(q) } else { "" }
-            if also != "" { r.more = blud.inbox.wrap(also, cells(w - 34.0, SLIM), cells(w - 34.0, SLIM), 4) }
-        }
-        out.push(r)
+pub fn Phone.place_words(p: Phone, x: Place, q: droid.core.Standing) -> str {
+    let route = p.route_of(x)
+    if q.state is .Live { return over_way(route) }
+    let word = match q.state {
+        .Off => "offline"
+        .Unsure => "checking connection"
+        .Stuck(.OtherVersion) => "update T3 Code"
+        .Stuck(.Unreachable) => "can’t reach it"
+        _ => if needs_code(q) { "needs a new code" } else { droid.wire.word(q) }
     }
-    out
+    "$word, $route"
 }
 
 pub fn short_host(host: str) -> str {
@@ -177,7 +168,7 @@ pub const NO_LINK: str = "that is not a link from blud or t3 code"
 
 pub fn page_head(mut v: ui.View<Msg>, p: Phone, words: str, note: str) {
     let l = p.s.look
-    drop(mut v, p.s, p.edges.left + SIDE - 5.0, p.edges.top + 11.0, blud.art.DROP, 1.0)
+    back_sign(mut v, p, p.edges.left + SIDE - 3.0, p.edges.top + 13.0)
     caps(mut v, ui.tokens.fit(words, cells(p.w - p.edges.left - p.edges.right - 58.0, 17.0 * 0.565), .Right), 17.0, l.text, p.edges.left + SIDE + 30.0, p.edges.top + 12.0, 24.0)
     slim(mut v, note, l.faint, p.edges.left + SIDE + 30.0, p.edges.top + 36.0)
     header(mut v, words, p.edges.left + SIDE + 26.0, p.edges.top + 10.0, p.w - 120.0, 28.0)
@@ -226,7 +217,8 @@ pub fn join(mut v: ui.View<Msg>, p: Phone, x: f32) {
         press(mut v, l, "paste", "paste a link", left, y, w, .Plain, true, .Take(.Paste))
         y += 52.0
         y += told(mut v, PASTES, l.quiet, left, y, w) + 34.0
-        let _ = told(mut v, LASTS, l.faint, left, y, w)
+        y += told(mut v, LASTS, l.faint, left, y, w) + 14.0
+        press(mut v, l, "manual", "use an address and a code", left, y, w, .Plain, true, .Go(.Address))
     }
 }
 
@@ -251,88 +243,104 @@ priv fn invited(mut v: ui.View<Msg>, p: Phone, i: line.pairing.Invite, left: f32
     press(mut v, l, "anew", "use another code", left - 11.0, y, wide("use another code", SLIM) + 22.0, .Word, !busy, .Take(.Anew))
 }
 
-const PLACE_ROW: f32 = 64.0
+priv fn Phone.connections(p: Phone, mut out: Vec<Piece>) {
+    out.push(.Gap(14.0))
+    out.push(.Head("account"))
+    out.push(.Note { words: "blud can’t sign in to T3 Connect or see your account name." })
+    out.push(.Row { key: "web", icon: "cloud", name: "open T3 Code connections", says: "in your browser", end: .Next, msg: .Take(.Browser) })
+}
 
-pub fn places(mut v: ui.View<Msg>, p: Phone, x: f32) {
+pub fn Phone.computer_list(p: Phone) -> Vec<Piece> {
+    let out: Vec<Piece> = [.Head("on this phone")]
+    for x in p.places.all {
+        let own = if x.id == p.places.on { p.s.own.machine() } else if p.side(x.id) is .Some(k) { p.sides[k].s.own.machine() } else { blud.hosts.Machine.Server }
+        let q = p.stance_of(x.id) ?? droid.core.Standing { state: .Off }
+        out.push(.Row { key: "place ${x.id}", mark: .Some(.Host(own)), name: x.name.clone(), says: p.place_words(x, q), red: q.state is .Stuck(_), end: .Next, msg: .Go(.Computer(x.id.clone())) })
+    }
+    if p.places.all.is_empty() { out.push(.Note { words: "no computers yet" }) }
+    if p.places.on != "" { p.linked_rows(mut out) }
+    out.push(.Gap(14.0))
+    out.push(.Head(if p.places.all.is_empty() { "connect a computer" } else { "add another" }))
+    if p.places.busy {
+        out.push(.Note { words: "finish connecting before adding another computer" })
+    } else {
+        out.push(.Row { key: "scan", icon: "qr-code", name: "scan a code", end: .Next, msg: .Take(.Scan) })
+        out.push(.Row { key: "paste", icon: "link", name: "paste a link", end: .Next, msg: .Take(.Paste) })
+        out.push(.Row { key: "address", icon: "monitor", name: "use an address and a code", end: .Next, msg: .Go(.Address) })
+    }
+    p.connections(mut out)
+    out
+}
+
+priv fn Phone.linked_rows(p: Phone, mut out: Vec<Piece>) {
+    let q = p.places.peers
+    out.push(.Gap(14.0))
+    out.push(.Head(ui.tokens.fit("linked to ${p.places.name()}", cells(p.sheet_wide(), BODY), .Right)))
+    let limit = p.peer_limit()
+    if limit != "" { return out.push(.Note { words: limit }) }
+    if q.source != p.places.on || q.loading { return out.push(.Note { words: "looking for linked computers" }) }
+    if q.trouble != "" {
+        out.push(.Note { words: q.trouble.clone(), red: true })
+        return out.push(.Plain { key: "refresh", words: "try again", msg: .Take(.Refresh) })
+    }
+    if q.rows.is_empty() { return out.push(.Note { words: "no links from this computer" }) }
+    let count: u64 = 0
+    for r in q.rows {
+        let blocked = p.peer_block(r)
+        let ready = blocked == "" && r.progress is .Ready | .Failed(_)
+        if ready { count += 1 }
+        let says = if blocked != "" { blocked } else { match r.progress {
+            .Ready => "full access"
+            .Waiting => "waiting"
+            .Checking => "checking address"
+            .Asking => "requesting a code"
+            .Joining => "connecting"
+            .Blocked(why) | .Failed(why) => why.clone()
+        } }
+        let end: End = if ready { .Does { words: if r.progress is .Failed(_) { "retry" } else { "connect" }, msg: .Take(.Connect(r.id.clone())), live: !p.places.busy } } else { .Bare }
+        out.push(.Row { key: "peer ${r.id}", icon: "monitor", name: r.name.clone(), says, red: r.progress is .Failed(_), end })
+    }
+    if count > 1 && !p.places.busy { out.push(.Main { key: "all", words: "connect all $count", msg: .Take(.Connect("")) }) }
+}
+
+pub fn Phone.details(p: Phone, id: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let .Some(i) = p.places.all.find_index({ x => x.id == id }) else { return out }
+    let x = p.places.all[i]
+    let q = p.stance_of(id) ?? droid.core.Standing { state: .Off }
+    out.push(.Row { key: "state", icon: "monitor", name: p.place_words(x, q), says: x.base() })
+    if !up(q) && x.seen > 0 { out.push(.Note { words: "last seen ${blud.clock.finished(x.seen, p.s.now, p.s.offset)}" }) }
+    let also = p.also(q)
+    if also != "" { out.push(.Note { words: also }) }
+    out.push(.Row { key: "connect", icon: "cloud", name: "T3 Connect", says: if up(q) { q.connect.words() } else { "status unavailable" } })
+    if needs_code(q) || !q.bound { out.push(.Main { key: "again", words: "connect again", msg: .Go(.Join), live: !p.places.busy }) }
+    out.push(.Plain { key: "retry", words: "try now", msg: .Take(.Try(id.clone())) })
+    if id != p.places.on && up(q) { out.push(.Plain { key: "links", words: "show links from here", msg: .Take(.Source(id.clone())), live: !p.places.busy }) }
+    out.push(.Plain { key: "drop", words: "remove", msg: .Take(.Ask(id.clone())), live: !p.places.busy })
+    p.connections(mut out)
+    out
+}
+
+pub fn Phone.address_box(p: Phone, code: bool) -> ui.Rect {
+    ui.Rect { x: p.edges.left + SIDE, y: p.edges.top + (if code { 178.0 } else { 96.0 }), w: p.sheet_wide(), h: 34.0 }
+}
+
+pub fn address_page(mut v: ui.View<Msg>, p: Phone, x: f32) {
     let l = p.s.look
-    layer(mut v, "places", x, 0.0, p.w, p.h, ui.Style { bg: .Some(l.desk), blocks_input: true, clip_children: true }) { mut v =>
-        let left = p.edges.left + SIDE
-        let w = std.num.min(p.w - p.edges.left - p.edges.right, 560.0) - SIDE * 2.0
-        layer(mut v, "body", 0.0, p.edges.top + 56.0, p.w, p.h - p.edges.top - 56.0, ui.Style { clip_children: true }) { mut v =>
-            let y = 8.0 - p.places.at + p.sink.x(p.clock) + p.stretch_y
-            heading(mut v, l, "computers", left, y)
-            y += 30.0
-            let all = p.place_rows(w)
-            for r in all {
-                v.col("place ${r.id}", at(left - 8.0, y, w + 16.0, PLACE_ROW)) { mut v =>
-                    v.stack("r", ui.Box { w: .Fixed(w + 16.0), h: .Fixed(PLACE_ROW), style: v.style(ui.Style { pressed_bg: .Some(l.raised), radius: blud.look.RADIUS }) }) { mut v =>
-                        v.on_click(.Take(.Choose(r.id.clone())))
-                        blud.icons.draw(mut v, p.s, .Host(r.machine), 9.0, 11.0, 18.0, l.quiet)
-                        put(mut v, ui.tokens.fit(r.name, cells(w - 124.0, BODY), .Right), blud.look.TEXT, 14.0, l.text, 42.0, 9.0)
-                        slim(mut v, ui.tokens.fit(r.says, cells(w - 42.0, SLIM), .Right), if r.bad { l.red } else { l.quiet }, 42.0, 33.0)
-                        v.describe(0, "${r.name}, ${r.says}")
-                    }
-                }
-                press(mut v, l, "drop ${r.id}", "remove", left + w - 66.0, y + 2.0, 66.0, .Word, true, .Take(.Ask(r.id.clone())), 32.0)
-                for n in 0..r.more.len() { slim(mut v, r.more[n], l.faint, left + 34.0, y + PLACE_ROW - 10.0 + n.to_f32() * 19.0) }
-                if r.again { press(mut v, l, "again ${r.id}", "scan a new code", left + 34.0, y + PLACE_ROW - 8.0 + r.more.len().to_f32() * 19.0, wide("scan a new code", SLIM) + 28.0, .Plain, true, .Go(.Join)) }
-                y += r.tall()
-            }
-            if all.any({ r => r.bad && !r.again }) {
-                press(mut v, l, "retry", "try now", left, y + 4.0, 92.0, .Plain, true, .Take(.Retry))
-                y += 48.0
-            }
-            press(mut v, l, "add", "connect a computer", left, y + 6.0, wide("connect a computer", SLIM) + 28.0, if p.places.all.is_empty() { .Main } else { .Plain }, true, .Go(.Join))
-            y += 66.0
-            y = settings(mut v, p, left, y, w)
-            let _ = y
+    layer(mut v, "address", x, 0.0, p.w, p.h, ui.Style { bg: .Some(l.desk), blocks_input: true, clip_children: true }) { mut v =>
+        page_head(mut v, p, "address and code", "")
+        for code in [false, true] {
+            let b = p.address_box(code)
+            body(mut v, if code { "pairing code" } else { "computer address" }, l.text, b.x, b.y - 30.0)
+            fill(mut v, b.x, b.y - 5.0, b.w, 44.0, l.raised, 6.0)
         }
-        page_head(mut v, p, if p.w < 330.0 { "computers" } else { "computers and settings" }, "")
+        let b = p.address_box(true)
+        let y = b.y + 52.0
+        if p.places.trouble != "" { y += told(mut v, p.places.trouble, l.red, b.x, y, b.w) + 10.0 }
+        if pair_address(p.address.value) is .Some(a) && !a.is_private() { y += told(mut v, "not encrypted. only use a network you trust", l.red, b.x, y, b.w) + 10.0 }
+        press(mut v, l, "go", if p.places.busy { "connecting" } else { "connect" }, b.x, y, b.w, .Main, !p.places.busy, .Take(.Manual))
+        let _ = told(mut v, "in T3 Code, open settings, sharing & access to make a code.", l.quiet, b.x, y + 62.0, b.w)
     }
-}
-
-priv fn weight(n: u64) -> str { if n < 1_000_000 { "${(n + 999) / 1000} kB" } else { "${(n + 500_000) / 1_000_000} MB" } }
-
-priv fn setting(mut v: ui.View<Msg>, l: blud.look.Look, name: str, x: f32, y: f32, w: f32, all: Vec<(str, bool, Msg)>) -> f32 {
-    body(mut v, name, l.body, x, y + 10.0)
-    let need: f32 = 0.0
-    for one in all { need += wide(one.0, SLIM) + 24.0 }
-    let under = need + wide(name, BODY) + 8.0 > w
-    let at_x = if under { x - 11.0 } else { x + w - need + 2.0 }
-    let at_y = if under { y + 36.0 } else { y + 5.0 }
-    for n in 0..all.len() {
-        let ww = wide(all[n].0, SLIM) + 22.0
-        press(mut v, l, "$name$n", all[n].0, at_x, at_y, ww, if all[n].1 { .Plain } else { .Word }, true, all[n].2.clone(), 32.0)
-        at_x += ww + 2.0
-    }
-    y + (if under { 78.0 } else { 46.0 })
-}
-
-priv fn settings(mut v: ui.View<Msg>, p: Phone, x: f32, y0: f32, w: f32) -> f32 {
-    let l = p.s.look
-    let y = y0
-    heading(mut v, l, "settings", x, y)
-    y += 28.0
-    let f = p.prefs
-    y = setting(mut v, l, "theme", x, y, w, [("as the phone", f.theme == 0, .Set(.Theme(0))), ("dark", f.theme == 1, .Set(.Theme(1))), ("light", f.theme == 2, .Set(.Theme(2)))])
-    y = setting(mut v, l, "text size", x, y, w, [("smaller", f.size < 0, .Set(.Size(-1))), ("usual", f.size == 0, .Set(.Size(0))), ("larger", f.size > 0, .Set(.Size(1)))])
-    y = setting(mut v, l, "big pictures", x, y, w, [("always", !f.thrift, .Set(.Data)), ("on wi-fi", f.thrift, .Set(.Data))])
-    if p.places.stored < 1000 { slim(mut v, "none", l.faint, x + w - wide("none", SLIM) - 11.0, y + 12.0) }
-    y = setting(mut v, l, "kept pictures", x, y, w, if p.places.stored < 1000 { [] } else { [("clear ${weight(p.places.stored)}", true, .Set(.Clear))] })
-    y = setting(mut v, l, "notifications", x, y, w, [("on", f.rings == 1, .Set(.Rings(true))), ("off", f.rings != 1, .Set(.Rings(false)))])
-    if f.rings == 1 { y = setting(mut v, l, "locked screen", x, y, w, [("hide names", !f.names, .Set(.Names(false))), ("show them", f.names, .Set(.Names(true)))]) }
-    y = setting(mut v, l, "usage and limits", x, y, w, [("see them", true, .Do(.Usage(.Open)))])
-    y = setting(mut v, l, "not working?", x, y, w, [("share a report", true, .Report)])
-    y += 16.0
-    y += told(mut v, "unofficial, not affiliated with T3 Tools", l.faint, x, y, w)
-    y += told(mut v, "drafts and settings stay on this phone", l.faint, x, y, w)
-    y + 24.0
-}
-
-pub fn Phone.places_tall(p: Phone) -> f32 {
-    let rows: f32 = 0.0
-    for r in p.place_rows(std.num.min(p.w - p.edges.left - p.edges.right, 560.0) - SIDE * 2.0) { rows += r.tall() }
-    8.0 + 30.0 + rows + 48.0 + 66.0 + 28.0 + (if p.w < 330.0 { 78.0 } else { 46.0 }) * (if p.prefs.rings == 1 { 8.0 } else { 7.0 }) + 16.0 + 100.0
 }
 
 priv fn Phone.leaf(p: Phone) -> Page { if p.leafed { p.aside() ?? p.top() } else { p.top() } }
@@ -340,7 +348,10 @@ priv fn Phone.leaf(p: Phone) -> Page { if p.leafed { p.aside() ?? p.top() } else
 pub fn Phone.page_most(p: Phone) -> f32 {
     match p.leaf() {
         .Usage => p.usage_most()
-        .Places => std.num.max(p.places_tall() - (p.h - p.edges.top - 56.0 - p.edges.bottom), 0.0)
+        .Settings => p.sheet_most(p.settings_list())
+        .Places => p.sheet_most(p.computer_list())
+        .Computer(id) => p.sheet_most(p.details(id))
+        .New => p.new_most()
         .Find => p.find_most()
         .Changes | .File(_) => p.work_most()
         .Crew => p.crew_most()
@@ -355,7 +366,10 @@ pub fn Phone.page_most(p: Phone) -> f32 {
 pub fn Phone.scroll(p: Phone) -> f32 {
     match p.leaf() {
         .Usage => p.s.usage.at
+        .Settings => p.set_at
+        .Computer(_) => p.places.detail_at
         .Places => p.places.at
+        .New => std.num.min(p.new_at, p.new_most())
         .Find => std.num.max(p.find_most() - p.found.at, 0.0)
         .Changes => p.work.at
         .File(_) => p.work.down
@@ -371,7 +385,10 @@ pub fn Phone.scroll(p: Phone) -> f32 {
 pub fn Phone.scroll_to(mut p: Phone, y: f32) {
     match p.leaf() {
         .Usage => p.s.usage.at = y
+        .Settings => p.set_at = y
+        .Computer(_) => p.places.detail_at = y
         .Places => p.places.at = y
+        .New => p.new_at = y
         .Find => p.found.at = std.num.clamp(p.find_most() - y, 0.0, p.find_most())
         .Changes => p.work.at = y
         .File(_) => p.work.down = y

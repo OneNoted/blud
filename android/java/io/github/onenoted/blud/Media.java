@@ -8,7 +8,6 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.ImageDecoder;
-import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
@@ -32,8 +31,9 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -41,18 +41,20 @@ import java.util.concurrent.TimeUnit;
 final class Media {
     static final int CAMERA = 1;
     private static final int PHOTOS = 2, FILES = 3, PAGE = 4, EDGE = 2000, PATIENCE = 20_000, FRESH = 20_000;
-    private static final long LARGEST = 10_485_760, RAW = 134_217_728, PARCEL = 104_857_600, SAVED = 1_073_741_824, THRIFTY = 1_048_576;
+    private static final long LARGEST = 10_485_760, RAW = 134_217_728, PARCEL = 104_857_600, SAVED = 1_073_741_824, SEEN = 268_435_456;
     private static final List<String> KEPT = Arrays.asList("image/png", "image/jpeg", "image/webp", "image/gif");
-    static volatile boolean thrift = true;
-    static final ThreadPoolExecutor hands = pool(3);
+    static final ThreadPoolExecutor hands = pool(3, new LinkedBlockingQueue<>());
+    static final ThreadPoolExecutor looks = pool(5, new LinkedBlockingDeque<Runnable>() {
+        @Override public boolean offer(Runnable next) { return offerFirst(next); }
+    });
     private static final ArrayDeque<Uri> picked = new ArrayDeque<>();
     private static final Map<Long, String> kinds = new ConcurrentHashMap<>();
     private static Uri film;
     private static String[] asks;
     static volatile File last;
 
-    private static ThreadPoolExecutor pool(int most) {
-        ThreadPoolExecutor made = new ThreadPoolExecutor(most, most, 20, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+    private static ThreadPoolExecutor pool(int most, BlockingQueue<Runnable> waits) {
+        ThreadPoolExecutor made = new ThreadPoolExecutor(most, most, 20, TimeUnit.SECONDS, waits);
         made.allowCoreThreadTimeOut(true);
         return made;
     }
@@ -300,14 +302,14 @@ final class Media {
         if (on == null || parts.length < 3) return;
         boolean big = parts[0].startsWith("1");
         String room = parts[0].substring(1);
-        hands.execute(() -> {
+        looks.execute(() -> {
             try {
                 File here;
                 if (parts[2].startsWith("shot:")) here = shot(on, Long.parseLong(parts[2].substring(5)));
                 else {
                     here = new File(Attic.room(on), "seen-" + Figures.mark(room + parts[1]));
                     boolean kept = here.length() > 0, stale = parts[1].startsWith("file\u0001") && System.currentTimeMillis() > here.lastModified() + FRESH;
-                    if (!kept || stale) try { load(on, parts[2], here, big); } catch (IOException none) { if (!kept) throw none; }
+                    if (!kept || stale) try { load(parts[2], here); } catch (IOException none) { if (!kept) throw none; }
                 }
                 if (big) last = here;
                 pixels(ImageDecoder.createSource(here), parts[1], big, w, h);
@@ -315,7 +317,7 @@ final class Media {
         });
     }
 
-    private static void load(Context on, String asks, File to, boolean asked) throws IOException {
+    private static void load(String asks, File to) throws IOException {
         String url = asks.startsWith("web:") ? asks.substring(4) : asks;
         if (url.startsWith("data:")) {
             int comma = url.indexOf(',');
@@ -331,15 +333,16 @@ final class Media {
         File part = new File(to.getPath() + ".part");
         try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
             if (c.getResponseCode() != 200) throw new IOException("status " + c.getResponseCode());
-            boolean costly = thrift && on.getSystemService(ConnectivityManager.class).isActiveNetworkMetered();
-            if (!asked && costly && c.getContentLengthLong() > THRIFTY) throw new IOException("waits for a tap");
             byte[] some = new byte[65_536];
             long all = 0;
             for (int n; (n = in.read(some)) >= 0; ) {
                 if ((all += n) > RAW) throw new IOException("too large");
                 out.write(some, 0, n);
             }
-        } finally { c.disconnect(); }
+        } catch (IOException bad) {
+            c.disconnect();
+            throw bad;
+        }
         Files.move(part.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
     }
 
@@ -389,11 +392,25 @@ final class Media {
         return n;
     }
 
+    private static void trim(Context on) {
+        File[] all = Attic.room(on).listFiles((room, name) -> name.startsWith("seen-") || name.startsWith("plate-"));
+        if (all == null) return;
+        long sum = 0;
+        for (File one : all) sum += one.length();
+        Arrays.sort(all, java.util.Comparator.comparingLong(File::lastModified));
+        for (File one : all) {
+            if (sum <= SEEN) return;
+            sum -= one.length();
+            one.delete();
+        }
+    }
+
     static void count(Context on, boolean clear) {
         if (on == null) return;
         hands.execute(() -> {
             File[] all = clear ? Attic.room(on).listFiles((room, name) -> name.startsWith("seen-") || name.startsWith("plate-") || name.equals("copied.png") || name.startsWith("file-") || name.equals("picture.png")) : null;
             if (all != null) for (File one : all) one.delete();
+            if (!clear) trim(on);
             Shell.send(Shell.STORED, String.valueOf(size(Attic.room(on))));
         });
     }

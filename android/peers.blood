@@ -1,0 +1,251 @@
+namespace droid
+
+pub enum Progress { Ready, Blocked(str), Waiting, Checking, Asking, Joining, Failed(str) }
+
+pub struct Peer {
+    pub id: str
+    pub name: str
+    pub ways: Vec<line.route.Address>
+    pub progress: Progress = .Ready
+}
+
+pub struct Peers {
+    pub source: str = ""
+    pub rows: Vec<Peer> = []
+    pub serial: u64 = 0
+    pub loading: bool = false
+    pub trouble: str = ""
+    pub invite: Option<line.pairing.Invite> = .None
+    pub deadline: i64 = 0
+}
+
+pub enum PeerAnswer { List(Vec<Peer>), Code(line.pairing.Invite), Denied(str) }
+
+pub fn pair_address(words: str) -> Option<line.route.Address> {
+    let url = words.trim()
+    let base = if url.ends_with("/mcp") { url[..url.len() - 4].clone() } else { url }
+    let a = (try line.route.Address.read(base)).ok()?
+    if a.host == "app.t3.codes" || a.host == "nightly.app.t3.codes" { .None } else { .Some(a) }
+}
+
+priv fn secure_ways(c: std.json.Cursor) -> Vec<line.route.Address> fails { std.json.Bad } {
+    let ways: Vec<line.route.Address> = []
+    let each = c.field("urls")?
+    while each.next_elem()? is .Some(one) {
+        if pair_address(one.as_str()?) is .Some(a) && a.tls && !ways.contains(a) { ways.push(a) }
+    }
+    ways
+}
+
+const LIMITED: str = "needs full access"
+const OLD: str = "update T3 Code there"
+const EXPIRED: str = "link expired"
+const REFUSED: str = "pairing refused"
+const INSECURE: str = "needs an encrypted connection"
+const WRONG: str = "wrong computer"
+const MISSING: str = "phone can’t reach it"
+
+pub fn read_peers(c: std.json.Cursor) -> Vec<Peer> fails { std.json.Bad } {
+    let rows: Vec<Peer> = []
+    let each = c.field("links")?
+    while each.next_elem()? is .Some(one) {
+        let id = one.field("environmentId")?.as_str()?
+        if id == "" || id.len() > 128 || line.pairing.tidy(id) != id || rows.any({ r => r.id == id }) { continue }
+        let name = line.pairing.tidy(one.str_or("label", "")?).trim()
+        let ways = secure_ways(one)?
+        let why = match one.str_or("status", "")? {
+            "expired" => EXPIRED.clone()
+            "unreachable" => "T3 Code can’t reach it"
+            "reachable" => if one.str_or("access", "")? != "full-access" { LIMITED.clone() } else if ways.is_empty() { "no https address" } else { "" }
+            _ => "unknown link state"
+        }
+        rows.push(Peer { id, name: if name == "" { "unnamed computer" } else { name }, ways, progress: if why == "" { .Ready } else { .Blocked(why) } })
+    }
+    rows
+}
+
+priv fn denied(reason: str) -> PeerAnswer {
+    .Denied(match reason {
+        "link_access" => LIMITED.clone()
+        "version" | "incompatible" => OLD.clone()
+        "unreachable" => "T3 Code can’t reach it"
+        "expired" => EXPIRED.clone()
+        "disabled" => "links disabled by policy"
+        "unknown_link" => "no longer linked"
+        _ => REFUSED.clone()
+    })
+}
+
+pub fn peer_refusal(exit: str) -> PeerAnswer {
+    let c = std.json.Cursor.new(exit)
+    let .Ok(each) = try c.field("cause") else { return .Denied(REFUSED.clone()) }
+    if (try each.next_elem()) is .Ok(.Some(first)) && (try first.field("error")) is .Ok(error) {
+        if (error.str_or("_tag", "") ?? "") is "EnvironmentAuthorizationError" | "EnvironmentScopeRequiredError" { return .Denied("no pairing permission") }
+        return denied(error.str_or("reason", "") ?? "")
+    }
+    .Denied(REFUSED.clone())
+}
+
+pub fn peer_answer(id: str, body: str, now: i64) -> PeerAnswer fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    if id == "" { return .List(read_peers(c)?) }
+    if c.str_or("environmentId", "")? != id { return .Denied(WRONG.clone()) }
+    match c.str_or("type", "")? {
+        "unsupported" => denied(c.str_or("reason", "")?)
+        "credential" => {
+            if line.list.millis(c.str_or("expiresAt", "")?) <= now { return .Denied("code expired") }
+            let code = c.str_or("credential", "")?.trim()
+            if code == "" || code.len() > 256 { return .Denied("invalid code") }
+            .Code(line.pairing.Invite { environment: id.clone(), addresses: secure_ways(c)?, code, transient: true })
+        }
+        _ => .Denied("unexpected answer")
+    }
+}
+
+pub enum PeerJob {
+    Request { serial: u64, id: str }
+    Probe { serial: u64, address: line.route.Address }
+    Pair(line.pairing.Invite)
+}
+
+pub fn Phone.peer_saved(p: Phone, id: str) -> str {
+    for x in p.places.all {
+        let q = p.stance_of(x.id)
+        if x.env != id && !(q is .Some(s) && s.id == id) { continue }
+        return if q is .Some(s) && up(s) { "already connected" } else { "already on this phone" }
+    }
+    ""
+}
+
+pub fn Phone.peer_limit(p: Phone) -> str {
+    if !up(p.stance) { return "connect to ${p.places.name()} first" }
+    if !(p.stance.way is .Some(a) && a.is_private()) { return INSECURE.clone() }
+    if !p.s.host.may("access:read") { return "this phone can’t list links" }
+    if p.s.host.links_disabled { return "links disabled by policy" }
+    if p.s.host.version != "" && !p.s.host.does("peerLinks") { return "update T3 Code on ${p.places.name()} to list links" }
+    ""
+}
+
+pub fn Phone.peer_block(p: Phone, r: Peer) -> str {
+    let saved = p.peer_saved(r.id)
+    if saved != "" { return saved }
+    if r.progress is .Blocked(why) { return why.clone() }
+    if !p.s.host.may("access:write") { return "no pairing permission" }
+    if p.s.host.does("peerLinks") && !p.s.host.does("linkClientPairing") { return "update ${p.places.name()}" }
+    ""
+}
+
+pub fn Phone.connect_peers(mut p: Phone, id: str) {
+    if !(p.top() is .Places) || p.places.busy || p.peer_limit() != "" || p.places.peers.source != p.places.on { return }
+    for i in 0..p.places.peers.rows.len() {
+        let r = p.places.peers.rows[i]
+        if (id == "" || id == r.id) && p.peer_block(r) == "" {
+            p.places.peers.rows[i].progress = .Waiting
+            p.places.busy = true
+        }
+    }
+}
+
+pub fn Peers.current(q: Peers) -> Option<u64> { q.rows.find_index { r => r.progress is .Checking | .Asking | .Joining } }
+
+pub fn Phone.finish_peer(mut p: Phone, why: str) {
+    let .Some(i) = p.places.peers.current() else { return }
+    p.places.peers.rows[i].progress = if why == "" { .Ready } else { .Failed(why.clone()) }
+    p.places.peers.deadline = 0
+    p.places.peers.invite = .None
+    p.places.busy = p.places.peers.rows.any { r => r.progress is .Waiting }
+}
+
+pub fn Phone.peer_reply(mut p: Phone, serial: u64, move answer: PeerAnswer) {
+    if p.places.peers.serial != serial || p.places.peers.source != p.places.on { return }
+    if p.places.peers.loading {
+        p.places.peers.loading = false
+        p.places.peers.deadline = 0
+        match move answer {
+            .List(rows) => p.places.peers.rows = move rows
+            .Denied(why) => p.places.peers.trouble = why
+            _ => p.places.peers.trouble = "couldn’t read links"
+        }
+        return
+    }
+    let .Some(i) = p.places.peers.current() else { return }
+    let r = p.places.peers.rows[i]
+    if !(r.progress is .Asking) { return }
+    match move answer {
+        .Denied(why) => p.finish_peer(why)
+        .List(_) => p.finish_peer("unexpected answer")
+        .Code(code) => {
+            if code.environment != r.id || !code.addresses.contains(r.ways[0]) { return p.finish_peer("the address changed") }
+            p.places.peers.invite = .Some(line.pairing.Invite { name: r.name.clone(), addresses: [r.ways[0].clone()], ..code })
+        }
+    }
+}
+
+pub fn Phone.probed(mut p: Phone, serial: u64, body: str) {
+    if p.places.peers.serial != serial { return }
+    let .Some(i) = p.places.peers.current() else { return }
+    let r = p.places.peers.rows[i]
+    if !(r.progress is .Checking) { return }
+    let c = std.json.Cursor.new(body)
+    let id = c.str_or("environmentId", "") ?? ""
+    p.places.peers.deadline = 0
+    if id == r.id && (c.u64_or("orchestrationProtocolVersion", 0) ?? 0) == 2 {
+        p.places.peers.rows[i].progress = .Asking
+    } else if r.ways.len() > 1 {
+        p.places.peers.rows[i].ways = r.ways.slice(1, r.ways.len())
+        p.places.peers.rows[i].progress = .Waiting
+    } else { p.finish_peer(if id == "" { MISSING } else if id != r.id { WRONG } else { OLD }) }
+}
+
+pub fn Phone.next_peer(mut p: Phone) -> Option<PeerJob> {
+    let visible = p.top() is .Places && !p.at_home() && p.s.active
+    let q = p.places.peers
+    if q.source == "" && !visible { return .None }
+    if q.current() is .Some(i) && q.rows[i].progress is .Joining { return .None }
+    if p.top() is .Computer(_) && p.has(.Places) && !p.places.busy { return .None }
+    if !visible || q.source != p.places.on || p.peer_limit() != "" {
+        if q.source != "" {
+            if q.rows.any({ r => r.progress is .Waiting | .Checking | .Asking }) { p.places.busy = false }
+            p.places.peers = Peers { serial: q.serial }
+        }
+        if !visible || p.places.on == "" || p.peer_limit() != "" { return .None }
+    }
+    let state = p.places.peers
+    if state.source == "" {
+        let serial = state.serial + 1
+        p.places.peers = Peers { serial, source: p.places.on.clone(), loading: true, deadline: p.s.now + 30_000 }
+        return .Some(.Request { serial, id: "" })
+    }
+    if state.deadline > 0 && p.s.now >= state.deadline {
+        if state.current() is .Some(i) && state.rows[i].progress is .Checking { p.probed(state.serial, ""); return .None }
+        if state.loading { p.peer_reply(state.serial, .Denied("no answer from T3 Code")) } else { p.finish_peer("no answer in time") }
+        return .None
+    }
+    if state.loading || !p.places.busy { return .None }
+    let i = state.current() ?? state.rows.find_index({ r => r.progress is .Waiting })?
+    let r = state.rows[i]
+    let why = p.peer_block(r)
+    if why != "" {
+        p.places.peers.rows[i].progress = .Checking
+        p.finish_peer(why)
+        return .None
+    }
+    if r.progress is .Asking {
+        if std.mem.replace(mut p.places.peers.invite, .None) is .Some(invite) {
+            p.places.peers.rows[i].progress = .Joining
+            p.places.peers.deadline = 0
+            return .Some(.Pair(invite.clone()))
+        }
+        if p.places.peers.deadline != 0 { return .None }
+        let id = p.places.peers.rows[i].id.clone()
+        p.places.peers.serial += 1
+        p.places.peers.deadline = p.s.now + 30_000
+        return .Some(.Request { serial: p.places.peers.serial, id })
+    }
+    if !(r.progress is .Waiting) { return .None }
+    let address = r.ways[0].clone()
+    p.places.peers.serial += 1
+    p.places.peers.deadline = p.s.now + 10_000
+    p.places.peers.rows[i].progress = .Checking
+    .Some(.Probe { serial: p.places.peers.serial, address })
+}

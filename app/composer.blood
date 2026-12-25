@@ -34,6 +34,9 @@ pub enum Verb {
     Compose { text: str, caret: u64 }
     Go { way: Way, keep: bool }
     Rub(Way)
+    Kill(Way)
+    Yank
+    Start
     Undo
     Redo
     All
@@ -107,6 +110,7 @@ pub struct Draft {
     pub done: u64 = 0
     pub run: Run = .None
     pub run_at: u64 = 0
+    pub killed: str = ""
 }
 
 priv struct Plan {
@@ -766,9 +770,45 @@ priv fn Draft.hush(mut d: Draft) {
     d.rev += 1
 }
 
+priv fn Draft.kill(mut d: Draft, way: Way, now: u64, f: Frame) {
+    let (from, to) = d.range()
+    if from == to {
+        let at = match way {
+            .Home | .End => {
+                let p = plan(d, f)
+                let line = p.lines[p.row]
+                if way is .Home { line.from } else { line.to }
+            }
+            _ => d.toward(way)
+        }
+        if at == d.caret && way is .Home { at = d.toward(.Left) }
+        if at == d.caret && way is .End { at = d.toward(.Right) }
+        from = std.num.min(at, d.caret)
+        to = std.num.max(at, d.caret)
+    }
+    if from == to { return }
+    d.killed = d.text[from..to].clone()
+    d.replace(from, to, "", .None, now)
+}
+
+priv fn Draft.start(mut d: Draft, f: Frame) {
+    let p = plan(d, f)
+    let at = p.lines[p.row].from
+    if d.caret == at && d.mark == at { d.put(0, d.text.len(), false, .None) } else { d.put(at, at, false, .None) }
+}
+
 priv fn bare(m: ui.Mods) -> bool { !(m.cmd || m.opt || m.ctrl) }
 
-priv fn chord(key: ui.KeyIn, m: ui.Mods) -> Option<Verb> {
+priv fn chord(key: ui.KeyIn, m: ui.Mods, writes: bool = false) -> Option<Verb> {
+    if m.opt && !m.cmd && !m.ctrl && !m.shift {
+        return match key {
+            .Backspace => .Some(.Kill(.WordLeft))
+            .Delete | .Char { ch: 'd' } if writes => .Some(.Kill(.WordRight))
+            .Char { ch: 'b' } if writes => .Some(.Go { way: .WordLeft, keep: false })
+            .Char { ch: 'f' } if writes => .Some(.Go { way: .WordRight, keep: false })
+            _ => .None
+        }
+    }
     if m.opt || m.ctrl { return .None }
     let keep = m.shift
     match key {
@@ -783,20 +823,26 @@ priv fn chord(key: ui.KeyIn, m: ui.Mods) -> Option<Verb> {
         .End => .Some(.Go { way: if m.cmd { .Bottom } else { .End }, keep })
         .Backspace => .Some(.Rub(if m.cmd { .WordLeft } else { .Left }))
         .Delete => .Some(.Rub(if m.cmd { .WordRight } else { .Right }))
-        .Char { ch } => if m.cmd { letter(ch, keep) } else { .Some(.Type(std.text.from_scalar(ch))) }
+        .Char { ch } => if m.cmd { letter(ch, keep, writes) } else { .Some(.Type(std.text.from_scalar(ch))) }
         _ => .None
     }
 }
 
-priv fn letter(ch: u32, shift: bool) -> Option<Verb> {
+priv fn letter(ch: u32, shift: bool, writes: bool) -> Option<Verb> {
     match ch {
         'V' => .Some(.PasteWords)
         'v' => .Some(if shift { .PasteWords } else { .Paste })
         'z' => .Some(if shift { .Redo } else { .Undo })
-        'a' if !shift => .Some(.All)
+        'a' if !shift => .Some(.Start)
+        'e' if !shift && writes => .Some(.Go { way: .End, keep: false })
+        'w' if !shift => .Some(.Kill(.WordLeft))
+        'u' if !shift && writes => .Some(.Kill(.Home))
+        'k' if !shift && writes => .Some(.Kill(.End))
+        'h' if !shift => .Some(.Rub(.Left))
+        'd' if !shift && writes => .Some(.Rub(.Right))
         'c' if !shift => .Some(.Copy)
         'x' if !shift => .Some(.Cut)
-        'y' if !shift => .Some(.Redo)
+        'y' if !shift => .Some(.Yank)
         _ => .None
     }
 }
@@ -813,7 +859,8 @@ priv fn Draft.typed(d: Draft, e: ui.InputEvent, f: Frame) -> Option<Verb> {
         .Wheel { dx, dy, .. } => if bare(e.mods) && !e.mods.shift && dy.abs() > dx.abs() && d.scrolls(f) { .Some(.Wheel(dy)) } else { .None }
         .Key { key, repeat } => {
             if repeat && key is .Enter && !e.mods.shift { return .None }
-            let v = chord(key, e.mods)
+            if key is .Char { ch: 'k' } && d.caret == d.text.len() { return .None }
+            let v = chord(key, e.mods, d.text != "")
             if d.caret == d.mark && (v == .Some(.Copy) || v == .Some(.Cut)) { .None } else { move v }
         }
         _ => .None
@@ -858,6 +905,9 @@ priv fn Draft.perform(mut d: Draft, verb: Verb, e: ui.InputEvent, f: Frame) -> A
         .Compose { text, caret } => d.compose(text, caret, e.time_ns)
         .Go { way, keep } => d.go(way, keep, f)
         .Rub(way) => d.rub(way, e.time_ns)
+        .Kill(way) => d.kill(way, e.time_ns, f)
+        .Yank => if d.killed == "" { d.redo() } else { d.replace(from, to, d.killed.clone(), .None, e.time_ns) }
+        .Start => d.start(f)
         .Undo => d.undo()
         .Redo => d.redo()
         .All => d.put(0, d.text.len(), false, .None)

@@ -7,7 +7,6 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.ImageDecoder;
 import android.media.MediaMetadataRetriever;
-import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
@@ -27,21 +26,19 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Collections;
 import java.util.HashMap;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 final class Figures {
-    private static final int PATIENCE = 20_000, WORDS_MOST = 1_000_000, FRESH = 20_000;
-    private static final long RAW = 67_108_864, THRIFTY = 1_048_576;
-    private static final Set<String> waited = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final int PATIENCE = 20_000, WORDS_MOST = 1_000_000;
+    private static final long RAW = 67_108_864;
 
     private static final class Bad extends IOException {
-        final boolean odd;
-        Bad(String why, boolean odd) {
+        final boolean odd, passing;
+        Bad(String why, boolean odd) { this(why, odd, false); }
+        Bad(String why, boolean odd, boolean passing) {
             super(why);
             this.odd = odd;
+            this.passing = passing;
         }
     }
 
@@ -54,19 +51,27 @@ final class Figures {
     }
 
     static void fetch(Context on, int w, int h, String asked) {
-        String[] parts = asked.split("\n", 4);
-        if (on == null || parts.length < 4) return;
-        boolean big = parts[0].startsWith("1");
-        String room = parts[0].substring(1);
-        String key = parts[1], from = key.replace('\u0001', '\n');
-        Media.hands.execute(() -> {
+        String[] parts = asked.split("\n", 5);
+        if (on == null || parts.length < 5) return;
+        boolean big = parts[0].charAt(0) == '1', quiet = parts[0].charAt(1) == '1';
+        String room = parts[0].substring(2), key = parts[1], from = key.replace('\u0001', '\n'), mark = parts[3], at = parts[4];
+        boolean words = from.startsWith("words\n"), take = from.startsWith("take\n");
+        (words || take ? Media.hands : Media.looks).execute(() -> {
             try {
-                boolean own = parts[3].startsWith("/"), words = from.startsWith("words\n"), take = from.startsWith("take\n");
-                File here = new File(Attic.room(on), "seen-" + mark(own ? room + strip(from) : parts[3]));
-                boolean changes = own && strip(from).startsWith("file\n"), kept = here.length() > 0;
-                if (words || !kept || changes && System.currentTimeMillis() > here.lastModified() + FRESH) {
-                    try { load(on, own ? parts[2] + parts[3] : parts[3], own, big || words || take, key, here); } catch (IOException none) { if (!kept || words) throw none; }
-                } else if (!changes) here.setLastModified(System.currentTimeMillis());
+                boolean own = at.startsWith("/") || at.isEmpty();
+                File here = new File(Attic.room(on), "seen-" + mark(own ? room + strip(from) : at)), known = new File(here.getPath() + ".mark");
+                boolean kept = here.length() > 0, same = kept && (mark.isEmpty() ? !strip(from).startsWith("file\n") : mark.equals(said(known)));
+                if (at.isEmpty() && !kept) {
+                    lost(key, big, false, false, "");
+                    return;
+                }
+                if (!at.isEmpty() && !(same && !words)) {
+                    load(own ? parts[2] + at : at, own, here);
+                    if (own && !words && !mark.isEmpty()) Files.write(known.toPath(), mark.getBytes(StandardCharsets.UTF_8));
+                } else {
+                    here.setLastModified(System.currentTimeMillis());
+                    if (quiet) return;
+                }
                 if (words) {
                     if (here.length() > WORDS_MOST) throw new Bad("it is too long to read here", false);
                     byte[] all = Files.readAllBytes(here.toPath());
@@ -78,10 +83,17 @@ final class Figures {
                     told(key, new byte[0]);
                 } else {
                     if (big) Media.last = here;
-                    try { Media.pixels(ImageDecoder.createSource(here), "fig:" + key, big, w, h); } catch (ImageDecoder.DecodeException odd) { throw new Bad("blud can't read this kind of picture", true); }
+                    try { Media.pixels(ImageDecoder.createSource(here), "fig:" + key, big, w, h); } catch (ImageDecoder.DecodeException odd) {
+                        here.delete();
+                        throw new Bad("blud can't read this kind of picture", true);
+                    }
                 }
-            } catch (Bad bad) { lost(key, big, bad.odd, bad.getMessage()); } catch (IOException | RuntimeException bad) { lost(key, big, false, parts[3].startsWith("/") ? "t3 code did not send it" : "the web address did not answer"); }
+            } catch (Bad bad) { lost(key, big, bad.odd, bad.passing, bad.getMessage()); } catch (IOException | RuntimeException bad) { lost(key, big, false, true, at.startsWith("/") ? "t3 code did not send it" : "the web address did not answer"); }
         });
+    }
+
+    private static String said(File from) {
+        try { return new String(Files.readAllBytes(from.toPath()), StandardCharsets.UTF_8); } catch (IOException none) { return ""; }
     }
 
     private static String strip(String key) {
@@ -89,14 +101,14 @@ final class Figures {
         return key.startsWith("take\n") && parts.length == 4 ? parts[3].substring(parts[3].indexOf('\n') + 1) : key;
     }
 
-    private static void lost(String key, boolean big, boolean odd, String why) { Shell.send(Shell.FIGURE_LOST, (big ? "1" : "0") + (odd ? "1" : "0") + "\n" + key + "\n" + why); }
+    private static void lost(String key, boolean big, boolean odd, boolean passing, String why) { Shell.send(Shell.FIGURE_LOST, (big ? "1" : "0") + (odd ? "1" : "0") + (passing ? "1" : "0") + "\n" + key + "\n" + why); }
 
     private static void told(String key, byte[] all) {
         byte[] name = key.getBytes(StandardCharsets.UTF_8);
         Shell.send(Shell.FIGURE_BYTES, ByteBuffer.allocate(4 + name.length + all.length).order(ByteOrder.LITTLE_ENDIAN).putInt(name.length).put(name).put(all).array());
     }
 
-    private static void load(Context on, String at, boolean own, boolean asked, String key, File to) throws IOException {
+    private static void load(String at, boolean own, File to) throws IOException {
         if (at.startsWith("data:")) {
             int comma = at.indexOf(',');
             if (comma < 0) throw new Bad("this picture is damaged", false);
@@ -113,9 +125,7 @@ final class Figures {
         try {
             int status = c.getResponseCode();
             if (status == 404 || status == 410) throw new Bad(own ? "the file is not there" : "there is nothing at its address", false);
-            if (status != 200) throw new Bad(status / 100 == 3 ? "its address leads somewhere else" : "it was refused (" + status + ")", false);
-            long long_ = c.getContentLengthLong();
-            if (!asked && long_ > THRIFTY && Media.thrift && on.getSystemService(ConnectivityManager.class).isActiveNetworkMetered() && waited.add(key)) throw new Bad(long_ / THRIFTY + " MB on mobile data", false);
+            if (status != 200) throw new Bad(status / 100 == 3 ? "its address leads somewhere else" : "it was refused (" + status + ")", false, status == 401 || status == 403 || status == 408 || status == 429 || status >= 500);
             try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
                 byte[] some = new byte[65_536];
                 long all = 0;
@@ -125,10 +135,10 @@ final class Figures {
                 }
             }
             Files.move(part.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
-        } finally {
+        } catch (IOException bad) {
             c.disconnect();
-            part.delete();
-        }
+            throw bad;
+        } finally { part.delete(); }
     }
 
     static String named(String name, File what) {
@@ -186,7 +196,6 @@ final class Figures {
         String[] parts = asked.split("\n", 2);
         if (on == null || parts.length < 2) return;
         Media.hands.execute(() -> {
-            if (Media.thrift && on.getSystemService(ConnectivityManager.class).isActiveNetworkMetered()) return;
             MediaMetadataRetriever film = new MediaMetadataRetriever();
             try {
                 film.setDataSource(parts[1], new HashMap<>());

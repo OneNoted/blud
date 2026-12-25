@@ -91,6 +91,8 @@ priv fn give(bytes: [u8], mut out: [u8]) -> u64 {
 
 pub fn Phone.pen_of(p: Phone, name: str) -> Option<view ui.android.Editor> {
     match name {
+        "address" => .Some(p.address)
+        "code" => .Some(p.code)
         "reply" => .Some(p.reply)
         "prompt" => .Some(p.prompt)
         "seek" => .Some(p.seek)
@@ -148,20 +150,19 @@ priv fn App.colour(mut a: App) needs { Java } {
         let _ = Java.tell(ZOOM, zoom, [])
     }
     a.phone.still = a.calm
-    let _ = Java.tell(THRIFT, if a.phone.prefs.thrift { 1 } else { 0 }, [])
     a.surface.inner.window.invalidate()
 }
 
 priv fn App.keep(mut a: App) needs { Java } {
     let p = a.phone.prefs
-    tell(WRITE, 0, "prefs.json\n{\"theme\":${p.theme},\"size\":${p.size},\"thrift\":${if p.thrift { "true" } else { "false" }},\"rings\":${p.rings},\"names\":${if p.names { "true" } else { "false" }}}")
+    tell(WRITE, 0, "prefs.json\n{\"theme\":${p.theme},\"size\":${p.size},\"rings\":${p.rings},\"names\":${if p.names { "true" } else { "false" }}}")
 }
 
 priv fn App.ring(mut a: App, asks: u64) needs { Java } { let _ = Java.tell(RING, (if a.phone.prefs.rings == 1 { 1 } else { 0 }) + (if a.phone.prefs.names { 2 } else { 0 }) + asks, []) }
 
 priv fn read_prefs(text: str) -> Prefs fails { std.json.Bad } {
     let c = std.json.Cursor.new(text)
-    Prefs { theme: c.u64_or("theme", 0)?.to_u8(), size: c.i64_or("size", 0)?.to_i8(), thrift: c.bool_or("thrift", true)?, rings: c.u64_or("rings", 0)?.to_u8(), names: c.bool_or("names", false)? }
+    Prefs { theme: c.u64_or("theme", 0)?.to_u8(), size: c.i64_or("size", 0)?.to_i8(), rings: c.u64_or("rings", 0)?.to_u8(), names: c.bool_or("names", false)? }
 }
 
 priv fn App.settle_in(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, Java } {
@@ -316,14 +317,11 @@ priv fn App.act(mut a: App) needs { Java, std.sys.Env, std.sys.Fs, std.sys.Poll,
             .Save => a.remember()
             .Snap => { let _ = Java.tell(WEB_SNAP, 0, []) }
             .Join(link) => a.join(link)
-            .Turn(id) => {
-                if id != a.phone.places.on && a.phone.face_place(id) {
-                    a.phone.pages = []
-                    a.phone.after()
-                } else if a.phone.near == 0 { a.connect() } else {
-                    droid.core.order(a.phone.near, .Link(.Retry))
-                    a.phone.leave()
-                    a.phone.pages = []
+            .LinkState { id, retry } => {
+                let near = if id == a.phone.places.on { a.phone.near } else if a.phone.side(id) is .Some(k) { a.phone.sides[k].near } else { 0 }
+                if near != 0 {
+                    if retry { droid.core.order(near, .Link(.Retry)) }
+                    droid.core.order(near, .LinkState)
                 }
             }
             .Forget(id) => {
@@ -387,7 +385,6 @@ priv fn App.join(mut a: App, said: str) needs { Java, std.sys.Fs, std.sys.Poll, 
             return
         }
     }
-    let first = leads_to(invite)
     let known = a.phone.places.all.find_index({ x => (invite.environment != "" && x.env == invite.environment) || knows(x, invite) })
     if known is .Some(i) {
         let id = a.phone.places.all[i].id.clone()
@@ -399,19 +396,40 @@ priv fn App.join(mut a: App, said: str) needs { Java, std.sys.Fs, std.sys.Poll, 
         a.joins = true
         return droid.core.order(a.phone.near, .Pair(move invite))
     }
-    let id = blud.commands.new_id() ?? return
+    a.begin_trial(move invite)
+}
+
+priv fn App.begin_trial(mut a: App, move invite: line.pairing.Invite) needs { Java, std.sys.Fs, std.sys.Poll, std.sys.Random } {
+    let first = leads_to(invite)
+    if invite.transient && a.phone.places.all.any({ x => x.env == invite.environment || knows(x, invite) }) { return a.phone.finish_peer("address already in use") }
+    a.until = a.phone.s.now + TRY_FOR
+    let id = blud.commands.new_id() ?? return a.trial_error("couldn’t start pairing")
     let short = short_host(first.host)
     let room = "c-$id"
-    std.sys.Fs.make_dir_all("${a.dir}/$room") ?? return
-    let bytes: Vec<u8> = std.bytes.of_str("$room/computer\n")
-    bytes.push_bytes(line.Computer.invited(invite).save())
-    let _ = Java.tell(PUT_FILE, 0, bytes)
+    std.sys.Fs.make_dir_all("${a.dir}/$room") ?? return a.trial_error("couldn’t save this computer")
+    if !invite.transient {
+        let bytes: Vec<u8> = std.bytes.of_str("$room/computer\n")
+        bytes.push_bytes(line.Computer.invited(invite).save())
+        if Java.tell(PUT_FILE, 0, bytes) == 0 { return a.trial_error("couldn’t save this computer") }
+    }
     a.trial = .Some(Place { id, name: if invite.name == "" { short } else { invite.name.clone() }, host: first.host.clone(), port: first.port.to_u64(), tls: first.tls, seen: a.phone.s.now, env: invite.environment.clone() })
     a.tried = droid.core.Standing {}
     a.trying = Java.tell(NEAR, 0, std.bytes.of_str(room))
+    if a.trying == 0 {
+        a.trial = .None
+        tell(DROP_CORE, 0, room)
+        return a.trial_error("couldn’t start pairing")
+    }
     tell(TURN, 0, room)
     let _ = droid.core.news(a.trying)
+    if invite.transient { droid.core.order(a.trying, .Pair(move invite)) }
     droid.core.order(a.trying, .Show(true))
+}
+
+priv fn App.trial_error(mut a: App, why: str) {
+    if a.phone.places.peers.current() is .Some(_) { return a.phone.finish_peer(why) }
+    a.phone.places.busy = false
+    a.phone.places.trouble = why.clone()
 }
 
 priv fn fails_by(s: line.Status) -> Option<line.Cause> {
@@ -473,6 +491,16 @@ priv fn App.try_out(mut a: App) needs { Java, std.sys.Clock, std.sys.Random } {
         droid.core.order(a.trying, .Show(false))
         a.trying = 0
         a.trial = .None
+        if a.phone.places.peers.current() is .Some(_) {
+            a.open_side(id)
+            a.phone.sides[a.phone.sides.len() - 1].stance = s.clone()
+            tell(TURN, 0, "c-${a.phone.places.on}")
+            a.phone.fold_due = true
+            a.phone.finish_peer("")
+            a.phone.after()
+            return a.save_places()
+        }
+        if a.phone.top() is .Address { a.phone.pop() }
         a.phone.note.set("", 0, 0)
         if a.phone.places.on != "" && a.phone.near != 0 && !a.phone.sample {
             a.open_side(id)
@@ -487,8 +515,17 @@ priv fn App.try_out(mut a: App) needs { Java, std.sys.Clock, std.sys.Random } {
     }
     let sure = s.state is .Stuck(_) || (fails_by(s.state) is .Some(cause) && (s.fault is 1 | 2 | 4 | 5 || !(cause is .Silent)))
     if !sure && a.phone.s.now < a.until { return }
-    a.phone.places.trouble = trial_words(s, line.route.Address { host: x.host.clone(), port: x.port.to_u16(), tls: x.tls })
-    a.phone.places.busy = false
+    if a.phone.places.peers.current() is .Some(_) {
+        a.phone.finish_peer(match s.state {
+            .Stuck(.WrongComputer) => "wrong computer"
+            .Stuck(.CodeSpent) => "code expired or used"
+            .Stuck(.OtherVersion) => "update T3 Code there"
+            .Stuck(.WrongClock) => "check the clock"
+            .Stuck(.Unreachable) | .Trying(_) | .Pausing { .. } | .Connecting => "phone can’t reach it"
+            .NoNetwork => "no network"
+            _ => "pairing refused"
+        })
+    } else { a.trial_error(trial_words(s, line.route.Address { host: x.host.clone(), port: x.port.to_u16(), tls: x.tls })) }
     a.trying = 0
     a.trial = .None
     tell(DROP_CORE, 0, "c-${x.id}")
@@ -514,6 +551,7 @@ priv fn App.joined(mut a: App) {
     a.strange = false
     a.phone.places.busy = false
     a.phone.places.trouble = ""
+    if a.phone.top() is .Address { a.phone.pop() }
     if a.phone.top() is .Join && !a.phone.at_home() {
         a.phone.note.set("", 0, 0)
         a.phone.pop()
@@ -556,6 +594,7 @@ priv fn App.listen(mut a: App) needs { Java } {
                     .Item { id, state, item, .. } => a.phone.heard_item(id, state, item)
                     .Gone(id) => a.phone.lost_item(id, "")
                     .Unsaved(id) => a.phone.lost_item(id, "this phone could not save it")
+                    .Peer { serial, answer } => a.phone.peer_reply(serial, move answer)
                     .Paired => a.joined()
                     .Pairing(why) => {
                         a.joins = false
@@ -653,7 +692,10 @@ priv fn App.figure(mut a: App, text: [u8], how: i32) needs { Java } {
     }
     if parts.len() < 3 { return }
     let lost = unfolded_key(parts[1])
-    a.came(lost, .Figure(.Lost { key: lost.clone(), big: parts[0].starts_with("1"), why: parts[2].clone(), odd: parts[0].ends_with("1") }))
+    let flags = parts[0]
+    let big = flags.starts_with("1")
+    if parts[2] == "" { return a.came(lost, .Figure(.Absent { key: lost.clone(), big })) }
+    a.came(lost, .Figure(.Lost { key: lost.clone(), big, why: parts[2].clone(), odd: flags.len() > 1 && flags.byte(1) == '1', passing: flags.len() > 2 && flags.byte(2) == '1' }))
 }
 
 priv fn App.fetch(mut a: App, key: str, code: u32, n: u64, words: str) needs { Java } {
@@ -735,7 +777,7 @@ priv fn App.serve(mut a: App) needs { Java, std.sys.Env, std.sys.Random, std.sys
             .Older { session, cursor } => droid.core.order(a.phone.near, .Older { session: session.clone(), cursor: cursor.clone() })
             .Rights => droid.core.order(a.phone.near, .Rights)
             .View(order) => a.look_at(order)
-            .Figure(job) => a.fetch(job.key, FIGURE, (job.fit.w.to_u64() << 32) | job.fit.h.to_u64(), "${if job.big { "1" } else { "0" }}c-${a.phone.places.on}\n${folded(job.key)}\n${a.base()}\n${job.at}")
+            .Figure(job) => a.fetch(job.key, FIGURE, (job.fit.w.to_u64() << 32) | job.fit.h.to_u64(), "${if job.big { "1" } else { "0" }}${if job.quiet { "1" } else { "0" }}c-${a.phone.places.on}\n${folded(job.key)}\n${a.base()}\n${job.mark}\n${job.at}")
             .Fetch { tile, folder, path } => { if a.phone.s.tile_at(tile) is .Some(i) { blud.figures.save_file(mut a.phone.s, tile, a.phone.s.tiles[i].session.clone(), blud.ways.whole(folder, path)) } }
             .Keep { .. } => {}
             .Draw(order) => match order {
@@ -852,6 +894,7 @@ priv fn App.outside(mut a: App, ev: ui.engine.HostEvent, text: [u8]) needs { Jav
             a.phone.fold = if parts.len() == 2 { .Some(Fold { upright: parts[0] == "upright", at: (std.num.parse_u64(parts[1]) ?? 0).to_f32() }) } else { .None }
             a.phone.fit()
         }
+        PROBED_PEER => if (try words.find("\n")) is .Ok(cut) { a.phone.probed(std.num.parse_u64(words[..cut]) ?? 0, words[cut + 1..]) }
         PASTED => {
             if a.phone.top() is .Join && !a.phone.at_home() {
                 if !a.phone.offered(words) { a.phone.places.trouble = if words.trim() == "" { "there is nothing to paste yet. copy the link first" } else { NO_LINK.clone() } }
@@ -892,7 +935,11 @@ priv fn App.outside(mut a: App, ev: ui.engine.HostEvent, text: [u8]) needs { Jav
             a.phone.s.here.see(on, a.phone.s.now)
             if !on { a.phone.s.left_at = a.phone.s.now }
             a.phone.s.active = on
-            if on { a.phone.looked_at() }
+            if on {
+                a.phone.looked_at()
+                if a.phone.top() is .Places && !a.phone.places.busy { a.phone.act(.Take(.Refresh)) }
+                if a.phone.top() is .Computer(id) { a.phone.acts.push(.LinkState { id: id.clone() }) }
+            }
             a.phone.touched = std.num.max(a.phone.clock, ev.t_ns)
             if !on {
                 a.phone.keep_draft()
@@ -952,7 +999,7 @@ priv fn App.land(mut a: App) {
     if a.phone.on == id && a.phone.talks() { return }
     if a.phone.over is .Some(_) { a.phone.close() }
     a.phone.s.inbox.called = id.clone()
-    a.phone.enter(id, .None)
+    a.phone.enter(id)
 }
 
 priv fn App.restore(mut a: App) {
@@ -994,7 +1041,9 @@ priv fn App.take(mut a: App, handle: u64, ev: ui.engine.HostEvent, text: [u8]) -
         }
         ui.android.EV_EDIT | ui.android.EV_EDITOR_HEIGHT => a.edited(ev, text)
         ui.android.EV_SUBMIT => {
-            if a.phone.pane_of() is .Some(_) { a.phone.enter_key() } else if a.phone.top() is .Find { a.phone.jump_first() } else if a.phone.over is .Some(o) && o is .Name(_) { a.phone.act(.Save) } else if a.phone.top() is .Join { a.phone.act(.Take(.Join)) }
+            if a.phone.top() is .Address {
+                if a.phone.typing == pen_id("address") { a.phone.acts.push(.Focus(pen_id("code"))) } else { a.phone.act(.Take(.Manual)) }
+            } else if a.phone.pane_of() is .Some(_) { a.phone.enter_key() } else if a.phone.top() is .Find { a.phone.jump_first() } else if a.phone.over is .Some(o) && o is .Name(_) { a.phone.act(.Save) } else if a.phone.top() is .Join { a.phone.act(.Take(.Join)) }
             a.surface.inner.window.invalidate()
         }
         ui.android.EV_EXTERNAL => {
@@ -1069,6 +1118,8 @@ priv fn App.edited(mut a: App, ev: ui.engine.HostEvent, text: [u8]) {
     for name in a.phone.pen_names() {
         let id = pen_id(name)
         let heard = match name {
+            "address" => a.phone.address.receive(id, ev, text)
+            "code" => a.phone.code.receive(id, ev, text)
             "reply" => a.phone.reply.receive(id, ev, text)
             "prompt" => a.phone.prompt.receive(id, ev, text)
             "note" => a.phone.note.receive(id, ev, text)
@@ -1179,6 +1230,17 @@ priv fn App.tick(mut a: App, handle: u64, now: u64) needs { ui.WindowHost, Java,
         wait = std.num.min(wait, 1000)
     }
     if due != a.phone.due || before > 0 { a.surface.inner.window.invalidate() }
+    let deadline = a.phone.places.peers.deadline
+    if deadline != 0 && deadline <= a.phone.s.now { a.surface.inner.window.invalidate() }
+    if a.phone.next_peer() is .Some(job) {
+        match job {
+            .Request { serial, id } => droid.core.order(a.phone.near, .Peers { serial, id: id.clone() })
+            .Probe { serial, address } => tell(PROBE_PEER, serial, address.origin())
+            .Pair(invite) => a.begin_trial(invite.clone())
+        }
+        a.surface.inner.window.invalidate()
+    }
+    if a.phone.places.busy || a.phone.places.peers.loading { wait = std.num.min(wait, 1000) }
     a.phone.s.hand.base = a.base()
     a.act()
     a.perform()

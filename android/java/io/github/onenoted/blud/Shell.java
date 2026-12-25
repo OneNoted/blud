@@ -20,11 +20,11 @@ import java.nio.charset.StandardCharsets;
 
 final class Shell {
     static final int THEME = 1, REPORT = 2, NEWS = 3, HERE = 4, PIXELS = 7, CHOSEN = 8,
-            READY = 9, SAVER = 10, FRONT = 11, WEB_SAYS = 12, LINKED = 13, PUT = 14, SAMPLE = 15, GIVEN = 16, KEPT = 17, FOLD = 18, PASTED = 19, STORED = 20, ROAD = 21, SHARED = 22, FELL = 23, AT = 24, RUNG = 25, FIGURE_LOST = 26, FIGURE_SAYS = 27, FIGURE_BYTES = 28, SCANNED = 29;
+            READY = 9, SAVER = 10, FRONT = 11, WEB_SAYS = 12, LINKED = 13, PUT = 14, SAMPLE = 15, GIVEN = 16, KEPT = 17, FOLD = 18, PASTED = 19, STORED = 20, ROAD = 21, SHARED = 22, FELL = 23, AT = 24, RUNG = 25, FIGURE_LOST = 26, FIGURE_SAYS = 27, FIGURE_BYTES = 28, SCANNED = 29, PROBED_PEER = 36;
     private static final int COPY = 1, BUZZ = 2, WAKE = 3, SHARE = 4, LOG = 5, AGE = 6, SPAWN = 7, DIAL = 8, WAKE_UI = 9,
             DYE = 10, GUARD = 11, BROWSE = 12, PICTURE = 14, CHOOSE = 15, READ = 16, UPLOAD = 17, FORGET = 18,
-            WRITE = 19, ZOOM = 20, WEB = 21, WEB_AT = 22, WEB_SHUT = 23, SHARE_PICTURE = 25, THRIFT = 27,
-            WEB_POST = 28, GIVE_PAGE = 29, KEEP = 30, WEB_PEEK = 31, PASTE = 32, COUNT = 33, JOT = 34, SHOWN = 35, TELL_ALL = 36, SPAWN_CORE = 50, NEAR = 51, TURN = 52, DROP_CORE = 53, PUT_FILE = 54, RING = 55, SWEEP = 56, FIGURE = 60, PLATE = 61, POSTER = 62, WEB_SNAP = 63, DENSE = 64, PULL = 65, LET_GO = 66, FENCE = 67, SCAN = 68, LOOK = 69;
+            WRITE = 19, ZOOM = 20, WEB = 21, WEB_AT = 22, WEB_SHUT = 23, SHARE_PICTURE = 25,
+            WEB_POST = 28, GIVE_PAGE = 29, KEEP = 30, WEB_PEEK = 31, PASTE = 32, COUNT = 33, JOT = 34, SHOWN = 35, TELL_ALL = 36, SPAWN_CORE = 50, NEAR = 51, TURN = 52, DROP_CORE = 53, PUT_FILE = 54, RING = 55, SWEEP = 56, FIGURE = 60, PLATE = 61, POSTER = 62, WEB_SNAP = 63, DENSE = 64, PULL = 65, LET_GO = 66, FENCE = 67, SCAN = 68, LOOK = 69, PROBE_PEER = 76;
     static final int CORE_OWES = 39, CORE_DIAL = 40, CORE_WRITE = 41, CORE_CLOSE = 42, CORE_KEEP = 43, CORE_ADD = 44, CORE_SIGN = 45, CORE_DOOR = 46, CORE_WAY = 47, CORE_STIR = 48, CORE_BELL = 49;
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static volatile BloodView view;
@@ -86,6 +86,7 @@ final class Shell {
             case SPAWN_CORE: Core.spawn(n, data); break;
             case NEAR: return Core.near(text(data));
             case TURN: Core.turn(text(data)); break;
+            case PROBE_PEER: new Thread(() -> probe(n, text(data)), "peer").start(); break;
             case LOOK: Core.look(n == 1); break;
             case DROP_CORE: Core.drop(text(data)); break;
             case COPY: ui(on -> { if (n == 1) both(on, text(data)); else copy(on, text(data)); }); break;
@@ -124,7 +125,6 @@ final class Shell {
             case WEB_AT: ui(on -> Web.place(text(data))); break;
             case WEB_SHUT: ui(Web::shut); break;
             case SHARE_PICTURE: ui(Media::share); break;
-            case THRIFT: Media.thrift = n == 1; break;
             case WEB_POST: ui(on -> Web.post(text(data))); break;
             case GIVE_PAGE: ui(on -> Media.give(on, (int)n, text(data))); break;
             case KEEP: Media.keep(home, text(data)); break;
@@ -138,6 +138,36 @@ final class Shell {
             case TELL_ALL: ui(Plain::report); break;
         }
         return 0;
+    }
+
+    private static void probe(long serial, String origin) {
+        String body = "";
+        javax.net.ssl.HttpsURLConnection connection = null;
+        try {
+            connection = (javax.net.ssl.HttpsURLConnection)new java.net.URL(origin + "/.well-known/t3/environment").openConnection();
+            connection.setInstanceFollowRedirects(false);
+            connection.setUseCaches(false);
+            connection.setConnectTimeout(3000);
+            connection.setReadTimeout(3000);
+            if (connection.getResponseCode() == 200) {
+                try (java.io.InputStream in = connection.getInputStream()) {
+                    byte[] data = new byte[65536];
+                    int size = 0;
+                    while (size < data.length) {
+                        int n = in.read(data, size, data.length - size);
+                        if (n < 0) {
+                            body = new String(data, 0, size, StandardCharsets.UTF_8);
+                            break;
+                        }
+                        size += n;
+                    }
+                }
+            }
+        } catch (java.io.IOException | RuntimeException ignored) {
+        } finally {
+            if (connection != null) connection.disconnect();
+            send(PROBED_PEER, serial + "\n" + body);
+        }
     }
 
     private static String text(byte[] data) { return new String(data, StandardCharsets.UTF_8); }

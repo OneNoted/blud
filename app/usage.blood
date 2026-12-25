@@ -7,7 +7,7 @@ const TRIES: u64 = 4
 const KEPT: u64 = 400
 const CLOSE: f64 = 79.0
 
-pub const SPANS: [(u64, str); 4] = [(1, "24 h"), (7, "7 days"), (30, "30 days"), (90, "90 days")]
+pub const SPANS: [(u64, str); 4] = [(1, "day"), (7, "week"), (30, "month"), (90, "quarter")]
 
 @derive(Copy, Eq, Show)
 pub enum Step { Quick, Whole, Forced }
@@ -25,6 +25,7 @@ pub struct Window {
 @derive(Eq, Show)
 pub enum Job {
     Sum { window: Window, step: Step, tries: u64, revision: str }
+    Compare(Window)
     Rates(Window)
     Limits(bool)
     Allow { instance: str, config: str, rest: Vec<(str, str)> }
@@ -37,6 +38,8 @@ pub enum Act {
     Shut
     Look
     Roll(f32)
+    Spending(bool)
+    Reveal(str)
     Days(u64)
     Tokens(bool)
     Daily(bool)
@@ -65,6 +68,11 @@ pub struct Keep {
 
 pub struct Usage {
     pub open: bool = false
+    pub spending: bool = false
+    pub revealed: str = ""
+    pub comparing: Option<Window> = .None
+    pub prior: Option<blud.spend.Summary> = .None
+    pub before: Option<blud.spend.Total> = .None
     pub at: f32 = 0.0
     pub days: u64 = 30
     pub tokens: bool = false
@@ -98,14 +106,28 @@ pub fn Usage.pleas(u: Usage) -> Vec<blud.spend.Plea> {
     []
 }
 
+priv fn filtered(move all: Vec<blud.spend.Summary>, only: str, hourly: bool) -> blud.spend.Total {
+    let rows = move all
+    if only != "" { for s in mut rows {
+        s.buckets.retain { b => b.kind == only }
+        s.sources.retain { x => x.kind == only }
+    } }
+    blud.spend.sum(rows, hourly)
+}
+
+priv fn Usage.recompare(mut u: Usage) {
+    u.before = .None
+    let .Some(h) = u.prior else { return }
+    if u.previous() != .Some(prior_window(h)) || h.busy() || !h.pleas.is_empty() || h.sources.any({ x => x.state == "failed" || x.state == "partial" }) { return }
+    let total = filtered([h.clone()], u.only, u.days == 1)
+    if total.behind.is_empty() { u.before = .Some(total) }
+}
+
 pub fn Usage.recount(mut u: Usage) {
     let all = u.shown()
     u.whole = blud.spend.sum(all, u.days == 1)
-    if u.only != "" { for s in mut all {
-        s.buckets.retain { b => b.kind == u.only }
-        s.sources.retain { x => x.kind == u.only }
-    } }
-    u.total = blud.spend.sum(all, u.days == 1)
+    u.total = if u.only == "" { u.whole.clone() } else { filtered(move all, u.only, u.days == 1) }
+    u.recompare()
 }
 
 pub fn Usage.kept(u: Usage, accounts: Vec<blud.limits.Account>) -> Keep {
@@ -161,6 +183,31 @@ pub fn window(s: blud.State, span: u64) -> Window {
     Window { span, since: until - span.to_i64() + 1, until, zone }
 }
 
+priv fn prior_window(h: blud.spend.Summary) -> Window {
+    if h.span == 1 { Window { span: 1, from: h.from, to: h.to } } else { Window { span: h.span, since: h.since, until: h.until } }
+}
+
+priv fn Usage.previous(u: Usage) -> Option<Window> {
+    let i = u.held.find_index { h => h.span == u.days }?
+    let h = u.held[i]
+    if h.span == 1 { return .Some(Window { span: 1, from: h.from - blud.clock.DAY, to: h.from }) }
+    .Some(Window { span: h.span, since: h.since - h.span.to_i64(), until: h.since - 1 })
+}
+
+priv fn compare(mut s: blud.State) {
+    if !s.usage.spending || !s.usage.open || !may(s) || away(s) || s.usage.counting() || s.usage.whole.records == 0 { return }
+    let .Some(win) = s.usage.previous() else { return }
+    if s.usage.before.is_some() { return }
+    win.zone = zone(s)
+    if win.span == 1 {
+        win.since = blud.clock.day(win.from, s.offset)
+        win.until = blud.clock.day(win.to, s.offset)
+    }
+    if s.usage.comparing == .Some(win.clone()) { return }
+    s.usage.comparing = .Some(win.clone())
+    blud.work.ask(mut s, .Usage(.Compare(win)))
+}
+
 priv fn held(s: blud.State, span: u64) -> Option<u64> { s.usage.held.find_index { h => h.span == span && h.host == s.host.id } }
 
 pub fn may(s: blud.State) -> bool { s.host.may("diagnostics:read") }
@@ -210,6 +257,7 @@ pub fn call(j: Job) -> blud.commands.Call {
             }
             if revision != "" { w.field_str("ifRevision", revision) }
         }
+        .Compare(win) => call(.Sum { window: win.clone(), step: .Whole, tries: 0, revision: "" })
         .Rates(_) => blud.commands.read("server.refreshUsageRates") { mut w => { let _ = w.len() } }
         .Limits(fresh) => blud.commands.read("server.refreshProviders") { mut w =>
             w.field_bool("limitsOnly", true)
@@ -249,6 +297,17 @@ pub fn heard(mut s: blud.State, j: Job, body: str) {
             settled(mut s, window.span)
             if busy && step is .Quick { again(mut s, window.span, .Whole, 0) }
             if !busy { s.due.touch(s.now) }
+            compare(mut s)
+        }
+        .Compare(win) => {
+            if s.usage.comparing == .Some(win.clone()) {
+                s.usage.comparing = .None
+                let .Ok(got) = try blud.spend.Summary.read(body, win.span, s.host.id, .None) else { return }
+                got.from = win.from
+                got.to = win.to
+                s.usage.prior = .Some(got)
+                s.usage.recompare()
+            }
         }
         .Rates(window) => {
             settled(mut s, window.span)
@@ -258,6 +317,9 @@ pub fn heard(mut s: blud.State, j: Job, body: str) {
         .Allow { rest, .. } => {
             if !rest.is_empty() { return allow(mut s, rest.clone()) }
             s.usage.answers = false
+            s.usage.comparing = .None
+            s.usage.prior = .None
+            s.usage.before = .None
             s.usage.off = []
             for h in mut s.usage.held {
                 h.pleas = []
@@ -299,11 +361,15 @@ pub fn refused(mut s: blud.State, j: Job, tag: str, why: str) {
             if (tag == "timeout" || why.contains("in time")) && tries < TRIES && s.usage.open { return again(mut s, window.span, step, tries + 1) }
             s.usage.trouble = blud.start.first(why)
         }
+        .Compare(win) => if s.usage.comparing == .Some(win.clone()) { s.usage.comparing = .None }
         .Rates(window) => {
             settled(mut s, window.span)
             again(mut s, window.span, .Forced, 0)
         }
-        .Limits(_) => s.usage.limits_busy = false
+        .Limits(_) => {
+            s.usage.limits_busy = false
+            s.usage.said = "could not refresh limits. try again"
+        }
         .Allow { .. } => {
             s.usage.answers = false
             s.usage.trouble = "your answer could not be saved: ${blud.start.first(why)}"
@@ -350,6 +416,7 @@ pub fn credit_key(a: blud.limits.Account, c: blud.limits.Credit) -> str { "${a.h
 
 pub fn show(mut s: blud.State) {
     s.usage.open = true
+    s.usage.revealed = ""
     s.usage.at = 0.0
     s.usage.day = .None
     s.usage.hot = .None
@@ -358,6 +425,7 @@ pub fn show(mut s: blud.State) {
     s.usage.sure = ""
     s.usage.recount()
     renew(mut s)
+    compare(mut s)
     limits(mut s, false)
 }
 
@@ -374,20 +442,35 @@ pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
             s.settle_in(mut cmds)
         }
         .Roll(by) => s.usage.at = std.num.clamp(s.usage.at + by, 0.0, most(s))
+        .Spending(on) => {
+            s.usage.spending = on
+            s.usage.at = 0.0
+            s.usage.revealed = ""
+            s.usage.sure = ""
+            compare(mut s)
+        }
+        .Reveal(key) => s.usage.revealed = if s.usage.revealed == key { "" } else { key.clone() }
         .Days(n) => {
+            s.usage.spending = true
+            s.usage.at = 0.0
+            s.usage.fold = ""
             s.usage.days = n
             s.usage.day = .None
             s.usage.recount()
             s.due.touch(s.now)
             renew(mut s)
+            compare(mut s)
         }
         .Tokens(on) => {
+            s.usage.spending = true
             s.usage.tokens = on
+            compare(mut s)
             s.due.touch(s.now)
         }
         .Daily(on) => s.usage.daily = on
         .Fold(key) => s.usage.fold = if s.usage.fold == key { "" } else { key.clone() }
         .Only(kind) => {
+            s.usage.at = 0.0
             s.usage.only = if s.usage.only == kind { "" } else { kind.clone() }
             s.usage.fold = ""
             s.usage.recount()
@@ -398,8 +481,12 @@ pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
             s.due.touch(s.now)
         }
         .Refresh => {
+            s.usage.said = ""
             limits(mut s, true)
             if s.usage.counting() || !(s.net is .Open) || !may(s) { return }
+            s.usage.comparing = .None
+            s.usage.prior = .None
+            s.usage.before = .None
             s.usage.asked.push(s.usage.days)
             s.usage.trouble = ""
             blud.work.ask(mut s, .Usage(.Rates(window(s, s.usage.days))))

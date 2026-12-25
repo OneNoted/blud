@@ -1,0 +1,196 @@
+namespace gauge
+
+const FINGER: f32 = 0.985
+const TALK: str = "real"
+
+priv enum Due { Page(u64), Told(u64, str), Print { key: str, big: bool }, Gone { key: str, big: bool } }
+
+priv struct Seen { key: str, y: f32, lines: u64 }
+
+pub struct Replay {
+    p: droid.Phone
+    clock: u64 = 1_000_000_000
+    pages: Vec<str> = []
+    sizes: Map<str, (u32, u32)> = Map.new()
+    due: Vec<(u64, Due)> = []
+    said: Vec<str> = []
+    page_ms: u64 = 900
+    print_ms: u64 = 350
+    trip_ms: u64 = 60
+    asked: u64 = 0
+    prints: u64 = 0
+    jumps: u64 = 0
+    loud: bool = false
+    worst: u64 = 0
+}
+
+priv fn read_sizes(text: str) -> Map<str, (u32, u32)> {
+    let out: Map<str, (u32, u32)> = Map.new()
+    for l in text.lines() {
+        let part = l.split("\t")
+        if part.len() == 3 { out.insert(part[0].clone(), ((std.num.parse_u64(part[1]) ?? 1).to_u32(), (std.num.parse_u64(part[2]) ?? 1).to_u32())) }
+    }
+    out
+}
+
+pub fn Replay.new(dir: str) -> Replay needs { std.sys.Fs, std.sys.Stdio } {
+    let p = droid.Phone.new()
+    p.s.sessions = [blud.session.Session { id: TALK.clone(), project: "p", title: "the real thread", run: .Completed, finished: blud.demo.NOW - 60_000 }]
+    p.s.projects = [blud.session.Project { id: "p", title: "harbour api", folder: "/home/me/harbour" }]
+    p.s.net = .Open
+    p.s.now = blud.demo.NOW
+    p.sample = true
+    p.awake = true
+    p.filled = true
+    p.edges = ui.android.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 14.0 }
+    p.sized(WIDE, TALL)
+    let r = Replay { p }
+    r.sizes = read_sizes(std.sys.Fs.read_text("$dir/sizes.tsv") ?? "")
+    for n in 0..64u64 {
+        let page = std.sys.Fs.read_text("$dir/page-$n.json") ?? ""
+        if page == "" { break }
+        r.pages.push(page)
+    }
+    r.p.clock = r.clock
+    r.p.s.scene.now = r.clock
+    r.p.s.refresh()
+    r.p.after()
+    r.p.enter(TALK)
+    let snap = std.sys.Fs.read_text("$dir/snapshot.json") ?? ""
+    let heard = try blud.thread.decode(std.json.Cursor.new("{\"kind\":\"snapshot\",${snap[1..]}"))
+    if move heard is .Ok(.Some(e)) { r.p.hear([.Thread { id: TALK.clone(), items: [move e] }]) } else { std.sys.Stdio.eprintln("the snapshot could not be read") }
+    r
+}
+
+priv fn Replay.shape(r: Replay, key: str) -> Option<(u32, u32)> { r.sizes.get_cloned_str(key.split("\n")[key.split("\n").len() - 1]) }
+
+priv fn Replay.serve(mut r: Replay) {
+    for e in std.mem.take(mut r.p.s.out) {
+        match e {
+            .Older { .. } => {
+                r.due.push((r.clock + r.page_ms * 1_000_000, .Page(r.asked)))
+                r.asked += 1
+                r.said.push("asks for older page ${r.asked}")
+            }
+            .Figure(job) => if job.at == "" { r.p.hear([.Figure(.Absent { key: job.key.clone(), big: job.big })]) } else if !job.quiet {
+                r.due.push((r.clock + r.print_ms * 1_000_000, if r.shape(job.key) is .Some(_) { .Print { key: job.key.clone(), big: job.big } } else { .Gone { key: job.key.clone(), big: job.big } }))
+            }
+            .Page { ticket, ask } => if ask is .Figure { key, .. } {
+                let z = r.shape(key)
+                r.due.push((r.clock + r.trip_ms * 1_000_000, .Told(ticket, "{\"relativeUrl\":\"/api/assets/a/b\",\"expiresAt\":1${if z is .Some(k) { ",\"imageDimensions\":{\"width\":${k.0},\"height\":${k.1}}" } else { "" }}}")))
+            }
+            _ => {}
+        }
+    }
+    let now: Vec<Due> = []
+    let later: Vec<(u64, Due)> = []
+    for d in move std.mem.take(mut r.due) { if d.0 <= r.clock { now.push(d.1) } else { later.push(d) } }
+    r.due = move later
+    for d in move now {
+        match move d {
+            .Page(n) => {
+                if n >= r.pages.len() { continue }
+                let cursor = if r.p.tile() is .Some(i) { r.p.s.tiles[i].thread.cursor.clone() } else { "" }
+                let read = try blud.thread.read_page(std.json.Cursor.new(r.pages[n]), cursor)
+                if move read is .Ok(page) { r.p.hear([.Thread { id: TALK.clone(), items: [move page] }]) }
+                r.said.push("older page ${n + 1} arrives")
+            }
+            .Told(ticket, body) => {
+                r.p.hear([.Reply { ticket, body }])
+                r.said.push("a picture's shape is known")
+            }
+            .Print { key, big } => {
+                let z = r.shape(key) ?? (640, 480)
+                r.prints += 1
+                r.p.hear([.Figure(.Print(blud.attach.Pixels { key: key.clone(), big, w: 8, h: 8, full: blud.attach.Fit { w: z.0, h: z.1 }, rgba: std.Vec.filled(256, 255u8) }))])
+                r.said.push("picture ${z.0}x${z.1} loads")
+            }
+            .Gone { key, big } => {
+                r.p.hear([.Figure(.Lost { key: key.clone(), big, why: "the file is not there", odd: false })])
+                r.said.push("a picture is not there")
+            }
+        }
+    }
+}
+
+priv fn Replay.look(r: Replay) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    let .Some(i) = r.p.tile() else { return out }
+    let t = r.p.s.tiles[i]
+    let from = t.flow.offset + r.p.rise.x(r.p.clock) - r.p.sag(false)
+    for k in t.flow.first((std.num.max(t.flow.offset, 0.0) / blud.select.LINE).floor().to_u64())..t.flow.blocks.len() {
+        let b = t.flow.blocks[k]
+        let y = b.top.to_f32() * blud.select.LINE - from
+        if y > t.room() { break }
+        out.push(Seen { key: b.key.clone(), y, lines: b.lines })
+    }
+    out
+}
+
+pub fn Replay.step(mut r: Replay, by: f32, hand: (mut droid.Phone) -> ()) needs { std.sys.Clock, std.sys.Stdio } {
+    let was = r.look()
+    r.said = []
+    let before = if r.p.tile() is .Some(i) { r.p.s.tiles[i].flow.offset } else { 0.0 }
+    let begun = std.sys.Clock.now()
+    r.clock += FRAME
+    r.p.clock = r.clock
+    r.p.s.scene.now = r.clock
+    r.p.s.ink.now = r.clock / 1_000_000
+    hand(mut r.p)
+    r.serve()
+    let _ = r.p.tend(wall(r.clock))
+    r.p.settled(r.p.clock)
+    let _ = r.p.kindle()
+    let _ = r.p.stand()
+    let took = (std.sys.Clock.now() - begun) / 1_000_000
+    r.worst = std.num.max(r.worst, took)
+    let now = r.look()
+    let after = if r.p.tile() is .Some(i) { r.p.s.tiles[i].flow.offset } else { 0.0 }
+    let moved: Option<f32> = .None
+    let least: f32 = 0.0
+    let most: f32 = 0.0
+    let changed: Vec<str> = []
+    for n in now { for o in was { if o.key == n.key {
+        if moved is .None && n.y + n.lines.to_f32() * 22.0 > 0.0 { moved = .Some((n.y + (if o.lines != n.lines { (n.lines.to_f32() - o.lines.to_f32()) * 22.0 } else { 0.0 })) - o.y) }
+        if n.y >= 0.0 || o.lines == n.lines {
+            least = std.num.min(least, n.y - o.y - by)
+            most = std.num.max(most, n.y - o.y - by)
+        }
+        if o.lines != n.lines { changed.push("${blud.start.first(n.key)} ${o.lines}->${n.lines}") }
+    } } }
+    if moved is .None && r.loud && before > 1.0 { std.sys.Stdio.eprintln("${(r.clock - 1_000_000_000) / 1_000_000} ms: nothing on screen is the same. ${std.text.join(r.said, ", ")}") }
+    if moved is .Some(m) && ((m - by).abs() > 1.0 || most - least > 1.0) && before > 1.0 && after > 1.0 && r.loud {
+        r.jumps += 1
+        std.sys.Stdio.eprintln("${(r.clock - 1_000_000_000) / 1_000_000} ms: moved ${m.round()} instead of ${by.round()}, below ${least.round()}..${most.round()}, offset ${before.round()} to ${after.round()}. ${std.text.join(r.said, ", ")}. ${std.text.join(changed, ", ")}")
+    }
+    if took > 30 { std.sys.Stdio.eprintln("${(r.clock - 1_000_000_000) / 1_000_000} ms: this frame took $took ms. ${std.text.join(r.said, ", ")}") }
+}
+
+pub fn Replay.fling(mut r: Replay, far: f32, speed: f32) needs { std.sys.Clock, std.sys.Stdio } {
+    r.step(0.0) { mut p => p.down(180.0, 300.0) }
+    let by = far / 12.0
+    r.step(by) { mut p => { let _ = p.drag(droid.BEGAN, 0, 0.0, by, 0.0, speed) } }
+    for _ in 0..11u64 { r.step(by) { mut p => { let _ = p.drag(droid.MOVED, 0, 0.0, by, 0.0, speed) } } }
+    r.step(0.0) { mut p => { let _ = p.drag(droid.ENDED, 0, 0.0, 0.0, 0.0, speed) } }
+    let v = speed / 120.0
+    while v.abs() > 0.4 {
+        let d = (v * 16.0).round() / 16.0
+        r.step(d) { mut p => { let _ = p.drag(0, droid.MOVED, 0.0, d, 0.0, d * 120.0) } }
+        v *= FINGER
+    }
+    r.step(0.0) { mut p => { let _ = p.drag(0, droid.ENDED, 0.0, 0.0, 0.0, 0.0) } }
+}
+
+pub fn replay(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let r = Replay.new(dir)
+    for _ in 0..120u64 { r.step(0.0) { mut _p => {} } }
+    r.jumps = 0
+    r.loud = true
+    std.sys.Stdio.eprintln("${r.pages.len()} older pages, ${r.sizes.len()} pictures. scrolling up")
+    for _ in 0..16u64 { r.fling(420.0, 3200.0) }
+    for _ in 0..60u64 { r.step(0.0) { mut _p => {} } }
+    std.sys.Stdio.eprintln("scrolling down")
+    for _ in 0..8u64 { r.fling(-420.0, -3200.0) }
+    for _ in 0..60u64 { r.step(0.0) { mut _p => {} } }
+    std.sys.Stdio.eprintln("${r.jumps} jumps, ${r.asked} pages asked for, ${r.prints} pictures loaded, slowest frame ${r.worst} ms, now at ${if r.p.tile() is .Some(i) { r.p.s.tiles[i].flow.offset.round() } else { 0.0 }}")
+}

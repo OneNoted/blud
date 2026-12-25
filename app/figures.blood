@@ -5,11 +5,15 @@ const RAW: u64 = 67_108_864
 const PIXELS: u64 = 120_000_000
 const BUDGET: u64 = 67_108_864
 const NEAR: f32 = 600.0
+const FAR: f32 = 2400.0
+const WAITS: [i64; 5] = [1_000, 3_000, 8_000, 20_000, 60_000]
 const HUNG: u64 = 8
 const FINE: f32 = 1.25
 const WORDS: str = "words\n"
 const TAKE: str = "take\n"
 const SIZES: u64 = 2000
+const KEPT: u64 = 200
+const SESSIONS: u64 = 60
 
 @derive(Eq, Show)
 pub enum From {
@@ -45,6 +49,11 @@ pub struct Print {
     pub bytes: u64 = 0
     pub why: str = ""
     pub bloom: u64 = 0
+    pub fit: blud.attach.Fit = blud.attach.Fit {}
+    pub passing: bool = false
+    pub tries: u64 = 0
+    pub again: i64 = 0
+    pub sure: bool = false
 }
 
 @derive(Eq, Show)
@@ -72,15 +81,24 @@ pub struct Figures {
     pub turn: u64 = 0
     pub bloomed: u64 = 0
     pub quote: Option<(str, str)> = .None
+    pub next: i64 = 0
+    pub kept: Vec<Known> = []
 }
 
+@derive(Eq, Show, std.Json)
+pub struct Size { pub of: str, pub w: u32, pub h: u32 }
+
+@derive(Eq, Show, std.Json)
+pub struct Known { pub session: str, pub all: Vec<Size> = [] }
+
 @derive(Eq, Show)
-pub struct Job { pub key: str, pub at: str, pub fit: blud.attach.Fit, pub big: bool = false }
+pub struct Job { pub key: str, pub at: str, pub fit: blud.attach.Fit, pub big: bool = false, pub mark: str = "", pub quiet: bool = false }
 
 @derive(Eq, Show)
 pub enum News {
     Print(blud.attach.Pixels)
-    Lost { key: str, big: bool, why: str, odd: bool }
+    Lost { key: str, big: bool, why: str, odd: bool, passing: bool = false }
+    Absent { key: str, big: bool }
     Words { key: str, text: str }
     Taken { key: str, bytes: Vec<u8> }
 }
@@ -241,16 +259,32 @@ pub fn From.call(f: From) -> Option<blud.commands.Call> {
 
 pub fn Figures.new() -> Figures { Figures {} }
 
+pub fn Figures.keep(mut f: Figures, t: blud.Tile) {
+    if t.session == "" || t.flow.facts.sizes.is_empty() { return }
+    let all = [Size { of: z.0.clone(), w: z.1, h: z.2 } for z in t.flow.facts.sizes if !z.0.starts_with("data:")]
+    while all.len() > KEPT { let _ = all.try_remove(0) }
+    f.kept.retain { k => k.session != t.session }
+    f.kept.push(Known { session: t.session.clone(), all })
+    while f.kept.len() > SESSIONS { let _ = f.kept.try_remove(0) }
+}
+
+pub fn Figures.recall(f: Figures, session: str) -> Vec<(str, u32, u32)> {
+    let .Some(k) = f.kept.find_index({ k => k.session == session }) else { return [] }
+    [(z.of.clone(), z.w, z.h) for z in f.kept[k].all]
+}
+
 priv fn start(mut s: blud.State, from: From, fit: blud.attach.Fit, big: bool) {
     let key = from.key()
     match from {
         .Web(url) => s.out.push(.Figure(Job { key, at: url.clone(), fit, big }))
         .Data(all) => s.out.push(.Figure(Job { key, at: all.clone(), fit, big }))
-        _ => {
-            let .Some(call) = from.call() else { return }
-            blud.pages.ask(mut s, .Figure { key, fit, big, call })
-        }
+        _ => if s.hand.on { s.out.push(.Figure(Job { key, at: "", fit, big })) } else { address(mut s, from, fit, big) }
     }
+}
+
+priv fn address(mut s: blud.State, from: From, fit: blud.attach.Fit, big: bool) {
+    let .Some(call) = from.call() else { return }
+    blud.pages.ask(mut s, .Figure { key: from.key(), fit, big, call })
 }
 
 priv fn size_in(c: std.json.Cursor) -> (u64, u64) fails { std.json.Bad } {
@@ -265,7 +299,8 @@ pub fn answered(mut s: blud.State, key: str, fit: blud.attach.Fit, big: bool, bo
     if !at.starts_with("/api/") { return lose(mut s, key, big, "t3 code gave no address for it", false) }
     let z = size_in(c) ?? (0, 0)
     if z.0 > 0 && z.1 > 0 { sized(mut s, key, z.0.to_u32(), z.1.to_u32()) }
-    s.out.push(.Figure(Job { key: key.clone(), at, fit, big }))
+    let quiet = !big && s.figures.prints.get_view_str(key) is .Some(p) && p.stage is .Here
+    s.out.push(.Figure(Job { key: key.clone(), at, fit, big, mark: c.str_or("fileRevision", "") ?? "", quiet }))
 }
 
 pub fn read(mut s: blud.State, id: str, name: str) {
@@ -341,10 +376,7 @@ priv fn taken(mut s: blud.State, key: str, move bytes: Vec<u8>) {
 pub fn refused(mut s: blud.State, key: str, big: bool, tag: str, why: str) {
     if blud.icons.mine(key) { return blud.icons.lost(mut s, key, tag == "lost" || tag == "offline" || tag == "timeout") }
     if key.starts_with(WORDS) || key.starts_with(TAKE) { return lose(mut s, key, big, plain_reason("$tag $why"), false) }
-    if tag == "lost" || tag == "offline" || tag == "timeout" {
-        if !big { let _ = s.figures.prints.remove(key) }
-        return
-    }
+    if tag == "lost" || tag == "offline" || tag == "timeout" { return lose(mut s, key, big, "the connection dropped", false, true) }
     lose(mut s, key, big, plain_reason("$tag $why"), false)
 }
 
@@ -356,8 +388,8 @@ priv fn plain_reason(why: str) -> str {
     "it could not be loaded"
 }
 
-pub fn lose(mut s: blud.State, key: str, big: bool, why: str, odd: bool) {
-    if blud.icons.mine(key) { return blud.icons.lost(mut s, key, false) }
+pub fn lose(mut s: blud.State, key: str, big: bool, why: str, odd: bool, passing: bool = false) {
+    if blud.icons.mine(key) { return blud.icons.lost(mut s, key, passing) }
     if key.starts_with(WORDS) { return s.read.tell(s.desk.focused() ?? 0, "${key.split("\n")[1]}: $why") }
     if key.starts_with(TAKE) && key.contains("\nfile\n") { return s.read.tell(s.desk.focused() ?? 0, "${key.split("\n")[2]} could not be fetched, $why") }
     if key.starts_with(TAKE) { return s.read.tell(s.desk.focused() ?? 0, "could not take the picture, $why") }
@@ -370,19 +402,45 @@ pub fn lose(mut s: blud.State, key: str, big: bool, why: str, odd: bool) {
         return
     }
     let had = s.figures.prints.get_cloned_str(key) ?? return
-    s.figures.prints.insert(key.clone(), Print { stage: if odd { .Odd } else { .Lost }, why: why.clone(), ..had })
-    if !odd && !(s.figures.sizes.contains_str(address_of(key))) { sized(mut s, key, 426, 60) }
+    if had.stage is .Here { return }
+    let again = if passing && had.tries < WAITS.len() { s.now + WAITS[had.tries] } else { 0 }
+    s.figures.prints.insert(key.clone(), Print { stage: if odd { .Odd } else { .Lost }, why: why.clone(), passing, tries: had.tries + 1, again, ..had })
+    if again > 0 && (s.figures.next == 0 || again < s.figures.next) { s.figures.next = again }
+    if !odd && !passing && !(s.figures.sizes.contains_str(address_of(key))) { sized(mut s, key, 426, 60) }
 }
 
-priv fn address_of(key: str) -> str {
+pub fn synced(mut s: blud.State) {
+    for k in 0..s.figures.prints.len() { s.figures.prints.with_value_mut(k) { mut p =>
+        p.sure = false
+        if p.stage is .Lost && p.passing {
+            p.tries = 0
+            p.again = 1
+        }
+    } }
+    s.figures.next = 1
+}
+
+priv fn soonest(mut s: blud.State, turn: u64) {
+    let next: i64 = 0
+    for p in s.figures.prints.values_view() { if p.used == turn && p.stage is .Lost && p.again > 0 && (next == 0 || p.again < next) { next = p.again } }
+    s.figures.next = next
+}
+
+pub fn address_of(key: str) -> str {
     if !key.starts_with("file\n") { return key.clone() }
     key.split("\n")[2].clone()
 }
 
-priv fn Seat.in_sight(q: Seat, room: f32) -> bool { q.art.what is .Picture && q.y < room && q.y + std.num.max(q.art.lines, 1).to_f32() * LINE > 0.0 }
-
-priv fn in_sight(t: blud.Tile, address: str) -> bool {
-    for q in seats(t, t.flow.offset, t.room(), 0.0) { if q.in_sight(t.room()) && place_of(t.thread.folder, q.art.to) == address { return true } }
+priv fn above(t: blud.Tile, address: str) -> bool {
+    let half = t.room() * 0.5
+    for q in seats(t, t.flow.offset, t.room(), 0.0) { if q.art.what is .Picture && place_of(t.thread.folder, q.art.to) == address { return q.y + std.num.max(q.art.lines, 1).to_f32() * LINE > 0.0 && q.y < half } }
+    for i in t.flow.first((std.num.max(t.flow.offset, 0.0) / LINE).floor().to_u64())..t.flow.blocks.len() {
+        let b = t.flow.blocks[i]
+        if b.top.to_f32() * LINE - t.flow.offset > t.room() { break }
+        if b.hung == 0 || !(hung_files(t.thread, b.key).any({ f => address_of(f.id) == address })) { continue }
+        let y = (b.base() - b.hung - b.chips - b.blank()).to_f32() * LINE - t.flow.offset
+        return y + b.hung.to_f32() * LINE > 0.0 && y < half
+    }
     false
 }
 
@@ -392,16 +450,18 @@ pub fn sized(mut s: blud.State, key: str, w: u32, h: u32) {
     let thread = if key.starts_with("file\n") { key.split("\n")[1].clone() } else { "" }
     for i in 0..s.tiles.len() {
         if thread != "" && !s.tiles[i].uses(thread) { continue }
-        let folder = s.tiles[i].thread.folder.clone()
-        if s.tiles[i].flow.shown && in_sight(s.tiles[i], address_of(key)) { continue }
-        if !s.tiles[i].flow.measured(address_of(key), folder, w, h) { continue }
+        let up = !s.tiles[i].flow.stuck && above(s.tiles[i], address_of(key))
+        if !s.tiles[i].measured(address_of(key), w, h) { continue }
         let focused = s.desk.focused() == .Some(s.tiles[i].id)
+        let was = s.tiles[i].flow.lines
         s.tiles[i].fit(focused)
+        if up { let _ = s.tiles[i].roll((s.tiles[i].flow.lines.to_f32() - was.to_f32()) * LINE, focused) }
+        s.figures.keep(s.tiles[i])
+        s.due.touch(s.now)
     }
     if move std.mem.replace(mut s.viewer, .None) is .Some(had) {
         let v = move had
-        let folder = v.tile.thread.folder.clone()
-        if (thread == "" || v.tile.uses(thread)) && v.tile.flow.measured(address_of(key), folder, w, h) { v.fit() }
+        if (thread == "" || v.tile.uses(thread)) && v.tile.measured(address_of(key), w, h) { v.fit() }
         s.viewer = .Some(move v)
     }
 }
@@ -410,7 +470,11 @@ pub fn blud.Tile.uses(t: blud.Tile, thread: str) -> bool { t.session == thread |
 
 pub fn learn(mut s: blud.State, move n: News) {
     match move n {
-        .Lost { key, big, why, odd } => lose(mut s, key, big, why, odd)
+        .Lost { key, big, why, odd, passing } => lose(mut s, key, big, why, odd, passing)
+        .Absent { key, big } => {
+            let fit = if s.figures.prints.get_view_str(key) is .Some(p) { p.fit } else { return }
+            address(mut s, from_id(key), fit, big)
+        }
         .Words { key, text } => {
             let parts = key.split("\n")
             let home = s.open_session()
@@ -425,7 +489,9 @@ pub fn learn(mut s: blud.State, move n: News) {
                 s.figures.gallery = .Some(g)
             } else {
                 let had = s.figures.prints.get_cloned_str(p.key) ?? return
-                s.figures.prints.insert(p.key.clone(), Print { stage: .Here, full: p.full, w: p.w, bytes: p.rgba.len(), ..had })
+                let from = from_id(p.key)
+                if s.hand.on && from is .File { .. } && !had.sure { address(mut s, from, had.fit, false) }
+                s.figures.prints.insert(p.key.clone(), Print { stage: .Here, full: p.full, w: p.w, bytes: p.rgba.len(), passing: false, tries: 0, again: 0, sure: true, ..had })
                 sized(mut s, p.key, p.full.w, p.full.h)
             }
             s.figures.fresh.push(move p)
@@ -496,23 +562,35 @@ priv fn addresses(t: blud.Tile, room: f32, slack: f32) -> Vec<str> {
 priv struct Need { from: From, w: f32, h: f32 }
 
 priv fn gather(s: blud.State, t: blud.Tile, mut needs: Vec<Need>, mut late: Vec<(str, u32, u32)>) {
-    for at in seats(t, t.flow.offset, t.h, NEAR) {
+    let hung = blud.attach.hung_most(s)
+    for i in t.flow.first((std.num.max(t.flow.offset - FAR, 0.0) / LINE).floor().to_u64())..t.flow.blocks.len() {
+        let b = t.flow.blocks[i]
+        if b.top.to_f32() * LINE - t.flow.offset > t.h + FAR { break }
+        if b.hung == 0 { continue }
+        for f in hung_files(t.thread, b.key) {
+            if !blud.attach.picture(f) { continue }
+            let place = address_of(f.id)
+            if s.figures.sizes.get_cloned_str(place) is .Some(z) && z.1 > 0 && !(t.flow.facts.sizes.any({ k => k.0 == place })) { late.push((place, z.0, z.1)) }
+            needs.push(Need { from: from_id(f.id), w: hung.w, h: hung.h })
+        }
+    }
+    for at in seats(t, t.flow.offset, t.h, FAR) {
         if at.art.what is .Diagram | .Sum && at.art.lines > 0 && s.pages.none != "" {
             late.push((at.art.key(), 1, 0))
             continue
         }
-        if at.art.h == 0 && !(t.flow.shown && at.in_sight(t.room())) {
+        if at.art.h == 0 {
             let place = if at.art.what is .Diagram | .Sum { at.art.key() } else { place_of(t.thread.folder, at.art.to) }
             if s.figures.sizes.get_cloned_str(place) is .Some(z) && z.1 > 0 { late.push((place, z.0, z.1)) }
         }
         if !(at.art.what is .Picture) { continue }
-        let z = at.art.size(at.room)
+        let z: (f32, f32) = if at.art.h == 0 { (at.room.to_f32() * blud.select.CELL, 420.0) } else { at.art.size(at.room) }
         needs.push(Need { from: from_address(at.thread, t.thread.folder, at.art.to), w: z.0, h: z.1 })
     }
 }
 
 pub fn tend(mut s: blud.State) {
-    if !(s.net is .Open) { return }
+    if !(s.net is .Open) && !s.hand.on { return }
     s.figures.turn += 1
     let turn = s.figures.turn
     let needs: Vec<Need> = []
@@ -553,14 +631,29 @@ pub fn tend(mut s: blud.State) {
         if s.figures.prints.index_of_str_opt(key) is .Some(i) {
             let p = s.figures.prints.values_view()[i].clone()
             s.figures.prints.with_value_mut(i) { mut p => p.used = turn }
-            let small = p.stage is .Here && p.w < p.full.w && fit.w.to_f32() > p.w.to_f32() * FINE
+            let back = p.used + 1 < turn
+            if p.stage is .Lost && p.passing && (back || (p.again > 0 && s.now >= p.again)) {
+                s.figures.prints.with_value_mut(i) { mut p =>
+                    p.stage = .Asked
+                    p.again = 0
+                    p.fit = fit
+                    if back { p.tries = 0 }
+                }
+                start(mut s, n.from, fit, false)
+                continue
+            }
+            let small = p.stage is .Here && p.w < p.full.w && std.num.min(fit.w.to_f32(), p.full.w.to_f32() * std.num.min(fit.h.to_f32() / std.num.max(p.full.h.to_f32(), 1.0), 1.0)) > p.w.to_f32() * FINE
             if !small { continue }
-            s.figures.prints.with_value_mut(i) { mut p => p.w = fit.w }
+            s.figures.prints.with_value_mut(i) { mut p =>
+                p.w = p.full.w
+                p.fit = fit
+            }
         } else {
-            s.figures.prints.insert(key, Print { used: turn })
+            s.figures.prints.insert(key, Print { used: turn, fit })
         }
         start(mut s, n.from, fit, false)
     }
+    soonest(mut s, turn)
     forget(mut s, turn)
     seek_quote(mut s)
 }
@@ -900,7 +993,7 @@ priv fn files_in(s: blud.State, t: blud.Tile, start: f32, room: f32, mut out: bl
         if b.chips == 0 { continue }
         let y = (b.base() - b.chips - b.blank()).to_f32() * LINE - start
         let all = hung_files(t.thread, b.key)
-        let x = blud.look.PAD + if b.body is .You(_) { blud.transcript.SAID } else { 0.0 }
+        let x = blud.look.PAD + if b.body is .You(_) { blud.transcript.SAID + t.flow.side(i) } else { 0.0 }
         let widest: f32 = 0.0
         for f in all { if !blud.attach.picture(f) { widest = std.num.max(widest, (f.name.str_width() + (if f.bytes > 0 { blud.attach.size(f.bytes).str_width() } else { 0 })).to_f32() * WORD) } }
         let edge = std.num.min(x + 24.0 + widest + 18.0, t.w - t.beside - blud.look.PAD - 34.0)
@@ -1031,7 +1124,7 @@ priv fn facts_row(mut v: ui.View<blud.Msg>, s: blud.State, g: Gallery, shot: Sho
     }
 }
 
-priv struct Bad { why: str, odd: bool = false }
+priv struct Bad { why: str, odd: bool = false, passing: bool = false }
 
 priv fn within(w: u32, h: u32, most: blud.attach.Fit) -> blud.attach.Fit {
     let by = std.num.min(std.num.min(most.w.to_f64() / w.to_f64(), most.h.to_f64() / h.to_f64()), 1.0)
@@ -1079,9 +1172,9 @@ priv fn get(places: blud.auth.Places, j: Job) -> Vec<u8> needs { std.sys.Fs, htt
         j.at.clone()
     }
     let options = http.RequestOptions { headers: [("Accept", "image/png,image/jpeg,image/webp,image/gif,image/*;q=0.5")], max_response_bytes: .Some(RAW) }
-    let r = try { http.Client.get(address, options)? } catch { _ => fail Bad { why: if j.at.starts_with("/") { "t3 code did not send it" } else { "the web address did not answer" } } }
+    let r = try { http.Client.get(address, options)? } catch { _ => fail Bad { passing: true, why: if j.at.starts_with("/") { "t3 code did not send it" } else { "the web address did not answer" } } }
     if r.status == 404 || r.status == 410 { fail Bad { why: if j.at.starts_with("/") { "the file is not there" } else { "there is nothing at its address" } } }
-    if r.status != 200 { fail Bad { why: "it was refused (${r.status})" } }
+    if r.status != 200 { fail Bad { why: "it was refused (${r.status})", passing: r.status == 401 || r.status == 403 || r.status == 429 || r.status >= 500 } }
     r.body
 }
 
@@ -1123,7 +1216,7 @@ pub fn serve(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.aut
             let seen = try load(places, j)
             match move seen {
                 .Ok(p) => link.tell(.Figure(.Print(move p)))
-                .Err(e) => link.tell(.Figure(.Lost { key: j.key.clone(), big: j.big, why: e.why.clone(), odd: e.odd }))
+                .Err(e) => link.tell(.Figure(.Lost { key: j.key.clone(), big: j.big, why: e.why.clone(), odd: e.odd, passing: e.passing }))
             }
         }
     }

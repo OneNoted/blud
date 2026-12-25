@@ -482,3 +482,159 @@ test "what waits is read once as a packed page, then from this phone until it ch
     f.wait(1_000)
     assert f.seen(72) == 1
 }
+
+priv fn peer_phone() -> droid.Phone {
+    let p = droid.Phone.new()
+    p.w = 360.0
+    p.h = 780.0
+    p.still = true
+    p.s.active = true
+    p.s.now = NOON
+    p.places = droid.Places { on: "a", all: [droid.Place { id: "a", name: "acacia", env: "a", host: "acacia.test", port: 443, tls: true }] }
+    p.stance = Standing { id: "a", state: .Live, way: .Some(line.route.Address { host: "acacia.test", port: 443, tls: true }) }
+    p
+}
+
+priv fn peer_row(id: str, name: str, access: str = "full-access", status: str = "reachable", scheme: str = "https") -> str {
+    "{\"environmentId\":\"$id\",\"label\":\"$name\",\"urls\":[\"$scheme://$name.test/mcp\"],\"access\":\"$access\",\"status\":\"$status\"}"
+}
+
+priv fn Fake.respond(mut f: Fake, mut p: droid.Phone, body: str) {
+    let .Some(.Request { serial, id }) = p.next_peer() else { return }
+    f.say(.Peers { serial, id: id.clone() })
+    let last = f.asked[f.asked.len() - 1].clone()
+    assert last.1 == (if id == "" { "peerLinks.list" } else { "peerLinks.pairClient" })
+    assert last.2 == (if id == "" { "{}" } else { "{\"environmentId\":\"$id\"}" })
+    f.done(last.0, body)
+    f.carry()
+    for n in move std.mem.take(mut f.news) {
+        if move n is .Peer { serial, answer } { p.peer_reply(serial, move answer) }
+    }
+}
+
+test "only the visible computers page lists peers and each tap pairs only the verified destinations in turn" {
+    provide { std.sys.Host } {
+        for all in [true, false] {
+            let marker = blud.commands.new_id()?
+            let .Some(c) = first("{\"host\":\"acacia.test\",\"port\":443,\"tls\":true}", blud.commands.new_id()?) else { fail std.NotFound {} }
+            let f = start(move c, Map.new())
+            f.begin()
+            let p = peer_phone()
+            assert p.next_peer() is .None
+            p.act(.Go(.Places))
+            f.respond(mut p, "{\"links\":[${peer_row("b", "bamboo")},${peer_row("e1", "harbour")},${peer_row("b", "bamboo")},${peer_row("a", "acacia")}]}")
+            assert p.places.peers.rows.len() == 3 && p.next_peer() is .None && f.asks("peerLinks.pairClient").is_empty()
+            let list = p.computer_list()
+            assert list.any({ x => x is .Main { words, .. } && words == "connect all 2" })
+            assert list.any({ x => x is .Row { says, .. } && says == "already connected" })
+            p.act(.Take(.Connect(if all { "" } else { "e1" })))
+            if all {
+                let .Some(.Probe { serial, address }) = p.next_peer() else { fail std.NotFound {} }
+                assert address.origin() == "https://bamboo.test" && p.next_peer() is .None
+                p.probed(serial, "{\"environmentId\":\"b\",\"orchestrationProtocolVersion\":2}")
+                f.respond(mut p, "{\"type\":\"unsupported\",\"environmentId\":\"b\",\"reason\":\"refused\",\"message\":\"$marker\"}")
+                assert p.places.peers.rows[0].progress is .Failed(why) && why == "pairing refused"
+            }
+            let .Some(.Probe { serial, address }) = p.next_peer() else { fail std.NotFound {} }
+            assert address.origin() == "https://harbour.test"
+            p.probed(serial, HOME)
+            f.respond(mut p, "{\"type\":\"credential\",\"environmentId\":\"e1\",\"expiresAt\":\"${blud.commands.stamp(NOON + 90_000)}\",\"credential\":\"$marker\",\"label\":\"$marker\",\"urls\":[\"https://harbour.test\",\"https://elsewhere.test\"]}")
+            let .Some(.Pair(i)) = p.next_peer() else { fail std.NotFound {} }
+            assert i.environment == "e1" && i.addresses == [address.clone()] && i.code == marker && i.name == "harbour" && i.transient
+            assert p.next_peer() is .None && p.places.busy && p.places.on == "a"
+            assert !p.places.write().contains(marker) && !p.acts.any({ a => a is .Copy(_) | .Share(_) | .Join(_) })
+            assert !p.computer_list().any({ x => x is .Row { name, says, .. } && (name.contains(marker) || says.contains(marker)) })
+            let .Whole(saved) = line.disk.open(.Computer, line.Computer.invited(i).save()) else { fail std.NotFound {} }
+            assert !std.text.from_utf8_lossy(saved).contains(marker)
+            let b = start(line.Computer { routes: line.route.Routes {} }, Map.new())
+            b.say(.Pair(i.clone()))
+            b.begin()
+            assert b.state() is .Live && b.heard.contains("POST /oauth/token")
+            assert !b.rung.any({ w => w.contains(marker) }) && !f.rung.any({ w => w.contains(marker) })
+            p.finish_peer("")
+            assert !p.places.busy && p.next_peer() is .None && f.asks("peerLinks.pairClient").len() == (if all { 2u64 } else { 1 })
+            p.pop()
+            assert p.next_peer() is .None && p.places.peers.rows.is_empty()
+        }
+    }
+}
+
+test "peer progress distinguishes a bad route, an older computer and a link that needs full access" {
+    let p = peer_phone()
+    p.act(.Go(.Places))
+    let .Some(.Request { serial, .. }) = p.next_peer() else { fail std.NotFound {} }
+    let body = "{\"links\":[${peer_row("b", "bamboo", "read-only")},${peer_row("c", "harbour", "full-access", "expired")},${peer_row("d", "acacia", "full-access", "unreachable")},${peer_row("e", "bamboo", "full-access", "reachable", "http")},${peer_row("f", "harbour")}]}"
+    p.peer_reply(serial, droid.peer_answer("", body, NOON)?)
+    let list = p.computer_list()
+    for word in ["needs full access", "link expired", "T3 Code can’t reach it", "no https address"] {
+        assert list.any({ x => x is .Row { says, end: .Bare, .. } && says == word })
+    }
+    assert !list.any({ x => x is .Main { .. } })
+    for (answer, why) in [("", "phone can’t reach it"), (HOME, "wrong computer"), ("{\"environmentId\":\"f\"}", "update T3 Code there")] {
+        p.act(.Take(.Connect("f")))
+        let .Some(.Probe { serial, .. }) = p.next_peer() else { fail std.NotFound {} }
+        p.probed(serial, answer)
+        assert !p.places.busy && p.next_peer() is .None && p.places.peers.rows[4].progress is .Failed(word) && word == why
+    }
+    p.act(.Take(.Connect("f")))
+    let .Some(.Probe { serial: last, .. }) = p.next_peer() else { fail std.NotFound {} }
+    p.pop()
+    p.probed(last, "{\"environmentId\":\"f\",\"orchestrationProtocolVersion\":2}")
+    assert p.next_peer() is .None && !p.places.busy
+}
+
+test "the phone reports the account link separately from the route" {
+    for (body, words) in [("{\"linked\":true}", "linked"), ("{\"linked\":true,\"linkRevoked\":true}", "link revoked"), ("{\"linked\":false}", "not linked"), ("{}", "status unavailable")] {
+        let p = peer_phone()
+        p.stance.connect = link_state(body)
+        assert p.details("a").any({ q => q is .Row { name, says, .. } && name == "T3 Connect" && says == words })
+        p.stance.state = .Stuck(.SignedOut)
+        assert p.details("a").any({ q => q is .Main { words, .. } && words == "connect again" })
+    }
+    for (reason, words) in [("expired", "link expired"), ("unknown_link", "no longer linked"), ("disabled", "links disabled by policy")] {
+        assert droid.peer_refusal("{\"cause\":[{\"error\":{\"reason\":\"$reason\"}}]}") is .Denied(s) && s == words
+    }
+    for reason in ["link_access", "refused", "version", "unreachable"] {
+        assert droid.peer_answer("b", "{\"environmentId\":\"b\",\"type\":\"unsupported\",\"reason\":\"$reason\"}", NOON)? is .Denied(_)
+    }
+    assert droid.peer_answer("b", "{\"environmentId\":\"b\",\"type\":\"credential\",\"expiresAt\":\"${blud.commands.stamp(NOON)}\"}", NOON)? is .Denied(why) && why == "code expired"
+}
+
+test "no access, an old server or a blocked policy are different from an empty list" {
+    let p = peer_phone()
+    p.act(.Go(.Places))
+    p.s.host.rights = .Some([])
+    assert p.peer_limit().contains("list links") && p.next_peer() is .None
+    p.s.host.rights = .None
+    p.s.host.hear("{\"environment\":$HOME}")
+    assert p.peer_limit().contains("update") && p.next_peer() is .None
+    p.s.host.hear("{\"environment\":$HOME,\"managedPolicy\":{\"limits\":{\"linkedEnvironments\":false}}}")
+    assert p.peer_limit().contains("policy") && p.next_peer() is .None
+    p.s.host = blud.host.Host {}
+    p.stance.way = .Some(line.route.Address { host: "acacia.local", tls: false, port: 80 })
+    assert p.peer_limit().contains("encrypted") && p.next_peer() is .None
+    p.stance.way = .Some(line.route.Address { host: "acacia.test", tls: true, port: 443 })
+    let .Some(.Request { serial, .. }) = p.next_peer() else { fail std.NotFound {} }
+    p.peer_reply(serial, .List([]))
+    assert p.computer_list().any({ x => x is .Note { words, .. } && words == "no links from this computer" })
+}
+
+test "a changed destination or an old answer cannot supply a code to another computer" {
+    provide { std.sys.Host } {
+        let p = peer_phone()
+        p.act(.Go(.Places))
+        let .Some(.Request { serial, .. }) = p.next_peer() else { fail std.NotFound {} }
+        p.peer_reply(serial, droid.peer_answer("", "{\"links\":[${peer_row("e1", "bamboo")}]}", NOON)?)
+        p.act(.Take(.Connect("e1")))
+        let .Some(.Probe { serial: probe, .. }) = p.next_peer() else { fail std.NotFound {} }
+        p.probed(probe, HOME)
+        let .Some(.Request { serial: ask, .. }) = p.next_peer() else { fail std.NotFound {} }
+        p.peer_reply(serial, .Denied("late"))
+        assert p.next_peer() is .None && p.places.busy
+        let marker = blud.commands.new_id()?
+        let body = "{\"type\":\"credential\",\"environmentId\":\"e1\",\"urls\":[\"https://acacia.test\"],\"credential\":\"$marker\",\"expiresAt\":\"${blud.commands.stamp(NOON + 90_000)}\"}"
+        p.peer_reply(ask, droid.peer_answer("e1", body, NOON)?)
+        assert !p.places.busy && p.next_peer() is .None && p.places.peers.invite is .None
+        assert p.places.peers.rows[0].progress is .Failed(why) && why == "the address changed"
+    }
+}

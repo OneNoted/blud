@@ -36,13 +36,22 @@ pub struct Offers {
     pub settings: str = ""
     pub known: bool = false
     pub guesses: bool = false
+    pub scratch: str = ""
     pub stars: Vec<blud.picker.Star> = []
     pub unset: bool = true
     pub likings: Vec<blud.picker.Liking> = []
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
+pub struct Last {
+    pub project: str
+    pub choice: Choice
+    pub prompts: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
 pub struct Choice {
+    pub fetch: Option<bool> = .None
     pub model: Option<blud.commands.Selection> = .None
     pub runtime: blud.commands.Runtime = .Ask
     pub tree: bool = false
@@ -80,7 +89,7 @@ pub struct Refs {
     pub asked: str = ""
 }
 
-priv fn Refs.current(r: Refs) -> str {
+pub fn Refs.current(r: Refs) -> str {
     for b in r.list { if b.current { return b.name.clone() } }
     ""
 }
@@ -129,6 +138,7 @@ pub struct Sheet {
     pub trouble: str = ""
     pub eager: bool = false
     pub called: bool = false
+    pub scratch: Option<str> = .None
 }
 
 @derive(Eq)
@@ -161,6 +171,7 @@ pub fn Offers.hear(mut o: Offers, part: str) {
         o.providers = all.clone()
         o.known = true
     }
+    if (try c.str_or("scratchWorkspaceRoot", "")) is .Ok(root) && root != "" { o.scratch = root.clone() }
     let settings = try c.opt_field("settings")
     if settings is .Ok(.Some(k)) {
         o.settings = part.clone()
@@ -423,11 +434,22 @@ pub fn short(folder: str) -> str {
     folder.clone()
 }
 
-priv fn project_rows(s: blud.State) -> Vec<Row> {
+pub fn project_rows(s: blud.State) -> Vec<Row> {
     let out: Vec<Row> = []
     for p in s.projects {
         if p.archived || s.guest(p.host) { continue }
         out.push(Row { id: p.id.clone(), label: p.title.clone(), note: short(p.folder), on: p.id == s.sheet.project })
+    }
+    if s.hand.on {
+        let dates = Map.new<str, i64>()
+        for x in s.sessions {
+            let time = std.num.max(std.num.max(x.visited, x.updated), std.num.max(std.num.max(x.created, x.sent_at), std.num.max(x.started, x.finished)))
+            if time > (dates.get_cloned_str(x.project) ?? 0) { dates.insert(x.project.clone(), time) }
+        }
+        out.sort_by { a, b => (dates.get_cloned_str(b.id) ?? 0).cmp(dates.get_cloned_str(a.id) ?? 0) }
+        if s.offers.scratch != "" && !s.projects.any({ p => !p.archived && !s.guest(p.host) && p.folder == s.offers.scratch }) {
+            out.push(Row { label: "without a project", note: "scratch", why: if s.net is .Open { "" } else { "connect first" } })
+        }
     }
     out
 }
@@ -599,6 +621,11 @@ priv fn home(s: blud.State) -> str {
     near.push(s.scope.clone())
     near.push(s.sheet.project.clone())
     for id in near { if known(s, id) { return id.clone() } }
+    if s.hand.on {
+        if known(s, s.work.kept.project) { return s.work.kept.project.clone() }
+        for r in project_rows(s) { if r.id != "" { return r.id.clone() } }
+        return ""
+    }
     for p in s.projects { if !p.archived && !s.guest(p.host) { return p.id.clone() } }
     ""
 }
@@ -606,6 +633,13 @@ priv fn home(s: blud.State) -> str {
 priv fn look_at(mut s: blud.State, query: str) {
     let .Some(i) = s.projects.find_index { p => p.id == s.sheet.project } else { return }
     let folder = s.projects[i].folder.clone()
+    if folder != "" && folder == s.offers.scratch {
+        s.sheet.refs.ground = .Plain
+        s.sheet.choice.tree = false
+        s.sheet.choice.path = ""
+        s.sheet.choice.branch = ""
+        return
+    }
     let ticket = s.expect(.Refs { project: s.sheet.project.clone(), query: query.clone() })
     s.sheet.refs.asked = query.clone()
     s.out.push(.Refs { ticket, folder, query: query.clone() })
@@ -617,7 +651,13 @@ pub fn synced(mut s: blud.State) {
 }
 
 priv fn aim(mut s: blud.State, project: str) {
+    s.sheet.eager = false
+    s.sheet.scratch = .None
     s.sheet.project = project.clone()
+    if s.hand.on && project != "" {
+        s.work.kept.project = project.clone()
+        s.due.touch(s.now)
+    }
     if s.recent.get_cloned(project) is .Some(c) {
         s.sheet.choice = c
         if s.offers.known { s.sheet.choice.renew(s.offers, project) }
@@ -629,7 +669,15 @@ priv fn aim(mut s: blud.State, project: str) {
 }
 
 pub fn tend(mut s: blud.State) {
-    if !s.sheet.open || known(s, s.sheet.project) { return }
+    if !s.sheet.open { return }
+    if s.sheet.scratch is .Some(id) {
+        if id != "" && known(s, id) {
+            aim(mut s, id.clone())
+            s.sheet.trouble = ""
+        }
+        return
+    }
+    if known(s, s.sheet.project) { return }
     let project = home(s)
     if !known(s, project) { return }
     aim(mut s, project)
@@ -639,7 +687,48 @@ pub fn tend(mut s: blud.State) {
 const NOWHERE: str = "choose a project first"
 const NONE: str = "add a project in t3 code first, then it appears here"
 
-priv fn keep(mut s: blud.State) { s.recent.insert(s.sheet.project.clone(), s.sheet.choice.clone()) }
+pub fn scratched(mut s: blud.State, body: str, why: str) {
+    if !s.sheet.open || s.sheet.scratch != .Some("") { return }
+    let id = std.json.Cursor.new(body).str_or("projectId", "") ?? ""
+    if id == "" {
+        s.sheet.scratch = .None
+        s.sheet.trouble = if why == "" { "could not open scratch" } else { first(why) }
+        return
+    }
+    s.sheet.scratch = .Some(id)
+    tend(mut s)
+}
+
+priv fn keep(mut s: blud.State, sent: bool = false) {
+    let project = s.sheet.project.clone()
+    let choice = s.sheet.choice.clone()
+    if sent && choice.tree { choice.branch = "" }
+    s.recent.insert(project.clone(), choice.clone())
+    if !s.hand.on || project == "" { return }
+    let prompts: Vec<str> = []
+    if s.work.kept.starts.find_index({ k => k.project == project }) is .Some(i) {
+        if s.work.kept.starts.try_remove(i) is .Some(old) { prompts = old.prompts }
+    }
+    if sent {
+        let text = blud.context.plain(s.sheet.draft.full()).trim()
+        if text != "" && text.len() <= 20_000 {
+            prompts.retain { t => t != text }
+            prompts.insert(0, text) ?? ()
+            prompts.truncate(std.num.min(prompts.len(), 3))
+        }
+    }
+    s.work.kept.starts.push(Last { project, choice, prompts })
+    if s.work.kept.starts.len() > 60 { let _ = s.work.kept.starts.try_remove(0) }
+    s.due.touch(s.now)
+}
+
+pub fn fetch(s: blud.State) -> bool { s.sheet.choice.fetch ?? s.offers.defaults(s.sheet.project).fetch }
+
+pub fn origin(mut s: blud.State) {
+    s.sheet.eager = false
+    s.sheet.choice.fetch = .Some(!fetch(s))
+    keep(mut s)
+}
 
 priv fn save(mut s: blud.State) {
     if s.sheet.draft.is_blank() { let _ = s.drafts.shift_remove(NEW) } else { s.drafts.insert(NEW.clone(), s.sheet.draft.full()) }
@@ -648,7 +737,8 @@ priv fn save(mut s: blud.State) {
 
 pub fn open(mut s: blud.State, choose: bool) {
     if s.sheet.draft.text == "" && s.drafts.get_view_str(NEW) is .Some(kept) { s.sheet.draft = blud.composer.Draft.of(kept) }
-    let stays = !s.sheet.draft.is_blank() && known(s, s.sheet.project)
+    if s.hand.on && s.sheet.project == "" { s.sheet.project = s.work.kept.project.clone() }
+    let stays = (!s.sheet.draft.is_blank() || blud.attach.any(s, NEW)) && known(s, s.sheet.project)
     let was = blud.doubt.project(s)
     let project = if stays { s.sheet.project.clone() } else if known(s, was) { was } else { home(s) }
     s.palette.open = false
@@ -694,7 +784,7 @@ pub fn learned(mut s: blud.State, project: str, query: str, body: str) {
             s.sheet.called = true
         }
     }
-    if s.sheet.eager {
+    if s.sheet.eager && query == "" {
         s.sheet.eager = false
         s.sheet.called = true
         let _ = launch(mut s)
@@ -705,7 +795,7 @@ pub fn unread(mut s: blud.State, project: str, query: str, why: str) {
     if project != s.sheet.project || query != "" { return }
     s.sheet.refs = Refs { ground: .Unread(first(why)) }
     if s.sheet.menu is .Some(m) && m.slot is .Where { rebuild(mut s) }
-    if s.sheet.eager {
+    if s.sheet.eager && !waiting_for_base(s) {
         s.sheet.eager = false
         s.sheet.trouble = "the branches could not be read: ${first(why)}"
     }
@@ -713,22 +803,32 @@ pub fn unread(mut s: blud.State, project: str, query: str, why: str) {
 
 priv fn blocked(s: blud.State) -> str {
     if !(s.net is .Open) && !s.hand.on { return "blud is not connected to t3 code" }
+    if s.sheet.scratch is .Some(_) { return "opening scratch" }
     if s.projects.is_empty() { return NONE.clone() }
     if !known(s, s.sheet.project) { return NOWHERE.clone() }
     if !s.offers.known { return "the models are still on their way" }
     let c = s.sheet.choice
     if c.model is .None { return "no agent is ready, sign in to one in t3 code" }
-    if c.tree && s.sheet.refs.ground is .Unread(why) { return "the branches could not be read: $why" }
+    if c.tree && !offline_refs(s) && s.sheet.refs.ground is .Unread(why) { return "the branches could not be read: $why" }
     if c.tree && s.sheet.refs.ground is .Git && c.base == "" { return "choose a branch for the new worktree" }
     if s.spare == "" { return "this computer gave no random numbers, try again" }
     ""
 }
 
 pub fn resume(mut s: blud.State) {
-    if !s.sheet.open || !s.sheet.eager || (s.sheet.choice.tree && s.sheet.refs.ground is .Asking) { return }
+    if !s.sheet.open || !s.sheet.eager || waiting_for_base(s) { return }
     s.sheet.eager = false
     s.sheet.called = true
     let _ = launch(mut s)
+}
+
+priv fn offline_refs(s: blud.State) -> bool {
+    s.hand.on && !(s.net is .Open) && s.sheet.refs.ground is .Asking | .Unread(_)
+}
+
+priv fn waiting_for_base(s: blud.State) -> bool {
+    if !s.sheet.choice.tree { return false }
+    if offline_refs(s) { s.sheet.choice.base == "" } else { s.sheet.refs.ground is .Asking }
 }
 
 priv fn launch(mut s: blud.State) -> Act {
@@ -738,19 +838,19 @@ priv fn launch(mut s: blud.State) -> Act {
     if s.sheet.trouble == "" { s.sheet.trouble = blud.slash.too_soon(s.sheet.draft.text) }
     if s.sheet.trouble != "" { return .Stay }
     let c = s.sheet.choice.clone()
-    if (c.tree && s.sheet.refs.ground is .Asking) || blud.attach.busy(s, NEW) {
+    if waiting_for_base(s) || blud.attach.busy(s, NEW) {
         s.sheet.eager = true
         return .Stay
     }
     let .Some(model) = c.model.clone() else { return .Stay }
-    let place: blud.commands.Place = if c.tree && s.sheet.refs.ground is .Git {
-        .NewTree { base: if c.base == "" { s.sheet.refs.base() } else { c.base.clone() }, fetch: s.offers.defaults(s.sheet.project).fetch, branch: c.branch.clone() }
+    let place: blud.commands.Place = if c.tree && (s.sheet.refs.ground is .Git || offline_refs(s)) {
+        .NewTree { base: if c.base == "" { s.sheet.refs.base() } else { c.base.clone() }, fetch: fetch(s), branch: c.branch.clone() }
     } else if c.path != "" {
         .Tree { path: c.path.clone(), branch: c.branch.clone() }
     } else {
         .Root
     }
-    let _ = s.recent.shift_remove(s.sheet.project)
+    if s.hand.on { keep(mut s, true) } else { let _ = s.recent.shift_remove(s.sheet.project) }
     blud.past.sent(mut s, s.sheet.draft.full())
     let shots = blud.attach.lift(mut s, NEW)
     let sent = Sent { session: std.mem.take(mut s.spare), project: s.sheet.project.clone(), text: s.sheet.draft.take(), choice: c.clone(), shots }
@@ -924,7 +1024,18 @@ priv fn pick(mut s: blud.State, r: Row) {
 
 pub fn settle(mut s: blud.State, slot: Slot, r: Row) {
     s.sheet.trouble = ""
-    if slot is .Project { if r.id != s.sheet.project { aim(mut s, r.id) } } else {
+    s.sheet.eager = false
+    if slot is .Project {
+        if r.id == "" && s.hand.on && s.offers.scratch != "" {
+            if s.net is .Open && s.sheet.scratch is .None {
+                s.sheet.scratch = .Some("")
+                blud.work.ask(mut s, .Scratch)
+            }
+            return
+        }
+        if !known(s, r.id) { return }
+        if r.id != s.sheet.project || s.sheet.scratch is .Some(_) { aim(mut s, r.id) }
+    } else {
         let c = heard(s)
         let was = c.said
         c.put(s.offers, slot, r, s.taste)
@@ -1000,6 +1111,7 @@ priv fn write(mut s: blud.State, e: ui.InputEvent) -> Act {
 pub fn hide(mut s: blud.State) {
     if blud.mention.open(s, NEW) { s.work.mention.menu = .None }
     s.sheet.open = false
+    s.sheet.scratch = .None
     s.sheet.menu = .None
     s.sheet.eager = false
     s.sheet.trouble = ""
