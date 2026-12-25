@@ -264,6 +264,7 @@ pub struct Line {
     pub to: u64
     pub rev: u64
     pub steps: bool
+    pub thinks: bool
     pub tally: Tally
     priv head: u64
 }
@@ -375,8 +376,14 @@ pub struct Usage {
     pub cached: u64 = 0
     pub output: u64 = 0
     pub reasoning: u64 = 0
+    pub squeezes: u64 = 0
     pub at: i64 = 0
 }
+
+@derive(Eq, Show)
+pub struct Paid { pub amount: f64 = 0.0, pub coin: str = "" }
+
+pub fn Paid.words(p: Paid) -> str { if std.text.upper(p.coin) == "USD" { blud.spend.usd(p.amount) } else { "${blud.spend.usd(p.amount).replace("$$", "")} ${p.coin}" } }
 
 @derive(Copy, Eq, Show)
 pub struct Spend {
@@ -449,6 +456,7 @@ pub struct Host {
     pub resumes: bool = true
     pub known: bool = false
     pub own: str = ""
+    pub hands: Option<bool> = .None
 }
 
 @derive(Eq, Show)
@@ -500,6 +508,7 @@ pub struct Provider {
     priv thread: str = ""
     priv empty: bool = false
     priv usage: Option<Usage> = .None
+    priv paid: Option<Paid> = .None
 }
 
 pub struct Snapshot {
@@ -650,7 +659,7 @@ pub fn Event.sequence(e: Event) -> Option<u64> {
     }
 }
 
-priv fn word(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+pub fn word(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
     let .Some(f) = c.get_field(key)? else { return "" }
     if f.kind()? is .Str { f.as_str()? } else { "" }
 }
@@ -660,7 +669,7 @@ priv fn time(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
     if at.is_empty() { 0 } else { blud.session.millis(at) }
 }
 
-priv fn flag(c: std.json.Cursor, key: str, otherwise: bool) -> bool fails { std.json.Bad } {
+pub fn flag(c: std.json.Cursor, key: str, otherwise: bool) -> bool fails { std.json.Bad } {
     let .Some(f) = c.get_field(key)? else { return otherwise }
     if f.kind()? is .Bool { f.as_bool()? } else { otherwise }
 }
@@ -674,12 +683,12 @@ priv fn count(c: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad 
 
 priv fn number(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } { count(c, key)? ?? 0 }
 
-priv fn array(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+pub fn array(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
     let .Some(f) = c.get_field(key)? else { return .None }
     if f.kind()? is .Array { .Some(f) } else { .None }
 }
 
-priv fn object(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+pub fn object(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
     let .Some(f) = c.get_field(key)? else { return .None }
     if f.kind()? is .Object { .Some(f) } else { .None }
 }
@@ -1476,6 +1485,7 @@ priv fn read_usage(c: std.json.Cursor, at: i64) -> Usage fails { std.json.Bad } 
         cached: number(c, "cachedInputTokens")?
         output: number(c, "outputTokens")?
         reasoning: number(c, "reasoningOutputTokens")?
+        squeezes: number(c, "autoCompactThreshold")?
         at
     }
 }
@@ -1502,7 +1512,10 @@ priv fn read_provider(c: std.json.Cursor) -> Provider fails { std.json.Bad } {
         && count(c, "firstRunOrdinal")? is .None
         && c.opt_field("nativeThreadRef")? is .None
         && word(c, "providerSessionId")?.is_empty()
-    if object(c, "contextUsage")? is .Some(u) { p.usage = .Some(read_usage(u, time(c, "updatedAt")?)?) }
+    if object(c, "contextUsage")? is .Some(u) {
+        p.usage = .Some(read_usage(u, time(c, "updatedAt")?)?)
+        if object(u, "cost")? is .Some(k) { p.paid = .Some(Paid { amount: k.f64_or("amount", 0.0)?, coin: word(k, "currency")? }) }
+    }
     p
 }
 
@@ -1587,6 +1600,7 @@ priv fn read_host(c: std.json.Cursor) -> Host fails { std.json.Bad } {
         h.resumes = flag(t, "supportsNativeResume", true)?
         h.known = true
     }
+    if object(can, "sessions")? is .Some(k) { h.hands = .Some(flag(k, "supportsProviderSwitchingViaHandoff", false)?) }
     h
 }
 
@@ -1817,6 +1831,7 @@ pub struct Thread {
     pub queue: Vec<Queued> = []
     pub todo: Option<Todo> = .None
     pub usage: Option<Usage> = .None
+    pub paid: Option<Paid> = .None
     pub checkpoints: Vec<Checkpoint> = []
     pub points: Vec<Point> = []
     pub turns: Turns = Turns {}
@@ -2068,16 +2083,17 @@ priv fn untally(mut t: Tally, r: Row) {
 priv fn Thread.fold(mut t: Thread, pos: u64) {
     let at = t.shown[pos]
     let steps = t.rows[at].what.steps()
+    let thinks = t.rows[at].what is .Thought
     let rev = t.rows[at].rev
     let n = t.lines.len()
-    if steps && n > 0 && t.lines[n - 1].steps && t.rows[t.lines[n - 1].head].run == t.rows[at].run {
+    if steps && n > 0 && t.lines[n - 1].steps && t.lines[n - 1].thinks == thinks && t.rows[t.lines[n - 1].head].run == t.rows[at].run {
         t.lines[n - 1].to = pos + 1
         t.lines[n - 1].rev = std.num.max(t.lines[n - 1].rev, rev)
         tally(mut t.lines[n - 1].tally, t.rows[at])
         t.spots[at].line = n - 1
         return
     }
-    let line = Line { from: pos, to: pos + 1, rev, steps, tally: Tally {}, head: at }
+    let line = Line { from: pos, to: pos + 1, rev, steps, thinks, tally: Tally {}, head: at }
     tally(mut line.tally, t.rows[at])
     t.lines.push(line)
     t.spots[at].line = n
@@ -2208,6 +2224,12 @@ priv fn Thread.dress(t: Thread, mut r: Row) {
     }
 }
 
+priv fn keep_thought(mut r: Row, old: Row) {
+    if !(r.what is .Thought) || !(old.what is .Thought) || !r.more || old.more || old.text.len() <= r.text.len() { return }
+    r.text = old.text.clone()
+    r.more = false
+}
+
 priv fn keep_output(mut r: Row, old: Row) {
     if !(r.what is .Command(c) && c.output.is_empty()) { return }
     let .Command(was) = old.what else { return }
@@ -2296,12 +2318,13 @@ priv fn Thread.put(mut t: Thread, move row: Row) -> bool {
         return shows
     }
     keep_output(mut r, t.rows[at])
+    keep_thought(mut r, t.rows[at])
     r.inherited = t.rows[at].inherited
     r.source = t.rows[at].source.clone()
     r.rev = t.rows[at].rev
     if r == t.rows[at] && t.spots[at].placed == t.visible(at) { return false }
     r.rev = t.tick()
-    let stays = r.order == t.rows[at].order && r.run == t.rows[at].run && r.what.steps() == t.rows[at].what.steps()
+    let stays = r.order == t.rows[at].order && r.run == t.rows[at].run && r.what.steps() == t.rows[at].what.steps() && r.what is .Thought == (t.rows[at].what is .Thought)
     let was = t.spots[at].placed
     if was && stays { untally(mut t.lines[t.spots[at].line].tally, t.rows[at]) }
     let below = !was && t.below(r)
@@ -2503,6 +2526,7 @@ priv fn Thread.gauge(mut t: Thread) -> bool {
 priv fn Thread.keep_provider(mut t: Thread, move p: Provider) {
     if p.thread == t.id && !p.empty { t.setup.provider = p.id.clone() }
     if p.usage is .Some(u) { t.providers.insert(p.id.clone(), u) }
+    if p.thread == t.id && p.paid is .Some(m) { t.paid = .Some(m.clone()) }
 }
 
 priv fn Thread.keep_request(mut t: Thread, move q: Request) {
@@ -2734,6 +2758,7 @@ priv fn Thread.load(mut t: Thread, move s: Snapshot) {
     for a in move s.attempts { let _ = n.take_attempt(move a) }
     for p in move s.providers {
         if p.usage is .Some(u) { n.providers.insert(p.id.clone(), u) }
+        if p.thread == n.id && p.paid is .Some(m) { n.paid = .Some(m.clone()) }
     }
     for m in move s.meters { let _ = n.keep_meter(move m) }
     for q in move s.requests { n.keep_request(move q) }

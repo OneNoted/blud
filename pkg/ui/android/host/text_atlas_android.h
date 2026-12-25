@@ -69,7 +69,12 @@ typedef struct BloodAndroidTextQuad {
     bool colored;        // Sample the lazy RGBA plane instead of the R8 mask.
 } BloodAndroidTextQuad;
 
-// Create a square `dim x dim` R8 atlas at display `scale` (px/dp). `dim == 0` selects
+// The mask is twice as tall as it is wide where Vulkan guarantees the size.
+static inline uint32_t blood_android_text_atlas_height(uint32_t dim) {
+    return dim <= BLOOD_ANDROID_ATLAS_MAX_DIM / 2u ? dim * 2u : dim;
+}
+
+// Create an R8 atlas `dim` wide at display `scale` (px/dp). `dim == 0` selects
 // `BLOOD_ANDROID_ATLAS_DEFAULT_DIM`; otherwise `dim` must be a power of two in
 // `[BLOOD_ANDROID_ATLAS_MIN_DIM, BLOOD_ANDROID_ATLAS_MAX_DIM]`. `scale` must be finite
 // and `> 0`. `src`, `src->rasterize`, and `src->free_bitmap` are required; `*src` is

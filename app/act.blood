@@ -18,6 +18,7 @@ pub fn State.settle_in(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.come_to()
     s.arrange()
     if s.viewer is .Some(_) { return cmds.focus(blud.viewer.focus()) }
+    if s.usage.open { return cmds.focus(blud.usage.focus()) }
     if s.inbox.keys && !s.sheet.open { return cmds.focus(blud.inbox.filter_id()) }
     if !s.sheet.open && s.desk.focused() is .Some(t) { cmds.focus(blud.stage.reply_id(s, t)) }
 }
@@ -366,15 +367,9 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
                 blud.lanes.follow_line(mut s, s.tiles[i].session.clone(), key)
                 return s.settle_in(mut cmds)
             }
-            if s.tiles[i].flow.key_at(s.tiles[i].thread, y) is .Some(key) {
-                s.tiles[i].flow.toggle(key)
-                s.tiles[i].flow.stuck = false
+            if s.tiles[i].flow.key_at(y) is .Some(key) {
+                s.tiles[i].turn(key)
                 s.fetch_item(i, key)
-                if s.tiles[i].flow.only(s.tiles[i].thread, key) is .Some(row) {
-                    if !s.tiles[i].flow.opened.contains(row) { s.tiles[i].flow.toggle(row) }
-                    s.fetch_item(i, row)
-                    s.tiles[i].flow.turns(key)
-                }
                 s.follow(i)
             }
             if s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) }
@@ -411,6 +406,11 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             blud.start.open(mut s, choose)
             cmds.focus(blud.start.focus(s))
         }
+        .Dress(a) => {
+            let opens = a is .Open(_) | .Kind(_)
+            blud.dresser.on(mut s, move a)
+            if s.dress is .None { s.settle_in(mut cmds) } else if opens { cmds.focus(ui.key("root").child("dresser").child("place").child("panel").child("in").child("field").child("words")) }
+        }
         .Start(e) => match blud.start.take(mut s, e) {
             .Focus => cmds.focus(blud.start.focus(s))
             .Settle => s.settle_in(mut cmds)
@@ -423,7 +423,7 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
         .Find => {
             blud.start.hide(mut s)
             if s.palette.open { s.palette.open = false } else {
-                s.palette = blud.palette.Palette.show(s.entries())
+                s.palette = s.search()
                 blud.menu.ask_past(mut s)
             }
             if s.palette.open { s.palette.hold(mut cmds, ui.key("root")) } else { s.settle_in(mut cmds) }
@@ -455,6 +455,7 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             if std.mem.replace(mut s.loose, false) { let _ = std.mem.trim_heap() }
             s.refresh()
             s.arrange()
+            if blud.share.tend(mut s) { s.settle_in(mut cmds) }
             for i in 0..s.tiles.len() { s.tiles[i].lost = blud.ask.wordless(s, s.tiles[i].session) is .Some(_) }
         }
         .Side(act) => s.side_act(act, mut cmds)
@@ -507,6 +508,7 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
         .Figure(a) => blud.figures.on(mut s, move a, mut cmds)
         .Viewer(a) => blud.viewer.on(mut s, move a, mut cmds)
         .Quote(a) => blud.quote.on(mut s, a, mut cmds)
+        .Share(a) => blud.share.on(mut s, a, mut cmds)
         .Guess { tile, take } => {
             let .Some(i) = s.tile_at(tile) else { return }
             if !s.tiles[i].offers_guess() { return }
@@ -523,6 +525,7 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
         .Work(a) => blud.work.on(mut s, move a, mut cmds)
         .Bar(a) => s.bar(move a, mut cmds)
         .Blank(a) => blud.blank.on(mut s, a, mut cmds)
+        .Usage(a) => blud.usage.on(mut s, a, mut cmds)
     }
 }
 
@@ -596,7 +599,7 @@ const LAST: [(str, str, str); 6] = [
     ("work", "see the work behind the last answer", "ctrl shift o"),
 ]
 
-const ACTIONS: [(str, str, str); 22] = [
+const ACTIONS: [(str, str, str); 23] = [
     ("inbox", "go to the inbox", "ctrl i"),
     ("new", "start a new session", "ctrl n"),
     ("overview", "see all projects", "alt o"),
@@ -613,6 +616,7 @@ const ACTIONS: [(str, str, str); 22] = [
     ("back", "go back", "alt b"),
     ("theme", "switch between light and dark", ""),
     ("pair", "pair with t3 code again", ""),
+    ("phone", "connect a phone", ""),
     ("sidebar", "show or hide the inbox", "ctrl b"),
     ("solo", "fill the stage with this session", "alt f"),
     ("seek", "find text in this session", "ctrl f"),
@@ -623,36 +627,82 @@ const ACTIONS: [(str, str, str); 22] = [
 
 pub fn State.entries(s: State) -> Vec<blud.palette.Entry> {
     let out: Vec<blud.palette.Entry> = []
+    let seen: Set<str> = Set.new()
     for x in s.sessions {
         if !x.listed() { continue }
         let state = x.state()
         let says = blud.mark.words(s, x)
+        for q in x.pulls {
+            if q.url == "" || seen.contains(q.url) { continue }
+            let _ = seen.insert(q.url.clone())
+            let known = q.title != "" && std.text.lower(q.title) != std.text.lower(x.title)
+            out.push(blud.palette.Entry { id: "r:${x.id} ${q.url}", group: .Pull, title: "${q.number} ${if known { q.title } else { x.title }}", place: s.project_name(x.project), note: if q.draft { "draft" } else { q.state.clone() }, used: x.finished, ..s.found_in(x) })
+        }
         out.push(blud.palette.Entry {
             id: "s:${x.id}"
             group: if state.waits_on_you() && !x.settled { .Waiting } else if x.settled { .Session } else { .Recent }
             title: x.title.clone()
             place: s.project_name(x.project)
             note: if x.settled { "settled" } else if state is .Needs(_) { says.state } else { says.line() }
-            state: .Some(state)
             used: std.num.max(x.visited, x.finished)
+            ..s.found_in(x)
         })
     }
-    for p in s.projects { if !p.archived { out.push(blud.palette.Entry { id: "p:${p.id}", group: .Project, title: p.title.clone() }) } }
-    for a in ACTIONS { out.push(blud.palette.Entry { id: "a:${a.0}", group: .Action, title: a.1.clone(), hint: a.2.clone() }) }
+    for p in s.projects { if !p.archived { out.push(blud.palette.Entry { id: "p:${p.id}", group: .Project, title: p.title.clone(), project: p.id.clone(), last: s.sidebar.lately.contains("p:${p.id}") }) } }
+    for p in s.projects { if !p.archived { out.push(blud.palette.Entry { id: "i:${p.id}", group: .Setting, title: "change the icon of ${p.title}", icon: "palette" }) } }
+    for a in ACTIONS { out.push(blud.palette.Entry { id: "a:${a.0}", group: if a.0 is "theme" | "pair" | "sidebar" { .Setting } else { .Action }, title: a.1.clone(), hint: a.2.clone() }) }
+    out.push(blud.palette.Entry { id: "a:by", group: .Setting, title: if s.sidebar.by_project { "group the inbox by time" } else { "group the inbox by project" }, icon: "layers" })
     if s.desk.focused() is .Some(t) && s.tile_at(t) is .Some(i) && s.tiles[i].flow.blocks.any({ b => b.acts }) {
         for a in LAST { out.push(blud.palette.Entry { id: "a:last ${a.0}", group: .Action, title: a.1.clone(), hint: a.2.clone() }) }
     }
     out.push(blud.tell.entry(s))
     out.push(blud.ink.entry(s))
-    out.push(blud.palette.Entry { id: "a:follow", group: .Action, title: if s.queues { "make enter add to the running turn" } else { "make enter queue while an agent works" }, hint: "" })
+    out.push(blud.usage.entry())
+    out.push(blud.palette.Entry { id: "a:follow", group: .Setting, title: if s.queues { "make enter add to the running turn" } else { "make enter queue while an agent works" }, hint: "" })
     blud.menu.entries(s, mut out)
     blud.work.entries(s, mut out)
     blud.lanes.entries(s, mut out)
+    for e in mut out { if e.session == "" && !e.last && s.sidebar.lately.contains(e.id) { e.last = true } }
+    for e in mut out { if e.last { e.used = (s.sidebar.lately.find_index({ x => x == e.id }) ?? 0).to_i64() } }
     out
+}
+
+pub fn State.found_in(s: State, x: blud.session.Session) -> blud.palette.Entry { blud.palette.Entry { id: "", group: .Recent, title: "", session: x.id.clone(), project: x.project.clone(), agent: blud.icons.agent_of(s, x.instance), host: if x.host == s.at { "" } else { x.host.clone() }, state: .Some(x.state()) } }
+
+pub fn State.search(s: State) -> blud.palette.Palette {
+    let p = blud.palette.Palette.show(s.entries())
+    p.cuts = [.State(.Needs), .State(.Working), .State(.New)]
+    let live = [n for n in 0..p.entries.len() if p.entries[n].session != "" && !(p.entries[n].group is .Pull)]
+    live.sort_by { a, b => p.entries[b].used.cmp(p.entries[a].used) }
+    for k in live { let e = p.entries[k]
+        if !(e.agent is .Other) && !p.cuts.contains(.Agent(e.agent)) { p.cuts.push(.Agent(e.agent)) } }
+    if s.hosts.len() > 1 { for h in s.hosts { p.cuts.push(.Host(if h.here { "" } else { h.id.clone() })) } }
+    let n: u64 = 0
+    for k in live {
+        let e = p.entries[k]
+        if n >= 12 || p.cuts.contains(.Project(e.project.clone())) { continue }
+        p.cuts.push(.Project(e.project.clone()))
+        n += 1
+    }
+    p
+}
+
+pub fn State.used_lately(mut s: State, id: str) {
+    s.sidebar.lately.retain { x => x != id }
+    s.sidebar.lately.push(id.clone())
+    if s.sidebar.lately.len() > 4 { let _ = s.sidebar.lately.try_remove(0) }
+    s.due.touch(s.now)
 }
 
 priv fn State.run_entry(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
     let what = id[2..].clone()
+    if id.starts_with("p:") || id.starts_with("a:") { s.used_lately(id) }
+    if id.starts_with("r:") {
+        let session = what[..what.find(" ") ?? what.len()].clone()
+        let _ = blud.menu.fetch(mut s, session)
+        return cmds.send(.Open(session))
+    }
+    if id.starts_with("i:") { return cmds.send(.Dress(.Open(what))) }
     if blud.lanes.named(id) is .Some(a) { return cmds.send(.Lanes(a)) }
     if id.starts_with("s:") {
         let _ = blud.menu.fetch(mut s, what)
@@ -682,6 +732,7 @@ priv fn State.run_entry(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
         return s.settle_in(mut cmds)
     }
     match what {
+        "by" => cmds.send(.Inbox(.By(!s.sidebar.by_project)))
         "new" => cmds.send(.New { choose: false })
         "settle" => cmds.send(.Settle)
         "close" => { if (if s.over.open { s.desk.tile(s.over.on) } else { s.desk.focused() }) is .Some(t) { cmds.send(.Close(t)) } }
@@ -697,6 +748,7 @@ priv fn State.run_entry(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
         "back" => cmds.send(.Back)
         "theme" => cmds.send(.Dye)
         "pair" => cmds.send(.Pair)
+        "phone" => cmds.send(.Share(.Open))
         "sidebar" => cmds.send(.Side(.Toggle))
         "inbox" => cmds.send(.Inbox(.Reach))
         "solo" => cmds.send(.Solo)
@@ -704,6 +756,7 @@ priv fn State.run_entry(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
         "reply" => cmds.send(.Quote(.Here))
         "resume" => cmds.send(.Resume(0))
         "files" => cmds.send(.Shot(.Choose("")))
+        "usage" => cmds.send(.Usage(.Open))
         "changes" => cmds.send(.Work(.Open(s.open_session())))
         "aside" => cmds.send(.Work(.Aside))
         "notices" => cmds.send(.Notices)
@@ -722,6 +775,7 @@ priv fn State.run_entry(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
 
 pub fn State.escape(s: State) -> Option<Msg> {
     if s.scene.moving() { return .Some(.Solo) }
+    if s.share.open { return .Some(.Share(.Shut)) }
     if s.work.pop is .Some(_) { return .Some(.Work(.Shut)) }
     if s.work.mention.menu is .Some(_) { return .Some(.Work(.Mention(.Shut))) }
     let on = s.desk.focused() ?? 0
@@ -744,6 +798,7 @@ pub fn keys(mut v: ui.View<Msg>, s: State) {
     v.key(.Char { ch: 'N' }, ui.Mods { cmd: true, shift: true }, .New { choose: true })
     v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .Side(.Toggle))
     v.key(.Char { ch: 'i' }, ui.Mods { cmd: true }, .Inbox(.Reach))
+    v.key(.Char { ch: 'u' }, ui.Mods { cmd: true }, .Usage(.Open))
     blud.menu.keys(mut v)
     blud.blank.keys(mut v, s)
     if s.over.open {
@@ -801,7 +856,7 @@ priv fn State.answered(mut s: State, move want: Want, body: str) {
                 let short = r.more
                 if s.tiles[i].thread.fill(move r) {
                     if short { let _ = s.tiles[i].flow.facts.gone.insert(item.clone()) }
-                    if s.tiles[i].flow.opened.contains(item) { s.tiles[i].flow.turns(item) }
+                    if s.tiles[i].flow.is_open(s.tiles[i].thread, item) { s.tiles[i].flow.turns(item) }
                     s.follow(i)
                 }
                 return
@@ -810,7 +865,7 @@ priv fn State.answered(mut s: State, move want: Want, body: str) {
             s.tiles[i].flow.stir()
             s.follow(i)
         }
-        .Change(_) | .Quiet | .Told { .. } => {}
+        .Change(_) | .Quiet | .Star | .Face { .. } | .Told { .. } => {}
         .Past => blud.menu.heard_past(mut s, body)
         .Send(p) => blud.attach.let_go(mut s, p.shots)
         .Relaunch(_) => {}
@@ -840,6 +895,8 @@ priv fn State.refused(mut s: State, move want: Want, tag: str, why: str) {
         }
         .Change(a) => blud.menu.refused(mut s, a, tag, why)
         .Past | .Quiet => {}
+        .Face { project, was } => blud.dresser.refused(mut s, project, was, why)
+        .Star => blud.picker.unstarred(mut s, why)
         .Told { tile, words } => s.read.tell(tile, "$words: ${blud.start.first(why)}")
         .Send(p) => s.unsent(p, tag, why)
         .Relaunch(f) => blud.start.unborn(mut s, f, tag, why)
@@ -866,6 +923,7 @@ pub fn State.show_frame(mut s: State, move note: blud.link.Note) {
 }
 
 pub fn State.hear(mut s: State, move note: blud.link.Note) {
+    s.sorted = false
     s.scene.told_of = true
     let was = blud.lanes.at_hand(s)
     let hopes = s.crews.any { c => c.wish != "" }
@@ -917,16 +975,16 @@ priv fn State.learn(mut s: State, move note: blud.link.Note) {
             for p in move projects {
                 if s.projects.find_index({ x => x.id == p.id }) is .Some(i) { s.projects[i] = move p } else { s.projects.push(move p) }
             }
-            let none = s.sessions.is_empty()
+            s.register.index(s.sessions)
             let told = [x.id.clone() for x in sessions]
             for x in move sessions {
                 if x.visited == 0 && x.finished > 0 && x.finished < s.since { x.visited = x.finished }
-                let at = if none { Option<u64>.None } else { s.session(x.id) }
-                if at is .Some(i) { s.sessions[i] = move x } else { s.sessions.push(move x) }
+                s.register.put(mut s.sessions, move x)
             }
             if !gone.is_empty() {
                 blud.lanes.lost(mut s, gone)
                 s.sessions.retain { x => !gone.contains(x.id) || kept.contains(x.id) }
+                s.register.index(s.sessions)
             }
             if !gone_projects.is_empty() { s.projects.retain { x => !gone_projects.contains(x.id) } }
             blud.menu.retry(mut s)
@@ -955,7 +1013,10 @@ priv fn State.learn(mut s: State, move note: blud.link.Note) {
         .Providers(part) => {
             s.host.hear(part)
             blud.editor.hear(mut s, part)
+            blud.share.hear(mut s, part)
+            blud.hosts.hear(mut s, part)
             blud.start.offered(mut s, part)
+            blud.usage.hear(mut s, part)
         }
         .Reply { ticket, body } => {
             blud.flight.lands(mut s, ticket)
@@ -1001,5 +1062,6 @@ priv fn State.learn(mut s: State, move note: blud.link.Note) {
         .Page(n) => blud.pages.learn(mut s, move n)
         .View(n) => blud.shared.learn(mut s, move n)
         .Figure(n) => blud.figures.learn(mut s, move n)
+        .Share(n) => blud.share.learn(mut s, move n)
     }
 }

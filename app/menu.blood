@@ -11,7 +11,8 @@ const FIELD: f32 = 300.0
 const NOTE: f32 = 460.0
 const MOST: u64 = 10
 const STAYS: i64 = 9000
-const FOOT: f32 = 30.0
+const FOOT: f32 = 34.0
+const KEY: f32 = 34.0
 const WORD: f32 = 20.0
 const SHORT: f32 = 260.0
 const KEEP: u64 = 200
@@ -19,13 +20,13 @@ const KEEP: u64 = 200
 @derive(Copy, Eq, Show)
 pub enum Do {
     Rename, Model, Effort, Access, Pin, Unpin, Unread, Agents, Stop, Settle, Archive, Back, Close, New, Fit
-    Changes, Editor, Seek, Solo, Fork, Side, Fresh, Compact, Usage, Words, Edit, Path, Patch, Fold, Remark, Reply, Talk
+    Phone, Changes, Editor, Seek, Solo, Fork, Side, Fresh, Compact, Usage, Words, Edit, Path, Patch, Fold, Remark, Reply, Talk
     Part(blud.acts.Act)
 }
 
 priv struct Saying { what: Do, id: str, words: str, long: str, key: str, group: u64 }
 
-const SAYINGS: [Saying; 32] = [
+const SAYINGS: [Saying; 33] = [
     Saying { what: .Words, id: "copy", words: "copy", long: "copy what is selected", key: "ctrl c", group: 0 },
     Saying { what: .Reply, id: "reply", words: "reply to this", long: "", key: "ctrl r", group: 0 },
     Saying { what: .Talk, id: "talk", words: "attach to your reply", long: "", key: "", group: 3 },
@@ -57,6 +58,7 @@ const SAYINGS: [Saying; 32] = [
     Saying { what: .Back, id: "back", words: "bring back", long: "bring this session back", key: "", group: 5 },
     Saying { what: .Close, id: "close", words: "close tile", long: "close this tile", key: "alt q", group: 5 },
     Saying { what: .New, id: "new", words: "new session", long: "start a new session", key: "ctrl n", group: 0 },
+    Saying { what: .Phone, id: "phone", words: "connect a phone", long: "connect a phone", key: "", group: 1 },
     Saying { what: .Fit, id: "fit", words: "fit the canvas", long: "fit the canvas", key: "alt 0", group: 0 },
 ]
 
@@ -122,6 +124,7 @@ pub struct Tune {
     pub session: str
     pub choice: blud.start.Choice
     pub list: blud.start.Menu
+    pub pick: blud.picker.Picker = blud.picker.Picker {}
     pub x: f32
     pub y: f32
     pub up: bool
@@ -200,9 +203,9 @@ priv fn asks_first(x: blud.session.Session) -> bool { x.state() is .Needs(.Appro
 
 pub fn rows(s: blud.State, about: About) -> Vec<Row> {
     match about {
-        .Canvas => [row(.New), row(.Fit)]
+        .Canvas => [row(.New), row(.Fit), row(.Phone)]
         .Part { all, .. } => [Row { what: .Part(a), words: a.words(), key: "", group: a.group() } for a in all]
-        .Project(_) => [Row { words: "new session here", key: "", ..row(.New) }]
+        .Project(_) => [Row { words: "new session here", key: "", ..row(.New) }, row(.Phone)]
         .File { tile, file, row: at } => {
             let .Some(k) = blud.changes.at(s, tile) else { return [] }
             let c = s.work.changes[k]
@@ -297,8 +300,8 @@ pub fn entries(s: blud.State, mut out: Vec<blud.palette.Entry>) {
             title: x.title.clone()
             place: s.project_name(x.project)
             note: if away { "archived" } else { "settled" }
-            state: .Some(x.state())
             used: std.num.max(x.visited, x.finished)
+            ..s.found_in(x)
         })
     }
 }
@@ -639,8 +642,10 @@ pub fn heard_past(mut s: blud.State, body: str) {
     if s.menu.shelf.len() > KEEP { s.menu.shelf.drop_front(s.menu.shelf.len() - KEEP) }
     if !s.palette.open { return }
     let was = s.palette.query.clone()
-    let (at, top) = (s.palette.chosen, s.palette.top)
-    s.palette = blud.palette.Palette.show(s.entries())
+    let (at, top, sieve) = (s.palette.chosen, s.palette.top, s.palette.sieve.clone())
+    s.palette = s.search()
+    s.palette.sieve = sieve
+    s.palette.rank()
     let _ = s.palette.typed(was)
     if at < s.palette.rows.len() {
         s.palette.chosen = at
@@ -689,7 +694,13 @@ priv fn seat(s: blud.State, x: f32, y: f32, w: f32, h: f32, over: f32 = 0.0) -> 
 
 priv fn open_seat(s: blud.State, m: Menu) -> ui.Rect { seat(s, m.x, m.y, WIDE, m.height(m.line(s.h)), if m.about is .Part { near, .. } && near.act is .Some(_) { blud.toolbar.SIDE + 8.0 } else { 0.0 }) }
 
+priv fn panel_high(s: blud.State, t: Tune) -> f32 { blud.panel.height(s, t.pick, t.choice, blud.picker.lock(s, t.session), s.h - RIM * 4.0) }
+
 priv fn tune_seat(s: blud.State, t: Tune) -> ui.Rect {
+    if t.list.slot is .Model {
+        let h = panel_high(s, t)
+        return seat(s, t.x, if t.up { t.y - h - 4.0 } else { t.y }, std.num.min(blud.panel.WIDE, s.w - RIM * 2.0), h)
+    }
     let h = t.list.height() + EDGE
     seat(s, t.x, if t.up { t.y - h - 4.0 } else { t.y }, std.num.min(LIST, s.w - RIM * 2.0), h)
 }
@@ -722,20 +733,29 @@ priv fn tune(mut s: blud.State, id: str, slot: blud.start.Slot, x: f32, y: f32, 
     let .Some(i) = s.session(id) else { return }
     let choice = chosen(s, s.sessions[i])
     let list = blud.start.Menu.of(s.offers, choice, slot, MOST)
-    s.menu.tune = .Some(Tune { session: id.clone(), choice, list, x, y, up })
+    let pick = blud.picker.Picker.of(s, choice.model, blud.picker.lock(s, id))
+    pick.aim(blud.picker.lines(s, pick, choice.model, blud.picker.lock(s, id)))
+    s.menu.tune = .Some(Tune { session: id.clone(), choice, list, pick, x, y, up })
     blud.grown.begin(mut s, if up { ui.Rect { x, y, w: 60.0, h: WORD } } else { dot(x, y) })
-    blud.work.aim(mut s, panel_id().child("menu").child("find"), mut cmds)
+    blud.work.aim(mut s, tune_field(slot), mut cmds)
 }
+
+priv fn tune_field(slot: blud.start.Slot) -> ui.Id { let menu = panel_id().child("menu"); if slot is .Model { blud.panel.field_id(menu) } else { menu.child("find") } }
 
 priv fn settle_on(mut s: blud.State, i: u64) -> bool {
     let .Some(t) = s.menu.tune else { return false }
     if i >= t.list.rows.len() || t.list.rows[i].why != "" { return false }
     let r = t.list.rows[i].clone()
     let (id, x, y) = (t.session.clone(), t.x, t.y)
-    let was = t.choice.clone()
     let slot = t.list.slot
     s.menu.tune = .None
-    if r.on { return true }
+    if !r.on { choose(mut s, id, slot, r, x, y) }
+    true
+}
+
+pub fn choose(mut s: blud.State, id: str, slot: blud.start.Slot, r: blud.start.Row, x: f32, y: f32) {
+    let .Some(k) = s.session(id) else { return }
+    let was = chosen(s, s.sessions[k])
     let next = was.clone()
     next.put(s.offers, slot, r, s.taste)
     if next.said != was.said && s.tiles.find_index({ t => t.session == id }) is .Some(i) && blud.attach.may_weave(s, i) {
@@ -748,11 +768,22 @@ priv fn settle_on(mut s: blud.State, i: u64) -> bool {
         change(mut s, id, .Model(m.clone()), x, y)
     }
     if next.runtime != was.runtime { change(mut s, id, .Access(next.runtime), x, y) }
-    true
 }
 
 priv fn tuned(mut s: blud.State, move e: blud.start.Event, mut cmds: ui.Cmds<blud.Msg>) {
     let .Some(t) = std.mem.take(mut s.menu.tune) else { return }
+    if t.list.slot is .Model {
+        let to: Option<blud.panel.Event> = match e {
+            .Pick(p) => .Some(p.clone())
+            .Typed(text) => .Some(.Typed(text.clone()))
+            .Go(by) => .Some(.Go(by))
+            .Wheel(dy) => .Some(.Wheel(dy))
+            .Choose => .Some(.Choose)
+            .Step(back) => .Some(.Next(back))
+            _ => .None
+        }
+        if to is .Some(p) { return picked(mut s, move t, p, mut cmds) }
+    }
     match move e {
         .Typed(text) => t.list.hunt(s.offers, t.choice, text)
         .Go(by) => t.list.go(by)
@@ -781,6 +812,18 @@ priv fn tuned(mut s: blud.State, move e: blud.start.Event, mut cmds: ui.Cmds<blu
     s.menu.tune = .Some(t)
 }
 
+priv fn picked(mut s: blud.State, move t: Tune, e: blud.panel.Event, mut cmds: ui.Cmds<blud.Msg>) {
+    let high = panel_high(s, t)
+    let got = blud.panel.hear(mut s, mut t.pick, e, t.choice, blud.picker.lock(s, t.session), high)
+    if got.take is .Some(q) {
+        choose(mut s, t.session, q.0, q.1, t.x, t.y)
+        if s.session(t.session) is .Some(i) { t.choice = chosen(s, s.sessions[i]) }
+    }
+    if got.shuts { return rest(mut s, mut cmds) }
+    s.menu.tune = .Some(move t)
+    if e is .Rail(_) | .Next(_) | .Star { .. } | .Set { .. } | .Knob(_) { blud.work.aim(mut s, tune_field(.Model), mut cmds) }
+}
+
 priv fn at_tile(mut s: blud.State, id: str, tile: u64) {
     if tile > 0 && s.desk.focused() != .Some(tile) { let _ = s.desk.focus_tile(tile) }
     if tile == 0 { s.go(id, true) }
@@ -790,7 +833,7 @@ priv fn run(mut s: blud.State, about: About, what: Do, spot: Spot, x: f32, y: f3
     match about {
         .Canvas => {
             rest(mut s, mut cmds)
-            cmds.send(if what is .Fit { .Fit } else { .New { choose: false } })
+            cmds.send(if what is .Fit { .Fit } else if what is .Phone { .Share(.Open) } else { .New { choose: false } })
         }
         .Part { near, .. } => {
             rest(mut s, mut cmds)
@@ -798,6 +841,10 @@ priv fn run(mut s: blud.State, about: About, what: Do, spot: Spot, x: f32, y: f3
             if what is .Part(a) { cmds.send(.Bar(.Pick(a))) }
         }
         .Project(p) => {
+            if what is .Phone {
+                rest(mut s, mut cmds)
+                return cmds.send(.Share(.Open))
+            }
             blud.start.open_in(mut s, p)
             cmds.focus(blud.start.focus(s))
         }
@@ -1004,8 +1051,9 @@ priv fn context(t: blud.Tile) -> str {
     if u.most == 0 || u.used == 0 { "" } else { "context ${std.num.min(u.used * 100 / u.most, 100)}%" }
 }
 
-const FILE: str = "attach"
-struct Said { slots: Vec<blud.start.Slot>, all: Vec<str>, both: str, right: str, waits: bool }
+const PLUS: f32 = 26.0
+const SIGN: f32 = 22.0
+struct Said { slots: Vec<blud.start.Slot>, all: Vec<str>, both: str, right: str, waits: bool, adds: bool }
 
 priv fn said(s: blud.State, t: blud.Tile, x: blud.session.Session) -> Said {
     let c = chosen(s, x)
@@ -1015,21 +1063,21 @@ priv fn said(s: blud.State, t: blud.Tile, x: blud.session.Session) -> Said {
     if x.kin is .Agent && x.model != "" { all.push(x.model.clone()) }
     if x.side { all.push("same model and access as the session") }
     let waits = s.menu.later.any { l => l.session == x.id }
-    let wide = blud.attach.inner(t.w) - 20.0
+    let adds = blud.attach.home_of(s, t.id) != ""
+    let wide = blud.attach.inner(t.w) - 20.0 - KEY - (if adds { PLUS } else { 0.0 }) - (if slots.contains(.Model) { SIGN } else { 0.0 })
     let over = s.pics.over != "" && s.pics.over == blud.attach.desk_of(t)
     let hint = if over { "let go to attach" } else { t.hint() }
-    let full = context(t)
+    let warned = blud.usage.session_warning(s, x)
+    let full = if warned.is_empty() { context(t) } else { "" }
     let taken: f32 = 0.0
     for a in all { taken += a.str_width().to_f32() * CELL + 16.0 }
     let right = if waits { "from the next turn" } else { hint }
     let both = if waits || full == "" || taken + (full.len() + right.len() + 6).to_f32() * CELL > wide { "" } else { full }
+    if !warned.is_empty() && !waits { both = blud.usage.foot_words(warned, std.num.max((wide - taken) / CELL - 6.0, 0.0).floor().to_u64(), mut right) }
     if taken + right.len().to_f32() * CELL + 24.0 > wide { right = "" }
     let room = wide - slots.len().to_f32() * 16.0 - right.len().to_f32() * CELL
     blud.start.shorten(mut all, std.num.max(room / CELL, 1.0).floor().to_u64())
-    let used = (right.len() + both.len()).to_f32() * CELL + 40.0
-    for a in all { used += a.str_width().to_f32() * CELL + 16.0 }
-    if blud.attach.home_of(s, t.id) != "" && used + FILE.len().to_f32() * CELL + 16.0 < wide { all.push(FILE.clone()) }
-    Said { slots, all, both, right, waits }
+    Said { slots, all, both, right, waits, adds }
 }
 
 pub fn told(s: blud.State, t: blud.Tile) -> str {
@@ -1042,14 +1090,15 @@ pub fn print(mut p: ui.Picture, s: blud.State, t: blud.Tile, x: f32, y: f32, wid
     if foot(t) == 0.0 { return }
     let one = if s.session(t.session) is .Some(i) { s.sessions[i].clone() } else { blud.session.Session {} }
     let w = said(s, t, one)
-    let at = x + 16.0
+    let top = y + 6.0
+    let at = x + 16.0 + (if w.adds { PLUS } else { 0.0 }) + (if w.slots.contains(.Model) { SIGN } else { 0.0 })
     for a in w.all {
-        let _ = p.paint_text(a, ui.PaintText { at: ui.Rect { x: at, y, w: wide, h: WORD }, color: s.look.quiet, font: ui.Font.sized(13.0, blud.look.SIDE) })
+        let _ = p.paint_text(a, ui.PaintText { at: ui.Rect { x: at, y: top, w: wide, h: WORD }, color: s.look.quiet, font: ui.Font.sized(13.0, blud.look.SIDE) })
         at += a.str_width().to_f32() * CELL + 16.0
     }
-    let end = x + wide - 16.0 - w.right.str_width().to_f32() * CELL
-    let _ = p.paint_text(w.right, ui.PaintText { at: ui.Rect { x: end, y, w: wide, h: WORD }, color: s.look.faint, font: ui.Font.sized(13.0, if w.waits { blud.look.NOTE } else { blud.look.SIDE }) })
-    let _ = p.paint_text(w.both, ui.PaintText { at: ui.Rect { x: end - 14.0 - w.both.str_width().to_f32() * CELL, y, w: wide, h: WORD }, color: s.look.faint, font: ui.Font.sized(13.0, blud.look.SIDE) })
+    let end = x + wide - 10.0 - KEY - w.right.str_width().to_f32() * CELL
+    let _ = p.paint_text(w.right, ui.PaintText { at: ui.Rect { x: end, y: top, w: wide, h: WORD }, color: s.look.faint, font: ui.Font.sized(13.0, if w.waits { blud.look.NOTE } else { blud.look.SIDE }) })
+    let _ = p.paint_text(w.both, ui.PaintText { at: ui.Rect { x: end - 14.0 - w.both.str_width().to_f32() * CELL, y: top, w: wide, h: WORD }, color: blud.usage.foot_ink(s, one, w.both), font: ui.Font.sized(13.0, blud.look.SIDE) })
 }
 
 pub fn words(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile) {
@@ -1057,28 +1106,36 @@ pub fn words(mut v: ui.View<blud.Msg>, s: blud.State, t: blud.Tile) {
     let x = if s.session(t.session) is .Some(i) { s.sessions[i].clone() } else { blud.session.Session {} }
     let ground = blud.attach.lit(s, blud.attach.desk_of(t), s.look.raised)
     let over = ground != s.look.raised
-    let Said { slots, all, both, right, waits } = said(s, t, x)
-    v.row("words", ui.Box { h: .Fixed(FOOT), align: .Start, gap: 4.0, pad: ui.Insets { left: 10.0, right: 16.0 } }) { mut v =>
+    let Said { slots, all, both, right, waits, adds } = said(s, t, x)
+    let driver = if chosen(s, x).model is .Some(m) && s.offers.provider(m.instance) is .Some(p) { p.driver.clone() } else { x.instance.clone() }
+    v.row("words", ui.Box { h: .Fixed(FOOT), align: .Start, gap: 4.0, pad: ui.Insets { left: 10.0, right: 10.0 + KEY, top: 6.0 } }) { mut v =>
+        if adds {
+            v.stack("add", ui.Box { w: .Fixed(PLUS - 4.0), h: .Fixed(WORD), style: v.style(ui.Style { bg: .Some(ground), hover_bg: .Some(s.look.selected), radius: blud.look.RADIUS }) }) { mut v =>
+                blud.toolbar.draw(mut v, s, .Plus, 3.0, 2.0, s.look.quiet)
+                v.describe(0, "add a picture or a file")
+            }
+            let msg: blud.Msg = .Shot(.Choose(blud.attach.home_of(s, t.id)))
+            v.on_input() { move e => if blud.toolbar.pressed(e) { .Send(msg.clone()) } else { blud.scene.passed(s, e) } }
+            v.tab_stop()
+            blud.tip.on(mut v, s, "add a picture or a file", "")
+        }
         for n in 0..slots.len() {
             let slot = slots[n]
             let on = s.menu.tune is .Some(o) && o.session == x.id && o.list.slot == slot
             let style = v.style(ui.Style { bg: .Some(if on { s.look.selected } else { ground }), hover_bg: .Some(s.look.selected), radius: blud.look.RADIUS, pad: ui.Insets.xy(6.0, 0.0) })
-            v.row_ix(n, ui.Box { w: .Hug, h: .Fixed(WORD), align: .Center, style }) { mut v => say(mut v, "t", all[n], blud.look.SIDE, if on { s.look.text } else { s.look.quiet }) }
+            v.row_ix(n, ui.Box { w: .Hug, h: .Fixed(WORD), align: .Center, style }) { mut v =>
+                if slot is .Model { v.stack("sign", ui.Box { w: .Fixed(SIGN), h: .Fixed(16.0) }) { mut v => blud.icons.draw(mut v, s, .Agent(blud.icons.Agent.of(driver)), 0.0, 0.0, 16.0, blud.picker.sign_ink(driver, if on { s.look.text } else { s.look.quiet })) } }
+                say(mut v, "t", all[n], blud.look.SIDE, if on { s.look.text } else { s.look.quiet })
+            }
             v.on_input() { move e => if blud.toolbar.pressed(e) { .Send(.Menu(.Word { session: x.id.clone(), slot, x: e.rect.x, y: e.rect.y })) } else { blud.scene.passed(s, e) } }
             v.tab_stop()
         }
         for n in slots.len()..all.len() {
-            let can = all[n] == FILE
-            let msg: blud.Msg = .Shot(.Choose(blud.attach.home_of(s, t.id)))
-            let plain = v.style(ui.Style { bg: .Some(ground), hover_bg: if can { .Some(s.look.selected) } else { .None }, radius: blud.look.RADIUS, pad: ui.Insets.xy(6.0, 0.0) })
+            let plain = v.style(ui.Style { bg: .Some(ground), radius: blud.look.RADIUS, pad: ui.Insets.xy(6.0, 0.0) })
             v.row_ix(n, ui.Box { w: .Hug, h: .Fixed(WORD), align: .Center, style: plain }) { mut v => say(mut v, "t", all[n], blud.look.SIDE, s.look.quiet) }
-            if can {
-                v.on_input() { move e => if blud.toolbar.pressed(e) { .Send(msg.clone()) } else { blud.scene.passed(s, e) } }
-                v.tab_stop()
-            }
         }
         v.space()
-        if both != "" { blud.under.word(mut v, s, t, both) }
+        if both != "" { blud.under.word(mut v, s, t, both, blud.usage.foot_ink(s, x, both)) }
         v.row("hint", ui.Box { w: .Hug, h: .Fixed(WORD), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => say(mut v, "t", right, if waits { blud.look.NOTE } else { blud.look.SIDE }, if over { s.look.text } else { s.look.faint }) }
     }
 }
@@ -1162,10 +1219,11 @@ pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
             let to = tune_seat(s, t)
             let at = blud.grown.now(s, to)
             v.col("place", blud.sidebar.at(at.x, at.y, at.w, at.h)) { mut v =>
-                v.col("panel", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), pad: ui.Insets { top: EDGE }, justify: if blud.grown.over(s, to) { .End } else { .Start }, style: panel }) { mut v =>
+                v.col("panel", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), pad: ui.Insets { top: if t.list.slot is .Model { 0.0 } else { EDGE } }, justify: if blud.grown.over(s, to) { .End } else { .Start }, style: panel }) { mut v =>
                     v.describe_dialog()
                     for k in LISTENS { v.key(k.0, ui.Mods {}, .Menu(.Tune(k.1.clone()))) }
                     v.key(.Tab, ui.Mods { shift: true }, .Menu(.Tune(.Step(true))))
+                    if t.list.slot is .Model { return blud.panel.draw(mut v, s, t.pick, t.choice, blud.picker.lock(s, t.session), to.w, to.h) { move e => .Menu(.Tune(.Pick(move e))) } }
                     blud.start.list(mut v, blud.look.Look { tile: s.look.panel, raised: s.look.panel, ..s.look }, t.list, to.w) { move e => .Menu(.Tune(move e)) }
                 }
                 v.on_input() { move e => if e.kind is .Down { .. } { .Take } else { .Pass } }

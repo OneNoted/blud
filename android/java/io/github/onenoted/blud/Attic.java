@@ -13,7 +13,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 
 public final class Attic extends ContentProvider {
-    static final String NAME = "io.github.onenoted.blud.attic";
+    static String name(Context on) { return on.getPackageName() + ".attic"; }
 
     static File room(Context on) {
         File room = new File(on.getCacheDir(), "attic");
@@ -21,7 +21,7 @@ public final class Attic extends ContentProvider {
         return room;
     }
 
-    static Uri uri(File file) { return new Uri.Builder().scheme("content").authority(NAME).appendPath(file.getName()).build(); }
+    static Uri uri(File file) { return new Uri.Builder().scheme("content").authority(name(Core.on)).appendPath(file.getName()).build(); }
 
     private File find(Uri uri) throws FileNotFoundException {
         String name = uri.getLastPathSegment();

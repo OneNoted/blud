@@ -1,0 +1,243 @@
+namespace blud.steady
+
+const FRAME: i64 = 32
+
+@derive(Copy)
+priv enum Place { Bottom, Near, Middle, Top }
+
+priv struct Page { s: blud.State, at: i64 = 0 }
+
+priv fn Page.new(h: f32) -> Page {
+    let s = blud.State { look: blud.look.Look.of(.Dark), w: 1600.0, h, net: .Open, sized: true }
+    blud.demo.fill_turn(mut s, "turn")
+    s.come_to()
+    s.scene.now = 1_000_000_000
+    s.arrange()
+    Page { s }
+}
+
+priv fn Page.tile(p: Page) -> u64 { p.s.tiles.find_index({ t => t.session == "s20" }) ?? 0 }
+
+priv fn Page.step(mut p: Page) {
+    p.s.scene.now += FRAME.to_u64() * 1_000_000
+    p.at += FRAME
+    blud.demo.roll(mut p.s, p.at)
+    p.s.tend_alive()
+}
+
+priv fn Page.play(mut p: Page, to: i64) { while p.at < to { p.step() } }
+
+priv fn Page.put(mut p: Page, where: Place) {
+    let i = p.tile()
+    let room = p.s.tiles[i].room()
+    let most = p.s.tiles[i].flow.most(room)
+    let to = match where {
+        .Bottom => return
+        .Near => most - 60.0
+        .Middle => most * 0.5
+        .Top => 0.0
+    }
+    p.s.halt(i)
+    p.s.tiles[i].roll(to - p.s.tiles[i].flow.offset, true)
+}
+
+priv fn Page.lines(p: Page) -> Vec<(str, f32)> {
+    let i = p.tile()
+    let t = p.s.tiles[i]
+    let from = p.s.shown_at(i)
+    let room = t.room()
+    let parts = p.s.pieces(t.id, p.s.scene.now)
+    let out: Vec<(str, f32)> = []
+    for k in t.flow.first((from / blud.transcript.LINE).floor().to_u64())..t.flow.blocks.len() {
+        let top = t.flow.blocks[k].top.to_f32() * blud.transcript.LINE
+        if top > from + room { break }
+        let sheet = t.flow.sheet(t.thread, k)
+        for n in 0..sheet.rows.len() {
+            let at = top + sheet.rows[n].y
+            let y = at + blud.scene.bent(parts, at) - from
+            let words = sheet.text[sheet.rows[n].at..sheet.ends(n)].trim()
+            if y < 0.0 || y + blud.transcript.LINE > room || words.len() < 6 { continue }
+            out.push(("${t.flow.blocks[k].key} $words", y))
+        }
+    }
+    out
+}
+
+priv struct Drift { up: f32 = 0.0, down: f32 = 0.0, leap: f32 = 0.0, who: str = "", fell: str = "" }
+
+priv fn Drift.add(mut d: Drift, was: Vec<(str, f32)>, now: Vec<(str, f32)>, at: i64) {
+    let most: f32 = 0.0
+    for n in now {
+        for o in was {
+            if o.0 != n.0 { continue }
+            let by = n.1 - o.1
+            if by.abs() > most.abs() { most = by }
+            if by > 0.6 && d.fell == "" { d.fell = "${at} ms: ${n.0} by ${by}" }
+            if by.abs() > 0.6 && d.who == "" { d.who = "${at} ms: ${n.0} by ${by}" }
+        }
+    }
+    if most > 0.0 { d.down += most } else { d.up -= most }
+    d.leap = std.num.max(d.leap, most.abs())
+}
+
+priv fn Page.watch(mut p: Page, to: i64) -> Drift {
+    let d = Drift {}
+    let was = p.lines()
+    while p.at < to {
+        p.step()
+        let now = p.lines()
+        d.add(was, now, p.at)
+        was = now
+    }
+    d
+}
+
+test "nothing moves for someone who reads further up while the agent works on" {
+    for where in [Place.Near, .Middle, .Top] {
+        let p = Page.new(620.0)
+        p.play(15_000)
+        p.put(where)
+        let d = p.watch(50_000)
+        assert d.who == "" && d.up < 0.6 && d.down < 0.6
+    }
+}
+
+test "at the end of the page the newest line stays and nothing ever comes back down" {
+    let p = Page.new(620.0)
+    p.play(3000)
+    let d = p.watch(46_000)
+    assert d.fell == "" && d.down < 1.0 && d.leap < 70.0
+}
+
+test "when a turn ends nothing on the page moves" {
+    let p = Page.new(620.0)
+    p.play(45_900)
+    let i = p.tile()
+    while p.s.alive.any({ l => l.tile == p.s.tiles[i].id && l.pen.writes() }) && p.at < 48_000 { p.step() }
+    let d = p.watch(52_000)
+    assert d.who == "" && d.up < 0.6 && d.down < 0.6
+}
+
+test "a thought keeps all its words when it is over" {
+    let p = Page.new(900.0)
+    p.play(12_000)
+    let t = p.s.tiles[p.tile()].thread
+    assert [t.row(i).text.clone() for i in 0..t.len() if t.row(i).what is .Thought].any { w => w.contains("the loop belongs in the client") }
+}
+
+priv fn long(h: f32) -> (blud.transcript.Flow, blud.thread.Thread) {
+    let t = blud.thread.Thread.new("long")
+    let heard = try blud.thread.decode(std.json.Cursor.new(blud.demo.heavy_line(1, 400)))
+    if move heard is .Ok(.Some(e)) { let _ = t.apply(move e) }
+    let f = blud.transcript.Flow.new()
+    f.follow(t, 90)
+    f.settle(h)
+    f.keep(t, h)
+    (move f, move t)
+}
+
+priv fn reads_at(f: blud.transcript.Flow, t: blud.thread.Thread, h: f32) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    for k in f.first((f.offset / blud.transcript.LINE).floor().to_u64())..f.blocks.len() {
+        let top = f.blocks[k].top.to_f32() * blud.transcript.LINE - f.offset
+        if top > h { break }
+        let sheet = f.sheet(t, k)
+        for n in 0..sheet.rows.len() {
+            let y = top + sheet.rows[n].y
+            if y >= 0.0 && y + blud.transcript.LINE <= h { out.push(("${f.blocks[k].key} $n", y)) }
+        }
+    }
+    out
+}
+
+test "scrolling through a long session moves every line by exactly what the hand moved" {
+    let (f, t) = long(700.0)
+    assert t.len() == 1600
+    let steps: u64 = 0
+    while f.offset > 0.0 && steps < 2400 {
+        let was = reads_at(f, t, 700.0)
+        let from = f.offset
+        f.scroll(-137.0, 700.0)
+        let by = f.offset - from
+        f.keep(t, 700.0)
+        f.mend(t, 700.0, 4)
+        for n in reads_at(f, t, 700.0) { for o in was { if o.0 == n.0 { assert (n.1 - o.1 + by).abs() < 0.6 } } }
+        steps += 1
+    }
+    assert steps > 40
+}
+
+test "you can step through your own messages, up to the first and down to the newest line" {
+    let (f, t) = long(700.0)
+    let mine = [t.row(l.from).id.clone() for l in t.lines if t.row(l.from).what is .You(_)]
+    let hops: u64 = 0
+    while f.offset > 0.0 && hops < 400 {
+        let from = f.offset
+        f.scroll(f.beside(t, true, 700.0) - from, 700.0)
+        f.keep(t, 700.0)
+        assert f.offset < from
+        hops += 1
+    }
+    assert hops >= mine.len() - 2 && hops <= mine.len() + 1
+    while !f.stuck && hops < 1200 {
+        let from = f.offset
+        f.scroll(f.beside(t, false, 700.0) - from, 700.0)
+        f.keep(t, 700.0)
+        assert f.offset > from
+        hops += 1
+    }
+    assert f.stuck && hops <= mine.len() * 2 + 3
+}
+
+test "a new width keeps the line you read" {
+    let (f, t) = long(700.0)
+    f.scroll(-9000.0, 700.0)
+    f.keep(t, 700.0)
+    let k = f.blocks.find_index({ b => (b.top + b.lines).to_f32() * blud.transcript.LINE > f.offset + 1.0 }) ?? 0
+    let key = f.blocks[k].key.clone()
+    for columns in [60u64, 110, 44, 90] {
+        f.squeeze(t, columns, 700.0)
+        f.keep(t, 700.0)
+        f.mend(t, 700.0, 500)
+        let j = f.blocks.find_index({ b => b.key == key }) ?? 0
+        let top = f.blocks[j].top.to_f32() * blud.transcript.LINE - f.offset
+        assert top < 1.0 && top + f.blocks[j].lines.to_f32() * blud.transcript.LINE > 0.0 - blud.transcript.LINE
+    }
+}
+
+test "a picture that is on screen when it arrives fits the room it was given, and takes its own size out of sight" {
+    let p = Page.new(1000.0)
+    p.play(200)
+    let i = p.tile()
+    let lines = "Here it is.\n\n![the quay](/api/quay.png)\n\nThe quay is on the left of the picture."
+    p.s.tiles[i].thread = blud.thread.Thread.of_text("s20", "a", "/api", "$lines\n\n${std.text.join(["Line $n of what follows.\n" for n in 0..60u64], "\n")}")
+    p.s.follow(i)
+    p.s.tiles[i].roll(-90_000.0, true)
+    p.s.tiles[i].flow.shown = true
+    let was = p.lines()
+    let tall = p.s.tiles[i].flow.lines
+    blud.figures.sized(mut p.s, "file\ns20\n/api/quay.png", 400, 1200)
+    let d = Drift {}
+    d.add(was, p.lines(), 0)
+    assert was.len() > 5 && d.up < 0.6 && d.down < 0.6 && p.s.tiles[i].flow.lines == tall
+    p.s.tiles[i].roll(700.0, true)
+    let next = p.lines()
+    blud.figures.sized(mut p.s, "file\ns20\n/api/quay.png", 400, 1200)
+    let e = Drift {}
+    e.add(next, p.lines(), 0)
+    assert next.len() > 5 && e.up < 0.6 && e.down < 0.6 && p.s.tiles[i].flow.lines != tall
+}
+
+test "a new width breaks the lines of a thought anew, on screen and off it" {
+    let p = Page.new(620.0)
+    p.play(50_000)
+    let i = p.tile()
+    let t = p.s.tiles[i].thread
+    let f = std.mem.replace(mut p.s.tiles[i].flow, blud.transcript.Flow.new())
+    for columns in [40u64, 90, 52] {
+        f.squeeze(t, columns, 300.0)
+        f.mend(t, 300.0, 500)
+        for b in f.blocks { if b.body is .Steps { details, .. } { for d in details { if d.page is .Some(page) { for l in page.lines { assert l.cols + l.inset <= columns } } } } }
+        assert f.blocks.any { b => b.body is .Steps { details, .. } && details.any({ d => d.whole && d.page is .Some(_) }) }
+    }
+}

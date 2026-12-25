@@ -44,3 +44,5 @@ Carry these over when updating to a newer Blood release, unless it already has t
 | `ui/routing/projection.blood` | A control that names no other place for its focus ring wears the ring itself, except a text field, which has a caret |
 | `ui/view.blood`, `ui/routing/routes.blood` | Tab passes over nodes that only listen, unless `View.tab_stop` says they take the keyboard |
 | `ui/linux/wgpu_linux.c`, `pictures_linux.inc` | Two window pictures instead of three, fewer drawing steps, and one picture shown at two sizes in a frame |
+| `ui/android/host/text_atlas_android.c`, `.h`, `vulkan_text_android.c` | The sheet that holds drawn lines of text is twice as tall and is reused one strip at a time. Lines still on the screen move along with their strip, so a long scroll draws only new lines instead of the whole screen again. `tools/gauge/atlas.sh` counts it |
+| `ui/android/java/.../BloodView.java` | A fling is placed at the time of the frame it is drawn in, not at the time its thread got to run |

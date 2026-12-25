@@ -450,8 +450,8 @@ BLOOD_VK_INTERNAL BloodVkText *blood_vk_text_create(
     if (vt == NULL) return NULL;
     vt->vk = *vk;
     vt->dim = dim;
-    vt->mask.height = dim;
-    vt->mask.pending_y0 = dim;
+    vt->mask.height = blood_android_text_atlas_height(dim);
+    vt->mask.pending_y0 = vt->mask.height;
     vt->mask.pending_y1 = 0u;
 
     vt->measure_scale = vk->encoded ? scale : 1.0f;
@@ -708,7 +708,7 @@ BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt, bool had_upl
             vt->color.pending_y1 = 0u;
         }
         vt->mask.atlas_initialized = true;
-        vt->mask.pending_y0 = vt->dim;
+        vt->mask.pending_y0 = vt->mask.height;
         vt->mask.pending_y1 = 0u;
     }
 }

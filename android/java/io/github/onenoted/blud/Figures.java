@@ -56,12 +56,13 @@ final class Figures {
     static void fetch(Context on, int w, int h, String asked) {
         String[] parts = asked.split("\n", 4);
         if (on == null || parts.length < 4) return;
-        boolean big = parts[0].equals("1");
+        boolean big = parts[0].startsWith("1");
+        String room = parts[0].substring(1);
         String key = parts[1], from = key.replace('\u0001', '\n');
         Media.hands.execute(() -> {
             try {
                 boolean own = parts[3].startsWith("/"), words = from.startsWith("words\n"), take = from.startsWith("take\n");
-                File here = new File(Attic.room(on), "seen-" + mark(own ? strip(from) : parts[3]));
+                File here = new File(Attic.room(on), "seen-" + mark(own ? room + strip(from) : parts[3]));
                 boolean changes = own && strip(from).startsWith("file\n"), kept = here.length() > 0;
                 if (words || !kept || changes && System.currentTimeMillis() > here.lastModified() + FRESH) {
                     try { load(on, own ? parts[2] + parts[3] : parts[3], own, big || words || take, key, here); } catch (IOException none) { if (!kept || words) throw none; }

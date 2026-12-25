@@ -21,7 +21,7 @@ pub struct Places {
 }
 
 @derive(Eq)
-pub enum PlaceAct { Choose(str), Ask(str), Remove(str), Join, Retry, Paste }
+pub enum PlaceAct { Choose(str), Ask(str), Remove(str), Join, Retry, Paste, Scan, Anew, Start(str), Count(str) }
 
 pub fn Places.current(q: Places) -> Option<Place> { q.all.get_cloned(q.all.find_index({ x => x.id == q.on })?) }
 
@@ -39,19 +39,57 @@ pub fn Place.follow(mut p: Place, x: droid.core.Standing) -> bool {
     true
 }
 
-pub fn Places.word(q: Places) -> str { if q.name() == "" { "connect" } else { q.name() } }
+pub fn Places.word(q: Places) -> str { if q.all.len() > 1 { "computers" } else if q.name() == "" { "connect" } else { q.name() } }
 
 pub fn Place.route(x: Place) -> str { droid.wire.way(line.route.Address { host: x.host.clone(), port: x.port.to_u16(), tls: x.tls }) }
 
-pub fn Phone.route_of(p: Phone, x: Place) -> str { if x.id == p.places.on && p.stance.way is .Some(a) { droid.wire.way(a) } else { x.route() } }
+pub fn Phone.stance_of(p: Phone, id: str) -> Option<droid.core.Standing> { if id == p.places.on { .Some(p.stance.clone()) } else if p.side(id) is .Some(k) { .Some(p.sides[k].stance.clone()) } else { .None } }
 
-pub fn Phone.also(p: Phone) -> str {
+pub fn Phone.route_of(p: Phone, x: Place) -> str { if p.stance_of(x.id) is .Some(q) && q.way is .Some(a) { droid.wire.way(a) } else { x.route() } }
+
+pub fn Phone.also(p: Phone, x: droid.core.Standing) -> str {
     let out: Vec<str> = []
-    let ways = droid.wire.ways(p.stance.ways, p.stance.way)
+    let ways = droid.wire.ways(x.ways, x.way)
     if ways != "" { out.push(ways) }
-    if p.stance.way is .Some(a) && !a.is_private() { out.push("this way is not encrypted") }
-    if p.online() && !p.stance.bound && !p.sample { out.push("connect it again with a new link to tie its sign-in to this phone") }
+    if x.way is .Some(a) && !a.is_private() { out.push("this way is not encrypted") }
+    if up(x) && !x.bound && !p.sample { out.push("connect it again with a new code to tie its sign-in to this phone") }
     std.text.join(out, ". ")
+}
+
+priv fn over_way(route: str) -> str {
+    match route {
+        "T3 Connect" => "connected through T3 Connect"
+        "home network" => "connected over the home network"
+        "this device" => "connected on this device"
+        "Tailscale" => "connected over Tailscale"
+        _ => "connected over $route"
+    }
+}
+
+pub struct PlaceRow { pub id: str, pub name: str, pub machine: blud.hosts.Machine, pub says: str, pub bad: bool, pub again: bool, pub more: Vec<str> }
+
+pub fn PlaceRow.tall(r: PlaceRow) -> f32 { PLACE_ROW + r.more.len().to_f32() * 19.0 + (if r.again { 44.0 } else { 0.0 }) }
+
+pub fn Phone.place_rows(p: Phone, w: f32) -> Vec<PlaceRow> {
+    let out: Vec<PlaceRow> = []
+    for x in p.places.all {
+        let own = if x.id == p.places.on { p.s.own.machine() } else if p.side(x.id) is .Some(k) { p.sides[k].s.own.machine() } else { blud.hosts.Machine.Server }
+        let seen = if x.seen > 0 { "last seen ${blud.clock.finished(x.seen, p.s.now, p.s.offset)}" } else { "not used yet" }
+        let r = PlaceRow { id: x.id.clone(), name: x.name.clone(), machine: own, says: seen.clone(), bad: false, again: false, more: [] }
+        if p.stance_of(x.id) is .Some(q) {
+            let route = p.route_of(x)
+            if up(q) { r.says = over_way(route) } else {
+                r.bad = true
+                r.again = q.state is .Stuck(.SignedOut | .CodeSpent | .NoKey)
+                let word = droid.wire.word(q)
+                r.says = if r.again { "needs a new code" } else if q.state is .Pausing { .. } | .Trying(_) | .NoNetwork && x.seen > 0 { "$word, $seen" } else { word }
+            }
+            let also = if up(q) { p.also(q) } else { "" }
+            if also != "" { r.more = blud.inbox.wrap(also, cells(w - 34.0, SLIM), cells(w - 34.0, SLIM), 4) }
+        }
+        out.push(r)
+    }
+    out
 }
 
 pub fn short_host(host: str) -> str {
@@ -108,32 +146,34 @@ pub fn Places.write(q: Places) -> str {
     w.finish()
 }
 
-pub fn read_link(said: str) -> Option<line.route.Address> {
-    let .Ok(i) = try line.pairing.read(said) else { return .None }
-    .Some(leads_to(i))
+pub fn read_invite(said: str) -> Option<line.pairing.Invite> { (try line.pairing.read(said)).ok() }
+
+pub fn read_link(said: str) -> Option<line.route.Address> { if read_invite(said) is .Some(i) { .Some(leads_to(i)) } else { .None } }
+
+pub fn called(i: line.pairing.Invite) -> str {
+    if i.name != "" { return i.name.clone() }
+    let a = leads_to(i)
+    if droid.wire.way(a) == "T3 Connect" { "a computer on T3 Connect" } else { short_host(a.host) }
+}
+
+pub fn promises(i: line.pairing.Invite) -> (str, bool) {
+    let a = leads_to(i)
+    if !a.tls { return (if a.reach() is .Mesh { "over Tailscale, while Tailscale is on here" } else { "over the network you are on" }, true) }
+    (match droid.wire.way(a) {
+        "T3 Connect" => "through T3 Connect, from anywhere"
+        "Tailscale" => "over Tailscale, encrypted"
+        _ => "from anywhere, encrypted"
+    }, false)
 }
 
 pub fn leads_to(i: line.pairing.Invite) -> line.route.Address { i.addresses[i.addresses.find_index({ a => a.tls }) ?? 0].clone() }
 
-const WAYS: [(str, str, str); 3] = [
-    ("T3 Connect, or any https address", "works anywhere. in t3 code open settings, sharing & access, and create a link", ""),
-    ("Tailscale", "works wherever this phone is on your Tailscale. type this on the computer", "t3 pair --tailscale"),
-    ("the same network", "works at home, and is not encrypted. type this on the computer", "t3 pair"),
-]
-const LEAD: str = "blud needs a link from t3 code on your computer. make one in any of these ways, copy it and paste it below. a link works once, and only for a few minutes"
-
-priv fn join_lines(words: str, w: f32) -> Vec<str> { blud.inbox.wrap(words, cells(w, SLIM), cells(w, SLIM), 6) }
-
-priv fn way_h(way: (str, str, str), w: f32) -> f32 { 24.0 + join_lines(way.1, w).len().to_f32() * 19.0 + (if way.2 == "" { 0.0 } else { 23.0 }) + 14.0 }
-
-pub fn Phone.join_box(p: Phone) -> ui.Rect {
-    let w = std.num.min(p.w - p.edges.left - p.edges.right, 560.0) - SIDE * 2.0
-    let y = p.edges.top + 68.0
-    let all = join_lines(LEAD, w).len().to_f32() * 19.0 + 16.0
-    for way in WAYS { all += way_h(way, w) }
-    let foot = p.h - p.low() - 160.0
-    ui.Rect { x: p.edges.left + SIDE, y: std.num.min(y + all + 6.0, std.num.max(foot, y)), w, h: 42.0 }
-}
+const FINDS: str = "blud on your computer shows one under find, connect a phone. t3 code shows one under settings, sharing & access"
+const PASTES: str = "copy the link next to the code instead, and send it to this phone"
+const LASTS: str = "a code works once, and only for a few minutes"
+const SCAN_SAYS: str = "point at the code on your computer\ncancel"
+const NOT_OURS: str = "that code is not from blud or t3 code"
+pub const NO_LINK: str = "that is not a link from blud or t3 code"
 
 pub fn page_head(mut v: ui.View<Msg>, p: Phone, words: str, note: str) {
     let l = p.s.look
@@ -144,40 +184,71 @@ pub fn page_head(mut v: ui.View<Msg>, p: Phone, words: str, note: str) {
     tap(mut v, "away", p.edges.left, p.edges.top + 2.0, 52.0, 46.0, "back", .Back)
 }
 
+pub fn Phone.offered(mut p: Phone, words: str) -> bool {
+    let link = words.trim()
+    if read_invite(link) is .None { return false }
+    p.places.trouble = ""
+    p.note.set(link.clone(), 0, 0)
+    true
+}
+
+pub fn Phone.scanned(mut p: Phone, said: str) -> str {
+    if !(p.top() is .Scan) || p.at_home() { return "" }
+    if said.starts_with("=") {
+        if !p.offered(said[1..].clone()) { return NOT_OURS.clone() }
+        p.acts.push(.Buzz(2))
+        p.pop()
+        return ""
+    }
+    p.pop()
+    p.places.trouble = match said {
+        "-refused" => "blud may not use the camera. paste the link instead, or allow the camera in the phone's settings"
+        "-none" => "there is no camera here that blud can use. paste the link instead"
+        "-broken" => "the camera did not start. close other apps that use it, or paste the link instead"
+        _ => ""
+    }
+    ""
+}
+
 pub fn join(mut v: ui.View<Msg>, p: Phone, x: f32) {
     let l = p.s.look
     layer(mut v, "join", x, 0.0, p.w, p.h, ui.Style { bg: .Some(l.desk), blocks_input: true, clip_children: true }) { mut v =>
         page_head(mut v, p, "connect a computer", "")
-        let b = p.join_box()
-        layer(mut v, "how", 0.0, p.edges.top + 58.0, p.w, b.y - p.edges.top - 62.0, ui.Style { clip_children: true }) { mut v =>
-            let y: f32 = 10.0
-            let end = b.y - p.edges.top - 62.0
-            let lead = join_lines(LEAD, b.w)
-            if end > lead.len().to_f32() * 19.0 + 16.0 { y += told(mut v, LEAD, l.quiet, b.x, y, b.w) + 16.0 }
-            for way in WAYS {
-                if y + way_h(way, b.w) - 14.0 > end { break }
-                body(mut v, way.0, l.text, b.x, y)
-                y += 24.0
-                y += told(mut v, way.1, l.quiet, b.x, y, b.w)
-                if way.2 != "" {
-                    slim(mut v, way.2, l.literal, b.x, y + 2.0)
-                    y += 23.0
-                }
-                y += 14.0
-            }
-        }
-        fill(mut v, b.x, b.y, b.w, b.h, l.panel, blud.look.RADIUS)
-        let blank = p.note.value.trim() == ""
-        if !p.pens_on() && blank { body(mut v, "the link", l.faint, b.x + 12.0, b.y + 10.0) }
-        let link = read_link(p.note.value)
-        let y = b.y + 50.0
-        if link is .Some(k) { y += told(mut v, "connects to ${k.host}${if k.tls { "" } else { ", without encryption, so only on a network you trust" }}", l.quiet, b.x, y, b.w) } else if !blank { y += told(mut v, "that is not a link from t3 code. it starts with http and has a code at the end", l.red, b.x, y, b.w) }
-        y += told(mut v, p.places.trouble, l.red, b.x, y, b.w)
-        if blank { press(mut v, l, "paste", "paste", b.x, y + 8.0, b.w, .Main, true, .Take(.Paste)) } else {
-            press(mut v, l, "again", "paste another", b.x, y + 8.0, 130.0, .Plain, !p.places.busy, .Take(.Paste))
-            press(mut v, l, "go", if p.places.busy { "connecting" } else { "connect" }, b.x + 138.0, y + 8.0, b.w - 138.0, .Main, link is .Some(_) && !p.places.busy, .Take(.Join))
-        }
+        let room = p.w - p.edges.left - p.edges.right
+        let w = std.num.min(room, 460.0) - SIDE * 2.0
+        let left = p.edges.left + (room - w) * 0.5
+        let y = p.edges.top + std.num.clamp((p.h - 560.0) * 0.3, 68.0, 150.0)
+        if read_invite(p.note.value) is .Some(i) { return invited(mut v, p, i, left, y, w) }
+        if p.places.trouble != "" { y += told(mut v, p.places.trouble, l.red, left, y, w) + 18.0 }
+        press(mut v, l, "scan", "scan a code", left, y, w, .Main, true, .Take(.Scan), 64.0)
+        y += 76.0
+        y += told(mut v, FINDS, l.quiet, left, y, w) + 34.0
+        press(mut v, l, "paste", "paste a link", left, y, w, .Plain, true, .Take(.Paste))
+        y += 52.0
+        y += told(mut v, PASTES, l.quiet, left, y, w) + 34.0
+        let _ = told(mut v, LASTS, l.faint, left, y, w)
     }
+}
+
+priv fn invited(mut v: ui.View<Msg>, p: Phone, i: line.pairing.Invite, left: f32, y0: f32, w: f32) {
+    let l = p.s.look
+    let y = y0
+    let name = called(i)
+    let busy = p.places.busy
+    slim(mut v, if busy { "connecting to" } else { "this code is for" }, l.quiet, left, y)
+    y += 24.0
+    caps(mut v, ui.tokens.fit(name, cells(w, 22.0 * 0.565), .Right), 22.0, l.text, left, y, 30.0)
+    header(mut v, name, left, y, w, 30.0)
+    y += 40.0
+    let (way, bare) = promises(i)
+    y += told(mut v, way, l.quiet, left, y, w)
+    if bare { y += told(mut v, "not encrypted, so only on a network you trust", l.red, left, y, w) }
+    if p.places.all.any({ x => i.environment != "" && x.env == i.environment }) { y += told(mut v, "this phone knows it already. connecting again renews its sign-in", l.quiet, left, y, w) }
+    if p.places.trouble != "" { y += told(mut v, p.places.trouble, l.red, left, y + 10.0, w) + 10.0 }
+    y += 24.0
+    press(mut v, l, "go", if busy { "connecting" } else { "connect" }, left, y, w, .Main, !busy, .Take(.Join), 64.0)
+    y += 78.0
+    press(mut v, l, "anew", "use another code", left - 11.0, y, wide("use another code", SLIM) + 22.0, .Word, !busy, .Take(.Anew))
 }
 
 const PLACE_ROW: f32 = 64.0
@@ -191,24 +262,23 @@ pub fn places(mut v: ui.View<Msg>, p: Phone, x: f32) {
             let y = 8.0 - p.places.at + p.sink.x(p.clock) + p.stretch_y
             heading(mut v, l, "computers", left, y)
             y += 30.0
-            for q in p.places.all {
-                let on = q.id == p.places.on
-                v.col("place ${q.id}", at(left - 8.0, y, w + 16.0, PLACE_ROW)) { mut v =>
+            let all = p.place_rows(w)
+            for r in all {
+                v.col("place ${r.id}", at(left - 8.0, y, w + 16.0, PLACE_ROW)) { mut v =>
                     v.stack("r", ui.Box { w: .Fixed(w + 16.0), h: .Fixed(PLACE_ROW), style: v.style(ui.Style { pressed_bg: .Some(l.raised), radius: blud.look.RADIUS }) }) { mut v =>
-                        v.on_click(.Take(.Choose(q.id.clone())))
-                        put(mut v, ui.tokens.fit(q.name, cells(w - 90.0, BODY), .Right), if on { blud.look.STRONG } else { blud.look.TEXT }, 14.0, if on { l.text } else { l.quiet }, 8.0, 9.0)
-                        let says = if on { droid.wire.state(p) } else if q.seen > 0 { "last seen ${blud.clock.finished(q.seen, p.s.now, p.s.offset)}" } else { "not used yet" }
-                        let route = p.route_of(q)
-                        slim(mut v, route, l.faint, 8.0, 32.0)
-                        slim(mut v, says, if on && p.online() { l.quiet } else if on { l.red } else { l.faint }, 20.0 + wide(route, SLIM), 32.0)
-                        v.describe(if on { ui.CHECKED } else { 0 }, "${q.name}, $route, $says")
+                        v.on_click(.Take(.Choose(r.id.clone())))
+                        blud.icons.draw(mut v, p.s, .Host(r.machine), 9.0, 11.0, 18.0, l.quiet)
+                        put(mut v, ui.tokens.fit(r.name, cells(w - 124.0, BODY), .Right), blud.look.TEXT, 14.0, l.text, 42.0, 9.0)
+                        slim(mut v, ui.tokens.fit(r.says, cells(w - 42.0, SLIM), .Right), if r.bad { l.red } else { l.quiet }, 42.0, 33.0)
+                        v.describe(0, "${r.name}, ${r.says}")
                     }
                 }
-                press(mut v, l, "drop ${q.id}", "remove", left + w - 66.0, y + 14.0, 66.0, .Word, true, .Take(.Ask(q.id.clone())), 32.0)
-                y += PLACE_ROW
-                if on && p.also() != "" { y += told(mut v, p.also(), l.faint, left, y - 8.0, w) }
+                press(mut v, l, "drop ${r.id}", "remove", left + w - 66.0, y + 2.0, 66.0, .Word, true, .Take(.Ask(r.id.clone())), 32.0)
+                for n in 0..r.more.len() { slim(mut v, r.more[n], l.faint, left + 34.0, y + PLACE_ROW - 10.0 + n.to_f32() * 19.0) }
+                if r.again { press(mut v, l, "again ${r.id}", "scan a new code", left + 34.0, y + PLACE_ROW - 8.0 + r.more.len().to_f32() * 19.0, wide("scan a new code", SLIM) + 28.0, .Plain, true, .Go(.Join)) }
+                y += r.tall()
             }
-            if p.places.on != "" && !p.online() {
+            if all.any({ r => r.bad && !r.again }) {
                 press(mut v, l, "retry", "try now", left, y + 4.0, 92.0, .Plain, true, .Take(.Retry))
                 y += 48.0
             }
@@ -251,6 +321,7 @@ priv fn settings(mut v: ui.View<Msg>, p: Phone, x: f32, y0: f32, w: f32) -> f32 
     y = setting(mut v, l, "kept pictures", x, y, w, if p.places.stored < 1000 { [] } else { [("clear ${weight(p.places.stored)}", true, .Set(.Clear))] })
     y = setting(mut v, l, "notifications", x, y, w, [("on", f.rings == 1, .Set(.Rings(true))), ("off", f.rings != 1, .Set(.Rings(false)))])
     if f.rings == 1 { y = setting(mut v, l, "locked screen", x, y, w, [("hide names", !f.names, .Set(.Names(false))), ("show them", f.names, .Set(.Names(true)))]) }
+    y = setting(mut v, l, "usage and limits", x, y, w, [("see them", true, .Do(.Usage(.Open)))])
     y = setting(mut v, l, "not working?", x, y, w, [("share a report", true, .Report)])
     y += 16.0
     y += told(mut v, "unofficial, not affiliated with T3 Tools", l.faint, x, y, w)
@@ -258,14 +329,19 @@ priv fn settings(mut v: ui.View<Msg>, p: Phone, x: f32, y0: f32, w: f32) -> f32 
     y + 24.0
 }
 
-pub fn Phone.places_tall(p: Phone) -> f32 { (if p.also() == "" { 0.0 } else { 76.0 }) + 8.0 + 30.0 + p.places.all.len().to_f32() * PLACE_ROW + 48.0 + 66.0 + 28.0 + (if p.w < 330.0 { 78.0 } else { 46.0 }) * (if p.prefs.rings == 1 { 7.0 } else { 6.0 }) + 16.0 + 100.0 }
+pub fn Phone.places_tall(p: Phone) -> f32 {
+    let rows: f32 = 0.0
+    for r in p.place_rows(std.num.min(p.w - p.edges.left - p.edges.right, 560.0) - SIDE * 2.0) { rows += r.tall() }
+    8.0 + 30.0 + rows + 48.0 + 66.0 + 28.0 + (if p.w < 330.0 { 78.0 } else { 46.0 }) * (if p.prefs.rings == 1 { 8.0 } else { 7.0 }) + 16.0 + 100.0
+}
 
 priv fn Phone.leaf(p: Phone) -> Page { if p.leafed { p.aside() ?? p.top() } else { p.top() } }
 
 pub fn Phone.page_most(p: Phone) -> f32 {
     match p.leaf() {
+        .Usage => p.usage_most()
         .Places => std.num.max(p.places_tall() - (p.h - p.edges.top - 56.0 - p.edges.bottom), 0.0)
-        .Find => std.num.max(p.find_tall() - (p.find_box().y - 20.0 - p.edges.top), 0.0)
+        .Find => p.find_most()
         .Changes | .File(_) => p.work_most()
         .Crew => p.crew_most()
         .Ask => p.ask_most()
@@ -278,8 +354,9 @@ pub fn Phone.page_most(p: Phone) -> f32 {
 
 pub fn Phone.scroll(p: Phone) -> f32 {
     match p.leaf() {
+        .Usage => p.s.usage.at
         .Places => p.places.at
-        .Find => p.find_at
+        .Find => std.num.max(p.find_most() - p.found.at, 0.0)
         .Changes => p.work.at
         .File(_) => p.work.down
         .Crew => p.crew.at
@@ -293,8 +370,9 @@ pub fn Phone.scroll(p: Phone) -> f32 {
 
 pub fn Phone.scroll_to(mut p: Phone, y: f32) {
     match p.leaf() {
+        .Usage => p.s.usage.at = y
         .Places => p.places.at = y
-        .Find => p.find_at = y
+        .Find => p.found.at = std.num.clamp(p.find_most() - y, 0.0, p.find_most())
         .Changes => p.work.at = y
         .File(_) => p.work.down = y
         .Crew => p.crew.at = y

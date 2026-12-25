@@ -12,3 +12,10 @@ java -cp "$out/tally" io.github.onenoted.blud.TallyCheck
 javac -nowarn -classpath "$jar" -d "$out/pipe" "$blud/Pipe.java" "$blud/Wire.java" "$here/checks/PipeCheck.java" $(find "$here/checks/pipe" -name '*.java')
 keytool -genkeypair -keystore "$out/key" -storetype PKCS12 -storepass changeit -alias a -keyalg EC -groupname secp256r1 -dname CN=localhost -ext san=dns:localhost -validity 2 2>/dev/null
 java -cp "$out/pipe:$jar" io.github.onenoted.blud.PipeCheck "$out/key"
+reader=${BLUD_ZXING:-$(ls "$here"/../dist/android/zxing-core-*.jar 2>/dev/null | sort -V | tail -1)}
+if [ -n "$reader" ]; then
+    javac -nowarn -classpath "$reader" -d "$out/reading" "$blud/Reading.java" "$here/checks/ReadingCheck.java"
+    java -cp "$out/reading:$reader" io.github.onenoted.blud.ReadingCheck "$here/checks/codes"
+else
+    echo "reading: not checked, android/build.sh fetches the reader first"
+fi

@@ -42,6 +42,7 @@ final class Core {
     private static final ExecutorService keys = Executors.newSingleThreadExecutor(), files = Executors.newSingleThreadExecutor();
     static Context on;
     static volatile boolean seen;
+    private static volatile boolean wide;
     private static volatile boolean rings;
     private static volatile String current = "";
     private static int last;
@@ -158,7 +159,15 @@ final class Core {
 
     static void hold() { for (Core one : all.values()) one.settle(); }
 
-    static boolean looked(String name) { return seen && name.equals(current); }
+    static boolean looked(String name) { return seen && (wide || name.equals(current)); }
+
+    static void look(boolean all) {
+        if (wide == all) return;
+        for (Core one : all()) if (one.presence == FRONT && !one.name.equals(current)) one.linger();
+        wide = all;
+        hold();
+        main.postDelayed(Core::hold, LINGER + 50);
+    }
 
     static void turn(String name) {
         for (Core one : all.values()) if (one.presence == FRONT && !one.name.equals(name)) one.linger();
@@ -196,7 +205,7 @@ final class Core {
     }
 
     void settle() {
-        boolean stays = SystemClock.elapsedRealtime() < lingers || Check.holds(name) || (!quit && (Watch.runs || (seen && rings && holds)));
+        boolean stays = SystemClock.elapsedRealtime() < lingers || Check.holds(name) || (!quit && (Watch.runs || (seen && holds)));
         settle(looked(name) ? FRONT : stays ? BEHIND : AWAY);
     }
 
@@ -320,9 +329,14 @@ final class Core {
         try { return said.get(10, TimeUnit.SECONDS).split("\n"); } catch (Exception late) { throw new IOException("nothing was signed", late); } finally { doors.remove(n); }
     }
 
+    static Core at(String url) {
+        for (Core one : all.values()) if (!one.way.isEmpty() && url.startsWith(one.way + "/")) return one;
+        return null;
+    }
+
     static String[] pass(String method, String url) throws IOException {
-        Core one = current();
-        if (one == null) throw new IOException("no computer");
+        Core one = at(url);
+        if (one == null) throw new IOException("no computer answers there now");
         return one.door(method, url);
     }
 
@@ -331,8 +345,8 @@ final class Core {
         if (said != null) said.complete(headers);
     }
 
-    static long reach() {
-        Core one = current();
+    static long reach(String room) {
+        Core one = named(room);
         if (one == null || one.way.isEmpty()) return 0;
         Uri to = Uri.parse(one.way);
         boolean tls = "https".equals(to.getScheme());

@@ -754,7 +754,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private float x, y;
     private boolean scrolling, scrubbing;
-    private int flingX, flingY;
+    private float flingX, flingY;
 
     private void stopTouch() {
         touching = flinging = false;
@@ -803,16 +803,25 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(SCROLL, PRECISE | ENDED << 19, 0, 0, ns, null);
     }
 
+    // The scroller reads the clock of the thread it runs on. Step back to the
+    // frame's own time, or a late worker shows as uneven speed.
+    private static float placeAt(OverScroller axis, float last, double lateMs) {
+        axis.computeScrollOffset();
+        if (axis.isFinished()) return axis.getCurrX();
+        float end = axis.getFinalX();
+        float next = (float)(axis.getCurrX() - Math.copySign(axis.getCurrVelocity(), end) * lateMs / 1000);
+        return end < 0 ? Math.max(end, Math.min(last, next)) : Math.min(end, Math.max(last, next));
+    }
+
     private void advanceFling(Handler owner, long ns) {
         if (!coasting()) return;
-        horizontal.computeScrollOffset();
-        vertical.computeScrollOffset();
-        int nextX = horizontal.getCurrX(), nextY = vertical.getCurrX();
-        if (coasting() && nextX == flingX && nextY == flingY) return;
+        double late = Math.max(0, android.os.SystemClock.uptimeMillis() - ns / 1e6);
+        float nextX = placeAt(horizontal, flingX, late), nextY = placeAt(vertical, flingY, late);
+        if (coasting() && dp(nextX) == dp(flingX) && dp(nextY) == dp(flingY)) return;
         int phase = coasting() ? CHANGED : ENDED;
         byte[] speed = phase == ENDED ? null : speeds(viewportSpeed(horizontal), viewportSpeed(vertical));
         int flags = dispatch(owner, SCROLL, PRECISE | phase << 19,
-                dp(nextX - flingX), dp(nextY - flingY), ns, speed);
+                dp(nextX) - dp(flingX), dp(nextY) - dp(flingY), ns, speed);
         if (phase == CHANGED && ((flags & STOP_FLING) != 0 || (flags & FRAME) == 0)) {
             finishFling(ns);
         }
@@ -867,6 +876,119 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 copy.recycle();
             });
         });
+    }
+
+    private float startX, startY;
+
+    @Override public boolean onInterceptTouchEvent(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            startX = e.getX();
+            startY = e.getY();
+            return false;
+        }
+        if (action != MotionEvent.ACTION_MOVE || e.getPointerCount() != 1 || !ready) return false;
+        float dx = e.getX() - startX, dy = e.getY() - startY;
+        if (dy <= config.getScaledTouchSlop() || dy < Math.abs(dx) * 1.5f) return false;
+        if (e.getEventTime() - e.getDownTime() >= ViewConfiguration.getLongPressTimeout()) return false;
+        if (editor.canScrollVertically(-1)) return false;
+        MotionEvent start = MotionEvent.obtain(e.getDownTime(), e.getEventTime(), MotionEvent.ACTION_DOWN, startX, startY, e.getMetaState());
+        touching = true;
+        flushMove();
+        postTouch(start);
+        requestFrame();
+        return true;
+    }
+
+    /** UI thread: the band of the window where a swipe from the side is a touch, not Android's back. */
+    public void keepGestures(int from, int to) {
+        if (Build.VERSION.SDK_INT < 29) return;
+        setSystemGestureExclusionRects(to > from
+                ? java.util.List.of(new android.graphics.Rect(0, from, getWidth(), to)) : java.util.List.of());
+    }
+
+    private static final int UNDECIDED = 0, OPENS = 1, SHUTS = 2;
+    private Pull pull;
+
+    /** UI thread: hold the keyboard this many pixels below its open place, until releaseKeyboard. */
+    public void pullKeyboard(int down) {
+        if (Build.VERSION.SDK_INT < 30) return;
+        if (pull == null || pull.verdict != UNDECIDED) {
+            WindowInsetsController controls = getWindowInsetsController();
+            if (controls == null) return;
+            if (pull != null) pull.leave();
+            pull = new Pull();
+            controls.controlWindowInsetsAnimation(WindowInsets.Type.ime(), -1, null, pull.signal, pull);
+        }
+        pull.down = Math.max(0, down);
+        pull.place();
+    }
+
+    /** UI thread: let the keyboard fall shut or spring back open. */
+    public void releaseKeyboard(boolean shuts) {
+        if (pull != null) pull.release(shuts);
+        else if (shuts) editor.hideKeyboard();
+    }
+
+    // Only loaded on Android 11+, where an app may move the keyboard itself.
+    private final class Pull implements android.view.WindowInsetsAnimationControlListener {
+        final android.os.CancellationSignal signal = new android.os.CancellationSignal();
+        private android.view.WindowInsetsAnimationController grip;
+        private android.animation.ValueAnimator falls;
+        private int down, verdict = UNDECIDED;
+
+        void place() {
+            if (grip == null || !grip.isReady()) return;
+            int open = grip.getShownStateInsets().bottom;
+            int left = Math.max(0, open - down);
+            grip.setInsetsAndAlpha(android.graphics.Insets.of(0, 0, 0, left), 1f, open == 0 ? 1f : 1f - (float)left / open);
+        }
+
+        void release(boolean shuts) {
+            verdict = shuts ? SHUTS : OPENS;
+            if (grip != null) settle();
+        }
+
+        private void settle() {
+            if (!grip.isReady()) return;
+            boolean shuts = verdict == SHUTS;
+            falls = android.animation.ValueAnimator.ofInt(down, shuts ? grip.getShownStateInsets().bottom : 0);
+            falls.setDuration(reduced ? 0 : 160);
+            falls.setInterpolator(new android.view.animation.DecelerateInterpolator());
+            falls.addUpdateListener(now -> {
+                down = (int)now.getAnimatedValue();
+                place();
+            });
+            falls.addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(android.animation.Animator done) {
+                    if (grip != null && grip.isReady()) grip.finish(!shuts);
+                }
+            });
+            falls.start();
+        }
+
+        void leave() {
+            if (falls != null) falls.cancel();
+            if (grip != null && grip.isReady()) grip.finish(verdict != SHUTS);
+            signal.cancel();
+        }
+
+        private void over() {
+            grip = null;
+            if (pull == this) pull = null;
+        }
+
+        @Override public void onReady(android.view.WindowInsetsAnimationController controller, int types) {
+            grip = controller;
+            if (verdict == UNDECIDED) place(); else settle();
+        }
+
+        @Override public void onFinished(android.view.WindowInsetsAnimationController controller) { over(); }
+
+        @Override public void onCancelled(android.view.WindowInsetsAnimationController controller) {
+            over();
+            if (verdict == SHUTS) editor.hideKeyboard();
+        }
     }
 
     private float span;

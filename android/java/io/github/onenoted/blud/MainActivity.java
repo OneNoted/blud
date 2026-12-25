@@ -148,6 +148,9 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int code, String[] what, int[] how) {
         super.onRequestPermissionsResult(code, what, how);
+        boolean may = how.length > 0 && how[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (code == Scan.ASKED) Scan.answered(this, may);
+        if (code == Media.CAMERA) Media.shoot(this, may);
         if (code != 9) return;
         Bell.choose(getApplicationContext(), how.length > 0 && how[0] == android.content.pm.PackageManager.PERMISSION_GRANTED, Bell.prefs(this).getBoolean("names", false));
         rung();
@@ -247,6 +250,7 @@ public final class MainActivity extends Activity {
         view.post(() -> Shell.send(Shell.FRONT, new byte[] { 1 }));
         Core.front(true);
         Web.rest(false);
+        Scan.rest(false);
     }
 
     @Override protected void onStop() {
@@ -257,6 +261,7 @@ public final class MainActivity extends Activity {
             Shell.send(Shell.FRONT, new byte[] { 0 });
             Core.front(false);
             Web.rest(true);
+            Scan.rest(true);
         }
         super.onStop();
     }
@@ -268,6 +273,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         if (view != null) Web.shut(this);
+        Scan.close();
         Plain.forget();
         Shell.hide(this);
         super.onDestroy();

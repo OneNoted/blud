@@ -1,0 +1,113 @@
+namespace blud.share
+
+priv fn near() -> line.route.Address { line.route.Address { host: "192.168.1.4", port: 3773, tls: false } }
+
+priv fn mesh() -> line.route.Address { line.route.Address { host: "acacia.tail1.ts.net", port: 443, tls: true } }
+
+priv const TUNNEL: str = "prod-0123456789abcdef.example.com"
+
+priv fn opened() -> blud.State {
+    let s = blud.State { look: blud.look.Look.of(.Dark), now: 1_000_000, w: 1600.0, h: 900.0 }
+    s.host.id = "e1"
+    s.share.name = "acacia"
+    s.share.offered = [near(), mesh()]
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .Open, mut cmds)
+    s
+}
+
+priv fn made(mut s: blud.State, tunnel: str) { learn(mut s, .Made { serial: s.share.serial, id: "l1", code: "ABCDEFGHJKLM", until: s.now + 300_000, tunnel: tunnel.clone() }) }
+
+test "the best way comes first, and an unencrypted one is said to be so" {
+    let s = opened()
+    assert s.out.any { e => e is .Invite { serial, reachable } && serial == 1 && reachable }
+    made(mut s, TUNNEL)
+    assert s.share.reach() == ("works anywhere, through T3 Connect", false) && s.share.two()
+    let i = line.pairing.read(s.share.link("e1")) ?? line.pairing.Invite { addresses: [], code: "" }
+    assert i.environment == "e1" && i.name == "acacia" && i.code == "ABCDEFGHJKLM" && i.addresses.len() == 2 && i.addresses[0].host == TUNNEL && i.addresses[1] == mesh()
+    assert !i.addresses.contains(near())
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .Other, mut cmds)
+    assert s.share.reach() == ("works on this home network only", true) && s.share.ways() == [near()]
+    let t = opened()
+    made(mut t, "")
+    assert t.share.reach() == ("works wherever your phone is on Tailscale", false)
+    let u = opened()
+    u.share.offered = [near()]
+    made(mut u, "")
+    assert u.share.reach().1 && !u.share.two()
+    u.share.plain = [line.route.Address { host: "100.64.1.2", port: 3773, tls: false }]
+    assert u.share.reach() == ("works while your phone is on Tailscale", true)
+}
+
+test "what the server offers is read, and addresses that lead back to a phone itself are left out" {
+    let s = blud.State { look: blud.look.Look.of(.Dark) }
+    hear(mut s, r#"{"environment":{"environmentId":"e1","label":"acacia"},"directEndpoints":[{"kind":"lan","httpBaseUrl":"http://192.168.1.4:3773/"},{"kind":"lan","httpBaseUrl":"http://127.0.0.1:3773"},{"kind":"tailnet","httpBaseUrl":"https://acacia.tail1.ts.net/"},{"kind":"lan","httpBaseUrl":"odd"}]}"#)
+    assert s.share.name == "acacia" && s.share.offered == [near(), mesh()] && reachable(s)
+    hear(mut s, r#"{"providers":[]}"#)
+    assert s.share.offered.len() == 2
+    hear(mut s, r#"{"directEndpoints":[]}"#)
+    assert !reachable(s)
+}
+
+test "the card closes by itself once the phone that used the code is there" {
+    let s = opened()
+    made(mut s, TUNNEL)
+    let first = r#"{"type":"snapshot","payload":{"pairingLinks":[],"clientSessions":[{"sessionId":"old"}]}}"#
+    let spent = r#"{"type":"pairingLinkRemoved","payload":{"id":"l1"}}"#
+    let came = r#"{"type":"clientUpserted","payload":{"sessionId":"new","client":{"label":"blud on a phone","deviceType":"mobile","os":"Android"}}}"#
+    let back = r#"{"type":"clientUpserted","payload":{"sessionId":"old","client":{"label":"a browser","deviceType":"desktop"}}}"#
+    heard(mut s, [first, back.clone()])
+    assert s.share.stage is .Shown
+    heard(mut s, [r#"{"type":"pairingLinkRemoved","payload":{"id":"other"}}"#])
+    assert s.share.stage is .Shown && s.share.code is .Some(_)
+    heard(mut s, [spent, back.clone()])
+    assert s.share.stage is .Arriving(_) && s.share.code is .None && s.share.secret == ""
+    heard(mut s, [came])
+    assert s.share.stage is .Joined { who, .. } && who == "your phone"
+    assert !tend(mut s) && s.share.open && next(s) > s.now
+    s.now += 2_000
+    assert tend(mut s) && !s.share.open && !s.out.any({ e => e is .Uninvite(_) })
+}
+
+test "a code nobody used is taken back, and nothing of it stays" {
+    let s = opened()
+    made(mut s, TUNNEL)
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .Shut, mut cmds)
+    assert !s.share.open && s.share.secret == "" && s.share.code is .None && s.share.link("e1") == ""
+    assert s.out.any { e => e is .Uninvite(id) && id == "l1" }
+    s.out.clear()
+    learn(mut s, .Made { serial: 1, id: "late", code: "ZZZZZZZZZZZZ", until: s.now + 300_000, tunnel: "" })
+    assert s.share.secret == "" && s.out.any({ e => e is .Uninvite(id) && id == "late" })
+}
+
+test "a code that ran out says so and offers a new one" {
+    let s = opened()
+    made(mut s, TUNNEL)
+    assert next(s) > s.now && left(300_000) == "5 minutes" && left(119_000) == "1 min 59 s" && left(9_400) == "9 s"
+    s.now += 300_000
+    assert !tend(mut s)
+    assert s.share.stage is .Ended && s.share.code is .None
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .Fresh, mut cmds)
+    assert s.share.stage is .Making && s.share.serial == 2
+    learn(mut s, .Refused { serial: 1, why: "late" })
+    assert s.share.stage is .Making
+    learn(mut s, .Refused { serial: 2, why: "T3 Code could not be reached." })
+    assert s.share.stage is .Failed(_)
+}
+
+test "the phone asks for no right this sign-in does not have" {
+    let all = [x.clone() for x in blud.auth.SCOPES]
+    assert !wish(all).contains("relay") && wish(all).contains("orchestration:read") && wish(all).starts_with("{\"label\":\"blud on a phone\"")
+    assert wish(["orchestration:read", "relay:read", "made:up"]) == "{\"label\":\"blud on a phone\",\"scopes\":[\"orchestration:read\",\"relay:read\"]}"
+}
+
+test "copying gives the same link the code holds" {
+    let s = opened()
+    made(mut s, TUNNEL)
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .Copy, mut cmds)
+    assert s.share.copied && s.out.any({ e => e is .Copy(l) && l == s.share.link("e1") && l.starts_with("blud://pair?") })
+}

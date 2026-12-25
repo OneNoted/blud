@@ -21,6 +21,7 @@
 #define BLOOD_ATLAS_MAX_LOAD      2867u
 #define BLOOD_ATLAS_KEY_ARENA_CAP (1024u * 1024u)
 #define BLOOD_ATLAS_METRICS_CAP   32u
+#define BLOOD_ATLAS_STRIPS        8u
 #define BLOOD_ATLAS_BUCKETS       (2u * (UI_MAX_DRAW_BAND + 1u))
 
 static_assert((BLOOD_ATLAS_HASH_CAP & (BLOOD_ATLAS_HASH_CAP - 1u)) == 0u,
@@ -47,6 +48,7 @@ typedef struct AtlasEntry {
     uint16_t w;
     uint16_t h;
     uint32_t face;
+    uint64_t seen;
     bool used;
 } AtlasEntry;
 
@@ -66,6 +68,10 @@ typedef enum LookupStatus {
 
 struct BloodAndroidTextAtlas {
     uint32_t dim, height, stride;
+    // The mask is reused one strip at a time, oldest first, so that a full
+    // atlas costs a few lines and not every line on the screen.
+    uint32_t strips, strip_h, strip_at;
+    uint64_t frame, pass, strip_pass[BLOOD_ATLAS_STRIPS];
     BloodAndroidTextAtlas *color;
     float scale;
     uint32_t scale_bits;
@@ -132,23 +138,41 @@ static uint64_t hash_run_key(uint32_t face, uint16_t size_milli, uint32_t scale_
     return h == 0uLL ? 1uLL : h;
 }
 
+// Neighbors in time stay neighbors in the texture, which keeps uploads short.
+static uint32_t strip_top(const BloodAndroidTextAtlas *a) {
+    uint32_t n = a->strips, i = a->strip_at;
+    return (i * 2u < n ? i * 2u : (n - i) * 2u - 1u) * a->strip_h;
+}
+
+static uint32_t strip_of(const BloodAndroidTextAtlas *a, uint32_t y) {
+    uint32_t at = y / a->strip_h;
+    return at % 2u == 0u ? at / 2u : a->strips - (at + 1u) / 2u;
+}
+
+static void start_strip(BloodAndroidTextAtlas *a) {
+    a->cursor_x = 1u;
+    a->shelf_y = strip_top(a) + 1u;
+    a->shelf_h = 0u;
+}
+
 static bool shelf_alloc(BloodAndroidTextAtlas *a, uint32_t w, uint32_t h,
                         uint32_t *out_x, uint32_t *out_y) {
     uint32_t limit = a->dim - 1u; // Reserve 1 px zero-alpha outer border on all 4 sides.
     uint32_t max_item = a->dim - 2u;
     if (w == 0u || h == 0u || w > max_item || h > max_item) return false;
 
+    uint32_t floor_y = strip_top(a) + a->strip_h - 1u;
     uint32_t cur_x = a->cursor_x;
     uint32_t row_y = a->shelf_y;
     uint32_t row_h = a->shelf_h;
     if (w > limit - cur_x) {
         uint32_t step = row_h + (row_h > 0u ? 1u : 0u);
-        if (step > a->height - 1u - row_y) return false;
+        if (step > floor_y - row_y) return false;
         row_y += step;
         cur_x = 1u;
         row_h = 0u;
     }
-    if (h > a->height - 1u - row_y) return false;
+    if (h > floor_y - row_y) return false;
 
     // Commit only after both dimensions fit so a failed probe never wastes the current shelf.
     a->cursor_x = (w < limit - cur_x) ? (cur_x + w + 1u) : limit;
@@ -236,7 +260,7 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
     uint32_t max_item = a->dim - 2u;
     if (bmp.width == 0u || bmp.height == 0u || (color ? !bmp.argb : !bmp.alpha)
         || !isfinite(bmp.advance_dp) || bmp.advance_dp < 0.0f
-        || bmp.width > max_item || bmp.height > a->height - 2u) {
+        || bmp.width > max_item || bmp.height > a->strip_h - 2u) {
         a->src.free_bitmap(&bmp);
         return LOOKUP_SKIP;
     }
@@ -462,7 +486,9 @@ static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
     if (a == NULL) return NULL;
 
     // Preserve the maximum shaped line width, even on wide displays.
-    a->height = color && dim > 1024u ? 1024u : dim;
+    a->height = !color ? blood_android_text_atlas_height(dim) : dim > 1024u ? 1024u : dim;
+    a->strips = color || a->height / BLOOD_ATLAS_STRIPS < 256u ? 1u : BLOOD_ATLAS_STRIPS;
+    a->strip_h = a->height / a->strips;
     a->stride = color ? 4u : 1u;
     a->pixels = calloc((size_t)dim * a->height, a->stride);
     set_channels(a, src->encoded);
@@ -498,9 +524,9 @@ void blood_android_text_atlas_destroy(BloodAndroidTextAtlas *a) {
 static void clear_plane(BloodAndroidTextAtlas *a) {
     if (a == NULL) return;
     memset(a->pixels, 0, (size_t)a->dim * a->height * a->stride);
-    a->cursor_x = 1u;
-    a->shelf_y = 1u;
-    a->shelf_h = 0u;
+    a->strip_at = 0u;
+    memset(a->strip_pass, 0, sizeof(a->strip_pass));
+    start_strip(a);
     a->dirty_top = 0u;
     a->dirty_bot = a->stride == 4u ? 0u : a->height;
     memset(a->entries, 0, sizeof(a->entries));
@@ -508,6 +534,72 @@ static void clear_plane(BloodAndroidTextAtlas *a) {
     a->key_used = 0u;
     memset(a->metrics, 0, sizeof(a->metrics));
     if (a->generation < UINT64_MAX) a->generation++;
+}
+
+static int by_place(const void *left, const void *right) {
+    const AtlasEntry *p = left, *q = right;
+    return p->y != q->y ? (p->y < q->y ? -1 : 1) : (p->x > q->x) - (p->x < q->x);
+}
+
+// Move on to the oldest strip. Runs that are still on the screen close ranks,
+// the others are forgotten. Returns whether this pass had already used the
+// strip, so quads made from it point at the wrong place.
+static bool take_strip(BloodAndroidTextAtlas *a) {
+    a->strip_at = (a->strip_at + 1u) % a->strips;
+    uint32_t top = strip_top(a), bot = top + a->strip_h;
+    size_t tail = a->src.encoded ? sizeof(uint32_t) : 0u, area = (size_t)a->strip_h * a->dim;
+    AtlasEntry *all = malloc((a->entry_count + 1u) * sizeof(*all));
+    uint8_t *keys = malloc(a->key_used + 1u), *old = malloc(area);
+    if (all == NULL || keys == NULL || old == NULL) {
+        free(all);
+        free(keys);
+        free(old);
+        clear_plane(a);
+        return true;
+    }
+    uint32_t stay = 0u, live = a->entry_count, used = 0u;
+    for (uint32_t i = 0u; i < BLOOD_ATLAS_HASH_CAP; ++i) {
+        const AtlasEntry *e = &a->entries[i];
+        if (!e->used) continue;
+        if (e->y < top || e->y >= bot) all[stay++] = *e;
+        else if (e->seen + 1u >= a->frame) all[--live] = *e;
+    }
+    qsort(all + live, a->entry_count - live, sizeof(*all), by_place);
+    memcpy(old, a->pixels + (size_t)top * a->dim, area);
+    memset(a->pixels + (size_t)top * a->dim, 0, area);
+    start_strip(a);
+    for (uint32_t i = live; i < a->entry_count; ++i) {
+        AtlasEntry e = all[i];
+        uint32_t x = 0u, y = 0u;
+        if (!shelf_alloc(a, e.w, e.h, &x, &y)) continue;
+        for (uint32_t row = 0u; row < e.h; ++row)
+            memcpy(a->pixels + (size_t)(y + row) * a->dim + x, old + (size_t)(e.y - top + row) * a->dim + e.x, e.w);
+        e.x = (uint16_t)x;
+        e.y = (uint16_t)y;
+        all[stay++] = e;
+    }
+    memset(a->entries, 0, sizeof(a->entries));
+    for (uint32_t i = 0u; i < stay; ++i) {
+        size_t len = all[i].key_len + tail;
+        memcpy(keys + used, a->key_arena + all[i].key_off, len);
+        all[i].key_off = used;
+        used += (uint32_t)len;
+        uint32_t at = (uint32_t)all[i].hash & BLOOD_ATLAS_HASH_MASK;
+        while (a->entries[at].used) at = (at + 1u) & BLOOD_ATLAS_HASH_MASK;
+        a->entries[at] = all[i];
+    }
+    memcpy(a->key_arena, keys, used);
+    a->key_used = used;
+    a->entry_count = stay;
+    free(all);
+    free(keys);
+    free(old);
+    if (top < a->dirty_top) a->dirty_top = top;
+    if (bot > a->dirty_bot) a->dirty_bot = bot;
+    bool stale = a->strip_pass[a->strip_at] == a->pass;
+    a->strip_pass[a->strip_at] = 0u;
+    if (a->generation < UINT64_MAX) a->generation++;
+    return stale;
 }
 
 void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a) {
@@ -564,6 +656,8 @@ bool blood_android_text_atlas_shape(
     float inv_dim = 1.0f / (float)a->dim;
     bool reset_mask = a->entry_count > 0u;
     bool reset_color = a->color && a->color->entry_count > 0u;
+    a->frame++;
+    a->pass++;
 
     uint32_t emitted = 0u;
     uint32_t base_n = 0u;
@@ -615,6 +709,22 @@ restart:
         BloodAndroidTextAtlas *plane = a;
         LookupStatus st = atlas_get_or_insert(
             a, face_slot, size_milli, text_bytes + byte_off, byte_len, tr->rgba, &entry, &plane);
+        bool stale = false;
+        for (uint32_t tries = 0u; st == LOOKUP_FULL && plane == a && a->strips > 1u && tries < a->strips; ++tries) {
+            if (a->strip_pass[(a->strip_at + 1u) % a->strips] == a->pass && !reset_mask) break;
+            if (take_strip(a)) stale = true;
+            st = atlas_get_or_insert(
+                a, face_slot, size_milli, text_bytes + byte_off, byte_len, tr->rgba, &entry, &plane);
+        }
+        if (stale) {
+            reset_mask = false;
+            a->pass++;
+            emitted = 0u;
+            base_n = 0u;
+            ov_n = 0u;
+            goto restart;
+        }
+        if (st == LOOKUP_FULL && plane == a && a->strips > 1u) continue;
         if (st == LOOKUP_FULL) {
             bool *allow_reset = plane == a ? &reset_mask : &reset_color;
             // If the visible lines alone fill a fresh color plane, repack at
@@ -632,6 +742,8 @@ restart:
             continue;
         }
         if (st != LOOKUP_OK) continue;
+        plane->entries[entry - plane->entries].seen = a->frame;
+        if (plane == a && a->strips > 1u) a->strip_pass[strip_of(a, entry->y)] = a->pass;
 
         // Keep the atlas key and font metrics at the declared point size.
         float zoom = ui_run_scale(tr);
@@ -722,8 +834,8 @@ bool blood_android_text_atlas_take_dirty(BloodAndroidTextAtlas *a,
     if (out_y1 != NULL) *out_y1 = 0u;
     if (a == NULL || a->dirty_bot <= a->dirty_top) return false;
     uint32_t top = a->dirty_top;
-    uint32_t bot = a->dirty_bot > a->dim ? a->dim : a->dirty_bot;
-    a->dirty_top = a->dim;
+    uint32_t bot = a->dirty_bot > a->height ? a->height : a->dirty_bot;
+    a->dirty_top = a->height;
     a->dirty_bot = 0u;
     if (out_y0 != NULL) *out_y0 = top;
     if (out_y1 != NULL) *out_y1 = bot;

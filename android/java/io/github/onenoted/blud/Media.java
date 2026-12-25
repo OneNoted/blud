@@ -39,7 +39,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 final class Media {
-    private static final int CAMERA = 1, PHOTOS = 2, FILES = 3, PAGE = 4, EDGE = 2000, PATIENCE = 20_000;
+    static final int CAMERA = 1;
+    private static final int PHOTOS = 2, FILES = 3, PAGE = 4, EDGE = 2000, PATIENCE = 20_000, FRESH = 20_000;
     private static final long LARGEST = 10_485_760, RAW = 134_217_728, PARCEL = 104_857_600, SAVED = 1_073_741_824, THRIFTY = 1_048_576;
     private static final List<String> KEPT = Arrays.asList("image/png", "image/jpeg", "image/webp", "image/gif");
     static volatile boolean thrift = true;
@@ -56,9 +57,16 @@ final class Media {
         return made;
     }
 
+    static void shoot(MainActivity on, boolean may) {
+        if (may) choose(on, 0);
+        else Shell.send(Shell.CHOSEN, "0");
+    }
+
     static void choose(MainActivity on, int what) {
         try {
-            if (what == 0) {
+            if (what == 0 && on.checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                on.requestPermissions(new String[] { android.Manifest.permission.CAMERA }, CAMERA);
+            } else if (what == 0) {
                 film = Attic.uri(new File(Attic.room(on), "photo-" + System.nanoTime() + ".jpg"));
                 Intent shoot = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(MediaStore.EXTRA_OUTPUT, film);
                 shoot.setClipData(ClipData.newRawUri(null, film));
@@ -192,7 +200,7 @@ final class Media {
     }
 
     static void take(Uri from) {
-        if (!"content".equals(from.getScheme()) || Attic.NAME.equals(from.getAuthority())) return;
+        if (!"content".equals(from.getScheme()) || Attic.name(Core.on).equals(from.getAuthority())) return;
         synchronized (picked) { picked.add(from); }
         Shell.send(Shell.CHOSEN, "1");
     }
@@ -290,14 +298,16 @@ final class Media {
     static void picture(Context on, int w, int h, String asked) {
         String[] parts = asked.split("\n", 3);
         if (on == null || parts.length < 3) return;
-        boolean big = parts[0].equals("1");
+        boolean big = parts[0].startsWith("1");
+        String room = parts[0].substring(1);
         hands.execute(() -> {
             try {
                 File here;
                 if (parts[2].startsWith("shot:")) here = shot(on, Long.parseLong(parts[2].substring(5)));
                 else {
-                    here = new File(Attic.room(on), "seen-" + Figures.mark(parts[1]));
-                    if (here.length() == 0) load(on, parts[2], here, big);
+                    here = new File(Attic.room(on), "seen-" + Figures.mark(room + parts[1]));
+                    boolean kept = here.length() > 0, stale = parts[1].startsWith("file\u0001") && System.currentTimeMillis() > here.lastModified() + FRESH;
+                    if (!kept || stale) try { load(on, parts[2], here, big); } catch (IOException none) { if (!kept) throw none; }
                 }
                 if (big) last = here;
                 pixels(ImageDecoder.createSource(here), parts[1], big, w, h);

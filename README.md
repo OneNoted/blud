@@ -9,11 +9,13 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 ## What it feels like
 
 - **You know who needs you.** The inbox on the left puts every request on top with a red stamp, and you can approve or answer it right there. Below are results you haven't read, with their first sentence, and what is being worked on right now. `Ctrl I` takes the keyboard there.
+- **You tell things apart before you read.** Each row shows its project's icon, the kind of agent, the branch, the pull request with its checks, and the lines changed. Group them by project, and give a project an icon that T3 Code shows as well. `Ctrl K` finds sessions, messages, projects and commands, also with a typing slip.
 - **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first.
-- **You can follow the work.** A light shows what the agent does right now, in words: thinking, running a command, paused, waiting for a limit to end. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
+- **You can follow the work.** A light shows what the agent does right now, in words: thinking, running a command, paused, waiting for a limit to end. Its thinking can be read in full, and nothing jumps while you read further up. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
 - **You arrange it by hand.** Drag tiles, stack them, pull their edges. Slide along full-height columns, as in [niri](https://github.com/niri-wm/niri), or press `Alt V` for a free canvas. `Alt F` gives one session the whole window.
 - **You read what changed beside the session.** `Alt E` shows this session's changes, the last turn's or everything uncommitted. Click a line and what you say about it goes into your reply with its file and line. Commit, push, pull and open a pull request from the same place. A commit takes only what this session changed, unless you tick more, and says what it will do first.
 - **You see the whole crew.** `Alt G` opens a session's sub-agents inside it, one lane each over time. The one you pick is right below, to read, to answer and to talk to.
+- **You know what you have left.** `Ctrl U` shows the limits of every account, when they reset and whether they run out before that, and what your agents used and cost by day, model and agent. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
 - **Agents can show you things.** Pictures, films, diagrams and maths sit in the message that brings them. A page an agent publishes is live inside its session, and so are the browser and the Android device it shares with you, which you can take over and give back.
 - **It's a real desktop app.** One small program, drawn on your GPU. A browser runs only while a page is on screen, shut off from your files, cookies and home network.
 
@@ -47,7 +49,7 @@ Just looking? `BLUD_DEMO=1 blud` opens it with made-up sessions and doesn't need
 <details>
 <summary>Build it yourself</summary>
 
-You need [Blood](https://blood-lang.org) 0.0.22, Rust's Cargo, Clang 19 or newer, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig.
+You need [Blood](https://blood-lang.org) 0.0.23, Rust's Cargo, Clang 19 or newer, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig.
 
 ```sh
 git clone https://github.com/OneNoted/blud
@@ -70,7 +72,7 @@ ANDROID_NDK_HOME=/path/to/android-ndk-r30 sh android/build.sh
 adb install dist/android/blud.apk
 ```
 
-Make a pairing link in T3 Code, at home, over Tailscale or with T3 Connect, and open or paste it on the phone.
+Then choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it shows. The code on T3 Code's own sharing page works too. It connects at home, over Tailscale or with T3 Connect, and several computers share one list.
 
 </details>
 
@@ -98,6 +100,7 @@ Make a pairing link in T3 Code, at home, over Tailscale or with T3 Connect, and 
 | `Ctrl Shift N` | Start a session and pick the project first. In the new session box `Ctrl Shift` with `M` `O` `A` `W` picks the model, its options, the access and the folder |
 | `Enter`, `Ctrl Enter` | Send now, or queue while an agent works. `Ctrl K` swaps the two. While an approval waits, `Enter` sends and leaves it open, `Ctrl Enter` declines it and says what you wrote. `Shift Enter` starts a new line |
 | `Ctrl .` | Stop the agent |
+| `Ctrl U` | Limits, costs and tokens. `C` and `T` switch between cost and tokens, `1` to `4` pick the time |
 | `Alt U`, `Alt I` | Next and previous project. With `Ctrl`, in the overview of every project, they carry the chosen session there |
 | `Alt B` | Back to where you were |
 | `Alt R`, `Alt C` | Change the column width, or bring the column to the middle |

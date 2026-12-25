@@ -49,6 +49,7 @@ pub enum Msg {
     Read(blud.reading.Act)
     Menu(blud.menu.Event)
     Shot(blud.attach.Act)
+    Dress(blud.dresser.Act)
     Notices
     Raise(str)
     Unhand
@@ -69,6 +70,8 @@ pub enum Msg {
     Work(blud.work.Act)
     Bar(blud.bars.Act)
     Blank(blud.blank.Act)
+    Usage(blud.usage.Act)
+    Share(blud.share.Act)
 }
 
 @derive(Eq)
@@ -106,6 +109,7 @@ pub enum Effect {
     Rest(str)
     Wake(str)
     Rights
+    Star { ticket: u64, instance: str, models: Vec<str>, on: bool, first: bool }
     Act { ticket: u64, act: blud.commands.Act }
     Report { ticket: u64, report: blud.commands.Report }
     Feedback { ticket: u64, session: str, reason: str }
@@ -126,6 +130,8 @@ pub enum Effect {
     Fly { ticket: u64, tag: str, payload: str }
     Recall(u64)
     Retry
+    Invite { serial: u64, reachable: bool }
+    Uninvite(str)
 }
 
 pub enum Want {
@@ -139,6 +145,8 @@ pub enum Want {
     Place(u64)
     Asset { key: str, big: bool }
     Quiet
+    Face { project: str, was: Option<blud.icons.Face> }
+    Star
     Told { tile: u64, words: str }
     Before { thread: str, acts: Vec<blud.commands.Act>, sends: Vec<Effect> }
     Report
@@ -185,10 +193,15 @@ pub struct Tile {
 }
 
 pub struct State {
+    pub shows: blud.transcript.Calls = .All
     pub look: blud.look.Look
     pub art: blud.art.Art = blud.art.Art {}
     pub sessions: Vec<blud.session.Session> = []
+    pub register: blud.register.Register = blud.register.Register.new()
     pub projects: Vec<blud.session.Project> = []
+    pub hosts: Vec<blud.hosts.Host> = []
+    pub at: str = ""
+    pub own: blud.hosts.Own = blud.hosts.Own {}
     pub lists: blud.session.Lists = blud.session.Lists {}
     pub desk: blud.desk.Desk = blud.desk.Desk.new()
     pub over: blud.overview.Overview = blud.overview.Overview {}
@@ -205,6 +218,8 @@ pub struct State {
     pub active: bool = true
     pub sized: bool = false
     pub now: i64 = 0
+    pub lags: i64 = 0
+    pub sorted: bool = false
     pub offset: i64 = 0
     pub titles: Map<str, str> = Map.new()
     pub left_at: i64 = 0
@@ -263,6 +278,10 @@ pub struct State {
     pub film: blud.demo.Film = blud.demo.Film {}
     pub blank: u64 = 0
     pub flights: Vec<blud.flight.Flight> = []
+    pub dress: Option<blud.dresser.Dress> = .None
+    pub usage: blud.usage.Usage = blud.usage.Usage {}
+    pub share: blud.share.Share = blud.share.Share {}
+    pub icons: blud.icons.Shelf = blud.icons.Shelf.new()
 }
 
 pub fn State.ticket(mut s: State) -> u64 {
@@ -300,6 +319,7 @@ pub fn State.remember(s: State) -> str {
         notes: s.told_notes()
         taste: s.taste.clone()
         held: blud.attach.held(s)
+        usage: s.usage.kept(s.host.limits)
     }.to_json()
 }
 
@@ -313,7 +333,7 @@ priv fn State.told_notes(s: State) -> Vec<blud.context.Record> {
 }
 
 pub fn State.recall(mut s: State, move m: blud.memory.Memory) {
-    let blud.memory.Memory { sent, flights, crews, desk, drafts, away, since, sidebar, notify, still, queues, client, kept, notes, taste, held, .. } = move m
+    let blud.memory.Memory { sent, flights, crews, desk, drafts, away, since, sidebar, notify, still, queues, client, kept, notes, taste, held, usage, .. } = move m
     s.work.editor = kept.editor.clone()
     for n in kept.titles { s.titles.insert(n.id.clone(), n.title.clone()) }
     s.work.kept = kept
@@ -334,21 +354,32 @@ pub fn State.recall(mut s: State, move m: blud.memory.Memory) {
     if s.sidebar.width == 292.0 { s.sidebar.width = blud.sidebar.WIDE }
     if since > 0 { s.since = since }
     blud.doubt.recall(mut s, sent)
+    blud.usage.recall(mut s, usage)
 }
 
 pub fn State.refresh(mut s: State) {
+    s.lags = 0
+    if !s.register.fits(s.sessions) { s.register.index(s.sessions) }
     blud.titles.dress(mut s)
     blud.kin.tend(mut s)
+    blud.icons.wish(mut s)
     s.lists = blud.session.Lists.of(s.sessions, s.now)
     blud.peek.tend(mut s)
     s.recount()
+    s.sorted = true
 }
 
 pub fn State.spoken(s: State, model: Option<blud.commands.Selection>, text: str) -> str {
     if model is .Some(m) && s.offers.model(m) is .Some(it) && it.wants(m) { blud.commands.urged(text) } else { text.clone() }
 }
 
-pub fn State.session(s: State, id: str) -> Option<u64> { s.sessions.find_index { x => x.id == id } }
+pub fn State.session(s: State, id: str) -> Option<u64> { s.register.find(s.sessions, id) }
+
+const LAG: i64 = 400
+
+pub fn State.stays_inside(s: State, n: blud.link.Note) -> bool { n is .Thread { id, items } && s.tiles.any({ t => t.session == id }) && items.all({ e => e is .Change { .. } | .Delta(_) }) }
+
+pub fn State.lag(mut s: State) { if s.lags == 0 { s.lags = s.now + LAG } }
 
 pub fn State.tile_at(s: State, id: u64) -> Option<u64> { s.tiles.find_index { t => t.id == id } }
 
@@ -498,7 +529,7 @@ pub fn Tile.box(t: Tile, focused: bool) -> blud.composer.Frame {
     let says = if focused && blud.menu.foot(t) == 0.0 { t.hint() } else { "" }
     if t.mute { return blud.composer.Frame { width: t.w - blud.look.PAD * 2.0 + 12.0, focused, placeholder: t.says.clone(), hint: t.thread.setup.model.clone(), shut: true } }
     let ghost = if t.offers_guess() { t.guess.clone() } else if t.asking.sheet.ghost != "" { t.asking.sheet.ghost.clone() } else if t.lost { "${blud.ask.LOST}, answer in your own words" } else if t.says != "" { t.says.clone() } else { "reply" }
-    blud.composer.Frame { width: t.w - blud.look.PAD * 2.0 + 12.0 - (if t.stops { STOP_ROOM } else { 0.0 }), most: 10, focused, placeholder: ghost, hint: says, tabs: t.offers_guess() }
+    blud.composer.Frame { width: t.w - blud.look.PAD * 2.0 + 12.0 - (if blud.menu.foot(t) == 0.0 { STOP_ROOM } else { 0.0 }), most: 10, focused, placeholder: ghost, hint: says, tabs: t.offers_guess() }
 }
 
 pub fn Tile.hint(t: Tile) -> str {
@@ -525,6 +556,11 @@ pub fn Tile.foot(t: Tile) -> f32 {
 pub fn Tile.room(t: Tile, _focused: bool = true) -> f32 { std.num.max(t.h - t.brow - t.foot(), 0.0) }
 
 pub fn Tile.columns(t: Tile) -> u64 { std.num.max((t.w - blud.look.PAD * 2.0 - blud.select.CODE) / blud.transcript.CELL + 0.01, 8.0).floor().to_u64() }
+
+pub fn Tile.turn(mut t: Tile, key: str) {
+    t.flow.toggle(t.thread, key)
+    t.flow.stuck = false
+}
 
 pub fn Tile.lay(mut t: Tile) { t.flow.follow(t.thread, t.columns()) }
 

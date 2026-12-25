@@ -115,6 +115,9 @@ final class BloodEditor extends EditText {
     }
 
     long fieldId() { return field; }
+
+    void hideKeyboard() { ime.hideSoftInputFromWindow(getWindowToken(), 0); }
+
     boolean password() { return kind == 2; }
 
     private void publish() {

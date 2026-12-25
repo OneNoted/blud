@@ -3,14 +3,16 @@ namespace blud.palette
 pub const ROWS: u64 = 12
 pub const WIDTH: f32 = 640.0
 
-const CELL: f32 = 7.306
-const LINE: f32 = 46.0
-const FOOT: f32 = 30.0
-const EDGE: f32 = 10.0
-const MARGIN: f32 = 96.0
+pub const ROW: f32 = 40.0
 
 @derive(Copy, Eq, Show)
-pub enum Group { Waiting, Recent, Session, Project, Action, Agent }
+pub enum Group { Waiting, Recent, Session, Project, Action, Agent, Message, Pull, Setting }
+
+@derive(Copy, Eq, Show)
+pub enum Stand { Needs, Working, New }
+
+@derive(Eq, Show)
+pub enum Cut { State(Stand), Agent(blud.icons.Agent), Host(str), Project(str) }
 
 @derive(Eq, Show)
 pub struct Entry {
@@ -22,6 +24,12 @@ pub struct Entry {
     pub hint: str = ""
     pub state: Option<blud.session.State> = .None
     pub used: i64 = 0
+    pub last: bool = false
+    pub session: str = ""
+    pub project: str = ""
+    pub agent: blud.icons.Agent = .Other
+    pub host: str = ""
+    pub icon: str = ""
 }
 
 @derive(Eq, Show)
@@ -34,6 +42,7 @@ pub enum Event {
     Press(u64)
     Wheel { dy: f32, room: u64 }
     Hold
+    Sift(Cut)
 }
 
 @derive(Eq, Show)
@@ -51,6 +60,8 @@ pub struct Palette {
     pub top: u64 = 0
     pub entries: Vec<Entry> = []
     pub rows: Vec<Row> = []
+    pub cuts: Vec<Cut> = []
+    pub sieve: Vec<Cut> = []
     own: u64 = 0
     slack: f32 = 0.0
 }
@@ -59,7 +70,7 @@ pub struct Palette {
 priv enum Only { All, Actions, Projects }
 
 @derive(Copy)
-priv struct Rank { row: u64, band: u64, score: i64 }
+priv struct Rank { row: u64, kind: u64, band: u64, score: i64 }
 
 priv fn section(g: Group) -> u64 {
     match g {
@@ -69,8 +80,45 @@ priv fn section(g: Group) -> u64 {
         .Project => 3
         .Agent => 4
         .Session => 5
+        .Message => 6
+        .Pull => 7
+        .Setting => 8
     }
 }
+
+priv fn kind(g: Group) -> u64 {
+    match g {
+        .Waiting | .Recent | .Session => 0
+        .Message => 1
+        .Project => 2
+        .Pull => 3
+        .Agent => 4
+        .Action => 5
+        .Setting => 6
+    }
+}
+
+pub fn stand(state: blud.session.State) -> Option<Stand> {
+    match state {
+        .Needs(_) => .Some(.Needs)
+        .Working | .Held => .Some(.Working)
+        .Fresh | .Failed | .Limited => .Some(.New)
+        _ => .None
+    }
+}
+
+priv fn Cut.same(a: Cut, b: Cut) -> bool { (a is .State(_) && b is .State(_)) || (a is .Agent(_) && b is .Agent(_)) || (a is .Host(_) && b is .Host(_)) || (a is .Project(_) && b is .Project(_)) }
+
+priv fn Cut.keeps(c: Cut, e: Entry) -> bool {
+    match c {
+        .State(s) => e.state is .Some(k) && stand(k) == .Some(s)
+        .Agent(a) => e.agent == a
+        .Host(h) => e.host == h
+        .Project(p) => e.project == p
+    }
+}
+
+pub fn Palette.keeps(p: Palette, e: Entry) -> bool { p.sieve.is_empty() || (e.session != "" && p.sieve.all({ c => c.keeps(e) })) }
 
 priv fn line(mut text: str) {
     for i in 0..text.len() {
@@ -90,7 +138,7 @@ priv fn flat(mut e: Entry) {
 
 priv fn settle(move given: Vec<Entry>) -> Vec<Entry> {
     given.sort_by { a, b =>
-        let by_group = section(a.group).cmp(section(b.group))
+        let by_group = (if a.last { 1 } else { section(a.group) * 2 }).cmp(if b.last { 1 } else { section(b.group) * 2 })
         if !(by_group is .Equal) || a.group is .Waiting { by_group } else { b.used.cmp(a.used) }
     }
     let seen: Set<str> = Set.new()
@@ -117,12 +165,14 @@ priv fn split(query: str) -> (Only, str) {
     (.All, move q)
 }
 
-priv fn Palette.hunting(p: Palette) -> bool { split(p.query).1 != "" }
+pub fn Palette.hunting(p: Palette) -> bool { split(p.query).1 != "" }
+
+priv fn hides(e: Entry, asked: bool) -> bool { !asked && !e.last && e.id.starts_with("i:") }
 
 priv fn allows(only: Only, g: Group) -> bool {
     match only {
         .All => true
-        .Actions => g is .Action
+        .Actions => g is .Action | .Setting
         .Projects => g is .Project
     }
 }
@@ -160,6 +210,51 @@ priv fn mark(mut into: Vec<u64>, more: Vec<u64>) {
     into.sort()
 }
 
+priv fn slips(word: str, other: str) -> Option<u64> {
+    let (a, b) = (std.bytes.of_str(word), std.bytes.of_str(other))
+    let most: u64 = if a.len() >= 8 { 2 } else { 1 }
+    if a.len() < 4 || b.len() + most < a.len() || (a[0] != b[0] && (a.len() < 5 || b.len() < 2 || a[0] != b[1])) { return .None }
+    let wide = std.num.min(b.len(), a.len() + most)
+    let older: Vec<u64> = []
+    let old: Vec<u64> = [n for n in 0..wide + 1]
+    for i in 1..=a.len() {
+        let now: Vec<u64> = Vec.with_capacity(wide + 1)
+        now.push(i)
+        for j in 1..=wide {
+            let cost: u64 = if a[i - 1] == b[j - 1] { 0 } else { 1 }
+            let best = std.num.min(std.num.min(old[j] + 1, now[j - 1] + 1), old[j - 1] + cost)
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] { best = std.num.min(best, older[j - 2] + 1) }
+            now.push(best)
+        }
+        older = move old
+        old = move now
+    }
+    let (best, at) = (old[wide], wide)
+    for j in a.len() - most..=wide { if old[j] < best || (old[j] == best && j > at) {
+        best = old[j]
+        at = j
+    } }
+    if best <= most { .Some(at) } else { .None }
+}
+
+priv fn nearly(word: str, hay: str) -> Option<Vec<u64>> {
+    if word.len() < 4 || hay == "" { return .None }
+    let low = std.text.ascii_lower_str(hay)
+    let want = std.text.ascii_lower_str(word)
+    let at: u64 = 0
+    while at < low.len() {
+        if !std.text.is_ascii_alnum(low.byte(at)) && low.byte(at) < 128 {
+            at += 1
+            continue
+        }
+        let end = at
+        while end < low.len() && (std.text.is_ascii_alnum(low.byte(end)) || low.byte(end) >= 128) { end += 1 }
+        if slips(want, low[at..end]) is .Some(long) { return .Some([k for k in at..at + long]) }
+        at = end
+    }
+    .None
+}
+
 priv fn judge(mut m: fuzzy.Matcher, words: Vec<str>, whole: str, e: Entry, mut row: Row) -> Option<(u64, i64)> {
     let band: u64 = 1
     let score: i64 = 0
@@ -168,9 +263,15 @@ priv fn judge(mut m: fuzzy.Matcher, words: Vec<str>, whole: str, e: Entry, mut r
             score += hit.score
             mark(mut row.title, hit.positions)
         } else if find(mut m, word, e.place) is .Some(hit) {
-            band = 2
+            band = std.num.max(band, 2)
             score += hit.score
             mark(mut row.place, hit.positions)
+        } else if nearly(word, e.title) is .Some(at) {
+            band = 3
+            mark(mut row.title, at)
+        } else if nearly(word, e.place) is .Some(at) {
+            band = 3
+            mark(mut row.place, at)
         } else {
             return .None
         }
@@ -179,22 +280,32 @@ priv fn judge(mut m: fuzzy.Matcher, words: Vec<str>, whole: str, e: Entry, mut r
     .Some((band, score))
 }
 
-priv fn Palette.rank(mut p: Palette) {
+pub fn Palette.rank(mut p: Palette) {
     let (only, rest) = split(p.query)
     let words = std.text.split_whitespace(rest)
     let whole = std.text.lower(rest)
     let m = fuzzy.Matcher.new(.Insensitive)
     let found: Vec<Row> = []
     let ranks: Vec<Rank> = []
+    let tops: [(u64, i64); 7] = [(9, 0), (9, 0), (9, 0), (9, 0), (9, 0), (9, 0), (9, 0)]
     for i in 0..p.own {
-        if !allows(only, p.entries[i].group) { continue }
+        if !allows(only, p.entries[i].group) || !p.keeps(p.entries[i]) || hides(p.entries[i], !words.is_empty()) { continue }
         let row = Row { entry: i }
         let .Some(got) = judge(mut m, words, whole, p.entries[i], mut row) else { continue }
-        ranks.push(Rank { row: found.len(), band: got.0, score: got.1 })
+        let k = kind(p.entries[i].group)
+        if got.0 < tops[k].0 || (got.0 == tops[k].0 && got.1 > tops[k].1) { tops[k] = got }
+        ranks.push(Rank { row: found.len(), kind: k, band: got.0, score: got.1 })
         found.push(move row)
     }
     if !words.is_empty() {
         ranks.sort_by { a, b =>
+            if a.kind != b.kind {
+                let (x, y) = (tops[a.kind], tops[b.kind])
+                let by_top = x.0.cmp(y.0)
+                if !(by_top is .Equal) { return by_top }
+                let by_score = y.1.cmp(x.1)
+                return if by_score is .Equal { a.kind.cmp(b.kind) } else { by_score }
+            }
             let by_band = a.band.cmp(b.band)
             if by_band is .Equal { b.score.cmp(a.score) } else { by_band }
         }
@@ -226,7 +337,7 @@ pub fn Palette.found(mut p: Palette, asked: str, move late: Vec<Entry>) -> Act {
     if !p.open || asked == "" || asked != p.asks() { return .Nothing }
     let before = p.rows.len()
     for e in move late {
-        if p.rows.any({ r => p.entries[r.entry].id == e.id }) { continue }
+        if !p.keeps(e) || p.rows.any({ r => p.entries[r.entry].id == e.id }) { continue }
         flat(mut e)
         p.rows.push(Row { entry: p.entries.len(), late: true, title: blud.hunt.lit(e.title, asked) })
         p.entries.push(move e)
@@ -285,9 +396,9 @@ priv fn first(p: Palette, room: u64) -> u64 {
 priv fn Palette.wheel(mut p: Palette, dy: f32, room: u64) -> Act {
     if p.rows.len() <= room { return .Nothing }
     p.slack += dy
-    let steps = (p.slack / blud.look.ROW).to_i64()
+    let steps = (p.slack / ROW).to_i64()
     if steps == 0 { return .Nothing }
-    p.slack -= steps.to_f32() * blud.look.ROW
+    p.slack -= steps.to_f32() * ROW
     let was = first(p, room)
     let last = (p.rows.len() - room).to_i64()
     let top = std.num.clamp(was.to_i64() + steps, 0, last).to_u64()
@@ -304,210 +415,47 @@ pub fn Palette.take(mut p: Palette, move e: Event) -> Act {
         .Press(row) => p.run(row, false)
         .Wheel { dy, room } => p.wheel(dy, room)
         .Hold => .Nothing
+        .Sift(c) => p.sift(c)
     }
+}
+
+pub fn Palette.sift(mut p: Palette, c: Cut) -> Act {
+    let had = p.sieve.contains(c)
+    p.sieve.retain { o => !o.same(c) }
+    if !had { p.sieve.push(c.clone()) }
+    p.entries.truncate(p.own)
+    p.chosen = 0
+    p.top = 0
+    p.slack = 0.0
+    p.rank()
+    .Changed
 }
 
 pub fn field(root: ui.Id) -> ui.Id { root.child("palette").child("place").child("panel").child("query") }
 
 pub fn Palette.hold<M>(p: Palette, mut cmds: ui.Cmds<M>, root: ui.Id) { if p.open { cmds.focus(field(root)) } }
 
-priv fn label(p: Palette, row: Row) -> str {
-    if row.late { return "in messages" }
-    match p.entries[row.entry].group {
-        .Waiting => "needs you"
-        .Recent => if p.hunting() { "sessions" } else { "recent" }
-        .Session => "put away"
-        .Agent => "agents"
-        .Project => "projects"
-        .Action => "actions"
-    }
+test "a slip of the finger still finds it" {
+    assert slips("setings", "settings") == .Some(8) && slips("migrte", "migrate") == .Some(7) && slips("teh", "the") is .None
+    assert slips("uplaod", "uploads") == .Some(6) && slips("billing", "building") is .None && slips("lint", "list") is .Some(_)
+    assert slips("word", "sword") is .None && slips("harbour", "h") is .None
+    assert nearly("sesion", "Migrate the session table") == .Some([12, 13, 14, 15, 16, 17, 18])
+    assert nearly("abc", "abd") is .None && nearly("zebra", "Fix login redirect") is .None
 }
 
-@derive(Eq, Show)
-pub struct Span { pub text: str, pub lit: bool }
-
-pub fn spans(text: str, marks: Vec<u64>, room: u64) -> Vec<Span> {
-    let shown = ui.tokens.fit(text, room, .Right)
-    let kept = if shown == text { shown.len() } else { shown.len() - std.num.min(shown.len(), 3) }
-    let out: Vec<Span> = []
-    let at: u64 = 0
-    while at < shown.len() {
-        let next = std.text.cluster_bounded(shown, at, shown.len()).end
-        let lit = at < kept && marks.contains(at)
-        let n = out.len()
-        if n > 0 && out[n - 1].lit == lit { out[n - 1].text.push(shown[at..next]) } else { out.push(Span { text: shown[at..next].clone(), lit }) }
-        at = next
-    }
-    out
-}
-
-priv fn say<M>(mut v: ui.View<M>, key: str, words: str, face: u8, size: f32, color: ui.Color) {
-    v.text(key, words, v.style(blud.look.ink(face, size, color)))
-}
-
-priv fn cells_in(wide: f32, size: f32) -> u64 { (wide / (CELL * size / 13.0)).floor().to_u64() }
-
-priv fn letters<M>(mut v: ui.View<M>, key: str, text: str, marks: Vec<u64>, wide: f32, quiet: ui.Color, full: ui.Color) {
-    let off = v.style(blud.look.ink(blud.look.SIDE, 13.0, quiet))
-    let on = v.style(blud.look.ink(blud.look.SIDE_STRONG, 13.0, full))
-    let parts = spans(text, marks, cells_in(wide + 0.5, 13.0))
-    v.row(key, ui.Box { w: .Fixed(wide), align: .Center }) { mut v =>
-        for i in 0..parts.len() { v.text("$i", parts[i].text, if parts[i].lit { on } else { off }) }
-    }
-}
-
-pub fn fit_row(title: str, state: str, place: str, wide: f32) -> (str, str, str) {
-    let room = cells_in(wide - 20.0, 13.0)
-    let after = if state == "" { 0 } else { state.str_width() + 2 }
-    let least = std.num.min(title.str_width(), room * 2 / 5)
-    let far = if place != "" && least + after + place.str_width() + 3 <= room { place.str_width() + 3 } else { 0 }
-    let said = if after > 0 && least + after <= room { state.clone() } else { "" }
-    let left = room - std.num.min(room, far + (if said == "" { 0 } else { after }))
-    let name = if title.str_width() <= left { title.clone() } else { ui.tokens.fit(title, std.num.max(left, 2) - 1, .Right) }
-    (name, said, if far > 0 { place.clone() } else { "" })
-}
-
-priv fn cells<M>(mut v: ui.View<M>, p: Palette, row: Row, on: bool, look: blud.look.Look, wide: f32) {
-    let e = p.entries[row.entry]
-    let faint = if on { look.quiet } else { look.faint }
-    let (title, state, place) = fit_row(e.title, e.note, if e.hint != "" { e.hint } else if wide < 440.0 && e.note != "" { "" } else { e.place }, wide)
-    let full = title.str_width().to_f32() * CELL
-    letters(mut v, "title", title, row.title, full, if p.hunting() { look.quiet } else { look.text }, look.text)
-    if state != "" { v.row("state", ui.Box { w: .Hug, align: .Center, pad: ui.Insets { left: 2.0 } }) { mut v => say(mut v, "t", state, blud.look.SIDE, 13.0, if e.state is .Some(k) && !(k is .Seen | .Quiet) { blud.mark.tone(look, k) } else { faint }) } }
-    v.space()
-    if place == "" { return }
-    if e.hint == "" { letters(mut v, "place", place, row.place, place.str_width().to_f32() * CELL, faint, look.text) } else { say(mut v, "key", place, blud.look.SIDE, 13.0, faint) }
-}
-
-priv fn list<M>(mut v: ui.View<M>, p: Palette, look: blud.look.Look, wide: f32, room: u64, send: (move Event) -> M) {
-    let top = first(p, room)
-    let margin = if wide < 360.0 { 0.0 } else { MARGIN }
-    if p.rows.len() > room {
-        let step = room.to_f32() * blud.look.ROW / p.rows.len().to_f32()
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: wide + 3.0, y: top.to_f32() * step, w: 2.0, h: room.to_f32() * step }, fill: look.line })
-    }
-    let said = ""
-    for n in top..std.num.min(top + room, p.rows.len()) {
-        let on = n == p.chosen
-        let name = label(p, p.rows[n])
-        let style = v.style(ui.Style {
-            radius: blud.look.RADIUS
-            bg: .Some(if on { look.selected } else { look.panel })
-            hover_bg: .Some(if on { look.selected } else { ui.Color.mix_srgb(look.panel, look.selected, 0.5) })
-            pad: ui.Insets.xy(10.0, 0.0)
-        })
-        v.row_ix(n, ui.Box { h: .Fixed(blud.look.ROW), align: .Center }) { mut v =>
-            if margin > 0.0 {
-                v.row("name", ui.Box { w: .Fixed(margin), pad: ui.Insets { left: 8.0 } }) { mut v =>
-                    if name != said { say(mut v, "t", name, blud.look.SIDE, 13.0, look.faint) }
-                }
-            }
-            v.row("row", ui.Box { h: .Fill, align: .Center, gap: 8.0, style }) { mut v =>
-                v.on_click(send(.Press(n)))
-                cells(mut v, p, p.rows[n], on, look, wide - margin)
-            }
-        }
-        said = name
-    }
-}
-
-priv fn does(p: Palette) -> str {
-    if p.rows.is_empty() { return "escape closes" }
-    let e = p.entries[p.rows[p.chosen].entry]
-    if e.id.starts_with("z:") { return "enter brings it back" }
-    match e.group {
-        .Action => "enter runs it"
-        .Project => "enter opens it"
-        _ => "enter opens, ctrl enter opens beside"
-    }
-}
-
-priv fn nothing(p: Palette) -> (str, str) {
-    let (only, rest) = split(p.query)
-    let hint = match only {
-        .All => if rest == "" { "sessions, projects and actions show up as you add them" } else { "try fewer letters, > for actions or # for projects" }
-        .Actions => "try fewer letters, or take away the > to search everything"
-        .Projects => "try fewer letters, or take away the # to search everything"
-    }
-    let kind = match only {
-        .All => "nothing"
-        .Actions => "no action"
-        .Projects => "no project"
-    }
-    (if rest == "" { "$kind here yet" } else { "$kind matches $rest" }, hint)
-}
-
-priv fn empty<M>(mut v: ui.View<M>, p: Palette, look: blud.look.Look) {
-    let (what, hint) = nothing(p)
-    v.col("empty", ui.Box { pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 14.0 }, gap: 4.0 }) { mut v =>
-        say(mut v, "what", ui.tokens.fit(what, 80, .Right), blud.look.SIDE_STRONG, 13.0, look.text)
-        say(mut v, "hint", hint, blud.look.SIDE, 13.0, look.quiet)
-    }
-}
-
-const KEYS: [(ui.KeyIn, ui.Mods); 12] = [
-    (.Escape, ui.Mods {}),
-    (.Char(107), ui.Mods { cmd: true }),
-    (.Enter, ui.Mods {}),
-    (.Enter, ui.Mods { cmd: true }),
-    (.Down, ui.Mods {}),
-    (.Up, ui.Mods {}),
-    (.Tab, ui.Mods {}),
-    (.Tab, ui.Mods { shift: true }),
-    (.PageDown, ui.Mods {}),
-    (.PageUp, ui.Mods {}),
-    (.Home, ui.Mods { cmd: true }),
-    (.End, ui.Mods { cmd: true }),
-]
-
-pub fn draw<M>(mut v: ui.View<M>, p: Palette, look: blud.look.Look, send: (move Event) -> M) {
-    if !p.open { return }
-    let vw = v.width()
-    let vh = v.height()
-    let wide = std.num.max(std.num.min(WIDTH, vw - 32.0), 120.0)
-    let room = std.num.clamp(((vh - LINE - FOOT - EDGE * 4.0) / blud.look.ROW).to_i64(), 1, ROWS.to_i64()).to_u64()
-    let tall = LINE + room.to_f32() * blud.look.ROW + FOOT + EDGE * 2.0
-    let above = std.num.max(std.num.min(vh * 0.14, (vh - tall) * 0.5), EDGE)
-    let dim = v.style(ui.Style { overlay: true, bg: .Some(look.desk.with_alpha(0.66)) })
-    let panel = v.style(ui.Style { pad: ui.Insets.all(EDGE), ..blud.look.sheet(look) })
-    let field = v.style(ui.Style { bg: .Some(look.panel), radius: blud.look.RADIUS, font: ui.Font.sized(17.0, blud.look.SIDE), color: .Some(if p.query == "" { look.faint } else { look.text }), caret_ink: .Some(look.text), pad: ui.Insets.xy(8.0, 5.0) })
-    v.stack("palette", ui.Box { h: .Fill, style: dim }) { mut v =>
-        v.rect("away", ui.Box { h: .Fill })
-        v.on_click(send(.Key { key: .Escape, mods: ui.Mods {} }))
-        v.decorative()
-        v.col("place", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: above } }) { mut v =>
-            v.col("panel", ui.Box { w: .Fixed(wide), style: panel }) { mut v =>
-                v.describe_dialog()
-                for k in KEYS { v.key(k.0, k.1, send(.Key { key: k.0, mods: k.1 })) }
-                v.field("query", "find a session, project or action", p.query, ui.FieldSpec { h: .Fixed(LINE - EDGE), style: field }) { move t => send(.Typed(move t)) }
-                v.spacer("gap", .Fill, .Fixed(EDGE))
-                if p.rows.is_empty() { empty(mut v, p, look) } else {
-                    v.col("rows", ui.Box {}) { mut v => list(mut v, p, look, wide - EDGE * 2.0, room, send) }
-                }
-                v.row("foot", ui.Box { h: .Fixed(FOOT), align: .End, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 2.0 } }) { mut v =>
-                    say(mut v, "go", ui.tokens.fit(does(p), cells_in(wide - 32.0, 12.0), .Right), blud.look.SIDE, 12.0, look.faint)
-                    v.space()
-                    if wide >= 560.0 { say(mut v, "how", "> actions, # projects", blud.look.SIDE, 12.0, look.faint) }
-                }
-            }
-            v.on_input { move e =>
-                match e.kind {
-                    .Wheel { dy, .. } => .Send(send(.Wheel { dy, room }))
-                    .Down { .. } => .Send(send(.Hold))
-                    _ => .Pass
-                }
-            }
-        }
-    }
-}
-
-test "a row keeps its state after the title and drops the place first" {
-    assert fit_row("Fix login redirect", "done 09:41", "harbour web", 500.0) == ("Fix login redirect", "done 09:41", "harbour web")
-    assert fit_row("Fix login redirect", "done 09:41", "harbour web", 260.0) == ("Fix login redirect", "done 09:41", "")
-    let (name, state, _) = fit_row("Move every invoice and credit note to the new ledger", "needs approval", "harbour api", 300.0)
-    assert state == "needs approval" && name.str_width() < 24 && name.str_width() > 10
-    for w in 4..80u64 {
-        let (a, b, c) = fit_row("Move every invoice and credit note", "working 4 min", "harbour api", w.to_f32() * 10.0)
-        assert (a.str_width() + b.str_width() + c.str_width()).to_f32() * CELL <= w.to_f32() * 10.0
-    }
+test "filters keep to what they say and add up" {
+    let p = Palette.show([
+        Entry { id: "a", group: .Recent, title: "one", session: "a", project: "web", agent: .Codex, state: .Some(.Working) }
+        Entry { id: "b", group: .Recent, title: "two", session: "b", project: "web", agent: .Claude, state: .Some(.Fresh) }
+        Entry { id: "c", group: .Action, title: "three" }
+    ])
+    let _ = p.sift(.Project("web"))
+    assert p.rows.len() == 2
+    let _ = p.sift(.State(.Working))
+    assert p.rows.len() == 1 && p.entries[p.rows[0].entry].id == "a"
+    let _ = p.sift(.State(.New))
+    assert p.sieve.len() == 2 && p.entries[p.rows[0].entry].id == "b"
+    let _ = p.sift(.State(.New))
+    let _ = p.sift(.Project("web"))
+    assert p.sieve.is_empty() && p.rows.len() == 3
 }
