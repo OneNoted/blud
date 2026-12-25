@@ -1,0 +1,231 @@
+namespace blud.terminal
+
+priv fn read_key(c: std.json.Cursor) -> Key fails { std.json.Bad } {
+    Key { thread: c.field("threadId")?.as_str()?, id: c.field("terminalId")?.as_str()? }
+}
+
+priv fn summary(c: std.json.Cursor) -> Summary fails { std.json.Bad } {
+    Summary { key: read_key(c)?, label: c.str_or("label", "")?, state: c.str_or("status", "")?, busy: c.bool_or("hasRunningSubprocess", false)?, pid: c.u64_or("pid", 0) ?? 0 }
+}
+
+pub fn Hub.remove(mut h: Hub, key: Key) {
+    h.list.retain { t => t.key != key }
+    if h.at(key) is .Some(i) {
+        for row in h.screens[i].rows { h.spent.push(row.image) }
+        let _ = try h.screens.swap_remove(i)
+    }
+    if h.group(key.thread) is .Some(g) && h.groups[g].id == key.id {
+        h.groups[g].id = ""
+        h.groups[g].empty = true
+    }
+}
+
+pub fn Hub.metadata(mut h: Hub, one: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(one)
+    match c.field("type")?.as_str()? {
+        "snapshot" => {
+            let all = c.field("terminals")?
+            let list: Vec<Summary> = []
+            while all.next_elem()? is .Some(t) { list.push(summary(t)?) }
+            let missing = [t.key.clone() for t in h.list if !list.any({ item => item.key == t.key })]
+            for key in missing {
+                if h.at(key) is .Some(i) && h.screens[i].generation != "" { h.remove(key) }
+            }
+            h.list = move list
+            h.began = 0
+            h.loaded = true
+            h.why = ""
+        }
+        "upsert" => {
+            let t = summary(c.field("terminal")?)?
+            if h.summary(t.key) is .Some(i) { h.list[i] = move t } else { h.list.push(move t) }
+        }
+        "remove" => h.remove(read_key(c)?)
+        _ => {}
+    }
+}
+
+pub fn Screen.attach(p: Screen, cwd: str, tree: str, instance: str, size: vt.GridSize) -> str {
+    let body = "{${p.key.fields()},\"maxHistoryBytes\":$HISTORY,\"supportsSnapshotSequenceState\":true"
+    if p.generation != "" && !p.restart {
+        body.push(",\"afterSequence\":${p.sequence},\"sessionGeneration\":${std.json.encode(p.generation)}")
+    }
+    if !p.read_only {
+        if cwd != "" { body.push(",\"cwd\":${std.json.encode(cwd)}") }
+        if tree != "" { body.push(",\"worktreePath\":${std.json.encode(tree)}") }
+        if instance != "" { body.push(",\"providerInstanceId\":${std.json.encode(instance)}") }
+        if p.restart { body.push(",\"restartIfNotRunning\":true") }
+        else if p.generation != "" { body.push(",\"resume\":true") }
+        if p.root != "" {
+            body.push(",\"env\":{\"T3CODE_PROJECT_ROOT\":${std.json.encode(p.root)}")
+            if tree != "" { body.push(",\"T3CODE_WORKTREE_PATH\":${std.json.encode(tree)}") }
+            body.push("}")
+        }
+        if p.stop { body.push(",\"stopOnSettle\":true") }
+        if p.generation == "" || p.restart { body.push(",\"cols\":${size.cols},\"rows\":${size.rows}") }
+    }
+    body.push("}")
+    body
+}
+
+priv fn step(mode: u64, b: u8) -> u64 {
+    if b == 27 { return 1 }
+    if mode == 0 || b == 24 || b == 26 { return 0 }
+    match mode {
+        1 => match b {
+            91 => 3
+            93 => 6
+            80 => 4
+            88 | 94 | 95 => 5
+            _ if b < 32 || b == 127 => 1
+            _ if b < 48 => 2
+            _ => 0
+        }
+        2 if b >= 48 && b != 127 => 0
+        3 if b >= 64 && b < 127 => 0
+        6 if b == 7 => 0
+        _ => mode
+    }
+}
+
+priv fn skip(mut state: u64, text: str, start: u64) -> str {
+    let at = start
+    while state != 0 && at < text.len() {
+        let b = text.byte(at)
+        if b == 27 && at + 1 < text.len() {
+            if text.byte(at + 1) == 92 { at += 2 }
+            state = 0
+            break
+        }
+        state = step(state, b)
+        at += 1
+    }
+    while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    text[at..text.len()].clone()
+}
+
+pub fn retained(history: str, max: u64, mut state: u64) -> str {
+    if history.len() <= max { return history.clone() }
+    let from = history.len() - max
+    let at = from
+    while at > 0 && history.byte(at - 1) != 27 { at -= 1 }
+    if at > 0 {
+        state = 1
+        for i in at..from { state = step(state, history.byte(i)) }
+    }
+    skip(mut state, history, from)
+}
+
+priv fn code(c: std.json.Cursor) -> str {
+    if (try c.field("exitCode")) is .Ok(v) && (try v.as_i64()) is .Ok(n) { return "$n" }
+    if (try c.field("exitSignal")) is .Ok(v) && (try v.as_i64()) is .Ok(n) { return "signal $n" }
+    ""
+}
+
+priv fn dimensions(c: std.json.Cursor, fallback: vt.GridSize) -> vt.GridSize {
+    vt.GridSize.new(std.num.clamp(c.u64_or("rows", fallback.rows) ?? fallback.rows, 1, 500),
+        std.num.clamp(c.u64_or("cols", fallback.cols) ?? fallback.cols, 1, 1000))
+}
+
+priv fn Screen.reset(mut p: Screen, size: vt.GridSize) {
+    p.term = machine(size)
+    p.frame = vt.Snapshot.empty()
+    p.stale = true
+    p.sequence_state = 0
+    p.pressed = .None
+    p.paste = ""
+    p.waiting = false
+    p.queue.clear()
+    p.epoch += 1
+}
+
+pub fn Screen.event(mut p: Screen, one: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(one)
+    let kind = c.field("type")?.as_str()?
+    if kind == "snapshot" || kind == "restarted" || kind == "started" {
+        let x = c.field("snapshot")?
+        if read_key(x)? != p.key { return }
+        let generation = x.str_or("sessionGeneration", "")?
+        let size = dimensions(x, p.term.size())
+        let incremental = x.bool_or("incremental", false)? && generation != "" && generation == p.generation
+        if !incremental {
+            p.reset(size)
+        } else if size != p.term.size() { p.term.resize(size.rows, size.cols) }
+        if generation != p.generation || p.restart { p.sent = .None }
+        p.generation = move generation
+        p.sequence = x.u64_or("sequence", 0)?
+        p.pid = x.u64_or("pid", 0) ?? 0
+        p.status = x.str_or("status", "running")?
+        p.code = code(x)
+        p.error = x.str_or("error", "")?
+        p.connected = true
+        p.restart = false
+        p.started = 0
+        p.replay = true
+        let history = x.str_or("history", "")?
+        p.pending = if incremental && p.sequence_state != 0 { skip(mut p.sequence_state, history, 0) } else { retained(history, HISTORY, mut p.sequence_state) }
+        p.sequence_state = x.u64_or("historySequenceState", p.sequence_state)? & 7
+    } else {
+        if read_key(c)? != p.key { return }
+        let seq = c.u64_or("sequence", 0)?
+        if seq > 0 && seq <= p.sequence { return }
+        if seq > 0 { p.sequence = seq }
+        p.replay = false
+        match kind {
+            "output" => {
+                let data = c.field("data")?.as_str()?
+                p.pending = if p.sequence_state == 0 { move data } else { skip(mut p.sequence_state, data, 0) }
+            }
+            "activity" => {
+                let size = dimensions(c, p.term.size())
+                if size != p.term.size() { p.term.resize(size.rows, size.cols) }
+            }
+            "cleared" => {
+                let size = p.term.size()
+                p.reset(size)
+                p.generation = ""
+                p.pending = c.str_or("pendingControlSequence", "")?
+            }
+            "exited" => { p.status = "exited"
+                p.code = code(c) }
+            "closed" => p.status = "closed"
+            "error" => { p.status = "error"
+                p.error = c.str_or("message", "terminal could not start")? }
+            _ => {}
+        }
+    }
+    p.changed = true
+}
+
+pub fn Screen.feed(mut p: Screen, budget: u64) -> str {
+    let out = ""
+    let events: Vec<vt.Event> = []
+    let left = budget
+    while left > 0 {
+        if p.offset >= p.pending.len() {
+            p.pending = ""
+            p.offset = 0
+            if p.backlog.is_empty() { break }
+            let one = p.backlog.remove(0) ?? break
+            if (try p.event(one)).is_err() { p.error = "could not read terminal output" }
+            left -= 1
+            continue
+        }
+        let end = p.pending.floor_char_boundary(std.num.min(p.pending.len(), p.offset + std.num.max(4, left)))
+        p.term.feed_str(p.pending[p.offset..end])
+        left -= std.num.min(end - p.offset, left)
+        p.offset = end
+        p.changed = true
+        p.term.drain_events(mut events)
+        for e in events {
+            if !p.replay && e is .Reply(b) { out.push(b.to_str() ?? "") }
+            if e is .PaletteChanged { .. } { p.stale = true }
+        }
+    }
+    if p.offset == p.pending.len() { p.pending = ""
+        p.offset = 0 }
+    if p.changed { p.refresh() }
+    out
+}
+
+pub fn Screen.caught_up(p: Screen) -> bool { p.offset >= p.pending.len() && p.backlog.is_empty() }

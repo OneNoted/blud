@@ -1,0 +1,195 @@
+namespace blud.pulls
+
+pub fn from_session(s: blud.State, session: str, url: str) -> Option<Ref> {
+    let n = s.session(session)?
+    let project = s.sessions[n].project.clone()
+    for w in s.sessions[n].linked {
+        if w.url == url && !w.issue && w.host != "" && w.repository != "" {
+            return .Some(Ref { project, host: w.host.clone(), repo: w.repository.clone(), number: std.num.parse_u64(w.number) ?? return .None, url: url.clone() })
+        }
+    }
+    let parts = url.split("/")
+    if parts.len() < 7 || !(parts[0] is "https:" | "http:") { return .None }
+    for i in 5..parts.len() {
+        if parts[i] is "pull" | "pulls" | "merge_requests" | "pull-requests" && i + 1 < parts.len() {
+            let end = if parts[i - 1] == "-" { i - 1 } else { i }
+            let number = std.num.parse_u64(parts[i + 1].split("?")[0]) ?? return .None
+            return .Some(Ref { project, host: parts[2].clone(), repo: std.text.join(parts.slice(3, end), "/"), number, url: url.clone() })
+        }
+    }
+    .None
+}
+
+pub fn msg(owner: u64, move act: Act) -> blud.Msg { .Pull { owner, act } }
+
+pub fn page_id(owner: u64) -> ui.Id { ui.key("root").child("pulls").index(owner).child("page") }
+
+pub fn focus(owner: u64) -> ui.Id { page_id(owner).child("field").child("text") }
+
+pub fn Panel.focus(p: Panel) -> ui.Id {
+    if p.editor() || p.list() { focus(p.owner) } else { page_id(p.owner).child(p.back()).child("button") }
+}
+
+pub fn frame(w: f32, list: bool) -> blud.composer.Frame {
+    blud.composer.Frame { width: w, focused: true, most: if list { 1 } else { 4 }, placeholder: if list { "project:  is:  by:  or words" } else { "write a comment" } }
+}
+
+priv fn remember(mut p: Pulls, k: u64) {
+    let .Some(a) = p.panels[k].plan else { return }
+    let name = draft_key(p.panels[k].key, a)
+    if p.panels[k].draft.is_blank() { let _ = p.drafts.shift_remove(name) }
+    else { p.drafts.insert(name, p.panels[k].draft.text.clone()) }
+}
+
+pub const CLIP: u64 = 9_000_000_000
+
+pub fn paste(mut s: blud.State, owner: u64, text: str) {
+    let k = s.pulls_page.index(owner) ?? return
+    s.due.touch(s.now)
+    if s.pulls_page.panels[k].list() { s.pulls_page.query.write(text); s.pulls_page.at = 0.0 }
+    else if s.pulls_page.panels[k].editor() { s.pulls_page.panels[k].draft.write(text); remember(mut s.pulls_page, k) }
+}
+
+pub fn send(mut s: blud.State, k: u64) {
+    let .Some(a) = s.pulls_page.panels[k].plan.clone() else { return }
+    let key = s.pulls_page.panels[k].key.clone()
+    if !may(s, a) { return s.pulls_page.panels[k].note = "this connection does not allow that action" }
+    if s.pulls_page.busy(key) || !allows(s.pulls_page.panels[k], a) || (a.verb == "merge" && !s.pulls_page.panels[k].sure) { return }
+    let body = s.pulls_page.panels[k].draft.text.clone()
+    if a.writes() && (body.trim() == "" && a.verb != "approve" || body.len() > 65_536) { return }
+    if !(s.net is .Open) { return s.pulls_page.panels[k].note = "offline. your draft is here" }
+    let extra = if a.verb == "prepare" { field(s.pulls_page.panels[k].read("detail"), "workspaceRoot") } else { "" }
+    let owner = s.pulls_page.panels[k].owner
+    s.pulls_page.panels[k].note = ""
+    queue(mut s, Job { owner, key, method: method(a), extra, action: .Some(a), body })
+}
+
+priv fn tab(mut s: blud.State, k: u64, name: str) {
+    s.pulls_page.panels[k].tab = name.clone()
+    s.pulls_page.panels[k].at = 0.0
+    s.pulls_page.panels[k].note = ""
+    s.pulls_page.panels[k].file = .None
+    refresh(mut s, k)
+}
+
+priv fn open(mut s: blud.State, owner: u64, move key: Ref, mut cmds: ui.Cmds<blud.Msg>) {
+    recall(mut s)
+    if owner > 0 {
+        if !(blud.panes.tab(s, owner) is .Pull) { blud.panes.choose(mut s, owner, .Pull) }
+        s.inbox.keys = false
+    } else { s.pulls_page.open = true }
+    let k = s.pulls_page.index(owner) ?? {
+        s.pulls_page.panels.push(Panel { owner })
+        s.pulls_page.panels.len() - 1
+    }
+    if s.pulls_page.panels[k].key != key { s.pulls_page.panels[k] = Panel { owner, key } }
+    refresh(mut s, k)
+    if owner > 0 { s.settle_in(mut cmds) }
+    if !s.hand.on { let to = s.pulls_page.panels[k].focus(); blud.work.aim(mut s, to, mut cmds) }
+}
+
+pub fn on(mut s: blud.State, owner: u64, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    if act is .Text(_) | .Edit { .. } { s.due.touch(s.now) }
+    if !s.hand.on && owner > 0 && !(act is .Roll { .. }) && s.desk.focused() != .Some(owner) { let _ = s.desk.focus_tile(owner) }
+    if act is .Open { return open(mut s, 0, Ref {}, mut cmds) }
+    if act is .From { session, url } {
+        if from_session(s, session, url) is .Some(key) { return open(mut s, owner, key, mut cmds) }
+        if blud.open.web(url) { s.out.push(.Browse(url.clone())) }
+        return
+    }
+    let k = s.pulls_page.index(owner) ?? return
+    if !s.hand.on && !(act is .Edit { .. } | .Roll { .. }) { s.lands = ui.Id.none() }
+    let list = s.pulls_page.panels[k].list()
+    let more = act is .Next
+    match move act {
+        .Read(key) => open(mut s, owner, move key, mut cmds)
+        .Tab(name) => tab(mut s, k, name)
+        .Back => {
+            if s.pulls_page.panels[k].sure { return s.pulls_page.panels[k].sure = false }
+            if s.pulls_page.panels[k].plan.is_some() {
+                s.pulls_page.panels[k].plan = .None
+                s.pulls_page.panels[k].note = ""
+                return
+            }
+            if s.pulls_page.panels[k].file.is_some() { return tab(mut s, k, "files") }
+            if s.pulls_page.panels[k].tab is "labels" | "reviewers" | "sessions" { return tab(mut s, k, "actions") }
+            if !list && owner == 0 { return open(mut s, 0, Ref {}, mut cmds) }
+            if owner == 0 { s.pulls_page.open = false } else { blud.panes.choose(mut s, owner, .Talk) }
+            s.settle_in(mut cmds)
+        }
+        .Roll { by, most } => {
+            if list { s.pulls_page.at = std.num.clamp(s.pulls_page.at + by, 0.0, most) }
+            else if s.pulls_page.panels[k].plan.is_some() { s.pulls_page.panels[k].plan_at = std.num.clamp(s.pulls_page.panels[k].plan_at + by, 0.0, most) }
+            else { s.pulls_page.panels[k].at = std.num.clamp(s.pulls_page.panels[k].at + by, 0.0, most) }
+        }
+        .Edit { event, w } => {
+            if event.kind is .Key { key, .. } && key is .Escape { return cmds.send(msg(owner, .Back)) }
+            let f = frame(w, list)
+            let result = if list { s.pulls_page.query.on(event, f) } else { s.pulls_page.panels[k].draft.on(event, f) }
+            match result {
+                .Enter => cmds.focus(focus(owner))
+                .Copy(t) => s.out.push(.Copy(t))
+                .Paste | .PasteWords => s.out.push(.PasteWords(CLIP + owner))
+                .Send | .SendOther => if !list { paste(mut s, owner, "\n") }
+                _ => {}
+            }
+            if list { s.pulls_page.at = 0.0 } else { remember(mut s.pulls_page, k) }
+        }
+        .Text(words) => {
+            if list { s.pulls_page.query = blud.composer.Draft.of(words); s.pulls_page.at = 0.0 }
+            else if s.pulls_page.panels[k].editor() { s.pulls_page.panels[k].draft = blud.composer.Draft.of(words); remember(mut s.pulls_page, k) }
+        }
+        .Replies { thread, cursor } => {
+            let key = s.pulls_page.panels[k].key.clone()
+            queue(mut s, Job { owner, key, method: "threadComments", extra: cursor, body: thread })
+        }
+        .Refresh | .Next => {
+            s.pulls_page.panels[k].note = ""
+            if more { refresh(mut s, k, .More) }
+            else {
+                let key = s.pulls_page.panels[k].key.clone()
+                queue(mut s, Job { owner, key, method: "invalidate" })
+            }
+        }
+        .File(i) => {
+            if i >= s.pulls_page.panels[k].changes.patch.files.len() { return }
+            s.pulls_page.panels[k].changes.patch.ink(i)
+            s.pulls_page.panels[k].file = .Some(i)
+            s.pulls_page.panels[k].at = 0.0
+        }
+        .Plan(a) => {
+            if !allows(s.pulls_page.panels[k], a) || s.pulls_page.busy(s.pulls_page.panels[k].key) { return }
+            let name = draft_key(s.pulls_page.panels[k].key, a)
+            s.pulls_page.panels[k].draft = blud.composer.Draft.of(s.pulls_page.drafts.get_cloned_str(name) ?? "")
+            s.pulls_page.panels[k].note = ""
+            s.pulls_page.panels[k].sure = false
+            if a.writes() { blud.work.aim(mut s, focus(owner), mut cmds) }
+            let viewed = a.verb is "view" | "unview"
+            s.pulls_page.panels[k].plan_at = 0.0
+            s.pulls_page.panels[k].plan = .Some(a)
+            if viewed { send(mut s, k) }
+        }
+        .Confirm => s.pulls_page.panels[k].sure = true
+        .Send => send(mut s, k)
+        .Visit(to) => if blud.open.web(to) { s.out.push(.Browse(to)) }
+        .Session(id) => {
+            s.pulls_page.open = false
+            let _ = blud.menu.fetch(mut s, id)
+            cmds.send(.Open(id))
+        }
+        .Start => {
+            let c = s.pulls_page.panels[k].read("prepared")
+            let path = field(c, "worktreePath")
+            let branch = field(c, "branch")
+            if path == "" || branch == "" { return }
+            let project = s.pulls_page.panels[k].key.project.clone()
+            s.pulls_page.open = false
+            blud.start.open_in(mut s, project)
+            s.sheet.choice.tree = false
+            s.sheet.choice.path = path
+            s.sheet.choice.branch = branch
+            s.settle_in(mut cmds)
+        }
+        _ => {}
+    }
+}

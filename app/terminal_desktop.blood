@@ -1,0 +1,211 @@
+namespace blud.terminal
+
+pub fn scripts(s: blud.State, thread: str) -> Vec<Script> {
+    let n = s.session(thread) ?? return []
+    let i = s.projects.find_index({ p => p.id == s.sessions[n].project }) ?? return []
+    let p = s.projects[i]
+    if s.offers.settings != "" {
+        if (try resolve(std.json.Cursor.new(s.offers.settings), p)) is .Ok(all) { return all.clone() }
+    }
+    p.scripts.clone()
+}
+
+pub fn read_scripts(items: std.json.Cursor) -> Vec<Script> fails { std.json.Bad } {
+    let all = items
+    let out: Vec<Script> = []
+    while all.next_elem()? is .Some(one) {
+        out.push(Script { raw: std.text.from_utf8_lossy(one.raw()?), name: one.str_or("name", "")?, command: one.str_or("command", "")?, stop: one.bool_or("stopOnSettle", false)? })
+    }
+    out
+}
+
+priv fn resolve(c: std.json.Cursor, p: blud.session.Project) -> Vec<Script> fails { std.json.Bad } {
+    let settings = c.field("settings")?
+    if settings.opt_field("projectSettingsOverrides")? is .Some(projects) && projects.opt_field(p.id)? is .Some(project) && project.opt_field("defaultProjectScripts")? is .Some(list) {
+        return read_scripts(list)?
+    }
+    if !settings.bool_or("projectSettingsFolded", false)? {
+        if settings.opt_field("projectScriptOverrides")? is .Some(older) && older.get_field(p.id)? is .Some(list) {
+            if list.kind()? is .Array { return read_scripts(list)? }
+        } else if !p.scripts.is_empty() { return p.scripts.clone() }
+    }
+    if settings.opt_field("defaultProjectScripts")? is .Some(fallback) { return read_scripts(fallback)? }
+    []
+}
+
+pub fn keys(mut v: ui.View<blud.Msg>, s: blud.State) -> bool {
+    let tile = s.desk.focused() ?? return false
+    if s.over.open || s.palette.open || s.settings != .Closed || s.sheet.open || s.menu.open is .Some(_) || s.usage.open { return false }
+    let toggle = blud.Msg.Pane(.Choose { id: tile, tab: .Terminal })
+    v.key(.Char { ch: 'j' }, ui.Mods { cmd: true }, toggle.clone())
+    v.key(.Char { ch: 't' }, ui.Mods { opt: true }, toggle.clone())
+    active(s, tile)
+}
+
+pub fn hear(s: blud.State, tile: u64, e: ui.InputEvent) -> ui.Reply<blud.Msg> {
+    if e.kind is .Key { key, .. } && key is .Char { ch } {
+        if !e.mods.shift && ((e.mods.cmd && !e.mods.opt && ch == 'j') || (e.mods.opt && !e.mods.cmd && ch == 't')) {
+            return .Send(.Pane(.Choose { id: tile, tab: .Terminal }))
+        }
+        if e.mods.cmd {
+            if ch == 'f' || ch == 'F' { return .Send(.Terminal { tile, act: .Find }) }
+            if e.mods.shift {
+                if ch == 'c' || ch == 'C' { return .Send(.Terminal { tile, act: .Copy }) }
+                if ch == 'v' || ch == 'V' { return .Send(.Terminal { tile, act: .Paste("") }) }
+                if ch == 'k' || ch == 'K' { return .Send(.Find) }
+            }
+        }
+    }
+    if e.kind is .Focus | .Blur | .Mods | .Composing { .. } { return .Take }
+    .Send(.Terminal { tile, act: .Input(e.clone()) })
+}
+
+pub fn on(mut s: blud.State, tile: u64, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    if a is .Run(_) | .Scripts && blud.panes.tab(s, tile) != .Terminal {
+        blud.panes.choose(mut s, tile, .Terminal)
+        s.arrange()
+    }
+    let thread = s.desk.session(tile).to_owned()
+    if thread == "" { return }
+    if a is .Edit(.Name(_)) | .Edit(.Command(_)) { return act(mut s, thread, a) }
+    if !(a is .Input(e) && e.kind is .Move | .Up { .. } | .Wheel { .. } | .Cancel) {
+        let _ = s.desk.focus_tile(tile)
+        s.inbox.keys = false
+        s.terminal.typing = tile
+        s.typing = 0
+        cmds.focus(blud.scene.view_id())
+    }
+    if a is .Paste("") { return s.out.push(.PasteWords(tile)) }
+    act(mut s, thread, a)
+    if a is .Attach {
+        blud.panes.choose(mut s, tile, .Talk)
+        s.settle_in(mut cmds)
+    }
+}
+
+priv fn action(mut v: ui.View<blud.Msg>, s: blud.State, tile: u64, label: str, move a: Act, hint: str = "", lit: bool = false, tip: str = "") {
+    let style = v.style(ui.Style { bg: if lit { .Some(s.look.selected) } else { .None }, hover_bg: .Some(s.look.raised), radius: 4.0 })
+    v.row(label, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style }) { mut v =>
+        v.on_click(.Terminal { tile, act: a.clone() })
+        v.text("label", label, v.style(blud.look.ink(blud.look.SIDE, 13.0, if lit { s.look.text } else { s.look.quiet })))
+    }
+    blud.tip.on(mut v, s, if tip != "" { tip.clone() } else { label.clone() }, hint)
+}
+
+priv fn tabs(mut v: ui.View<blud.Msg>, s: blud.State, tile: u64, thread: str, w: f32) {
+    let items = [t.key.id.clone() for t in s.terminal.list if t.key.thread == thread]
+    let id = if s.terminal.group(thread) is .Some(n) { s.terminal.groups[n].id.clone() } else { "" }
+    let index = items.find_index({ item => item == id }) ?? 0
+    let count = std.num.max(1, (std.num.max(w - 194.0, 0.0) / 108.0).floor().to_u64())
+    let from = if items.len() <= count { 0u64 } else { std.num.min(index, items.len() - count) }
+    v.row("tabs", ui.Box { w: .Fixed(w), h: .Fixed(BAR), pad: ui.Insets.xy(6.0, 0.0), align: .Center, gap: 2.0 }) { mut v =>
+        if from > 0 { action(mut v, s, tile, "‹", .Switch(items[from - 1].clone()), "", false, "previous terminal") }
+        for k in from..std.num.min(from + count, items.len()) {
+            let key = Key { thread: thread.clone(), id: items[k].clone() }
+            let name = s.terminal.label(key)
+            let label = if name == "terminal" && items.len() > 1 { "term ${k + 1}" } else { ui.tokens.fit(name, if w < 360.0 { 9 } else { 13 }, .Right) }
+            v.col_at("terminal", k, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                action(mut v, s, tile, label, .Switch(key.id.clone()), "", key.id == id, name)
+            }
+        }
+        if from + count < items.len() { action(mut v, s, tile, "›", .Switch(items[from + count].clone()), "", false, "next terminal") }
+        if s.host.may("terminal:operate") {
+            blud.panes.button(mut v, s, "plus", "new terminal", "", .Terminal { tile, act: .New })
+            v.space()
+            action(mut v, s, tile, "scripts", .Scripts, "ctrl shift k")
+            if id != "" { blud.panes.button(mut v, s, "x", "close terminal", "", .Terminal { tile, act: .Close }) }
+        }
+    }
+}
+
+priv fn note(mut v: ui.View<blud.Msg>, s: blud.State, text: str, ink: ui.Color) {
+    v.text("note", text, v.style(blud.look.ink(blud.look.SIDE, 13.0, ink)))
+}
+
+priv fn foot(mut v: ui.View<blud.Msg>, s: blud.State, tile: u64, p: Screen, w: f32) {
+    v.row("status", ui.Box { w: .Fill, h: .Fixed(FOOT), pad: ui.Insets.xy(10.0, 0.0), gap: 4.0, align: .Center }) { mut v =>
+        if p.asking || p.paste != "" {
+            note(mut v, s, if p.asking { "close this terminal?" } else { "paste multiple lines or controls?" }, s.look.amber)
+            v.space()
+            action(mut v, s, tile, "cancel", .Cancel, "esc")
+            action(mut v, s, tile, if p.asking { "close" } else { "paste" }, .Confirm, "", true)
+        } else if p.finding {
+            let query = if p.query == "" { "find in terminal" } else { ui.tokens.fit(p.query, 24, .Left) }
+            note(mut v, s, "$query▏  ${p.matches} found", s.look.text)
+            v.space()
+            action(mut v, s, tile, "prev", .Next(true), "shift enter")
+            action(mut v, s, tile, "next", .Next(false), "enter")
+            action(mut v, s, tile, "done", .Cancel, "esc")
+        } else if p.term.selection() is .Some(_) {
+            action(mut v, s, tile, "copy", .Copy, "ctrl shift c")
+            if s.tile_at(tile) is .Some(i) && blud.attach.writes(s.tiles[i]) {
+                action(mut v, s, tile, "add to reply", .Attach, "", true)
+            } else { note(mut v, s, "answer first to add to a reply", s.look.quiet) }
+        } else {
+            let text = status(s, p)
+            let trouble = p.error != "" || p.status == "error"
+            let cols = std.num.max(8.0, (w - 108.0) / 7.0).floor().to_u64()
+            note(mut v, s, ui.tokens.fit(text, cols, .Right), if trouble { s.look.red } else if text == "busy" { s.look.amber } else { s.look.quiet })
+            if trouble { blud.tip.on(mut v, s, text, "") }
+            v.space()
+            if p.status == "exited" || trouble {
+                if s.host.may("terminal:operate") { action(mut v, s, tile, "restart", .Restart, "", true) } else { action(mut v, s, tile, "retry", .Retry) }
+            } else if p.connected {
+                if w >= 390.0 { v.text("size", "${p.term.cols()} × ${p.term.rows()}", v.style(blud.look.ink(blud.look.SIDE, 12.0, s.look.faint))) }
+                blud.panes.button(mut v, s, "search", "find in terminal", "ctrl f", .Terminal { tile, act: .Find })
+                if s.host.may("terminal:operate") {
+                    action(mut v, s, tile, "paste", .Paste(""), "ctrl shift v")
+                    action(mut v, s, tile, "clear", .Clear)
+                }
+            }
+        }
+    }
+}
+
+pub fn empty(s: blud.State) -> str {
+    if !s.host.may("terminal:read") { "terminal access is off" }
+    else if !(s.net is .Open) { "offline" }
+    else if s.terminal.why != "" { s.terminal.why.clone() }
+    else if !s.terminal.loaded { "opening terminal" }
+    else if !s.host.may("terminal:operate") { "no terminal to view" }
+    else { "no open terminals" }
+}
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State, pane: blud.panes.Pane) {
+    let tile = pane.id
+    let thread = s.desk.session(tile).to_owned()
+    let a = pane.detail
+    let w = a.w
+    let h = std.num.max(1.0, a.h - BAR - FOOT)
+    let style = v.style(ui.Style { clip_children: true, bg: .Some(s.look.code) })
+    v.col_at("shell", tile, blud.sidebar.at(a.x, a.y, w, a.h)) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(a.h), style }) { mut v =>
+            tabs(mut v, s, tile, thread, w)
+            if s.terminal.group(thread) is .Some(g) && s.terminal.groups[g].scripts {
+                v.scroll("scripts", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 6.0), gap: 6.0 }) { mut v =>
+                    menu(mut v, s, tile, thread, g)
+                }
+            } else if s.host.may("terminal:read") && s.terminal.current(thread) is .Some(i) {
+                let p = s.terminal.screens[i]
+                v.row("margin", ui.Box { w: .Fill, h: .Fixed(h), pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    v.stack("screen", ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
+                        if !v.is_probe { display(mut v, p, s.look, s.terminal.text_size(p, PT), active(s, tile)) }
+                    }
+                    v.on_input() { move e =>
+                        if e.kind is .Move && p.pressed is .None && p.term.modes().mouse_tracking is .None { return .Pass }
+                        if e.kind is .Down { .. } | .Move | .Up { .. } | .Cancel | .Wheel { .. } { return .Send(.Terminal { tile, act: .Input(move e) }) }
+                        .Pass
+                    }
+                }
+                foot(mut v, s, tile, p, w)
+            } else {
+                v.col("empty", ui.Box { w: .Fill, pad: ui.Insets.xy(14.0, 14.0), gap: 8.0 }) { mut v =>
+                    note(mut v, s, empty(s), s.look.quiet)
+                    if s.terminal.why != "" { action(mut v, s, tile, "try again", .Retry) }
+                    else if !(s.net is .Open) || !s.host.may("terminal:read") { blud.panes.button(mut v, s, "refresh-cw", "reconnect", "", .Retry) }
+                    else if s.terminal.loaded && s.host.may("terminal:operate") { action(mut v, s, tile, "new terminal", .New) }
+                }
+            }
+        }
+    }
+}

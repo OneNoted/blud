@@ -1,0 +1,185 @@
+namespace blud.pulls
+
+pub const DIFF: str = "/api/pull-requests/diff"
+
+pub fn may(s: blud.State, a: Action) -> bool {
+    if !s.host.may("orchestration:read") { return false }
+    if a.verb is "link" | "watch" | "unwatch" { return s.host.may("orchestration:operate") }
+    s.host.may("source-control:write") && (a.verb != "prepare" || s.host.may("orchestration:operate"))
+}
+
+pub fn allows(p: Panel, a: Action) -> bool {
+    let c = p.read("detail")
+    let e = p.entry()
+    let caps = sub(c, "capabilities")
+    let can = sub(c, "viewerPermissions")
+    let review = sub(caps, "review")
+    let open = e.state == "open"
+    let verb = a.verb
+    if e.key.number != p.key.number || e.key.repo != p.key.repo || a.sha != "" && a.sha != e.sha { return false }
+    match verb {
+        "comment" => flag(caps, "comment") && flag(can, "comment")
+        "reply" => flag(review, "reply") && flag(can, "comment")
+        "resolve" | "unresolve" => flag(review, "resolve") && flag(can, "resolve")
+        "inline" => open && flag(can, "comment") && flag(review, "inlineComment") && names(can, "verdicts").contains("comment") && names(review, "verdicts").contains("comment")
+        "approve" | "request-changes" => open && !e.mine() && !e.draft && names(can, "verdicts").contains(verb) && names(review, "verdicts").contains(verb)
+        "reviewer" => open && flag(can, "requestReviewers") && flag(sub(caps, "reviewers"), "request") && flag(sub(caps, "reviewers"), "listCandidates")
+        "label" => flag(caps, "labels") && (can.bool_or("labels", true) ?? false)
+        "view" | "unview" => field(caps, "viewedFiles") != ""
+        "link" | "unwatch" => a.target != ""
+        "watch" => open && a.target != ""
+        "prepare" => field(c, "workspaceRoot") != ""
+        _ => {
+            if !names(caps, "actions").contains(verb) || !names(can, "actions").contains(verb) { return false }
+            match verb {
+                "merge" => e.ready() && e.sha != "" && names(caps, "mergeMethods").contains(a.kind) && flag(sub(c, "mergeCapabilities"), a.kind)
+                "ready" => open && e.draft
+                "draft" => open && !e.draft
+                "close" => open
+                "reopen" => e.state == "closed"
+                "update-branch" => open && field(c, "baseComparison") == "behind" && e.merge == "mergeable" &&
+                    names(caps, "updateMethods").contains(a.kind) && names(can, "updateMethods").contains(a.kind)
+                _ => false
+            }
+        }
+    }
+}
+
+pub fn method(a: Action) -> str {
+    match a.verb {
+        "reply" => "replyToThread"
+        "comment" => "comment"
+        "approve" | "request-changes" | "inline" => "submitReview"
+        "resolve" | "unresolve" => "setThreadResolution"
+        "label" => "setLabels"
+        "reviewer" => "requestReviewers"
+        "view" | "unview" => "setFilesViewed"
+        "watch" | "unwatch" | "link" => "thread"
+        "prepare" => "resolvePullRequest"
+        _ => "runAction"
+    }
+}
+
+priv fn position(mut w: std.json.Writer, a: Action) {
+    w.field_str("path", a.target)
+    if a.was != "" { w.field_str("oldPath", a.was) }
+    w.field_object("position") { mut w =>
+        w.field_str("kind", a.kind)
+        if a.old > 0 { w.field_u64("oldLine", a.old) }
+        if a.line > 0 { w.field_u64("newLine", a.line) }
+        if a.kind == "context" { w.field_str("side", "right") }
+    }
+}
+
+priv fn put(mut w: std.json.Writer, a: Action, body: str) {
+    match a.verb {
+        "reply" | "comment" => {
+            if a.verb == "reply" { w.field_str("threadId", a.target) }
+            w.field_str("body", body)
+        }
+        "resolve" | "unresolve" => {
+            w.field_str("threadId", a.target)
+            w.field_bool("resolved", a.verb == "resolve")
+        }
+        "reviewer" => {
+            w.field_array("reviewers") { mut w => w.object { mut w =>
+                w.field_str("kind", a.kind)
+                w.field_str("id", a.target)
+            } }
+            w.field_bool("requested", true)
+        }
+        "label" => {
+            w.field_array("labels") { mut w => w.str(a.target) }
+            w.field_bool("applied", a.kind == "add")
+        }
+        "view" | "unview" => w.field_array("files") { mut w => w.object { mut w =>
+            w.field_str("path", a.target)
+            w.field_bool("viewed", a.verb == "view")
+            if a.sha != "" { w.field_str("revision", a.sha) }
+        } }
+        "inline" | "approve" | "request-changes" => {
+            let line = a.verb == "inline"
+            if a.sha != "" { w.field_str("expectedHeadSha", a.sha) }
+            w.field_str("verdict", if line { "comment" } else { a.verb })
+            w.field_str("body", if line { "" } else { body })
+            w.field_array("comments") { mut w =>
+                if line { w.object { mut w =>
+                    position(mut w, a)
+                    w.field_str("body", body)
+                } }
+            }
+        }
+        _ => {
+            w.field_str("action", a.verb)
+            if a.verb == "merge" {
+                w.field_str("expectedHeadSha", a.sha)
+                w.field_str("mergeMethod", a.kind)
+            }
+            if a.verb == "update-branch" { w.field_str("updateMethod", a.kind) }
+        }
+    }
+}
+
+priv fn reference(mut w: std.json.Writer, key: Ref) {
+    w.field_str("host", key.host)
+    w.field_str("repository", key.repo)
+    w.field_u64("number", key.number)
+}
+
+pub fn call(j: Job) -> blud.commands.Call needs { std.sys.Random } fails { std.os.Errno } {
+    if j.method == "invalidate" {
+        return blud.commands.read("pullRequests.invalidate") { mut w =>
+            if j.key.number > 0 { w.field_object("reference") { mut w =>
+                w.field_str("projectId", j.key.project)
+                reference(mut w, j.key)
+            } }
+        }
+    }
+    if j.method == "thread" && j.action is .Some(a) {
+        let link = a.verb == "link"
+        return blud.commands.command(if link { "thread.pull-request.link" } else { "thread.pull-request.watch" }, a.target) { mut w =>
+            reference(mut w, j.key)
+            if link {
+                w.field_str("source", "manual")
+                w.field_str("url", j.key.url)
+            } else {
+                w.field_bool("watching", a.verb == "watch")
+                if a.verb == "watch" { w.field_str("until", "checks") }
+            }
+        }?
+    }
+    if j.method is "preparePullRequestThread" | "resolvePullRequest" {
+        return blud.commands.read("git.${j.method}") { mut w =>
+            w.field_str("cwd", j.extra)
+            w.field_str("reference", j.key.url)
+            if j.method == "preparePullRequestThread" { w.field_str("mode", "worktree") }
+        }
+    }
+    if j.method == "list" {
+        return blud.commands.read("pullRequests.list") { mut w =>
+            w.field_str("state", "all")
+            w.field_str("involvement", "all")
+            w.field_u64("limit", 100)
+            if j.extra != "" {
+                let cursors = std.json.Cursor.new(j.extra)
+                w.field_object("cursors") { mut w =>
+                    while (cursors.next_field() ?? .None) is .Some(f) {
+                        let name = f.key_str() ?? continue
+                        let value = f.value.as_str() ?? continue
+                        w.field_str(name, value)
+                    }
+                }
+            }
+        }
+    }
+    blud.commands.read(if j.method == "diff" { DIFF.clone() } else { "pullRequests.${j.method}" }) { mut w =>
+        w.field_str("projectId", j.key.project)
+        reference(mut w, j.key)
+        if j.method == "threadComments" {
+            w.field_str("threadId", j.body)
+            w.field_str("cursor", j.extra)
+        }
+        if j.method == "diff" && j.extra != "" { w.field_str("cursor", j.extra) }
+        if j.action is .Some(a) { put(mut w, a, j.body) }
+    }
+}

@@ -1,0 +1,308 @@
+namespace blud.projects
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Folder, Make, Clone, Rename, Remove }
+
+@derive(Eq)
+pub enum Act { Add, Edit(str), Choose(Mode), Path(str), Into(str), Remote(str), Submit, Cancel, Close, Scroll(f32) }
+
+@derive(Copy, Eq, Show)
+pub enum Task { Browse, Create, Rename, Remove, Clone, Cancel, Retry }
+
+@derive(Eq, Show)
+pub struct Job {
+    pub task: Task
+    pub id: str = ""
+    pub path: str = ""
+    pub name: str = ""
+    pub remote: str = ""
+    pub create: bool = false
+    pub confirmed: Option<Vec<str>> = .None
+    pub now: i64 = 0
+}
+
+pub struct Form {
+    pub open: bool = false
+    pub mode: Mode = .Folder
+    pub text: str = "~/"
+    pub remote: str = ""
+    pub id: str = ""
+    pub title: str = ""
+    pub folders: Vec<str> = []
+    pub parent: str = ""
+    pub at: f32 = 0.0
+    pub asking: str = ""
+    pub note: str = ""
+    pub busy: bool = false
+    pub checking: bool = false
+    pub cloning: bool = false
+    pub retry: bool = false
+    pub done: str = ""
+    pub confirmed: Option<Vec<str>> = .None
+    pub checking_clone: bool = false
+}
+
+pub fn Form.editing(f: Form) -> bool { f.mode is .Rename | .Remove }
+
+pub fn Form.label(f: Form) -> str {
+    match f.mode {
+        .Folder => "open folder"
+        .Make => "create and open"
+        .Clone => if f.retry { "retry clone" } else { "clone repository" }
+        .Rename => "rename project"
+        .Remove => if f.confirmed is .Some(_) { "remove project and sessions" } else { "remove project" }
+    }
+}
+
+pub fn call(j: Job) -> blud.commands.Call needs { std.sys.Random } fails { std.os.Errno } {
+    match j.task {
+        .Browse => blud.commands.read("filesystem.browse") { mut w => w.field_str("partialPath", j.path) }
+        .Cancel | .Retry => blud.commands.read(if j.task is .Cancel { "projectClone.cancel" } else { "projectClone.retry" }) { mut w => w.field_str("projectId", j.id) }
+        .Clone => blud.commands.read("projectClone.start") { mut w =>
+            w.field_str("projectId", j.id)
+            w.field_str("createdAt", blud.commands.stamp(j.now))
+            w.field_str("title", j.name)
+            w.field_str("remoteUrl", j.remote)
+            w.field_str("destinationPath", j.path)
+        }
+        .Create | .Rename | .Remove => {
+            let command = blud.commands.new_id()?
+            blud.commands.read("projects.mutate") { mut w =>
+                w.field_str("type", if j.task is .Create { "project.create" } else if j.task is .Rename { "project.update" } else { "project.delete" })
+                w.field_str("commandId", command)
+                w.field_str("projectId", j.id)
+                if !(j.task is .Remove) { w.field_str("title", j.name) }
+                if j.task is .Remove && j.confirmed is .Some(ids) {
+                    w.field_bool("force", true)
+                    w.field_array("expectedThreadIds") { mut w => for id in ids { w.str(id) } }
+                    w.field_u64("snapshotSequence", 0)
+                }
+                if j.task is .Create {
+                    w.field_str("workspaceRoot", j.path)
+                    w.field_bool("createWorkspaceRootIfMissing", j.create)
+                }
+            }
+        }
+    }
+}
+
+pub fn folder(path: str) -> str {
+    let name = path.trim()
+    if name == "" { return "~/" }
+    if name.ends_with("/") { name } else { "$name/" }
+}
+
+priv fn existing(s: blud.State, path: str) -> str {
+    for p in s.projects {
+        if !s.guest(p.host) && p.folder != "" && std.path.normalize(p.folder) == std.path.normalize(path) { return p.id.clone() }
+    }
+    ""
+}
+
+priv fn finish(mut s: blud.State, id: str) {
+    let shown = s.work.project.open
+    s.work.project = Form {}
+    if shown && id != "" {
+        s.over.open = false
+        blud.start.open_in(mut s, id)
+        if s.hand.on { s.work.project.done = id.clone() }
+    }
+}
+
+priv fn browse(mut s: blud.State) {
+    let path = s.work.project.text.trim()
+    s.work.project.at = 0.0
+    s.work.project.folders = []
+    s.work.project.parent = ""
+    s.work.project.note = ""
+    if path == "" || s.work.project.editing() || s.work.project.asking != "" { return }
+    if !(s.net is .Open) { return s.work.project.note = "connect to browse folders" }
+    s.work.project.asking = path.clone()
+    blud.work.ask(mut s, .Project(Job { task: .Browse, path }))
+}
+
+priv fn listed(mut s: blud.State, body: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let parent = c.field("parentPath")?.as_str()?
+    let each = c.field("entries")?
+    let folders: Vec<str> = []
+    while each.next_elem()? is .Some(e) { folders.push(e.field("fullPath")?.as_str()?) }
+    s.work.project.parent = if s.work.project.text.ends_with("/") { std.path.parent(parent) ?? "/" } else { parent }
+    s.work.project.folders = folders
+    if s.work.project.folders.is_empty() { s.work.project.note = "no matching folders" }
+}
+
+priv fn submit(mut s: blud.State) {
+    if !(s.net is .Open) { return s.work.project.note = "connect first, then try again" }
+    let f = s.work.project.clone()
+    let path = f.text.trim()
+    if path == "" { return s.work.project.note = if f.editing() { "enter a name" } else { "enter a folder" } }
+    let name = if f.editing() { path.clone() } else { blud.ways.name_of(std.path.normalize(path)) }
+    if !f.editing() && !f.retry {
+        let known = existing(s, path)
+        if known != "" { return finish(mut s, known) }
+        if !path.starts_with("/") && !path.starts_with("~/") && !(path.len() > 2 && path.byte(1) == ':') { return s.work.project.note = "start the path with / or ~/" }
+        if name == "" || name == "~" { return s.work.project.note = "choose a folder first" }
+        if f.mode is .Clone && f.remote.trim() == "" { return s.work.project.note = "enter the repository address" }
+        if s.spare == "" { return s.work.project.note = "try again in a moment" }
+        s.work.project.id = std.mem.take(mut s.spare)
+    }
+    let task: Task = match f.mode {
+        .Rename => .Rename
+        .Remove => .Remove
+        .Clone => if f.retry { .Retry } else { .Clone }
+        _ => .Create
+    }
+    let job = Job { task, confirmed: f.confirmed.clone(), id: s.work.project.id.clone(), name, path: std.path.normalize(path), remote: f.remote.trim(), create: f.mode is .Make, now: s.now }
+    s.work.project.busy = true
+    s.work.project.checking_clone = false
+    s.work.project.retry = false
+    s.work.project.cloning = f.mode is .Clone
+    s.work.project.note = if f.mode is .Clone { "connecting" } else { "saving" }
+    blud.work.ask(mut s, .Project(job))
+}
+
+pub fn on(mut s: blud.State, a: Act) {
+    if a is .Close { s.work.project.open = false; return }
+    if s.work.project.busy {
+        if a is .Add { s.work.project.open = true }
+        if a is .Cancel && s.work.project.cloning {
+            s.work.project.note = "stopping clone"
+            blud.work.ask(mut s, .Project(Job { task: .Cancel, id: s.work.project.id.clone() }))
+        }
+        return
+    }
+    match a {
+        .Add => {
+            s.sheet.menu = .None
+            s.work.project = Form { open: true }
+            browse(mut s)
+        }
+        .Edit(id) => {
+            let n = s.projects.find_index({ p => p.id == id && !s.guest(p.host) }) ?? return
+            let title = s.projects[n].title.clone()
+            s.work.project = Form { open: true, mode: .Rename, id: id.clone(), text: title.clone(), title }
+        }
+        .Choose(mode) => {
+            s.work.project.mode = mode
+            s.work.project.confirmed = .None
+            s.work.project.retry = false
+            browse(mut s)
+        }
+        .Path(text) | .Into(text) => {
+            s.work.project.text = if a is .Into(_) { folder(text) } else { text.clone() }
+            s.work.project.retry = false
+            browse(mut s)
+        }
+        .Remote(text) => { s.work.project.remote = text.clone(); s.work.project.retry = false }
+        .Submit => submit(mut s)
+        .Scroll(y) => s.work.project.at = std.num.max(y, 0.0)
+        .Cancel | .Close => {}
+    }
+}
+
+pub fn lost(mut s: blud.State) {
+    if s.work.project.busy {
+        s.work.project.checking = true
+        s.work.project.note = "connection lost, checking when back online"
+    }
+}
+
+pub fn synced(mut s: blud.State) {
+    if !s.work.project.checking { return }
+    s.work.project.checking = false
+    let f = s.work.project.clone()
+    let present = s.projects.any { p => p.id == f.id }
+    if f.cloning && present {
+        s.work.project.checking_clone = true
+        s.work.project.note = "checking clone"
+        return
+    }
+    if !f.editing() && present { return finish(mut s, f.id) }
+    if f.mode is .Remove && !present || f.mode is .Rename && s.project_name(f.id) == f.text.trim() { return finish(mut s, "") }
+    s.work.project.busy = false
+    s.work.project.cloning = false
+    s.work.project.note = "could not confirm the change, try again"
+}
+
+pub fn heard(mut s: blud.State, j: Job, body: str, tag: str, why: str) {
+    if j.task is .Browse {
+        if s.work.project.asking != j.path { return }
+        s.work.project.asking = ""
+        if s.work.project.busy || !s.work.project.open { return }
+        if s.work.project.text.trim() != j.path { return browse(mut s) }
+        if why != "" || (try listed(mut s, body)).is_err() { s.work.project.note = "cannot list this folder, check the path and access" }
+        return
+    }
+    if j.id != s.work.project.id || !s.work.project.busy { return }
+    if why != "" {
+        if tag == "lost" || !(s.net is .Open) { return lost(mut s) }
+        if j.task is .Remove && tag == "ProjectMutationError" && why.contains("not empty") {
+            s.work.project.confirmed = .Some([x.id.clone() for x in s.sessions if x.project == j.id])
+            s.work.project.busy = false
+            s.work.project.note = "all sessions in this project will be deleted, including archived ones"
+            return
+        }
+        s.work.project.confirmed = .None
+        s.work.project.note = if why.contains("not found") || why.contains("does not exist") { "folder not found, check the path or choose new folder" } else { blud.start.first(why) }
+        if j.task is .Cancel { return }
+        s.work.project.busy = false
+        s.work.project.cloning = false
+        return
+    }
+    let c = std.json.Cursor.new(body)
+    if j.task is .Cancel | .Retry {
+        if !(c.bool_or("applied", false) ?? false) { s.work.project.note = "clone is no longer available"; s.work.project.busy = false; s.work.project.cloning = false }
+        return
+    }
+    if j.task is .Clone { s.work.project.id = c.str_or("projectId", j.id) ?? j.id.clone(); return }
+    let p = blud.session.Project {}
+    if (try p.absorb(c)).is_err() || p.id == "" { s.work.project.busy = false; s.work.project.note = "could not confirm the change, try again"; return }
+    let id = p.id.clone()
+    if j.task is .Remove { s.projects.retain { x => x.id != id } }
+    else if s.projects.find_index({ x => x.id == id }) is .Some(i) { s.projects[i] = move p }
+    else { s.projects.push(move p) }
+    s.refresh()
+    finish(mut s, if j.task is .Create { id } else { "" })
+}
+
+pub fn progress(mut s: blud.State, body: str) fails { std.json.Bad } {
+    if !s.work.project.cloning { return }
+    let each = std.json.Cursor.new(body)
+    while each.next_elem()? is .Some(c) {
+        let id = c.str_or("projectId", "")?
+        if s.work.project.id != id { continue }
+        s.work.project.checking_clone = false
+        match c.str_or("phase", "")? {
+            "done" => {
+                if !s.projects.any({ p => p.id == id }) {
+                    let path = c.field("destinationPath")?.as_str()?
+                    s.projects.push(blud.session.Project { id: id.clone(), title: blud.ways.name_of(path), folder: path })
+                    s.refresh()
+                }
+                return finish(mut s, id)
+            }
+            "failed" | "cancelled" => {
+                s.work.project.note = blud.start.first(c.str_or("error", "clone cancelled")?)
+                s.work.project.busy = false
+                s.work.project.retry = true
+                s.work.project.cloning = false
+            }
+            _ => {
+                let stage = c.str_or("stage", "connecting")?
+                let percent = c.u64_or("percent", 101)?
+                s.work.project.note = if c.bool_or("stalled", false)? { "waiting for git" } else if percent <= 100 { "$stage $percent%" } else { stage }
+            }
+        }
+        return
+    }
+    if s.work.project.checking_clone { unavailable(mut s) }
+}
+
+pub fn unavailable(mut s: blud.State) {
+    if !s.work.project.cloning || s.work.project.checking { return }
+    s.work.project.busy = false
+    s.work.project.cloning = false
+    s.work.project.checking_clone = false
+    s.work.project.note = "clone progress unavailable, check the destination folder before trying again"
+}

@@ -2,9 +2,18 @@
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 out=${2:-$root/dist/look-out}
-mkdir -p "$out"
+mkdir -p "$out" "$root/dist"
 cd "$root"
-[ -n "${LOOK_KEEP:-}" ] || BLOOD_CC="$root/vendor/wgpu/bin/clang" blood --slot preview build --dev preview.main -o dist/look
+stamp=dist/.look-built
+changed() {
+    [ -x dist/look ] && [ -e "$stamp" ] || return 0
+    [ -n "$(find app android line pkg assets tools/preview workspace.blood package.lock -newer "$stamp" -print -quit)" ]
+}
+if [ -z "${LOOK_KEEP:-}" ] && changed; then
+    : > "$stamp.new"
+    BLOOD_CC="$root/vendor/wgpu/bin/clang" blood --slot preview build --dev preview.main -o dist/look
+    mv "$stamp.new" "$stamp"
+fi
 cp "$1" "$out/script"
 room=$(mktemp -d)
 trap 'rm -rf "$room"' EXIT

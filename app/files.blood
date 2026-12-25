@@ -1,0 +1,441 @@
+namespace blud.files
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Name, Contents, Case, Word, Pattern }
+
+@derive(Eq, Show)
+pub struct Filter {
+    pub query: str = ""
+    pub inside: bool = false
+    pub exact: bool = false
+    pub word: bool = false
+    pub pattern: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Request { List(str), Find(Filter), Read(str), Status }
+
+@derive(Eq, Show)
+pub struct Job { pub session: str, pub root: str, pub request: Request, pub serial: u64 }
+
+@derive(Eq)
+pub enum Act {
+    Open
+    Refresh
+    Search(str)
+    Switch(Mode)
+    Pick(u64)
+    Scroll { by: f32, page: bool, height: f32 }
+    Back
+    Line(u64)
+    Wrap(u64)
+    Shift(i64)
+    Path
+    Mention
+    Quote
+    Editor
+    Preview
+}
+
+pub struct Row {
+    pub path: str
+    pub depth: u64 = 0
+    pub folder: bool = false
+    pub line: u64 = 0
+    pub words: str = ""
+    pub notice: bool = false
+}
+
+pub struct Page {
+    pub path: str = ""
+    pub lines: Vec<str> = []
+    pub note: str = ""
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub wrap: bool = false
+    pub left: u64 = 0
+    pub top: f32 = 0.0
+    pub slices: Vec<(u64, u64, u64)> = []
+    pub width: u64 = 0
+    pub inks: Vec<Vec<(u64, blud.prose.Role)>> = []
+}
+
+pub struct Tree {
+    pub session: str
+    pub root: str
+    pub rows: Vec<Row> = []
+    pub found: Vec<Row> = []
+    pub filter: Filter = Filter {}
+    pub changed: Map<str, str> = Map.new()
+    pub opened: Set<str> = []
+    pub dirs: Map<str, Vec<Row>> = Map.new()
+    pub top: f32 = 0.0
+    pub down: f32 = 0.0
+    pub page: Page = Page {}
+    pub pending: Vec<Job> = []
+    pub note: str = ""
+}
+
+pub fn Tree.list(t: Tree) -> view Vec<Row> { if t.filter.query == "" { t.rows } else { t.found } }
+pub fn Tree.at(t: Tree) -> f32 { if t.filter.query == "" { t.top } else { t.down } }
+pub fn at(s: blud.State, session: str) -> Option<u64> { s.work.files.find_index { t => t.session == session } }
+
+pub fn call(j: Job) -> blud.commands.Call {
+    match j.request {
+        .List(path) => blud.commands.read("projects.listEntries") { mut w =>
+            w.field_str("cwd", j.root)
+            w.field_str("directoryPath", path)
+        }
+        .Find(f) => blud.commands.read(if f.inside { "projects.searchContents" } else { "projects.searchEntries" }) { mut w =>
+            w.field_str("cwd", j.root)
+            w.field_str("query", f.query)
+            w.field_u64("limit", 200)
+            if f.inside {
+                w.field_bool("caseSensitive", f.exact)
+                w.field_bool("wholeWord", f.word)
+                w.field_bool("useRegex", f.pattern)
+            } else { w.field_str("kind", "file") }
+        }
+        .Read(path) => blud.commands.read_file(j.root, path)
+        .Status => blud.commands.folder_status(j.root)
+    }
+}
+
+priv fn entries(c: std.json.Cursor, sort: bool) -> Vec<Row> fails { std.json.Bad } {
+    let rows: Vec<Row> = []
+    let each = c.field("entries")?
+    while each.next_elem()? is .Some(e) {
+        if e.bool_or("ignored", false)? { continue }
+        let path = e.field("path")?.as_str()?
+        if path == "" || path == ".git" || path.ends_with("/.git") { continue }
+        rows.push(Row { path, folder: e.str_or("kind", "")? == "directory" })
+    }
+    if sort {
+        for row in mut rows { row.words = std.text.lower(row.path) }
+        rows.sort_by { a, b =>
+            if a.folder != b.folder { if a.folder { .Less } else { .Greater } }
+            else { a.words.cmp(b.words) }
+        }
+        for row in mut rows { row.words = "" }
+    }
+    rows
+}
+
+priv fn matches(c: std.json.Cursor) -> Vec<Row> fails { std.json.Bad } {
+    let rows: Vec<Row> = []
+    let each = c.field("matches")?
+    while each.next_elem()? is .Some(e) {
+        let path = e.field("path")?.as_str()?
+        rows.push(Row { path, line: e.field("lineNumber")?.as_u64()?, words: e.str_or("lineContent", "")?.trim() })
+    }
+    rows.sort_by { a, b => if a.path == b.path { a.line.cmp(b.line) } else { a.path.cmp(b.path) } }
+    let out: Vec<Row> = []
+    for r in move rows {
+        if out.is_empty() || out[out.len() - 1].path != r.path { out.push(Row { path: r.path.clone() }) }
+        out.push(move r)
+    }
+    out
+}
+
+priv fn branch(dirs: Map<str, Vec<Row>>, opened: Set<str>, path: str, depth: u64, mut out: Vec<Row>) {
+    if depth > 128 { return }
+    let .Some(all) = dirs.get_view_str(path) else {
+        out.push(Row { path: path.clone(), depth, notice: true, words: "loading folder" })
+        return
+    }
+    for r in all.view_of() {
+        out.push(Row { depth, ..r.clone() })
+        if r.folder && opened.contains(r.path) { branch(dirs, opened, r.path, depth + 1, mut out) }
+    }
+}
+
+priv fn Tree.rebuild(mut t: Tree) {
+    t.rows = []
+    branch(t.dirs, t.opened, "", 0, mut t.rows)
+}
+
+pub fn Page.can_view(p: Page) -> bool {
+    !p.lines.is_empty() || blud.prose.drawn_as(p.path) is .Some(_) || blud.ways.ending(p.path) is "html" | "htm"
+}
+
+pub fn Page.count(p: Page) -> u64 { if p.wrap { p.slices.len() } else { p.lines.len() } }
+
+const INKED: u64 = 8000
+const LONGEST: u64 = 2000
+
+pub fn Page.colour(mut p: Page) {
+    p.inks = []
+    if p.lines.len() > INKED { return }
+    let l = blud.prose.lexer(blud.prose.ending(p.path))
+    let toks: Vec<syntax.Span> = []
+    for line in p.lines {
+        let out: Vec<(u64, blud.prose.Role)> = []
+        if line.len() <= LONGEST {
+            syntax.lex_line(mut l, line, mut toks)
+            for t in toks {
+                let role = blud.prose.tone(t.tone)
+                let n = out.len()
+                if n > 0 && (t.tone is .Space || out[n - 1].1 == role) { out[n - 1].0 = t.end } else { out.push((t.end, role)) }
+            }
+        }
+        p.inks.push(out)
+    }
+}
+
+pub fn Page.pieces(p: Page, n: u64) -> Vec<(str, blud.prose.Role)> {
+    let (at, text) = p.row(n)
+    if at > p.inks.len() || p.inks[at - 1].is_empty() { return [(text, .Plain)] }
+    let line = p.lines[at - 1]
+    let start = if p.wrap { p.slices[n].1 } else { line.floor_char_boundary(std.num.min(line.len(), p.left)) }
+    let end = start + text.len()
+    let out: Vec<(str, blud.prose.Role)> = []
+    let from = start
+    for k in p.inks[at - 1] {
+        let to = std.num.min(k.0, end)
+        if to > from {
+            out.push((line[from..to].clone(), k.1))
+            from = to
+        }
+    }
+    if from < end { out.push((line[from..end].clone(), .Plain)) }
+    out
+}
+
+pub fn Page.row(p: Page, n: u64) -> (u64, str) {
+    if p.wrap {
+        let (i, start, end) = p.slices[n]
+        return (i + 1, p.lines[i][start..end].clone())
+    }
+    let x = p.lines[n]
+    let start = x.floor_char_boundary(std.num.min(x.len(), p.left))
+    (n + 1, x[start..x.floor_char_boundary(std.num.min(x.len(), start + 1024))].clone())
+}
+
+pub fn Page.reflow(mut p: Page, width: u64, high: f32) {
+    let n = (p.top / high).floor().to_u64()
+    let anchor = if p.slices.is_empty() { n } else { p.slices[std.num.min(n, p.slices.len() - 1)].0 }
+    p.slices = []
+    p.width = std.num.max(8, width)
+    p.top = anchor.to_f32() * high
+    if !p.wrap { return }
+    for i in 0..p.lines.len() {
+        if i == anchor { p.top = p.slices.len().to_f32() * high }
+        let line = p.lines[i]
+        if line == "" { p.slices.push((i, 0, 0)) }
+        let start: u64 = 0
+        while start < line.len() {
+            let end = line.floor_char_boundary(std.num.min(line.len(), start + p.width))
+            p.slices.push((i, start, end))
+            start = end
+        }
+    }
+}
+
+pub fn Page.quote(p: Page) -> Option<blud.context.Remark> {
+    let a = std.num.min(p.from, p.to)
+    let b = std.num.max(p.from, p.to)
+    if a == 0 || b > p.lines.len() { return .None }
+    .Some(blud.context.Remark {
+        section: "file:${p.path}"
+        title: "File comment"
+        path: p.path.clone()
+        from: a - 1
+        to: b - 1
+        range: if a == b { "L$a" } else { "L$a to L$b" }
+        text: ""
+        diff: std.text.join([p.lines[i - 1].clone() for i in a..=b], "\n")
+        fence: blud.prose.ending(p.path).clone()
+    })
+}
+
+pub fn high(hand: blud.Hand, page: bool) -> f32 { if page { if hand.on { 32.0 } else { 22.0 } } else if hand.on { 48.0 } else { 30.0 } }
+
+pub fn Tree.scroll(mut t: Tree, page: bool, by: f32, height: f32, hand: blud.Hand) {
+    let count = if page { t.page.count() } else { t.list().len() }
+    let top = std.num.clamp((if page { t.page.top } else { t.at() }) + by, 0.0, std.num.max(count.to_f32() * high(hand, page) - height, 0.0))
+    if page { t.page.top = top } else if t.filter.query != "" { t.down = top } else { t.top = top }
+}
+
+priv fn lines_of(added: u64, removed: u64) -> str {
+    if added + removed == 0 { return "changed" }
+    if removed == 0 { "+$added" } else if added == 0 { "-$removed" } else { "+$added -$removed" }
+}
+
+priv fn Tree.accept(mut t: Tree, req: Request, body: str, why: str, hand: blud.Hand) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    match req {
+        .Status => {
+            if why != "" { return }
+            let files = blud.git.read_files(c)?
+            t.changed = Map.new()
+            for f in files { t.changed.insert(f.path.clone(), lines_of(f.added, f.removed)) }
+        }
+        .List(path) => {
+            let rows = if why != "" { [] } else { entries(c, true)? }
+            let note = if why != "" { why.clone() } else if c.bool_or("truncated", false)? { "some files omitted, try search" } else if rows.is_empty() { "empty folder" } else { "" }
+            if note != "" { rows.push(Row { path: path.clone(), notice: true, words: note }) }
+            t.dirs.insert(path.clone(), rows)
+            t.rebuild()
+        }
+        .Find(f) => {
+            if t.filter != f { return }
+            t.found = if why != "" { [] } else if f.inside { matches(c)? } else { entries(c, false)? }
+            t.note = if why != "" { why.clone() } else if c.str_or("regexFallbackError", "")? != "" { "invalid pattern, showing literal matches" } else if c.bool_or("truncated", false)? { "first 200 matches" } else if t.found.is_empty() { "no matches" } else { "" }
+        }
+        .Read(path) => {
+            if t.page.path != path { return }
+            if why != "" { t.page.from = 0; t.page.to = 0; return t.page.note = why.clone() }
+            let text = c.field("contents")?.as_str()?
+            t.page.lines = text.lines()
+            let cut = c.bool_or("truncated", false)? || t.page.lines.len() > 20000
+            t.page.lines.truncate(std.num.min(20000, t.page.lines.len()))
+            t.page.colour()
+            t.page.note = if cut { "large file, showing the start" } else if text == "" { "empty file" } else { "" }
+            let line = t.page.from
+            if line > t.page.lines.len() { t.page.from = 0; t.page.to = 0 }
+            else if line > 3 { t.page.top = (line - 3).to_f32() * high(hand, true) }
+        }
+    }
+}
+
+pub fn heard(mut s: blud.State, j: Job, body: str, why: str) {
+    let i = at(s, j.session) ?? return
+    if !s.work.files[i].pending.contains(j) { return }
+    s.work.files[i].pending.retain { a => a != j }
+    if j.request is .Find(f) && s.work.files[i].filter != f { let next = s.work.files[i].filter.clone(); return search(mut s, i, next) }
+    let problem = if j.request is .Read(_) && std.text.lower(why).contains("binary") { "binary file, no text preview" } else if why.contains("too large") { "too large to preview" } else { blud.start.first(why) }
+    if (try s.work.files[i].accept(j.request, body, problem, s.hand)).is_err() {
+        s.work.files[i].accept(j.request, "", "could not read the answer", s.hand) ?? return
+    }
+}
+
+priv fn ask(mut s: blud.State, i: u64, move request: Request) {
+    let serial = s.ticket()
+    let j = Job { session: s.work.files[i].session.clone(), root: s.work.files[i].root.clone(), request, serial }
+    s.work.files[i].pending.push(j.clone())
+    if !(s.net is .Open) || j.root == "" { return heard(mut s, j, "", if j.root == "" { "no folder for this session" } else { "connect and refresh" }) }
+    blud.work.ask(mut s, .Files(j))
+}
+
+pub fn open(mut s: blud.State, session: str) {
+    let root = s.folder(session)
+    let i = at(s, session) ?? {
+        if s.work.files.len() >= 6 && s.work.files.find_index({ t => s.desk.tile(t.session) is .None }) is .Some(old) {
+            let removed = s.work.files[old].session.clone()
+            s.panes.trees.retain { id => s.desk.session(id) != removed }
+            let _ = s.work.files.try_remove(old)
+        }
+        s.work.files.push(Tree { session: session.clone(), root: root.clone() })
+        s.work.files.len() - 1
+    }
+    if s.work.files[i].root != root { s.work.files[i] = Tree { session: session.clone(), root } }
+    if s.work.files[i].rows.is_empty() {
+        s.work.files[i].rebuild()
+        ask(mut s, i, .List(""))
+        ask(mut s, i, .Status)
+    }
+}
+
+priv fn search(mut s: blud.State, i: u64, f: Filter) {
+    s.work.files[i].filter = f.clone()
+    s.work.files[i].down = 0.0
+    s.work.files[i].found = []
+    s.work.files[i].note = ""
+    if f.query == "" { return }
+    if blud.context.units(f.query) > 256 { return s.work.files[i].note = "use up to 256 letters" }
+    s.work.files[i].note = "searching"
+    if !s.work.files[i].pending.any({ j => j.request is .Find(_) }) { ask(mut s, i, .Find(f.clone())) }
+}
+
+pub fn on(mut s: blud.State, session: str, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    let id = s.desk.tile(session) ?? 0
+    if a is .Open {
+        open(mut s, session)
+        if !s.hand.on { blud.panes.choose(mut s, id, .Files); s.settle_in(mut cmds) }
+        return
+    }
+    let i = at(s, session) ?? return
+    if s.work.files[i].root != s.folder(session) { return open(mut s, session) }
+    match a {
+        .Open => {}
+        .Refresh => {
+            s.work.files[i].dirs = Map.new()
+            s.work.files[i].opened = []
+            s.work.files[i].pending = []
+            s.work.files[i].top = 0.0
+            s.work.files[i].rows = []
+            open(mut s, session)
+            let f = s.work.files[i].filter.clone()
+            search(mut s, i, f)
+        }
+        .Switch(mode) => {
+            let f = s.work.files[i].filter.clone()
+            match mode {
+                .Name => f.inside = false
+                .Contents => f.inside = true
+                .Case => f.exact = !f.exact
+                .Word => f.word = !f.word
+                .Pattern => f.pattern = !f.pattern
+            }
+            search(mut s, i, f)
+        }
+        .Search(q) => search(mut s, i, Filter { query: q.clone(), ..s.work.files[i].filter.clone() })
+        .Pick(n) => {
+            if n >= s.work.files[i].list().len() { return }
+            let r = s.work.files[i].list()[n].clone()
+            if r.notice { return }
+            if r.folder {
+                if !s.work.files[i].opened.remove(r.path) {
+                    let _ = s.work.files[i].opened.insert(r.path.clone())
+                    if !s.work.files[i].dirs.contains(r.path) && !s.work.files[i].pending.any({ j => j.request == .List(r.path.clone()) }) { ask(mut s, i, .List(r.path.clone())) }
+                }
+                s.work.files[i].rebuild()
+                return
+            }
+            s.work.files[i].pending.retain { j => !(j.request is .Read(_)) }
+            s.work.files[i].page = Page { path: r.path.clone(), from: r.line, to: r.line, note: "reading file" }
+            ask(mut s, i, .Read(r.path.clone()))
+        }
+        .Scroll { by, page, height } => s.work.files[i].scroll(page, by, height, s.hand)
+        .Back => { s.work.files[i].pending.retain { j => !(j.request is .Read(_)) }; s.work.files[i].page = Page {} }
+        .Line(n) => {
+            if n == 0 || n > s.work.files[i].page.lines.len() { return }
+            if s.work.files[i].page.from == 0 || s.work.files[i].page.to != s.work.files[i].page.from { s.work.files[i].page.from = n }
+            else if s.work.files[i].page.from == n { s.work.files[i].page.from = 0 }
+            s.work.files[i].page.to = n
+        }
+        .Wrap(width) => {
+            s.work.files[i].page.wrap = !s.work.files[i].page.wrap
+            s.work.files[i].page.left = 0
+            s.work.files[i].page.reflow(width, high(s.hand, true))
+        }
+        .Shift(by) => s.work.files[i].page.left = std.num.max(0, s.work.files[i].page.left.to_i64() + by).to_u64()
+        .Path | .Editor | .Preview | .Mention | .Quote => {
+            let path = s.work.files[i].page.path.clone()
+            let whole = blud.ways.whole(s.work.files[i].root, path)
+            let line = s.work.files[i].page.from
+            if a is .Path { return s.out.push(.Copy(whole)) }
+            if a is .Editor { return blud.editor.open(mut s, session, whole, line) }
+            if a is .Preview {
+                if blud.prose.drawn_as(path) is .Some(what) {
+                    if what is .Picture {
+                        let source = blud.figures.From.File { thread: session.clone(), path: whole }
+                        return blud.figures.show(mut s, [blud.figures.Shot { key: source.key(), from: source, name: blud.ways.name_of(path) }], 0)
+                    }
+                    return blud.viewer.page(mut s, session, whole, true)
+                }
+                if blud.ways.ending(path) is "html" | "htm" { return blud.viewer.page(mut s, session, whole, false) }
+                if !s.work.files[i].page.lines.is_empty() { blud.viewer.words(mut s, session, whole, std.text.join(s.work.files[i].page.lines, "\n"), line) }
+                return
+            }
+            if a is .Quote {
+                let r = s.work.files[i].page.quote() ?? return
+                let words = "${blud.mention.link(path)} ${r.range}"
+                if !blud.quote.note(mut s, session, blud.context.review("${s.here.id}-${s.now}-${r.from}-${r.to}", r)) { blud.work.say(mut s, session, words) }
+                s.work.files[i].page.from = 0
+                s.work.files[i].page.to = 0
+            } else { blud.work.say(mut s, session, blud.mention.link(path)) }
+            if !s.hand.on { blud.panes.choose(mut s, id, .Talk); s.settle_in(mut cmds) }
+        }
+    }
+}

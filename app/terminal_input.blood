@@ -1,0 +1,265 @@
+namespace blud.terminal
+
+priv fn mods(m: ui.Mods) -> vt.KeyMods { vt.KeyMods { ctrl: m.cmd || m.ctrl, alt: m.opt, shift: m.shift } }
+
+pub fn Screen.key_bytes(p: Screen, k: ui.KeyIn, m: ui.Mods, action: vt.KeyAction = .Press) -> str {
+    let key: vt.Key = match k {
+        .Char { ch } => .Char(ch)
+        .Tab => .Tab
+        .Enter => .Enter
+        .Space => .Char(32)
+        .Escape => .Escape
+        .Backspace => .Backspace
+        .Delete => .Delete
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .F { n } => .F(n)
+        _ => return ""
+    }
+    p.term.encode_key(vt.KeyEvent { key, mods: mods(m), action }, .Both).to_str() ?? ""
+}
+
+pub fn Screen.top(p: Screen) -> u64 { p.term.scrollback_len() - p.term.viewport_offset() }
+
+priv fn Screen.point(p: Screen, e: ui.InputEvent, size: f32) -> vt.AbsPoint {
+    vt.AbsPoint.new(p.top() + std.num.min(p.term.rows() - 1, (std.num.max(0.0, e.y) / leading(size)).floor().to_u64()),
+        std.num.min(p.term.cols() - 1, (std.num.max(0.0, e.x) / advance(size)).floor().to_u64()))
+}
+
+priv fn Screen.link(p: Screen, point: vt.AbsPoint) -> str {
+    let n = point.abs_row - p.top()
+    if n >= p.frame.rows.len() { return "" }
+    let row = p.frame.rows[n]
+    for span in row.links { if point.col >= span.start_col && point.col < span.end_col { return span.uri.clone() } }
+    let words = ""
+    let used: u64 = 0
+    for run in row.runs {
+        while used < run.start_col { words.push(" ")
+            used += 1 }
+        words.push(run.text)
+        used = run.end_col
+    }
+    let pos: u64 = 0
+    for word in words.split(" ") {
+        let end = pos + word.str_width()
+        if point.col >= pos && point.col < end { return word.clone() }
+        pos = end + 1
+    }
+    ""
+}
+
+priv fn button(b: ui.Button) -> vt.MouseButton {
+    match b { .Left => .Left, .Right => .Right, _ => .Middle }
+}
+
+priv fn Screen.mouse(mut p: Screen, e: ui.InputEvent, point: vt.AbsPoint) -> std.bytes.Bytes {
+    let b = p.button
+    let a: vt.MouseAction = .Press
+    match e.kind {
+        .Down { button: k, .. } => { b = button(k)
+            p.button = b }
+        .Up { button: k } => { a = .Release
+            b = button(k)
+            p.button = .None }
+        .Move => a = .Move
+        .Wheel { dy, .. } => b = if dy > 0.0 { .WheelDown } else { .WheelUp }
+        _ => return std.bytes.Bytes.new()
+    }
+    p.term.encode_mouse(vt.MouseEvent { button: b, action: a, mods: mods(e.mods), col: point.col, row: point.abs_row - p.top(),
+        px_x: std.num.max(0.0, e.x).to_u32(), px_y: std.num.max(0.0, e.y).to_u32() })
+}
+
+pub fn Screen.scroll(mut p: Screen, by: i64) {
+    p.term.scroll(.Delta(by))
+    p.refresh()
+}
+
+priv fn pointer(mut s: blud.State, i: u64, e: ui.InputEvent) {
+    let size = s.terminal.text_size(s.terminal.screens[i], if s.hand.on { s.terminal.scale } else { PT })
+    let at = s.terminal.screens[i].point(e, size)
+    if e.kind is .Down { .. } && (e.mods.cmd || e.mods.ctrl) {
+        let url = s.terminal.screens[i].link(at)
+        if blud.open.web(url) { s.out.push(.Browse(url)) }
+        return
+    }
+    if !s.hand.on && !e.mods.shift && !(s.terminal.screens[i].term.modes().mouse_tracking is .None) {
+        let b = s.terminal.screens[i].mouse(e, at)
+        if (try b.to_str()) is .Ok(text) { return write(mut s, i, text, true) }
+        let bytes = ""
+        for byte in b.view_of() { bytes.push(std.text.from_scalar(byte.to_u32())) }
+        return write(mut s, i, bytes, true, true)
+    }
+    match e.kind {
+        .Wheel { dy, precise, .. } => {
+            if s.terminal.screens[i].term.is_alt_screen() {
+                let key: ui.KeyIn = if dy > 0.0 { .Down } else { .Up }
+                let data = s.terminal.screens[i].key_bytes(key, ui.Mods {})
+                return write(mut s, i, data)
+            }
+            s.terminal.screens[i].wheel -= if precise { dy / leading(size) } else if dy > 0.0 { 3.0 } else { -3.0 }
+            let by = s.terminal.screens[i].wheel.to_i64()
+            s.terminal.screens[i].wheel -= by.to_f32()
+            s.terminal.screens[i].scroll(by)
+        }
+        .Down { clicks, .. } => {
+            s.terminal.touch = e.y
+            s.terminal.screens[i].pressed = .Some(at)
+            s.terminal.screens[i].term.clear_selection()
+            if clicks > 1 {
+                s.terminal.screens[i].term.set_selection(vt.Selection { anchor: at, focus: at, kind: if clicks == 2 { .Word } else { .Line } })
+            }
+        }
+        .Move => {
+            let from = s.terminal.screens[i].pressed ?? return
+            if s.hand.on && !s.terminal.screens[i].selecting {
+                let by = ((e.y - s.terminal.touch) / leading(size)).to_i64()
+                if by != 0 { s.terminal.touch += by.to_f32() * leading(size)
+                    s.terminal.screens[i].scroll(by) }
+            } else if from != at {
+                s.terminal.screens[i].term.set_selection(vt.Selection { anchor: from, focus: at, kind: .Char })
+            }
+        }
+        .Cancel | .Up { .. } => s.terminal.screens[i].pressed = .None
+        _ => {}
+    }
+}
+
+pub fn Screen.search(mut p: Screen, back: bool, reset: bool) {
+    p.term.clear_selection()
+    let found = p.term.find_all(p.query)
+    p.matches = found.len()
+    if found.is_empty() { return }
+    p.index = if reset { found.len() - 1 } else if back { (p.index + found.len() - 1) % found.len() } else { (p.index + 1) % found.len() }
+    let x = found[p.index]
+    p.scroll(p.top().to_i64() - x.abs_row.to_i64() + (p.term.rows() / 2).to_i64())
+    p.term.set_selection(vt.Selection { anchor: vt.AbsPoint.new(x.abs_row, x.start_col), focus: vt.AbsPoint.new(x.abs_row, std.num.max(1, x.end_col) - 1), kind: .Char })
+}
+
+priv fn Screen.find_key(mut p: Screen, e: ui.InputEvent) {
+    match e.kind {
+        .Text { text } => p.query.push(text)
+        .Key { key, .. } => match key {
+            .Enter => return p.search(e.mods.shift, false)
+            .Backspace if p.query != "" => p.query = p.query[..p.query.floor_char_boundary(p.query.len() - 1)].clone()
+            .Escape => return p.finding = false
+            .Space => p.query.push(" ")
+            .Char { ch } if !e.mods.cmd => p.query.push(std.text.from_scalar(ch))
+            _ => return
+        }
+        _ => return
+    }
+    p.search(false, true)
+}
+
+priv fn paste(mut s: blud.State, i: u64, text: str, confirmed: bool) {
+    if !confirmed && vt.check_paste(text) is .Unsafe { .. } {
+        s.terminal.screens[i].paste = text.clone()
+        return
+    }
+    let data = s.terminal.screens[i].term.encode_paste(text).to_str() ?? ""
+    write(mut s, i, data)
+}
+
+priv fn input(mut s: blud.State, i: u64, e: ui.InputEvent) {
+    if s.terminal.screens[i].asking || s.terminal.screens[i].paste != "" {
+        if e.kind is .Key { key: .Escape, .. } {
+            s.terminal.screens[i].asking = false
+            s.terminal.screens[i].paste.zeroize()
+        }
+        return
+    }
+    if s.terminal.screens[i].finding { return s.terminal.screens[i].find_key(e) }
+    match e.kind {
+        .Text { text } => write(mut s, i, text)
+        .Key { key, repeat } => {
+            let data = s.terminal.screens[i].key_bytes(key, e.mods, if repeat { .Repeat } else { .Press })
+            write(mut s, i, data)
+        }
+        .KeyUp { key } => {
+            let data = s.terminal.screens[i].key_bytes(key, e.mods, .Release)
+            write(mut s, i, data)
+        }
+        _ => pointer(mut s, i, e)
+    }
+}
+
+pub fn act(mut s: blud.State, thread: str, a: Act) {
+    let g = s.terminal.ensure(thread)
+    match a {
+        .Edit(a) => return edit(mut s, thread, g, a)
+        .Switch(id) => { let _ = s.terminal.pick(g, id)
+            return }
+        .New | .Run(_) => {
+            if !s.host.may("terminal:operate") { return }
+            let suffix = if s.terminal.loaded { "" } else { std.mem.take(mut s.spare) }
+            let i = s.terminal.new_tab(g, suffix)
+            if a is .Run(script) {
+                let cmd = script.command.replace("\r\n", "\n").replace("\n", "\r")
+                s.terminal.screens[i].initial = " $cmd\r"
+                s.terminal.screens[i].stop = script.stop
+                if s.session(thread) is .Some(k) && s.projects.find_index({ p => p.id == s.sessions[k].project }) is .Some(j) {
+                    s.terminal.screens[i].root = s.projects[j].folder.clone()
+                }
+            }
+            return
+        }
+        .Scripts => { s.terminal.groups[g].scripts = !s.terminal.groups[g].scripts
+            return }
+        .Retry => { s.terminal.began = 0
+            s.terminal.why = "" }
+        _ => {}
+    }
+    if s.terminal.groups[g].scripts {
+        if a is .Cancel || a is .Input(e) && e.kind is .Key { key: .Escape, .. } {
+            if s.terminal.groups[g].form is .Some(_) { edit(mut s, thread, g, .Cancel) }
+            else { s.terminal.groups[g].scripts = false }
+        }
+        return
+    }
+    let i = s.terminal.current(thread) ?? return
+    if (s.terminal.screens[i].asking || s.terminal.screens[i].paste != "") && a is .Key(_, _) | .Words(_) | .Paste(_) { return }
+    match a {
+        .Input(e) => input(mut s, i, e)
+        .Key(k, m) => { let data = s.terminal.screens[i].key_bytes(k, m)
+            write(mut s, i, data) }
+        .Words(text) => write(mut s, i, text)
+        .Paste(text) => paste(mut s, i, text, false)
+        .Copy => { let text = s.terminal.screens[i].term.selected_text()
+            if text != "" { s.out.push(.Copy(text)) } }
+        .Scroll(by) => s.terminal.screens[i].scroll(by)
+        .Select(on) => s.terminal.screens[i].selecting = on
+        .Find => s.terminal.screens[i].finding = true
+        .Next(back) => s.terminal.screens[i].search(back, false)
+        .Clear => clear(mut s, i)
+        .Close => close(mut s, i, false)
+        .Confirm if s.terminal.screens[i].asking => close(mut s, i, true)
+        .Confirm => { let text = std.mem.take(mut s.terminal.screens[i].paste)
+            paste(mut s, i, text, true) }
+        .Cancel => {
+            s.terminal.screens[i].asking = false
+            s.terminal.screens[i].paste.zeroize()
+            s.terminal.screens[i].finding = false
+        }
+        .Restart | .Retry => {
+            s.terminal.screens[i].detach()
+            s.terminal.screens[i].error = ""
+            s.terminal.screens[i].suspended = false
+            s.terminal.screens[i].restart = a is .Restart
+        }
+        .Attach => {
+            let p = s.terminal.screens[i]
+            let selection = p.term.selection() ?? return
+            let (from, to) = selection.ordered()
+            let text = p.term.selected_text()
+            let record = blud.context.terminal("$thread-${s.now}", p.key.id, s.terminal.label(p.key), from.abs_row + 1, to.abs_row + 1, text)
+            let _ = blud.quote.note(mut s, thread, record)
+        }
+        _ => {}
+    }
+}

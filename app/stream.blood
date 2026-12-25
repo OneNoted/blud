@@ -4,10 +4,13 @@ const LINGER: i64 = 10_000
 
 @derive(Eq, Show)
 pub enum What {
+    Clones
     Theme { session: str, light: bool }
     Output { session: str, item: str }
     Folder(str)
     Peek(str)
+    Terminals
+    Terminal { key: blud.terminal.Key, watch: bool, payload: str }
     Tabs
     Devices
     Git(blud.git.Run)
@@ -39,18 +42,21 @@ pub fn What.call(w: What) -> blud.commands.Call {
         .Output { session, item } => blud.commands.watch_output(session, item)
         .Folder(folder) => blud.commands.watch_folder(folder)
         .Peek(session) => blud.commands.peek(session)
+        .Terminals => blud.commands.Call { tag: "subscribeTerminalMetadata", payload: "{}" }
+        .Terminal { watch, payload, .. } => blud.commands.Call { tag: if watch { "terminal.observe" } else { "terminal.attach" }, payload: payload.clone() }
         .Tabs => blud.commands.Call { tag: "subscribePreviewEvents", payload: "{}" }
         .Devices => blud.commands.Call { tag: "subscribeDeviceState", payload: "{}" }
         .Git(run) => blud.commands.run_git(run)
         .Setup(session) => blud.commands.watch_setup(session)
         .Guess(session) => blud.commands.watch_guess(session)
+        .Clones => blud.commands.Call { tag: "subscribeProjectClones", payload: "{}" }
         .Access => blud.commands.Call { tag: "subscribeAuthAccess", payload: "{}" }
     }
 }
 
-pub fn What.once(w: What) -> bool { w is .Git(_) }
+pub fn What.once(w: What) -> bool { w is .Git(_) | .Terminal { .. } }
 
-priv fn stays(w: What) -> i64 { if w is .Output { .. } | .Peek(_) | .Git(_) | .Access { 0 } else { LINGER } }
+priv fn stays(w: What) -> i64 { if w is .Output { .. } | .Peek(_) | .Git(_) | .Access | .Terminal { .. } | .Terminals { 0 } else { LINGER } }
 
 priv fn in_view(s: blud.State) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -90,6 +96,7 @@ pub fn at_work(t: blud.Tile, focused: bool) -> Vec<(str, str)> {
 priv fn wanted(s: blud.State) -> Vec<What> {
     if s.hand.aside { return blud.peek.wanted(s) }
     let out: Vec<What> = [.Tabs, .Devices]
+    if s.work.project.cloning { out.push(.Clones) }
     if s.share.open { out.push(.Access) }
     for i in in_view(s) {
         let t = s.tiles[i]
@@ -115,6 +122,7 @@ priv fn wanted(s: blud.State) -> Vec<What> {
 pub fn tend(mut s: blud.State) {
     if !(s.net is .Open) && !s.hand.on { return }
     let want = wanted(s)
+    blud.terminal.streams(mut s, mut want)
     let now = s.now
     let gone: Vec<u64> = []
     for h in mut s.streams.held {
@@ -167,6 +175,8 @@ priv fn show(mut s: blud.State, i: u64, session: str, item: str, fresh: bool, it
 pub fn heard(mut s: blud.State, id: u64, fresh: bool, items: Vec<str>) {
     let .Some(i) = s.streams.held.find_index({ h => h.id == id }) else { return }
     match s.streams.held[i].what.clone() {
+        .Terminals => { for one in items { if (try s.terminal.metadata(one)).is_err() { s.terminal.why = "could not read the terminal list" } } }
+        .Terminal { key, .. } => blud.terminal.incoming(mut s, key, id, items)
         .Theme { .. } => {}
         .Peek(session) => { if !blud.peek.heard(mut s, session, fresh, items) { s.out.push(.Hold { id, what: .Peek(session) }) } }
         .Tabs => {
@@ -178,6 +188,7 @@ pub fn heard(mut s: blud.State, id: u64, fresh: bool, items: Vec<str>) {
         .Git(run) => blud.git.progress(mut s, run, items)
         .Setup(session) => blud.trees.progress(mut s, session, items)
         .Guess(session) => { for one in items { guessed(mut s, session, one) } }
+        .Clones => { for one in items { if (try blud.projects.progress(mut s, one)).is_err() { blud.projects.unavailable(mut s) } } }
         .Access => blud.share.heard(mut s, items)
         .Folder(folder) => {
             let r = if s.repos.get_view_str(folder) is .Some(was) { was.to_owned() } else { blud.repo.Repo {} }
@@ -205,6 +216,16 @@ pub fn guessed(mut s: blud.State, session: str, one: str) {
 
 pub fn over(mut s: blud.State, id: u64, tag: str, why: str) {
     let .Some(i) = s.streams.held.find_index({ h => h.id == id }) else { return }
+    let what = s.streams.held[i].what.clone()
+    if what is .Terminal { .. } | .Terminals {
+        let _ = try s.streams.held.swap_remove(i)
+        return blud.terminal.over(mut s, what, tag, why)
+    }
+    if s.streams.held[i].what is .Clones {
+        if tag == "lost" { blud.projects.lost(mut s) } else { blud.projects.unavailable(mut s) }
+        let _ = s.streams.held.swap_remove(i) ?? return
+        return
+    }
     if s.streams.held[i].what.clone() is .Git(run) { blud.git.over(mut s, run, tag, why) }
     s.streams.held[i].over = true
     s.streams.held[i].why = why.clone()

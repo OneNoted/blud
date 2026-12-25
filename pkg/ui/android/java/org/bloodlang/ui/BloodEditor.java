@@ -11,6 +11,7 @@ import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 
@@ -53,7 +54,30 @@ final class BloodEditor extends EditText {
         InputConnection connection = super.onCreateInputConnection(info);
         // TextView adds NO_ENTER_ACTION for every multiline input.
         if (action != 3) info.imeOptions &= ~EditorInfo.IME_FLAG_NO_ENTER_ACTION;
-        return connection;
+        if (kind != 5 || connection == null) return connection;
+        long target = field, version = revision;
+        return new InputConnectionWrapper(connection, false) {
+            private boolean send(CharSequence text) {
+                if (field == target && revision == version && kind == 5) terminal(text.toString());
+                return true;
+            }
+            @Override public boolean commitText(CharSequence text, int cursor) { return send(text); }
+            @Override public boolean setComposingText(CharSequence text, int cursor) { return true; }
+            @Override public boolean deleteSurroundingText(int before, int after) {
+                StringBuilder erased = new StringBuilder();
+                for (int i = 0; i < Math.min(256, before); i++) erased.append('\u007f');
+                return send(erased);
+            }
+            @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+                return deleteSurroundingText(before, after);
+            }
+        };
+    }
+
+    private void terminal(String text) {
+        if (text.isEmpty()) return;
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        owner.editorEvent(260, bytes.length, bytes.length, header(bytes.length).put(bytes).array());
     }
 
     // Gboard may still have edits in transit when Android delivers a tap
@@ -95,6 +119,14 @@ final class BloodEditor extends EditText {
             if (event.getRepeatCount() == 0) submit();
             return true;
         }
+        if (kind == 5) {
+            if (code == KeyEvent.KEYCODE_DEL) { terminal("\u007f"); return true; }
+            int scalar = event.getUnicodeChar();
+            if (scalar > 0 && Character.isValidCodePoint(scalar)) {
+                terminal(new String(Character.toChars(scalar)));
+                return true;
+            }
+        }
         return super.onKeyDown(code, event);
     }
 
@@ -118,10 +150,10 @@ final class BloodEditor extends EditText {
 
     void hideKeyboard() { ime.hideSoftInputFromWindow(getWindowToken(), 0); }
 
-    boolean password() { return kind == 2; }
+    boolean password() { return kind == 2 || kind == 5; }
 
     private void publish() {
-        if (field == 0 || updating || getSelectionStart() < 0 || getSelectionEnd() < 0) return;
+        if (kind == 5 || field == 0 || updating || getSelectionStart() < 0 || getSelectionEnd() < 0) return;
         String text = getText().toString();
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         int anchor = text.substring(0, getSelectionStart()).getBytes(StandardCharsets.UTF_8).length;
@@ -141,7 +173,7 @@ final class BloodEditor extends EditText {
     private void configure(int face, float size, float line, Typeface font) {
         int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
         if (kind == 1) type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;
-        if (kind == 2) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
+        if (password()) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
         if (kind == 3) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI;
         if (kind == 4) type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL;
         setSingleLine(kind != 1);
@@ -149,8 +181,8 @@ final class BloodEditor extends EditText {
         int[] actions = { EditorInfo.IME_ACTION_DONE, EditorInfo.IME_ACTION_NEXT,
                 EditorInfo.IME_ACTION_SEND, EditorInfo.IME_ACTION_NONE };
         setImeOptions(actions[action] | EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI
-                | (kind == 2 ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0));
-        setImportantForAutofill(kind == 2 ? IMPORTANT_FOR_AUTOFILL_NO : IMPORTANT_FOR_AUTOFILL_AUTO);
+                | (password() ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0));
+        setImportantForAutofill(password() ? IMPORTANT_FOR_AUTOFILL_NO : IMPORTANT_FOR_AUTOFILL_AUTO);
         setGravity(Gravity.START | (kind == 1 ? Gravity.TOP : Gravity.CENTER_VERTICAL));
         int[] weights = {400, 500, 600, 700, 400, 300, 400};
         Typeface base = face == 4 || face == 6 ? Typeface.MONOSPACE : Typeface.SANS_SERIF;

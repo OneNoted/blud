@@ -1,0 +1,124 @@
+namespace blud.terminal
+
+priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.from_rgb((r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32(), 1.0) }
+
+priv fn tint(t: vt.Terminal, c: vt.Color, fallback: ui.Color) -> ui.Color {
+    match c {
+        .Default => fallback
+        .Rgb { r, g, b } => rgb(r, g, b)
+        .Indexed(i) => {
+            let v = t.palette_color(.Palette(i))
+            rgb(v.r, v.g, v.b)
+        }
+    }
+}
+
+priv fn fill<E: ui.Easel>(mut e: E, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let _ = e.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: ink })
+}
+
+priv fn paint_row<E: ui.Easel>(mut e: E, t: vt.Terminal, line: vt.RowSnapshot, look: blud.look.Look, size: f32, y: f32) {
+    let dx = advance(size)
+    let h = leading(size)
+    for bg in line.bg_spans {
+        fill(mut e, bg.start_col.to_f32() * dx, y, (bg.end_col - bg.start_col).to_f32() * dx, h, tint(t, bg.color, look.code))
+    }
+    for r in line.runs {
+        let x = r.start_col.to_f32() * dx
+        let w = (r.end_col - r.start_col).to_f32() * dx
+        let style = r.style
+        let fg = tint(t, style.fg(), look.text)
+        if style.has_attr(vt.ATTR_REVERSE) {
+            fill(mut e, x, y, w, h, fg)
+            fg = tint(t, style.bg(), look.code)
+        }
+        if style.has_attr(vt.ATTR_HIDDEN) { continue }
+        if style.has_attr(vt.ATTR_DIM) { fg.a = 0.62 }
+        let face = if style.has_attr(vt.ATTR_BOLD) { blud.look.BOLD } else if style.has_attr(vt.ATTR_ITALIC) { blud.look.NOTE } else { blud.look.TEXT }
+        let _ = e.paint_text(r.text, ui.PaintText { at: ui.Rect { x, y, w: w + 1.0, h }, font: ui.Font.sized(size, face), color: fg })
+        if !(style.underline() is .None) { fill(mut e, x, y + h - 2.0, w, 1.0, tint(t, style.underline_color(), fg)) }
+        if style.has_attr(vt.ATTR_STRIKE) { fill(mut e, x, y + h * 0.5, w, 1.0, fg) }
+    }
+    for link in line.links {
+        fill(mut e, link.start_col.to_f32() * dx, y + h - 2.0, (link.end_col - link.start_col).to_f32() * dx, 1.0, look.blue)
+    }
+}
+
+pub fn bake(mut s: blud.State, mut w: ui.Window) needs { ui.WindowHost } {
+    for id in std.mem.take(mut s.terminal.spent) { w.release_image(id) }
+    for g in s.terminal.groups {
+        if !g.show || g.scripts { continue }
+        let i = s.terminal.current(g.thread) ?? continue
+        let size = s.terminal.text_size(s.terminal.screens[i], if s.hand.on { s.terminal.scale } else { PT })
+        bake_rows(mut s.terminal.screens[i], s.look, size, mut w)
+    }
+}
+
+priv fn bake_rows(mut p: Screen, look: blud.look.Look, size: f32, mut w: ui.Window) needs { ui.WindowHost } {
+    let reset = p.stale || p.theme != .Some(look.theme) || size != p.baked_size
+    p.baked_size = size
+    p.theme = .Some(look.theme)
+    p.stale = false
+    let paper = ui.Picture.new()
+    paper.under = look.code
+    for n in 0..p.frame.rows.len() {
+        let line = p.frame.rows[n]
+        if n == p.rows.len() { p.rows.push(Row { key: line.key, image: ui.ImageId.none() }) }
+        else if !reset && line.key == p.rows[n].key && !p.rows[n].image.is_none() { continue }
+        paper.clear()
+        paint_row(mut paper, p.term, line, look, size, 0.0)
+        let id = w.keep_picture(p.rows[n].image, paper)
+        p.rows[n] = Row { key: line.key, image: id }
+    }
+    while p.rows.len() > p.frame.rows.len() {
+        let r = p.rows.pop() ?? break
+        w.release_image(r.image)
+    }
+}
+
+pub fn display<M>(mut v: ui.View<M>, p: Screen, look: blud.look.Look, size: f32, focused: bool) {
+    let dx = advance(size)
+    let dy = leading(size)
+    let wide = dx * p.frame.size.cols.to_f32()
+    for n in 0..p.frame.rows.len() {
+        let y = n.to_f32() * dy
+        if p.baked_size == size && n < p.rows.len() && p.rows[n].key == p.frame.rows[n].key && !p.rows[n].image.is_none() {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: wide, h: dy }, fill: ui.Color.from_rgb(0xffffff, 1.0), image: p.rows[n].image, from: ui.Rect { x: 0.0, y: 0.0, w: wide, h: dy } })
+        } else { paint_row(mut v, p.term, p.frame.rows[n], look, size, y) }
+    }
+    if p.term.selection() is .Some(sel) {
+        let (a, b) = sel.ordered()
+        let top = p.top()
+        for n in 0..p.frame.rows.len() {
+            let row = top + n
+            if row < a.abs_row || row > b.abs_row { continue }
+            let left = if row == a.abs_row && !(sel.kind is .Line) { dx * a.col.to_f32() } else { 0.0 }
+            let right = if row == b.abs_row && !(sel.kind is .Line) { dx * (b.col + 1).to_f32() } else { wide }
+            fill(mut v, left, n.to_f32() * dy, right - left, dy, ui.Color { a: 0.38, ..look.blue })
+        }
+    }
+    if p.status == "running" && p.frame.cursor is .Visible { row, col, shape, .. } {
+        let x = col.to_f32() * dx
+        let y = row.to_f32() * dy
+        let ink = if focused { look.text } else { look.faint }
+        match shape {
+            .Bar => fill(mut v, x, y, 2.0, dy, ink)
+            .Underline => fill(mut v, x, y + dy - 2.0, dx, 2.0, ink)
+            .Block => {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w: dx, h: dy }, fill: ui.Color { a: if focused { 0.52 } else { 0.08 }, ..ink }, border_color: ink, border_w: 1.0 })
+            }
+        }
+    }
+}
+
+pub fn status(s: blud.State, p: Screen) -> str {
+    if !(s.net is .Open) { return "offline" }
+    if p.error != "" { return p.error.clone() }
+    if p.closing { return "closing" }
+    if !p.connected { return "connecting" }
+    if p.status == "exited" { return "ended ${p.code}" }
+    if p.read_only { return "read only" }
+    if s.terminal.summary(p.key) is .Some(n) && s.terminal.list[n].busy { return "busy" }
+    if p.term.viewport_offset() > 0 { return "${p.term.viewport_offset()} lines up" }
+    if p.status == "running" { "ready" } else { p.status.clone() }
+}

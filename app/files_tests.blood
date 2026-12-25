@@ -1,0 +1,114 @@
+namespace blud.files
+
+priv fn desk() -> blud.State {
+    let s = blud.State { look: blud.look.Look.of(.Dark), sessions: [blud.session.Session { id: "acacia", project: "p", title: "harbour", worktree: "/bamboo grove" }], projects: [blud.session.Project { id: "p", title: "harbour", folder: "/harbour" }] }
+    s.net = .Open
+    s.refresh()
+    s
+}
+
+priv fn act(mut s: blud.State, a: Act) {
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, "acacia", a, mut cmds)
+}
+
+test "only immediate children are requested and reopened folders remember the place" {
+    let s = desk()
+    open(mut s, "acacia")
+    assert s.out.len() == 2
+    let j = s.work.files[0].pending[0].clone()
+    assert call(j).tag == "projects.listEntries"
+    assert call(j).payload == r#"{"cwd":"/bamboo grove","directoryPath":""}"#
+    heard(mut s, j, r#"{"entries":[{"path":"z","kind":"file"},{"path":"bamboo","kind":"directory"},{"path":"á","kind":"file"},{"path":"Acacia grove","kind":"directory"},{"path":"gone","kind":"file","ignored":true}]}"#, "")
+    assert [r.path.clone() for r in s.work.files[0].rows] == ["Acacia grove", "bamboo", "z", "á"]
+    act(mut s, .Scroll { page: false, by: 30.0, height: 60.0 })
+    act(mut s, .Pick(1))
+    assert s.out.len() == 3 && s.work.files[0].top == 30.0
+    let j = s.work.files[0].pending[1].clone()
+    assert call(j).payload.contains(r#""directoryPath":"bamboo""#)
+    heard(mut s, j, r#"{"entries":[{"path":"bamboo/å b.txt","kind":"file"}]}"#, "")
+    act(mut s, .Pick(1))
+    act(mut s, .Pick(1))
+    assert s.out.len() == 3 && s.work.files[0].rows[2].depth == 1
+    act(mut s, .Pick(2))
+    let j = s.work.files[0].pending[1].clone()
+    assert call(j).payload.contains("bamboo/å b.txt")
+    heard(mut s, j, r#"{"contents":"first\nsecond\nthird"}"#, "")
+    act(mut s, .Line(3))
+    act(mut s, .Line(2))
+    assert s.work.files[0].page.quote() is .Some(q) && q.diff == "second\nthird" && q.range == "L2 to L3"
+    act(mut s, .Back)
+    assert s.work.files[0].top == 30.0 && s.work.files[0].page.path == ""
+}
+
+test "a pending search is followed only by the latest query and its switches" {
+    let s = desk()
+    open(mut s, "acacia")
+    act(mut s, .Search("a"))
+    let j = s.work.files[0].pending[2].clone()
+    assert call(j).tag == "projects.searchEntries"
+    act(mut s, .Switch(.Contents))
+    act(mut s, .Switch(.Case))
+    act(mut s, .Switch(.Word))
+    act(mut s, .Switch(.Pattern))
+    act(mut s, .Search(" ab.* "))
+    assert s.out.len() == 3
+    heard(mut s, j, "{}", "")
+    let job = s.work.files[0].pending[2].clone()
+    assert call(job).tag == "projects.searchContents"
+    assert call(job).payload.contains(r#""query":" ab.* ","limit":200,"caseSensitive":true,"wholeWord":true,"useRegex":true"#)
+    heard(mut s, job, r#"{"matches":[{"path":"b","lineNumber":3,"lineContent":"ab"},{"path":"a","lineNumber":1,"lineContent":"abc"},{"path":"b","lineNumber":2,"lineContent":"abc"}]}"#, "")
+    assert s.work.files[0].found.len() == 5 && s.work.files[0].found[3].line == 2
+    act(mut s, .Pick(4))
+    assert s.work.files[0].page.path == "b" && s.work.files[0].page.from == 3
+    assert window(300000.0, 900.0, 30.0, 50000) == (10000, 10032)
+}
+
+test "wrapping keeps the line at the top and the original source for replies" {
+    let p = Page { lines: ["åäöacacia grove", "harbour"], top: 22.0, wrap: true, from: 1, to: 2, path: "å b.txt" }
+    p.reflow(8, 22.0)
+    assert p.row((p.top / 22.0).floor().to_u64()) == (2, "harbour")
+    assert p.quote() is .Some(q) && q.path.contains("å b.txt") && q.diff.contains("åäöacacia grove")
+}
+
+test "a wheel over a file reaches a distant row without reading other files" {
+    provide { std.sys.Host } {
+        let s = blud.rig.full(1600.0, 900.0, false)
+        let r = blud.rig.Rig.of(move s)
+        r.key(.Char { ch: 'f' }, blud.rig.ALT)
+        assert r.s.work.files.len() == 1
+        let rows: Vec<Row> = []
+        for n in 0..50000u64 { rows.push(Row { path: "harbour$n" }) }
+        r.s.work.files[0].rows = move rows
+        r.s.out = []
+        r.wait(20)
+        r.feed(.Wheel { x: 1234.0, y: 380.0, dy: 300000.0 })
+        assert r.s.work.files[0].top == 300000.0
+        assert !r.s.out.any { e => e is .Work { job: .Files(_), .. } }
+        r.feed(.Down { x: 1234.0, y: 380.0 })
+        r.feed(.Up { x: 1234.0, y: 380.0 })
+        assert r.s.work.files[0].page.path.starts_with("harbour1000")
+        r.key(.Escape)
+        assert r.s.work.files[0].page.path == "" && r.s.work.files[0].top == 300000.0
+    }
+}
+
+test "binary and truncated replies keep the path and only quote available lines" {
+    let s = desk()
+    open(mut s, "acacia")
+    let root = s.work.files[0].pending[0].clone()
+    heard(mut s, root, r#"{"entries":[{"path":"bamboo.bin"},{"path":"harbour"}]}"#, "")
+    act(mut s, .Pick(0))
+    let error = blud.commands.Fault.read(std.json.Cursor.new(r#"{"_tag":"ProjectReadFileError","failure":"binary_file","message":"Failed to read workspace file."}"#))
+    let j = s.work.files[0].pending[1].clone()
+    heard(mut s, j, "", error.text)
+    assert !s.work.files[0].page.can_view() && s.work.files[0].page.note.contains("binary")
+    act(mut s, .Path)
+    assert s.out.any { e => e is .Copy(path) && path == "/bamboo grove/bamboo.bin" }
+    act(mut s, .Pick(1))
+    let next = s.work.files[0].pending[1].clone()
+    heard(mut s, next, r#"{"contents":"first","truncated":true}"#, "")
+    assert s.work.files[0].page.note.contains("large file")
+    act(mut s, .Line(2))
+    assert s.work.files[0].page.quote() is .None
+}

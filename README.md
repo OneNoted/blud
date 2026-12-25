@@ -13,7 +13,11 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **You tell things apart before you read.** Each row shows its project's icon, the kind of agent, the branch, the pull request with its checks, and the lines changed. Your own messages stand on the right in the project's colour. Group the list by project, and give a project an icon that T3 Code shows as well.
 - **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first.
 - **You can follow the work.** A light shows what the agent does right now, in words: thinking, running a command, paused, waiting for a limit to end. Its thinking can be read in full, and nothing jumps while you read further up. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
-- **A session keeps everything in its own pane.** Its conversation, changes, agents and files are tabs in it, and a picture opens in it too. Nothing you open moves or covers the session next to it. `Ctrl Enter` in the list puts a session beside the one you read, or drag its row there.
+- **A session keeps everything in its own pane.** Its conversation, terminal, files, changes, agents and pull request are tabs in it, and a picture opens in it too. Nothing you open moves or covers the session next to it.
+- **You drag things where you want them.** Take a row from the list and drop it left, right or on top of a session: the place lights up and says what will happen. Move a session by its title, or drop it on the list to put it away while it keeps running.
+- **It has a real terminal.** `Ctrl J` opens it in the session's folder, with every terminal T3 Code already has there, also the ones an agent or a project script started. fish, vim and top work as they should, and lines you select go into your reply.
+- **You look through the project.** `Alt F` shows its files as a tree, finds them by name or by what is in them, and quotes the lines you choose.
+- **Pull requests have a page.** `Ctrl Shift P` lists them for all your projects, what waits for you first. Read the description, the checks, the discussion and the changes, then comment, review or merge.
 - **You read what changed beside the conversation.** `Alt E` shows this session's changes, the last turn's or everything uncommitted. Click a line and what you say about it goes into your reply with its file and line. Commit, push, pull and open a pull request from the same place. A commit takes only what this session changed, unless you tick more, and says what it will do first.
 - **You see the whole crew.** `Alt G` opens a session's sub-agents beside the conversation, one lane each over time, starting with the one that waits for you. The one you pick is right below, to read, to answer and to talk to.
 - **You know what you have left.** `Ctrl U` shows the limits of every account, when they reset and whether they run out before that, and what your agents used and cost by day, model and agent. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
@@ -21,6 +25,8 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **It's a real desktop app.** One small program, drawn on your GPU. A browser runs only while a page is on screen, shut off from your files, cookies and home network.
 
 <img src="docs/agents.webp" alt="A session with its six agents beside the conversation, each with a lane, one of them waiting for an approval">
+
+<img src="docs/terminal.webp" alt="A session with its terminal beside the conversation, after a test run">
 
 `Alt O` shows every project on one page, where you can answer, pin, settle and drag sessions between groups.
 
@@ -85,12 +91,15 @@ Then choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it s
 
 | | |
 |---|---|
-| `Ctrl K` | Search the list. `Enter` opens a session, `Ctrl Enter` opens it beside the one you read |
+| `Ctrl K` | Search the list. `Enter` opens a session, `Ctrl Enter` opens it beside the one you read, as dragging it there does |
 | `Ctrl N` | Start a session |
 | `Alt A`, `Alt D` | Go to the longest wait, or the oldest unread result |
 | `Alt Y`, `Alt N` | Approve or decline, also from the changes beside the conversation. With agents open that is the one you read. `Alt 1` to `Alt 9` pick an answer, `Page Up` and `Page Down` read a long command. A question never takes the reply box while you write: `Enter` still sends your message, and `Alt Y` gives the box to the question |
 | `Alt E` | What changed. `1` `2` `3` pick the reach, `N` and `P` go through the files, `Ctrl Enter` commits from the commit card |
 | `Alt G` | Sub-agents. `Down` and `Up` go through them while the reply box is empty. A click on an agent's name in the messages opens it as well |
+| `Ctrl J` | Terminal. In it every key belongs to the program, `Ctrl J` leaves it again |
+| `Alt F` | Files of the session's folder |
+| `Ctrl Shift P` | Pull requests |
 | `Alt O` | Every project on one page |
 | `Escape` | Closes what is on top. It never stops an agent, `Ctrl .` does |
 

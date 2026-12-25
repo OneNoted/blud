@@ -37,6 +37,7 @@ Carry these over when updating to a newer Blood release, unless it already has t
 | `ui/android/host/image_store.h` | Images may take 40 MB instead of 16, so a few pictures at the density of a phone fit |
 | `ui/android/java/.../BloodView.java` | `setZoom` scales the whole surface, for the system's text size and the app's own |
 | `ui/android/java/.../BloodView.java` | Saving waits up to 150 ms for the app instead of 16, so a busy phone does not lose its place |
+| `ui/android/editor.blood`, `ui/android/java/.../BloodEditor.java` | A terminal field sends committed input and backspace directly to the shell. The keyboard and editor keep no draft. |
 | `ui/android/java/.../BloodEditor.java` | Password fields ask the keyboard not to learn and the system not to fill them in |
 | `ui/linux/wayland_linux.c`, `shell_linux.c`, `shell_linux.h`, `ui/ui_host_abi_gen.h`, `ui/host/abi.blood`, `ui/window/core.blood` | `Window.drag` says where files are dragged over the window on Wayland, and `Window.dropped` gives the list that was let go |
 | `ui/linux/wayland_linux.c`, `shell_linux.c` | `blood_ui_clipboard_beside` puts html or a picture on the clipboard beside the text |
@@ -46,3 +47,7 @@ Carry these over when updating to a newer Blood release, unless it already has t
 | `ui/linux/wgpu_linux.c`, `pictures_linux.inc` | Two window pictures instead of three, fewer drawing steps, and one picture shown at two sizes in a frame |
 | `ui/android/host/text_atlas_android.c`, `.h`, `vulkan_text_android.c` | The sheet that holds drawn lines of text is twice as tall and is reused one strip at a time. Lines still on the screen move along with their strip, so a long scroll draws only new lines instead of the whole screen again. `tools/gauge/atlas.sh` counts it |
 | `ui/android/java/.../BloodView.java` | A fling is placed at the time of the frame it is drawn in, not at the time its thread got to run |
+
+## Terminal
+
+`vt` comes from [Blood v0.0.23](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/vt) under the same MIT license. Its runtime sources are unchanged. The workspace manifest leaves out tests and uses the local `ui.tokens`. Fetching `vt` directly also fetches `ui.tokens`, whose namespace conflicts with the vendored `ui`.

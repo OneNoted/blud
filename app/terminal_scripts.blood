@@ -1,0 +1,149 @@
+namespace blud.terminal
+
+@derive(Eq)
+pub enum Edit {
+    Open(u64)
+    Remove(u64)
+    Name(blud.menu.Typed)
+    Command(blud.menu.Typed)
+    Save
+    Cancel
+}
+
+pub struct Form {
+    pub project: str
+    pub before: Vec<Script>
+    pub at: u64
+    pub name: ui.TextField = ui.TextField {}
+    pub command: ui.TextField = ui.TextField {}
+    pub remove: bool = false
+    pub saving: bool = false
+    pub error: str = ""
+}
+
+priv fn permitted(s: blud.State) -> bool {
+    s.host.may("settings:write") && s.host.may("orchestration:operate") && s.offers.settings != ""
+}
+
+priv fn replaced(raw: str, values: Vec<(str, str)>) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        if raw != "" {
+            let c = std.json.Cursor.new(raw)
+            while c.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                if !values.any({ x => x.0 == key }) { w.field_raw(key, std.text.from_utf8_lossy(f.value.raw()?))? }
+            }
+        }
+        for x in values { w.field_raw(x.0, x.1)? }
+    }
+    w.finish()
+}
+
+pub fn Form.payload(f: Form, settings: str, modern: bool, id: str) -> str fails { std.json.Bad } {
+    let rows = [s.raw.clone() for s in f.before]
+    if f.remove { let _ = try rows.remove(f.at) } else {
+        let start = if f.at < rows.len() { rows[f.at].clone() } else { "{\"id\":${std.json.encode(id)},\"icon\":\"play\",\"runOnWorktreeCreate\":false}" }
+        let row = replaced(start, [("name", std.json.encode(f.name.value.trim())), ("command", std.json.encode(f.command.value.trim()))])?
+        if f.at < rows.len() { rows[f.at] = move row } else { rows.push(move row) }
+    }
+    let field = if modern { "projectSettingsOverrides" } else { "projectScriptOverrides" }
+    let project = std.json.encode(f.project)
+    let change = "[${std.text.join(rows, ",")}]"
+    if modern {
+        let old = ""
+        let config = std.json.Cursor.new(settings).field("settings")?
+        if config.opt_field(field)? is .Some(map) && map.opt_field(f.project)? is .Some(one) { old = std.text.from_utf8_lossy(one.raw()?) }
+        change = replaced(old, [("defaultProjectScripts", change.clone())])?
+    }
+    "{\"patch\":{\"$field\":{$project:$change}}}"
+}
+
+pub fn edit(mut s: blud.State, thread: str, g: u64, a: Edit) {
+    if !s.terminal.groups[g].scripts { return }
+    if s.terminal.groups[g].form is .Some(f) && f.saving { return }
+    if a is .Cancel { return s.terminal.groups[g].form = .None }
+    let i = s.session(thread) ?? return
+    if a is .Open(n) | .Remove(n) {
+        let before = scripts(s, thread)
+        let f = Form { project: s.sessions[i].project.clone(), before, at: n, remove: a is .Remove(_) }
+        if n < f.before.len() {
+            f.name.set(f.before[n].name)
+            f.command.set(f.before[n].command)
+        }
+        s.terminal.groups[g].form = .Some(f)
+        return
+    }
+    let .Some(f) = std.mem.take(mut s.terminal.groups[g].form) else { return }
+    f.error = ""
+    match a {
+        .Name(t) => { let _ = f.name.apply_change(t.change) }
+        .Command(t) => { let _ = f.command.apply_change(t.change) }
+        .Save => {
+            if !permitted(s) || !(s.net is .Open) { f.error = "cannot save scripts on this connection" }
+            else if f.project != s.sessions[i].project || scripts(s, thread) != f.before { f.error = "scripts changed elsewhere. cancel and open again" }
+            else if !f.remove && (f.name.value.trim() == "" || f.command.value.trim() == "") { f.error = "enter a name and a command" }
+            else if f.at >= f.before.len() && s.spare == "" { f.error = "could not start a script. try again" }
+            else {
+                let id = if f.at < f.before.len() { "" } else { std.mem.take(mut s.spare) }
+                if (try f.payload(s.offers.settings, s.host.does("projectSettingsOverrides"), id)) is .Ok(payload) {
+                    let ticket = s.expect(.Terminal { key: Key { thread: thread.clone(), id: "" }, job: .Scripts })
+                    s.out.push(.Fly { ticket, tag: "server.updateSettings", payload: payload.clone() })
+                    f.saving = true
+                } else { f.error = "could not read project settings" }
+            }
+        }
+        _ => {}
+    }
+    s.terminal.groups[g].form = .Some(f)
+}
+
+pub fn Hub.saved(mut h: Hub, thread: str, why: str) {
+    let g = h.group(thread) ?? return
+    let .Some(f) = std.mem.take(mut h.groups[g].form) else { return }
+    if why != "" {
+        f.error = why.clone()
+        f.saving = false
+        h.groups[g].form = .Some(f)
+    }
+}
+
+pub fn editor(mut v: ui.View<blud.Msg>, s: blud.State, tile: u64, f: Form) {
+    if f.saving { return note(mut v, s, "saving script", s.look.quiet) }
+    if f.remove {
+        note(mut v, s, "remove ${f.name.value} from this project?", s.look.text)
+    } else {
+        let style = v.style(ui.Style { bg: .Some(s.look.raised), radius: blud.look.RADIUS, font: ui.Font.sized(14.0, blud.look.TEXT), color: .Some(s.look.text), caret_ink: .Some(s.look.text), pad: ui.Insets.xy(8.0, 4.0) })
+        v.text("label", "script name", v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.quiet)))
+        v.text_field("name", "script name", f.name, ui.FieldSpec { h: .Fixed(32.0), style }) { move change => .Terminal { tile, act: .Edit(.Name(blud.menu.Typed { change })) } }
+        v.on_key(.Escape, ui.Mods {}, .Terminal { tile, act: .Edit(.Cancel) })
+        v.text("label command", "command", v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.quiet)))
+        v.text_field("command", "script command", f.command, ui.FieldSpec { h: .Fixed(32.0), style }) { move change => .Terminal { tile, act: .Edit(.Command(blud.menu.Typed { change })) } }
+        v.on_key(.Escape, ui.Mods {}, .Terminal { tile, act: .Edit(.Cancel) })
+        v.on_key(.Enter, ui.Mods {}, .Terminal { tile, act: .Edit(.Save) })
+    }
+    if f.error != "" { v.text("error", f.error, v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.red))) }
+    v.row("buttons", ui.Box { gap: 6.0, h: .Hug }) { mut v =>
+        action(mut v, s, tile, "cancel", .Edit(.Cancel), "esc")
+        action(mut v, s, tile, if f.remove { "remove" } else { "save" }, .Edit(.Save), if f.remove { "" } else { "enter" }, true)
+    }
+}
+
+pub fn menu(mut v: ui.View<blud.Msg>, s: blud.State, tile: u64, thread: str, g: u64) {
+    if s.terminal.groups[g].form is .Some(f) { return editor(mut v, s, tile, f) }
+    let all = scripts(s, thread)
+    if all.is_empty() { note(mut v, s, "no scripts in this project", s.look.quiet) }
+    for i in 0..all.len() {
+        let script = all[i]
+        v.row("script$i", ui.Box { h: .Hug, w: .Fill, gap: 4.0 }) { mut v =>
+            action(mut v, s, tile, "run ${ui.tokens.fit(script.name, 16, .Right)}", .Run(script.clone()), "", false, script.command)
+            if permitted(s) {
+                v.space()
+                action(mut v, s, tile, "edit", .Edit(.Open(i)))
+                action(mut v, s, tile, "remove", .Edit(.Remove(i)))
+            }
+        }
+    }
+    if permitted(s) { action(mut v, s, tile, "add script", .Edit(.Open(all.len()))) }
+    action(mut v, s, tile, "back", .Cancel, "esc")
+}

@@ -1,0 +1,160 @@
+namespace blud.carry
+
+const SLACK: f32 = 6.0
+const EDGE: f32 = 0.3
+const GHOST: f32 = 264.0
+
+@derive(Eq, Show)
+pub struct Carry {
+    pub key: str
+    pub pane: u64 = 0
+    pub x: f32
+    pub y: f32
+    pub sx: f32
+    pub sy: f32
+    pub moved: bool = false
+}
+
+@derive(Eq)
+pub enum Act {
+    Hold { key: str, pane: u64, x: f32, y: f32 }
+    Move { x: f32, y: f32 }
+    Let { beside: bool }
+    Stop
+}
+
+@derive(Eq)
+pub enum Land {
+    Nowhere
+    Between { at: u64, spot: ui.Rect }
+    Over { pane: u64, swaps: bool, spot: ui.Rect }
+    Away
+}
+
+pub fn blud.State.carries(s: blud.State) -> bool { s.carry is .Some(c) && c.moved }
+
+pub fn input(s: blud.State, e: ui.InputEvent, key: str, pane: u64) -> ui.Reply<blud.Msg> {
+    match e.kind {
+        .Down { button, .. } if button is .Left => .Send(.Carry(.Hold { key: key.clone(), pane, x: e.rect.x + e.x, y: e.rect.y + e.y }))
+        .Move if s.carry is .Some(_) => .Send(.Carry(.Move { x: e.rect.x + e.x, y: e.rect.y + e.y }))
+        .Up { button } if button is .Left && s.carry is .Some(_) => .Send(.Carry(.Let { beside: e.mods.cmd || e.mods.ctrl }))
+        .Cancel if s.carry is .Some(_) => .Send(.Carry(.Stop))
+        _ => .Pass
+    }
+}
+
+pub fn land(s: blud.State, c: Carry) -> Land {
+    if !c.moved || s.over.open || s.slender() { return .Nowhere }
+    let left = s.side()
+    if c.x < left { return if c.pane > 0 { .Away } else { .Nowhere } }
+    let h = s.scene.world.h
+    let whole = s.scene.world.w
+    if s.panes.visible.is_empty() { return .Between { at: 0, spot: ui.Rect { x: left, y: blud.stage.BAR, w: whole, h } } }
+    let x = c.x - left
+    let k = s.panes.visible.find_index({ p => x < p.at.right() }) ?? s.panes.visible.len() - 1
+    let p = s.panes.visible[k]
+    let mine = s.desk.tile(c.key)
+    let count = s.desk.panes.len()
+    let shown = count == s.panes.visible.len()
+    if shown && (mine is .Some(_) || count < blud.desk.LIMIT) {
+        let part = (x - p.at.x) / std.num.max(p.at.w, 1.0)
+        let side: Option<u64> = if part < EDGE { .Some(k) } else if part > 1.0 - EDGE { .Some(k + 1) } else { .None }
+        if side is .Some(at) {
+            let old: Option<u64> = if mine is .Some(m) { s.desk.panes.find_index { t => t == m } } else { .None }
+            if old is .Some(o) && (at == o || at == o + 1) { return .Nowhere }
+            let n = count + (if old is .None { 1 } else { 0 })
+            let seat = if old is .Some(o) && o < at { at - 1 } else { at }
+            let wide = whole / n.to_f32()
+            if wide < 220.0 { return .Over { pane: p.id, swaps: old is .Some(_), spot: spot_of(s, p) } }
+            return .Between { at, spot: ui.Rect { x: left + wide * seat.to_f32(), y: blud.stage.BAR, w: wide, h } }
+        }
+    }
+    if mine == .Some(p.id) { return .Nowhere }
+    .Over { pane: p.id, swaps: mine is .Some(_), spot: spot_of(s, p) }
+}
+
+priv fn spot_of(s: blud.State, p: blud.panes.Pane) -> ui.Rect { ui.Rect { x: s.side() + p.at.x, y: blud.stage.BAR, w: p.at.w, h: s.scene.world.h } }
+
+pub fn says(s: blud.State, l: Land) -> str {
+    match l {
+        .Nowhere => ""
+        .Away => "let go here to take it off the screen. it keeps running"
+        .Between { .. } => if s.panes.visible.is_empty() { "open here" } else { "put it here" }
+        .Over { pane, swaps, .. } => {
+            let name = if s.session(s.desk.session(pane)) is .Some(i) { ui.tokens.fit(s.sessions[i].title, 32, .Right) } else { "this" }
+            if swaps { "change places with $name" } else { "show it instead of $name" }
+        }
+    }
+}
+
+pub fn on(mut s: blud.State, act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match act {
+        .Hold { key, pane, x, y } => s.carry = .Some(Carry { key: key.clone(), pane, x, y, sx: x, sy: y })
+        .Move { x, y } => {
+            let .Some(c) = s.carry.clone() else { return }
+            let moved = c.moved || (x - c.sx).abs() + (y - c.sy).abs() > SLACK
+            if moved && !c.moved { s.tip.hush() }
+            s.carry = .Some(Carry { x, y, moved, ..c })
+        }
+        .Stop => s.carry = .None
+        .Let { beside } => {
+            let .Some(c) = std.mem.take(mut s.carry) else { return }
+            if !c.moved {
+                return if c.pane > 0 { cmds.send(.Focus(c.pane)) } else if beside { cmds.send(.Inbox(.Beside(c.key.clone()))) } else { cmds.send(.Inbox(.Open(c.key.clone()))) }
+            }
+            match land(s, c) {
+                .Nowhere => {}
+                .Away => cmds.send(.Close(c.pane))
+                .Between { at, .. } => settle(mut s, c.key, at, .None, mut cmds)
+                .Over { pane, .. } => settle(mut s, c.key, 0, .Some(pane), mut cmds)
+            }
+        }
+    }
+}
+
+priv fn settle(mut s: blud.State, key: str, at: u64, over: Option<u64>, mut cmds: ui.Cmds<blud.Msg>) {
+    let home = blud.lanes.home(s, key)
+    s.desk.mark()
+    let _ = if over is .Some(pane) { s.desk.put_over(home, pane) } else { s.desk.put_at(home, at) }
+    s.arrange()
+    if home != key { let _ = blud.lanes.arrive(mut s, key, false) }
+    blud.visits.opened(mut s, key)
+    s.settle_in(mut cmds)
+}
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
+    let .Some(c) = s.carry else { return }
+    if !c.moved { return }
+    let l = s.look
+    let to = land(s, c)
+    let words = says(s, to)
+    v.stack("carry", ui.Box { h: .Fill, style: v.style(ui.Style { blocks_input: false, overlay: true }) }) { mut v =>
+        let spot: Option<ui.Rect> = match to {
+            .Between { spot, .. } | .Over { spot, .. } => .Some(spot)
+            .Away => .Some(ui.Rect { x: 0.0, y: 0.0, w: s.side() - 1.0, h: s.h })
+            .Nowhere => .None
+        }
+        if spot is .Some(r) {
+            let ink = if to is .Away { l.quiet } else { l.blue }
+            v.col("land", blud.sidebar.at(r.x + 6.0, r.y + 6.0, r.w - 12.0, r.h - 12.0)) { mut v =>
+                v.stack("in", ui.Box { w: .Fixed(r.w - 12.0), h: .Fixed(r.h - 12.0), style: v.style(ui.Style { blocks_input: false, bg: .Some(ui.Color.mix_srgb(l.desk, ink, 0.16).with_alpha(0.84)), border: .Some(ink), radius: 8.0 }) }) { mut v =>
+                    let wide = std.num.max(((r.w - 48.0) / 8.0).floor(), 6.0).to_u64()
+                    let lines = blud.inbox.wrap(words, wide, wide, 4)
+                    for n in 0..lines.len() {
+                        let w = lines[n].str_width().to_f32() * 7.82
+                        let _ = v.paint_text(lines[n], ui.PaintText { at: ui.Rect { x: (r.w - 12.0 - w) * 0.5, y: std.num.min(r.h * 0.18, 150.0) + n.to_f32() * 22.0, w: w + 12.0, h: 22.0 }, color: l.text, font: ui.Font.sized(14.0, blud.look.SIDE_STRONG) })
+                    }
+                }
+            }
+        }
+        let title = if s.session(c.key) is .Some(i) { s.sessions[i].title.clone() } else { "" }
+        let x = std.num.clamp(c.x + 10.0, 4.0, std.num.max(s.w - GHOST - 4.0, 4.0))
+        let y = std.num.clamp(c.y + 8.0, 4.0, std.num.max(s.h - 48.0, 4.0))
+        v.col("ghost", blud.sidebar.at(x, y, GHOST, 40.0)) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(GHOST), h: .Fixed(40.0), style: v.style(ui.Style { blocks_input: false, bg: .Some(l.selected), radius: 8.0, shadow_blur: 24.0, shadow_dy: 8.0 }) }) { mut v =>
+                if s.session(c.key) is .Some(i) { blud.icons.draw(mut v, s, .Project(s.sessions[i].project.clone()), 10.0, 11.0, 18.0, l.text) }
+                let _ = v.paint_text(ui.tokens.fit(title, 26, .Right), ui.PaintText { at: ui.Rect { x: 38.0, y: 9.0, w: GHOST - 44.0, h: 22.0 }, color: l.text, font: ui.Font.sized(14.0, blud.look.STRONG) })
+            }
+        }
+    }
+}

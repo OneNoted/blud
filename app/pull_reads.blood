@@ -1,0 +1,229 @@
+namespace blud.pulls
+
+pub fn Pulls.busy(p: Pulls, key: Ref) -> bool {
+    p.pending.any { j => j.action.is_some() && j.key.host == key.host && j.key.repo == key.repo && j.key.number == key.number }
+}
+
+pub fn queue(mut s: blud.State, move j: Job) {
+    if !(s.net is .Open) { s.pulls_page.waiting = true; return }
+    if !s.host.may("orchestration:read") { return }
+    if s.pulls_page.pending.any({ x => x.owner == j.owner && x.key == j.key && x.method == j.method }) { return }
+    s.pulls_page.serial += 1
+    j.serial = s.pulls_page.serial
+    j.at = s.now
+    s.pulls_page.pending.push(j.clone())
+    blud.work.ask(mut s, .Pull(move j))
+}
+
+@derive(Copy, Eq)
+pub enum Fetch { Cached, Fresh, More }
+
+pub fn refresh(mut s: blud.State, k: u64, how: Fetch = .Cached) {
+    let more = how is .More
+    let force = how is .Fresh
+    let owner = s.pulls_page.panels[k].owner
+    let key = s.pulls_page.panels[k].key.clone()
+    if key.number == 0 {
+        if !force && !more && s.pulls_page.updated != 0 && s.now < s.pulls_page.updated + 30_000 { return }
+        let extra = if more { s.pulls_page.cursors.clone() } else { "" }
+        s.pulls_page.problem = ""
+        return queue(mut s, Job { owner, key, method: "list", extra })
+    }
+    let tab = s.pulls_page.panels[k].tab.clone()
+    if tab == "files" && !flag(sub(s.pulls_page.panels[k].read("detail"), "capabilities"), "diff") { return s.pulls_page.panels[k].note = "this host does not share file changes. open in the browser" }
+    let methods: Vec<str> = match tab {
+        "discussion" => ["activity"]
+        "files" => if more || field(sub(s.pulls_page.panels[k].read("detail"), "capabilities"), "viewedFiles") == "" { ["diff"] } else { ["diff", "filesViewed"] }
+        "labels" => ["labelCandidates"]
+        "reviewers" => ["reviewerCandidates"]
+        "sessions" => ["linkedThreads"]
+        _ => ["detail"]
+    }
+    for m in methods {
+        let at = s.pulls_page.panels[k].dates.get_cloned_str(m) ?? 0
+        if at != 0 && !force && !more && s.now < at + 60_000 { continue }
+        let extra = if more { s.pulls_page.panels[k].cursor.clone() } else { "" }
+        queue(mut s, Job { owner, key: key.clone(), method: m.clone(), extra })
+    }
+}
+
+pub fn receive_list(mut p: Pulls, body: str, more: bool, now: i64) {
+    let c = std.json.Cursor.new(body)
+    if !((try sub(c, "entries").kind()) is .Ok(.Array)) { return p.problem = problem(body) }
+    let rows: Vec<Entry> = if more { std.mem.take(mut p.list) } else { [] }
+    let viewers = sub(c, "viewers")
+    for row in items(c, "entries") {
+        let r = std.json.Cursor.new(row)
+        let e = entry(r, "", field(viewers, field(r, "host")))
+        if e.key.number == 0 || e.key.host == "" || e.key.project == "" || e.key.repo == "" { continue }
+        if rows.find_index({ x => x.key == e.key }) is .Some(i) { rows[i] = move e } else { rows.push(move e) }
+    }
+    rows.sort_by { a, b => if a.rank() != b.rank() { a.rank().cmp(b.rank()) } else { b.updated.cmp(a.updated) } }
+    p.list = move rows
+    p.updated = now
+    p.cursors = if flag(c, "truncated") { std.text.from_utf8_lossy(sub(c, "nextCursors").raw() ?? []) } else { "" }
+    if p.cursors == "{}" || p.cursors == "null" { p.cursors = "" }
+    let errors: Vec<str> = []
+    for row in items(c, "errors") {
+        let r = std.json.Cursor.new(row)
+        errors.push("${field(r, "projectTitle")}: ${problem(row)}")
+    }
+    for row in items(c, "providers") {
+        let r = std.json.Cursor.new(row)
+        if !flag(r, "configured") { errors.push("${field(r, "host")}: ${problem(field(r, "detail"))}") }
+    }
+    p.problem = std.text.join(errors, "\n")
+}
+
+pub fn key_of(parts: Vec<str>) -> str { std.json.encode(parts) }
+
+pub fn draft_key(key: Ref, a: Action) -> str {
+    key_of([key.url.clone(), a.verb.clone(), a.target.clone(), a.kind.clone(), "${a.old}/${a.line}"])
+}
+
+pub fn visible(s: blud.State, owner: u64) -> bool {
+    if !s.hand.on && (s.palette.open || s.sheet.open || s.usage.open || s.settings != .Closed || s.share.open) { return false }
+    if owner == 0 { s.pulls_page.open } else { !s.over.open && !s.pulls_page.open && blud.panes.known(s, owner) && blud.panes.tab(s, owner) is .Pull }
+}
+
+priv fn finish(mut s: blud.State, j: Job, a: Action) {
+    let name = draft_key(j.key, a)
+    if s.pulls_page.drafts.get_cloned_str(name) == .Some(j.body.clone()) { let _ = s.pulls_page.drafts.shift_remove(name) }
+    s.due.touch(s.now)
+    s.pulls_page.updated = 0
+    for p in mut s.pulls_page.panels {
+        if p.key != j.key { continue }
+        if j.method == "setFilesViewed" { let _ = p.dates.shift_remove("filesViewed") }
+        else if j.method == "submitReview" { let _ = p.dates.shift_remove("activity"); let _ = p.dates.shift_remove("detail") }
+        else { p.dates = Map.new() }
+        if p.owner != j.owner { continue }
+        if p.plan == j.action && p.draft.text == j.body { p.plan = .None; p.draft = blud.composer.Draft {} }
+        p.note = "done"
+    }
+    let k = s.pulls_page.index(j.owner) ?? return
+    if !visible(s, j.owner) || s.pulls_page.panels[k].key != j.key { return }
+    if j.method == "setFilesViewed" { return queue(mut s, Job { owner: j.owner, key: j.key.clone(), method: "filesViewed" }) }
+    if j.method == "submitReview" && s.pulls_page.panels[k].tab == "files" { return }
+    if a.verb == "update-branch" { return queue(mut s, Job { owner: j.owner, key: j.key.clone(), method: "invalidate" }) }
+    refresh(mut s, k, .Fresh)
+}
+
+pub fn heard(mut s: blud.State, j: Job, body: str) {
+    if !s.pulls_page.pending.any({ x => x.serial == j.serial }) { return }
+    s.pulls_page.pending.retain { x => x.serial != j.serial }
+    if j.method == "list" {
+        let c = std.json.Cursor.new(body)
+        let old = s.pulls_page.list.clone()
+        receive_list(mut s.pulls_page, body, j.extra != "", s.now)
+        if s.pulls_page.problem != "" && s.pulls_page.list.is_empty() { s.pulls_page.list = move old }
+        if flag(c, "truncated") && s.pulls_page.cursors == "" { s.pulls_page.problem = "only part of the list was available" }
+        s.due.touch(s.now)
+        return
+    }
+    let k = s.pulls_page.index(j.owner) ?? return
+    let c = std.json.Cursor.new(body)
+    if j.action is .Some(a) {
+        if j.method == "resolvePullRequest" {
+            if s.pulls_page.panels[k].key != j.key || s.pulls_page.panels[k].plan != j.action || !visible(s, j.owner) { return }
+            if (sub(c, "pullRequest").u64_or("number", 0) ?? 0) != j.key.number || field(sub(c, "pullRequest"), "url") != j.key.url { return s.pulls_page.panels[k].note = "the repository did not match" }
+            return queue(mut s, Job { method: "preparePullRequestThread", ..j.clone() })
+        }
+        if j.method == "preparePullRequestThread" {
+            if s.pulls_page.panels[k].key != j.key { return }
+            s.pulls_page.panels[k].plan = .None
+            if field(sub(c, "pullRequest"), "url") != j.key.url || field(c, "worktreePath") == "" || field(c, "branch") == "" || !(c.bool_or("isOnPullRequestHead", true) ?? false) { return s.pulls_page.panels[k].note = "the worktree is not at the pull request head. check local changes" }
+            s.pulls_page.panels[k].data.insert("prepared", body.clone())
+            return
+        }
+        return finish(mut s, j, a)
+    }
+    if s.pulls_page.panels[k].key != j.key { return }
+    if j.method == "activity" { s.pulls_page.panels[k].replies = Map.new() }
+    if j.method == "threadComments" {
+        let name = key_of([j.body.clone(), j.extra.clone()])
+        s.pulls_page.panels[k].replies.insert(name, body.clone())
+        return
+    }
+    if j.method == "invalidate" { if visible(s, j.owner) { refresh(mut s, k, .Fresh) }; return }
+    if j.method == "checks" && field(c, "state") != s.pulls_page.panels[k].entry().state && visible(s, j.owner) { return refresh(mut s, k, .Fresh) }
+    if j.method == "detail" {
+        let _ = s.pulls_page.panels[k].dates.shift_remove("checks")
+        let _ = s.pulls_page.panels[k].data.shift_remove("checks")
+        let e = entry(c, j.key.host)
+        if e.key.number != j.key.number || e.key.repo != j.key.repo || e.key.project != j.key.project { return s.pulls_page.panels[k].note = "pull request not found" }
+        if s.pulls_page.panels[k].entry().sha != e.sha {
+            s.pulls_page.panels[k].changes = blud.changes.Sheet { tile: 0, session: "" }
+            s.pulls_page.panels[k].file = .None
+            s.pulls_page.panels[k].dates = Map.new()
+            let _ = s.pulls_page.panels[k].data.shift_remove("prepared")
+        }
+    }
+    if j.method == "diff" {
+        if (try c.str_or("patch", "")).is_err() || (try c.field("patch")).is_err() { return s.pulls_page.panels[k].note = problem(body) }
+        let patch = blud.diff.read(field(c, "patch"))
+        if j.extra == "" {
+            if s.pulls_page.panels[k].file is .Some(i) && i < s.pulls_page.panels[k].changes.patch.files.len() {
+                let path = s.pulls_page.panels[k].changes.patch.files[i].path.clone()
+                let n = patch.files.find_index { f => f.path == path }
+                s.pulls_page.panels[k].file = n
+                if n is .Some(row) { patch.ink(row) }
+            }
+            s.pulls_page.panels[k].changes.patch = move patch
+        } else { s.pulls_page.panels[k].changes.patch.add(patch) }
+        s.pulls_page.panels[k].cursor = field(c, "nextCursor")
+        s.pulls_page.panels[k].changes.ready = true
+        if flag(c, "truncated") { s.pulls_page.panels[k].note = "some changes were omitted. see the full patch in your browser" }
+    } else { s.pulls_page.panels[k].data.insert(j.method.clone(), body.clone()) }
+    s.pulls_page.panels[k].dates.insert(j.method.clone(), s.now)
+}
+
+pub fn refused(mut s: blud.State, j: Job, tag: str, why: str) {
+    if !s.pulls_page.pending.any({ x => x.serial == j.serial }) { return }
+    s.pulls_page.pending.retain { x => x.serial != j.serial }
+    let said = if tag is "rate-limited" | "unauthenticated" | "missing-tool" { problem(tag) } else { problem(why) }
+    if j.key.number == 0 { return s.pulls_page.problem = said }
+    let k = s.pulls_page.index(j.owner) ?? return
+    if s.pulls_page.panels[k].key != j.key { return }
+    s.pulls_page.panels[k].sure = false
+    s.pulls_page.panels[k].note = if j.action.is_some() && tag is "lost" | "offline" | "timeout" { "no answer. check the pull request before trying again" } else { said }
+}
+
+pub fn tend(mut s: blud.State) {
+    recall(mut s)
+    for j in [x.clone() for x in s.pulls_page.pending if s.now > x.at + 90_000] { refused(mut s, j, "timeout", "t3 code took too long. try again") }
+    if !(s.net is .Open) || !s.active && !s.hand.on || !s.host.may("orchestration:read") { return }
+    let resume = std.mem.replace(mut s.pulls_page.waiting, false)
+    for k in 0..s.pulls_page.panels.len() {
+        let owner = s.pulls_page.panels[k].owner
+        if !visible(s, owner) || s.pulls_page.panels[k].plan.is_some() { continue }
+        if resume {
+            if s.pulls_page.panels[k].note == "connection lost" { s.pulls_page.panels[k].note = "" }
+            refresh(mut s, k)
+            continue
+        }
+        if s.pulls_page.panels[k].list() || s.pulls_page.panels[k].tab != "about" || s.pulls_page.panels[k].note != "" { continue }
+        let at = s.pulls_page.panels[k].dates.get_cloned_str("checks") ?? s.pulls_page.panels[k].dates.get_cloned_str("detail") ?? continue
+        if s.now < at + 45_000 { continue }
+        let p = s.pulls_page.panels[k]
+        let c = if p.data.contains("checks") { p.read("checks") } else { p.read("detail") }
+        let states = names(c, "checks", "status")
+        if field(c, "state") != "open" || !states.is_empty() && !states.contains("pending") { continue }
+        let key = p.key.clone()
+        queue(mut s, Job { owner, key, method: "checks" })
+    }
+}
+
+pub fn lost(mut s: blud.State) {
+    s.pulls_page.waiting = true
+    for j in s.pulls_page.pending.clone() { refused(mut s, j, "lost", "connection lost") }
+}
+
+pub fn recall(mut s: blud.State) {
+    if s.pulls_page.held.host != "" && s.host.id != "" {
+        if s.host.id == s.pulls_page.held.host {
+            if s.pulls_page.updated == 0 { s.pulls_page.list = std.mem.take(mut s.pulls_page.held.list) }
+            s.pulls_page.drafts = std.mem.take(mut s.pulls_page.held.drafts)
+        }
+        s.pulls_page.held = Keep {}
+    }
+}

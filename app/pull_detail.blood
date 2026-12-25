@@ -1,0 +1,206 @@
+namespace blud.pulls
+
+priv fn Page.offer(mut b: Page, s: blud.State, p: Panel, move a: Action) {
+    if !allows(p, a) { return }
+    let label = a.label.clone()
+    b.row(s, label, "", .Plan(move a), s.look.quiet)
+}
+
+priv fn Page.actions(mut b: Page, s: blud.State, p: Panel, e: Entry) {
+    let l = s.look
+    b.offer(s, p, Action { verb: "comment", label: "comment on this pull request" })
+    b.offer(s, p, Action { verb: "approve", label: "approve", sha: e.sha.clone() })
+    b.offer(s, p, Action { verb: "request-changes", label: "request changes", sha: e.sha.clone() })
+    if allows(p, Action { verb: "reviewer", label: "" }) { b.row(s, "ask for a review", "", .Tab("reviewers"), l.text) }
+    if allows(p, Action { verb: "label", label: "" }) { b.row(s, "change labels", "", .Tab("labels"), l.text) }
+    b.row(s, "sessions and watching", "", .Tab("sessions"), l.quiet)
+    b.heading(l, "pull request")
+    b.say(e.status(), if e.ready() { l.plus } else { l.quiet })
+    for kind in ["merge", "squash", "rebase", "fast-forward"] {
+        let label = if kind == "merge" { "merge with a merge commit" } else { "$kind and merge" }
+        b.offer(s, p, Action { verb: "merge", kind: kind.clone(), sha: e.sha.clone(), label })
+    }
+    for kind in ["merge", "rebase"] { b.offer(s, p, Action { verb: "update-branch", label: "update branch with $kind", kind: kind.clone() }) }
+    for t in [("ready", "mark ready for review"), ("draft", "move to draft"), ("close", "close pull request"), ("reopen", "reopen pull request")] {
+        b.offer(s, p, Action { verb: t.0.clone(), label: t.1.clone() })
+    }
+}
+
+priv fn Page.sessions(mut b: Page, s: blud.State, p: Panel) {
+    let l = s.look
+    let links = items(p.read("linkedThreads"), "threads")
+    b.heading(l, "linked sessions")
+    let ids: Vec<str> = []
+    for row in links {
+        let c = std.json.Cursor.new(row)
+        let id = field(c, "id")
+        ids.push(id.clone())
+        let title = field(c, "title")
+        if s.session(id).is_some() { b.row(s, title, "open session", .Session(id.clone()), l.quiet) }
+        else { b.say("$title, not on this computer's list", l.quiet) }
+    }
+    let mutables: Vec<(str, str)> = []
+    for x in s.sessions {
+        if x.project != p.key.project || !x.listed() { continue }
+        let link = x.linked.find_index { w => !w.issue && w.url == p.key.url }
+        if link.is_some() || ids.contains(x.id) || x.pulls.any({ r => r.url == p.key.url }) {
+            if !ids.contains(x.id) { b.row(s, x.title, "open session", .Session(x.id.clone()), l.quiet); ids.push(x.id.clone()) }
+            let watching = link is .Some(k) && x.linked[k].watched
+            let label = if watching { "stop watching" } else { "watch until checks finish" }
+            b.offer(s, p, Action { verb: if watching { "unwatch" } else { "watch" }, label: "$label in ${x.title}", target: x.id.clone() })
+        } else { mutables.push((x.id.clone(), x.title.clone())) }
+    }
+    if ids.is_empty() { b.say("no linked sessions", l.quiet) }
+    if p.data.contains("prepared") { b.button(s, "write the first message", .Start) }
+    else { b.offer(s, p, Action { verb: "prepare", label: "prepare a new session in a worktree" }) }
+    if !mutables.is_empty() { b.heading(l, "link to a session") }
+    for pair in mutables { b.row(s, pair.1, "", .Plan(Action { verb: "link", label: "link to ${pair.1}", target: pair.0.clone() }), l.quiet) }
+}
+
+priv fn Page.candidates(mut b: Page, s: blud.State, p: Panel) {
+    let labels = p.tab == "labels"
+    let c = p.read(if labels { "labelCandidates" } else { "reviewerCandidates" })
+    let rows = items(c, "candidates")
+    b.heading(s.look, p.tab)
+    for row in rows {
+        let x = std.json.Cursor.new(row)
+        if labels {
+            let way = if flag(x, "isApplied") { "remove" } else { "add" }
+            let name = field(x, "name")
+            b.offer(s, p, Action { verb: "label", kind: way.clone(), target: name.clone(), label: "$way $name" })
+        } else {
+            let name = field(x, "login")
+            if flag(x, "isRequested") { b.say("$name, review requested", s.look.quiet) }
+            else { b.offer(s, p, Action { verb: "reviewer", kind: field(x, "kind"), target: field(x, "id"), label: "ask $name to review" }) }
+        }
+    }
+    if rows.is_empty() { b.say("no choices available", s.look.quiet); b.button(s, "try again", .Refresh) }
+    if flag(c, "truncated") { b.say("more choices in your browser", s.look.quiet) }
+}
+
+priv fn Page.comment(mut b: Page, s: blud.State, x: std.json.Cursor) {
+    let who = field(sub(x, "author"), "login")
+    let state = std.text.lower(field(x, "reviewState")).replace("_", " ")
+    let when = field(x, "createdAt").split("T")[0].clone()
+    b.say("$who  $state  $when", s.look.literal)
+    b.markdown(s, field(x, "body"))
+}
+
+priv fn Page.discussion(mut b: Page, s: blud.State, p: Panel) {
+    let c = p.read("activity")
+    let l = s.look
+    if allows(p, Action { verb: "comment", label: "" }) { b.button(s, "comment", .Plan(Action { verb: "comment", label: "comment on this pull request" })) }
+    let timeline: Vec<(str, str, str)> = []
+    for kind in ["comments", "commits", "reviewThreads", "overviewThreads"] {
+        for row in items(c, kind) {
+            let x = std.json.Cursor.new(row)
+            let when = if kind == "comments" { field(x, "createdAt") } else if kind == "commits" { field(x, "committedDate") }
+                else { field(std.json.Cursor.new(items(x, "comments").get_cloned(0) ?? "{}"), "createdAt") }
+            timeline.push((when, kind.clone(), row.clone()))
+        }
+    }
+    timeline.sort_by { a, z => a.0.cmp(z.0) }
+    for item in timeline {
+        let x = std.json.Cursor.new(item.2)
+        b.rule(l)
+        b.y += 14.0
+        if item.1 == "comments" { b.comment(s, x); continue }
+        if item.1 == "commits" { b.say("commit  ${field(x, "messageHeadline")}", l.quiet); continue }
+        let resolved = flag(x, "isResolved")
+        let path = field(x, "path")
+        let line = x.u64_or("line", 0) ?? 0
+        let place = if path != "" { "$path  $line" } else { "discussion" }
+        b.say("$place${if resolved { "  resolved" } else if flag(x, "isOutdated") { "  outdated" } else { "" }}", l.text)
+        for t in items(x, "comments") { b.comment(s, std.json.Cursor.new(t)) }
+        let id = field(x, "id")
+        let cursor = field(x, "nextCommentsCursor")
+        let past: Vec<str> = []
+        while cursor != "" && !past.contains(cursor) {
+            let name = key_of([id.clone(), cursor.clone()])
+            let .Some(raw) = p.replies.get_view_str(name) else {
+                b.button(s, "more replies", .Replies { thread: id.clone(), cursor: cursor.clone() })
+                break
+            }
+            past.push(cursor.clone())
+            let group = std.json.Cursor.new(raw)
+            for t in items(group, "comments") { b.comment(s, std.json.Cursor.new(t)) }
+            cursor = field(group, "nextCursor")
+        }
+        let reply = Action { verb: "reply", target: id.clone(), label: "reply to $place" }
+        let resolution = Action { verb: if resolved { "unresolve" } else { "resolve" }, target: id, label: if resolved { "reopen discussion" } else { "resolve discussion" } }
+        let at = if allows(p, reply) { b.paper.button(s, "reply", 0.0, b.y, false, true, msg(b.owner, .Plan(reply))) + 10.0 } else { 0.0 }
+        if allows(p, resolution) && (x.bool_or("canResolve", true) ?? false) { let _ = b.paper.button(s, if resolved { "reopen" } else { "resolve" }, at, b.y, false, true, msg(b.owner, .Plan(resolution))) }
+        b.y += 50.0
+    }
+    if timeline.is_empty() { b.say("no discussion yet", l.quiet) }
+    if flag(c, "commentsTruncated") || flag(c, "reviewThreadsTruncated") { b.say("more discussion in your browser", l.quiet) }
+}
+
+priv fn Page.files(mut b: Page, s: blud.State, p: Panel, e: Entry) {
+    let l = s.look
+    let c = p.changes
+    let viewed: Vec<str> = []
+    for row in items(p.read("filesViewed"), "files") {
+        let x = std.json.Cursor.new(row)
+        if field(x, "state") == "viewed" { viewed.push(field(x, "path")) }
+    }
+    let .Some(i) = p.file else {
+        for n in 0..c.patch.files.len() {
+            let f = c.patch.files[n]
+            let state = if viewed.contains(f.path) { "viewed" } else { "" }
+            b.row(s, f.path, "+${f.added}  -${f.removed}  $state", .File(n), if state != "" { l.plus } else { l.quiet })
+        }
+        if p.cursor != "" { b.button(s, "more files", .Next) }
+        if c.patch.files.is_empty() { b.say("no file changes available", l.quiet); b.button(s, "try again", .Refresh) }
+        return
+    }
+    if i >= c.patch.files.len() { return b.button(s, "all files", .Tab("files")) }
+    let f = c.patch.files[i]
+    b.say(f.path, l.text)
+    let seen = viewed.contains(f.path)
+    let mark = Action { verb: if seen { "unview" } else { "view" }, label: if seen { "mark unviewed" } else { "mark viewed" }, target: f.path.clone(), sha: e.sha.clone() }
+    if allows(p, mark) { b.button(s, mark.label, .Plan(mark.clone())) }
+    let comment = allows(p, Action { verb: "inline", label: "" })
+    if comment { b.say("choose a line to comment", l.quiet) }
+    b.cols = std.num.max(((b.w - blud.look.PAD - c.code_x()) / 7.8).floor(), 8.0).to_u64()
+    for r in f.from..f.to {
+        let row = c.patch.rows[r]
+        let h = c.patch.lines(r, b.cols).to_f32() * 20.0
+        if b.y + h > p.at - 40.0 && b.y < p.at + s.h + 200.0 {
+            b.rows.push((r, b.y, h))
+            if comment && !(row.kind is .Fold) {
+                let kind = if row.kind is .Plus { "added" } else if row.kind is .Minus { "deleted" } else { "context" }
+                let line = if row.kind is .Minus { row.old } else { row.new }
+                let label = "comment on ${f.path} line $line"
+                b.hit(0.0, b.y, b.w, h, label, .Plan(Action { verb: "inline", label: label.clone(), kind, target: f.path.clone(), was: f.was.clone(), old: row.old, line: row.new, sha: e.sha.clone() }))
+            }
+        }
+        b.y += h
+    }
+    b.y += 16.0
+    b.button(s, "all files", .Tab("files"))
+}
+
+pub fn Page.section(mut b: Page, s: blud.State, p: Panel, e: Entry) {
+    let method = match p.tab {
+        "discussion" => "activity"
+        "files" => "diff"
+        "labels" => "labelCandidates"
+        "reviewers" => "reviewerCandidates"
+        "sessions" => "linkedThreads"
+        _ => ""
+    }
+    if method != "" && !p.dates.contains(method) {
+        if s.pulls_page.pending.any({ j => j.owner == p.owner && j.method == method }) { b.say("reading ${p.tab}", s.look.quiet) }
+        else { b.button(s, "try again", .Refresh) }
+        return
+    }
+    match p.tab {
+        "discussion" => b.discussion(s, p)
+        "actions" => b.actions(s, p, e)
+        "files" => b.files(s, p, e)
+        "labels" | "reviewers" => b.candidates(s, p)
+        "sessions" => b.sessions(s, p)
+        _ => {}
+    }
+}

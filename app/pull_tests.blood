@@ -1,0 +1,243 @@
+namespace blud.pulls
+
+priv fn click(mut s: blud.State, move a: Act) {
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, 0, move a, mut cmds)
+}
+
+priv fn answer(mut s: blud.State) {
+    for e in std.mem.take(mut s.out) { blud.demo.answer(mut s, e) }
+}
+
+priv fn desk() -> blud.State {
+    let s = blud.State { look: blud.look.Look.of(.Dark), now: blud.demo.NOW, w: 1600.0, h: 900.0 }
+    s.net = .Open
+    click(mut s, .Open)
+    answer(mut s)
+    s
+}
+
+test "a requested review comes before my broken checks, changes and ready work" {
+    let s = desk()
+    let rows = s.pulls_page.list.clone()
+    assert rows.len() == 8
+    for i in 0..4u64 { assert rows[i].rank() == i }
+    assert rows[0].matches(blud.query.read("project:api is:review by:acacia uploads -is:draft"))
+    assert rows[1].matches(blud.query.read("by:me is:failed filters"))
+    assert !rows[2].matches(blud.query.read("by:me is:ready"))
+    assert !rows[6].ready() && !rows[5].ready()
+    assert rows[3].matches(blud.query.read("by:me project:api is:ready"))
+    click(mut s, .Back)
+    click(mut s, .Open)
+    assert s.out.is_empty()
+    s.now += 30_001
+    click(mut s, .Open)
+    assert s.out.len() == 1 && s.pulls_page.list == rows
+}
+
+test "only the allowed review and merge choices reach the wire" {
+    let s = desk()
+    click(mut s, .Read(s.pulls_page.list[3].key.clone()))
+    answer(mut s)
+    let merge = Action { verb: "merge", kind: "squash", sha: "abc214", label: "squash" }
+    assert allows(s.pulls_page.panels[0], merge)
+    assert !allows(s.pulls_page.panels[0], Action { kind: "rebase", ..merge.clone() })
+    assert !allows(s.pulls_page.panels[0], Action { sha: "old", ..merge.clone() })
+    assert !allows(s.pulls_page.panels[0], Action { verb: "approve", label: "approve" })
+    assert allows(s.pulls_page.panels[0], Action { verb: "update-branch", kind: "merge", label: "update" })
+    assert !allows(s.pulls_page.panels[0], Action { verb: "update-branch", kind: "squash", label: "update" })
+    click(mut s, .Plan(merge))
+    click(mut s, .Send)
+    assert s.out.is_empty()
+    click(mut s, .Confirm)
+    assert s.out.is_empty()
+    click(mut s, .Send)
+    click(mut s, .Send)
+    assert s.out.len() == 1
+    let c = provide { std.sys.Random.Fixed } { call(s.pulls_page.pending[0])? }
+    assert c.tag == "pullRequests.runAction"
+    assert field(std.json.Cursor.new(c.payload), "expectedHeadSha") == "abc214"
+}
+
+test "a lost answer keeps the draft without replay and a late success cannot erase an edit" {
+    let s = desk()
+    let key = s.pulls_page.list[0].key.clone()
+    click(mut s, .Read(key.clone()))
+    answer(mut s)
+    let a = Action { verb: "reply", target: "t", label: "reply" }
+    click(mut s, .Plan(a.clone()))
+    click(mut s, .Text("acacia"))
+    click(mut s, .Send)
+    click(mut s, .Send)
+    assert s.out.len() == 1
+    let j = s.pulls_page.pending[0].clone()
+    lost(mut s)
+    s.out = []
+    s.net = .Lost("offline")
+    click(mut s, .Send)
+    assert s.out.is_empty()
+    click(mut s, .Back)
+    click(mut s, .Back)
+    s.net = .Open
+    click(mut s, .Read(key.clone()))
+    answer(mut s)
+    click(mut s, .Plan(a.clone()))
+    assert s.pulls_page.panels[0].draft.text == "acacia" && s.out.is_empty()
+    click(mut s, .Text("bamboo"))
+    heard(mut s, j, "{}")
+    assert s.pulls_page.panels[0].draft.text == "bamboo"
+    click(mut s, .Send)
+    answer(mut s)
+    assert !s.pulls_page.drafts.contains(draft_key(key, a))
+}
+
+priv fn examples() -> Vec<Job> {
+    let s = desk()
+    let key = s.pulls_page.list[0].key.clone()
+    let jobs: Vec<Job> = []
+    for m in ["list", "invalidate", "detail", "checks", "activity", "linkedThreads", "filesViewed", "diff", "reviewerCandidates", "labelCandidates", "resolvePullRequest", "preparePullRequestThread"] {
+        jobs.push(Job { owner: 0, key: key.clone(), method: m.clone(), extra: if m.ends_with("PullRequest") || m.ends_with("Thread") { "/work/harbour" } else { "" } })
+    }
+    jobs.push(Job { owner: 0, key: key.clone(), method: "threadComments", extra: "page2", body: "t" })
+    for pair in [("comment", ""), ("approve", ""), ("request-changes", ""), ("inline", "context"), ("inline", "added"), ("inline", "deleted"), ("reply", ""), ("resolve", ""), ("unresolve", ""), ("view", ""), ("unview", ""), ("merge", "merge"), ("merge", "squash"), ("close", ""), ("reopen", ""), ("draft", ""), ("ready", ""), ("update-branch", "rebase"), ("link", ""), ("watch", ""), ("unwatch", ""), ("label", "add"), ("reviewer", "team")] {
+        let a = Action { verb: pair.0.clone(), kind: pair.1.clone(), target: "acacia", sha: "abc214", old: if pair.1 == "added" { 0 } else { 6 }, line: if pair.1 == "deleted" { 0 } else { 7 }, label: "" }
+        jobs.push(Job { owner: 0, key: key.clone(), method: method(a), action: .Some(a), body: "hello" })
+    }
+    jobs
+}
+
+test "each request identifies its repository, git checkout or project list" {
+    for j in examples() {
+        let c = provide { std.sys.Random.Fixed } { call(j)? }
+        let x = std.json.Cursor.new(c.payload)
+        if j.method == "list" { assert field(x, "state") == "all" }
+        else if j.method == "invalidate" { assert field(sub(x, "reference"), "repository") == j.key.repo }
+        else if c.tag.starts_with("git.") { assert field(x, "cwd") != "" && field(x, "reference") == j.key.url }
+        else { assert field(x, "repository") == j.key.repo && x.u64_or("number", 0)? == j.key.number }
+    }
+}
+
+test "only visible pending checks refresh after forty five seconds" {
+    let s = desk()
+    s.active = true
+    let i = s.pulls_page.list.find_index { e => e.key.number == 83 } ?? 0
+    click(mut s, .Read(s.pulls_page.list[i].key.clone()))
+    answer(mut s)
+    s.now += 44_999
+    tend(mut s)
+    assert s.out.is_empty()
+    s.now += 1
+    tend(mut s)
+    tend(mut s)
+    assert s.out.len() == 1 && s.pulls_page.pending[0].method == "checks"
+    answer(mut s)
+    click(mut s, .Tab("discussion"))
+    answer(mut s)
+    s.now += 61_000
+    tend(mut s)
+    assert s.out.is_empty()
+    click(mut s, .Plan(Action { verb: "comment", label: "comment" }))
+    click(mut s, .Text("bamboo"))
+    s.host.rights = .Some(["orchestration:read"])
+    click(mut s, .Send)
+    assert s.out.is_empty()
+    lost(mut s)
+    tend(mut s)
+    assert s.out.is_empty()
+}
+
+test "restore the last list and draft only on the same connection" {
+    let s = desk()
+    s.host.id = "acacia"
+    click(mut s, .Read(s.pulls_page.list[0].key.clone()))
+    answer(mut s)
+    click(mut s, .Plan(Action { verb: "comment", label: "comment" }))
+    click(mut s, .Text("bamboo"))
+    let raw = s.remember()
+    for host in ["acacia", "harbour"] {
+        let fresh = blud.State { look: blud.look.Look.of(.Dark), now: blud.demo.NOW, w: 360.0, h: 780.0 }
+        fresh.host.id = host.clone()
+        fresh.recall(blud.memory.Memory.from_json(raw)?)
+        click(mut fresh, .Open)
+        assert fresh.pulls_page.list.is_empty() == (host != "acacia")
+        assert fresh.pulls_page.drafts.is_empty() == (host != "acacia")
+    }
+}
+
+test "the prepared branch opens a new message without sending it" {
+    let s = desk()
+    blud.demo.fill(mut s)
+    click(mut s, .Read(s.pulls_page.list[0].key.clone()))
+    answer(mut s)
+    click(mut s, .Tab("sessions"))
+    answer(mut s)
+    click(mut s, .Plan(Action { verb: "prepare", label: "prepare" }))
+    assert s.pulls_page.pending.is_empty()
+    click(mut s, .Send)
+    assert s.pulls_page.pending[0].method == "resolvePullRequest"
+    answer(mut s)
+    assert s.pulls_page.pending[0].method == "preparePullRequestThread"
+    answer(mut s)
+    assert s.pulls_page.panels[0].data.contains("prepared")
+    click(mut s, .Start)
+    assert s.sheet.open && s.sheet.project == "api"
+    assert s.sheet.choice.path == "/work/retry-uploads" && s.sheet.choice.branch == "retry-uploads" && !s.sheet.choice.tree
+    assert !s.out.any { e => e is .Launch { .. } }
+}
+
+test "marking a file viewed preserves its diff and selecting it again clears the mark" {
+    let s = desk()
+    click(mut s, .Read(s.pulls_page.list[0].key.clone()))
+    answer(mut s)
+    click(mut s, .Tab("files"))
+    answer(mut s)
+    click(mut s, .File(0))
+    let path = s.pulls_page.panels[0].changes.patch.files[0].path.clone()
+    for verb in ["view", "unview"] {
+        click(mut s, .Plan(Action { verb: verb.clone(), target: path.clone(), label: "viewed" }))
+        answer(mut s)
+        answer(mut s)
+        let panel = s.pulls_page.panels[0]
+        assert panel.dates.contains("diff") && panel.file == .Some(0)
+        assert names(panel.read("filesViewed"), "files", "path").contains(path) == (verb == "view")
+    }
+}
+
+test "refresh invalidates only on request and failed projects explain rate limits and sign in" {
+    let s = desk()
+    click(mut s, .Refresh)
+    click(mut s, .Refresh)
+    assert s.pulls_page.pending.len() == 1 && s.pulls_page.pending[0].method == "invalidate"
+    answer(mut s)
+    assert s.pulls_page.pending[0].method == "list"
+    let j = s.pulls_page.pending[0].clone()
+    heard(mut s, j, r#"{"entries":[],"errors":[{"projectTitle":"acacia","reason":"rate-limited","message":"later"},{"projectTitle":"bamboo","reason":"unauthenticated","message":"log in"}]}"#)
+    assert s.pulls_page.list.len() == 8
+    assert s.pulls_page.problem.contains("sign in") && s.pulls_page.problem.contains("request limit")
+}
+
+test "load the next replies once and clear the cursor when the host is done" {
+    let s = desk()
+    click(mut s, .Read(s.pulls_page.list[0].key.clone()))
+    answer(mut s)
+    click(mut s, .Tab("discussion"))
+    answer(mut s)
+    let more = Act.Replies { thread: "t", cursor: "page2" }
+    assert page(s, s.pulls_page.panels[0], 350.0).paper.spots.any { x => x.msg == msg(0, more.clone()) }
+    click(mut s, more.clone())
+    click(mut s, more.clone())
+    assert s.out.len() == 1
+    answer(mut s)
+    assert !page(s, s.pulls_page.panels[0], 350.0).paper.spots.any { x => x.msg == msg(0, more.clone()) }
+}
+
+test "load more carries the host cursor and preserves the first page" {
+    let s = desk()
+    s.pulls_page.cursors = r#"{"acacia":"after bamboo"}"#
+    click(mut s, .Next)
+    let j = s.pulls_page.pending[0].clone()
+    let c = provide { std.sys.Random.Fixed } { call(j)? }
+    assert field(sub(std.json.Cursor.new(c.payload), "cursors"), "acacia") == "after bamboo"
+    heard(mut s, j, r#"{"entries":[],"errors":[],"truncated":false,"nextCursors":{}}"#)
+    assert s.pulls_page.list.len() == 8 && s.pulls_page.cursors == ""
+}

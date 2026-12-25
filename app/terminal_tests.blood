@@ -1,0 +1,210 @@
+namespace blud.terminal
+
+priv fn acacia() -> Screen { Screen.new(Key { thread: "acacia", id: "bamboo" }, vt.GridSize.new(10, 48)) }
+
+test "attachments remember a generation and do not replay a duplicate" {
+    let p = acacia()
+    p.event(r#"{"type":"snapshot","snapshot":{"threadId":"acacia","terminalId":"bamboo","sessionGeneration":"harbour","sequence":4,"history":"blue","pid":77,"cols":50,"rows":12}}"#)?
+    let _ = p.feed(100)
+    assert p.term.cols() == 50 && p.term.rows() == 12 && p.pid == 77
+    let call = std.json.Cursor.new(p.attach("/acacia", "/acacia", "", p.term.size()))
+    assert call.u64_or("afterSequence", 0)? == 4 && call.str_or("sessionGeneration", "")? == "harbour"
+    assert call.u64_or("maxHistoryBytes", 0)? == 524288 && call.bool_or("resume", false)?
+    p.event(r#"{"type":"snapshot","snapshot":{"threadId":"acacia","terminalId":"bamboo","sessionGeneration":"harbour","incremental":true,"sequence":6,"history":" sky"}}"#)?
+    let _ = p.feed(100)
+    p.event(r#"{"type":"output","threadId":"acacia","terminalId":"bamboo","sequence":6,"data":" sky"}"#)?
+    assert p.term.row_text(0).trim() == "blue sky"
+    p.event(r#"{"type":"activity","threadId":"acacia","terminalId":"bamboo","sequence":7,"cols":86,"rows":22}"#)?
+    assert p.term.cols() == 86 && p.term.rows() == 22
+    p.event(r#"{"type":"restarted","snapshot":{"threadId":"acacia","terminalId":"bamboo","sessionGeneration":"bamboo","sequence":1,"history":"new"}}"#)?
+    let _ = p.feed(100)
+    assert p.term.row_text(0).trim() == "new"
+    p.event(r#"{"type":"exited","threadId":"acacia","terminalId":"bamboo","sequence":2,"exitCode":3}"#)?
+    assert p.status == "exited" && p.code == "3"
+}
+
+test "history cuts outside utf8 and escape sequences" {
+    let state: u64 = 0
+    assert retained("a🙂x", 4, mut state) == "x"
+    assert retained("a\x1b[31mred", 5, mut state) == "red"
+    assert retained("a\x1b]0;title\x07hi", 6, mut state) == "hi"
+    assert retained("a\x1b]0;title", 5, mut state) == "" && state == 6
+    assert skip(mut state, " more\x07hi", 0) == "hi" && state == 0
+}
+
+test "control letters escape and application cursor keys go to the process" {
+    let p = acacia()
+    let ctrl = ui.Mods { cmd: true }
+    assert p.key_bytes(.Char { ch: 'c' }, ctrl) == "\x03"
+    assert p.key_bytes(.Char { ch: 'w' }, ctrl) == "\x17"
+    assert p.key_bytes(.Char { ch: 'k' }, ctrl) == "\x0b"
+    assert p.key_bytes(.Escape, ui.Mods {}) == "\x1b"
+    assert p.key_bytes(.Up, ui.Mods {}) == "\x1b[A"
+    p.term.feed_str("\x1b[?1h")
+    assert p.key_bytes(.Up, ui.Mods {}) == "\x1bOA"
+}
+
+test "bracketed and plain paste frame split writes without cutting utf8 or markers" {
+    let p = acacia()
+    p.term.feed_str("\x1b[?2004h")
+    let text = ""
+    for _ in 0..34000u64 { text.push("🙂") }
+    let encoded = p.term.encode_paste(text).to_str()?
+    let all = chunks(encoded)
+    assert all.len() == 3 && all[0].phase == "start" && all[1].phase == "continue" && all[2].phase == "end"
+    assert all[0].text.starts_with("\x1b[200~") && all[2].text.ends_with("\x1b[201~")
+    assert all[1].fields(10).contains("\"bracketedPaste\":\"continue\"")
+    assert std.text.join([b.text.clone() for b in all], "") == encoded
+    assert chunks(text)[0].fields(10).contains("\"plainWrite\":\"start\"")
+    assert chunks("hi")[0].phase == ""
+}
+
+test "closing a busy terminal asks before sending the close" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), net: .Open }
+    s.terminal.metadata(r#"{"type":"snapshot","terminals":[{"threadId":"acacia","terminalId":"bamboo","label":"build","hasRunningSubprocess":true}]}"#)?
+    let g = s.terminal.ensure("acacia")
+    let i = s.terminal.pick(g, "bamboo")
+    assert s.terminal.label(s.terminal.screens[i].key) == "build"
+    act(mut s, "acacia", .Close)
+    assert s.out.is_empty() && s.terminal.screens[i].asking
+    act(mut s, "acacia", .Cancel)
+    assert s.out.is_empty() && !s.terminal.screens[i].asking
+    act(mut s, "acacia", .Close)
+    act(mut s, "acacia", .Confirm)
+    assert s.out.len() == 1 && s.out[0] is .Fly { tag, .. } && tag == "terminal.close"
+    s.terminal.metadata(r#"{"type":"remove","threadId":"acacia","terminalId":"bamboo"}"#)?
+    assert s.terminal.screens.is_empty() && s.terminal.list.is_empty()
+}
+
+test "script changes retain unrelated project and script settings" {
+    let settings = r#"{"settings":{"projectSettingsOverrides":{"acacia":{"defaultThreadEnvMode":"worktree","defaultProjectScripts":[{"id":"harbour","name":"test","command":"make","icon":"test","async":true,"runOnWorktreeCreate":false}]}}}}"#
+    let all = resolve(std.json.Cursor.new(settings), blud.session.Project { id: "acacia" })?
+    let f = Form { before: all, at: 0, project: "acacia" }
+    f.name.set("run tests")
+    f.command.set("make test")
+    let body = f.payload(settings, true, "")?
+    let project = std.json.Cursor.new(body).field("patch")?.field("projectSettingsOverrides")?.field("acacia")?
+    assert project.str_or("defaultThreadEnvMode", "")? == "worktree"
+    let scripts = project.field("defaultProjectScripts")?
+    let row = scripts.next_elem()? ?? fail std.NotFound {}
+    assert row.str_or("name", "")? == "run tests" && row.bool_or("async", false)?
+    assert row.str_or("icon", "")? == "test" && row.str_or("id", "")? == "harbour"
+    f.remove = true
+    assert f.payload(settings, false, "")? == r#"{"patch":{"projectScriptOverrides":{"acacia":[]}}}"#
+    f.remove = false
+    f.at = 1
+    let fresh = f.payload(settings, false, "bamboo")?
+    assert fresh.contains("\"id\":\"bamboo\"") && fresh.contains("\"id\":\"harbour\"")
+}
+
+test "terminal names use the first free number in the session" {
+    let h = Hub {}
+    let g = h.ensure("acacia")
+    let _ = h.pick(g, "term-1")
+    let _ = h.pick(g, "terminal-3")
+    let i = h.new_tab(g, "")
+    assert h.screens[i].key.id == "term-2"
+    let k = h.new_tab(g, "bamboo")
+    assert h.screens[k].key.id == "term-4-bamboo"
+}
+
+test "project overrides, folded defaults and legacy actions follow the host settings" {
+    let p = blud.session.Project { id: "acacia", scripts: [Script { name: "test", command: "make test", stop: false }] }
+    assert resolve(std.json.Cursor.new(r#"{"settings":{"defaultProjectScripts":[]}}"#), p)? == p.scripts
+    assert resolve(std.json.Cursor.new(r#"{"settings":{"projectSettingsFolded":true,"defaultProjectScripts":[]}}"#), p)?.is_empty()
+    assert resolve(std.json.Cursor.new(r#"{"settings":{"projectScriptOverrides":{"acacia":null},"defaultProjectScripts":[{"name":"bamboo","command":"make"}]}}"#), p)?[0].name == "bamboo"
+    assert resolve(std.json.Cursor.new(r#"{"settings":{"projectSettingsFolded":true,"projectSettingsOverrides":{"acacia":{"defaultProjectScripts":[{"name":"build","command":"make","stopOnSettle":true}]}}}}"#), p)?[0].stop
+}
+
+test "the client follows a shared grid without resizing it back" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), net: .Open }
+    let g = s.terminal.ensure("acacia")
+    let i = s.terminal.pick(g, "bamboo")
+    let key = s.terminal.screens[i].key.clone()
+    let local = s.terminal.groups[g].size
+    s.terminal.screens[i].connected = true
+    s.terminal.screens[i].status = "running"
+    resize(mut s, i, local)
+    result(mut s, key, .Resize(local), "")
+    incoming(mut s, key, 44, [r#"{"type":"activity","threadId":"acacia","terminalId":"bamboo","cols":106,"rows":38,"hasRunningSubprocess":true,"label":"build"}"#])
+    assert !advance_frames(mut s)
+    assert s.terminal.acks == [44]
+    assert s.terminal.label(key) == "build" && status(s, s.terminal.screens[i]) == "busy"
+    resize(mut s, i, local)
+    assert s.out.len() == 1 && s.terminal.screens[i].term.cols() == 106
+    assert s.terminal.text_size(s.terminal.screens[i], PT) < PT
+    resize(mut s, i, vt.GridSize.new(20, 70))
+    assert s.out.len() == 2
+}
+
+test "a project script waits for the measured grid before sending the command once" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), net: .Open }
+    act(mut s, "acacia", .Run(Script { name: "test", command: "make test", stop: true }))
+    let key = s.terminal.screens[0].key.clone()
+    let size = vt.GridSize.new(25, 84)
+    assert s.terminal.screens[0].attach("/harbour", "", "", size).contains("\"stopOnSettle\":true")
+    s.terminal.screens[0].connected = true
+    s.terminal.screens[0].status = "running"
+    resize(mut s, 0, size)
+    assert s.out.len() == 1
+    result(mut s, key, .Resize(size), "")
+    result(mut s, key, .Resize(size), "")
+    assert s.out.len() == 2
+    assert s.out[1] is .Fly { tag, payload, .. } && tag == "terminal.write" && std.json.Cursor.new(payload).str_or("data", "")? == " make test\r"
+}
+
+test "an unsafe paste can be cancelled or confirmed without an intervening keystroke" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), net: .Open }
+    let g = s.terminal.ensure("acacia")
+    let i = s.terminal.pick(g, "bamboo")
+    s.terminal.screens[i].connected = true
+    s.terminal.screens[i].status = "running"
+    act(mut s, "acacia", .Paste("one\ntwo"))
+    act(mut s, "acacia", .Key(.Enter, ui.Mods {}))
+    assert s.out.is_empty()
+    act(mut s, "acacia", .Cancel)
+    assert s.terminal.screens[i].paste == ""
+    act(mut s, "acacia", .Paste("one\ntwo"))
+    act(mut s, "acacia", .Confirm)
+    assert s.out.len() == 1 && s.terminal.screens[i].paste == ""
+}
+
+test "a hidden terminal drops its stream and keeps its screen and resume cursor" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), net: .Open, now: 50 }
+    let g = s.terminal.ensure("acacia")
+    let i = s.terminal.pick(g, "bamboo")
+    s.terminal.screens[i].subscribed = "{}"
+    s.terminal.screens[i].event(r#"{"type":"snapshot","snapshot":{"threadId":"acacia","terminalId":"bamboo","sessionGeneration":"harbour","sequence":4,"history":"blue"}}"#)?
+    let _ = s.terminal.screens[i].feed(8192)
+    let want: Vec<blud.stream.What> = []
+    streams(mut s, mut want)
+    assert want.is_empty() && s.terminal.screens[i].subscribed == "" && next(s) == 0
+    assert s.terminal.screens[i].term.row_text(0).trim() == "blue"
+    assert s.terminal.screens[i].attach("/harbour", "", "", vt.GridSize.new(20, 72)).contains("\"afterSequence\":4")
+}
+
+test "each chunk delivered in one frame gets a separate acknowledgement after draining" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), net: .Open }
+    let g = s.terminal.ensure("acacia")
+    let i = s.terminal.pick(g, "bamboo")
+    let key = s.terminal.screens[i].key.clone()
+    let data = "bamboo\r\n".repeat(1024)
+    for n in 1..5u64 {
+        incoming(mut s, key, 72, ["{\"type\":\"output\",\"threadId\":\"acacia\",\"terminalId\":\"bamboo\",\"sequence\":$n,\"data\":${std.json.encode(data)}}"])
+    }
+    assert advance_frames(mut s) && s.terminal.acks.is_empty()
+    while advance_frames(mut s) { assert s.terminal.acks.is_empty() }
+    assert s.terminal.acks == [72, 72, 72, 72]
+    assert !advance_frames(mut s) && s.terminal.acks.len() == 4
+}
+
+test "a flood is consumed over several frames before acknowledging its batch" {
+    let p = acacia()
+    let text = ""
+    for _ in 0..8192u64 { text.push("y\r\n") }
+    p.pending = move text
+    let _ = p.feed(8192)
+    assert !p.caught_up() && p.offset == 8192
+    let _ = p.feed(16384)
+    assert p.caught_up() && p.term.scrollback_len() > 0
+}

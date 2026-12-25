@@ -29,7 +29,7 @@ rm -rf "$out/work"
 mkdir -p "$out/work/apk/lib/arm64-v8a" "$out/work/assets/fonts" "$out/work/gen" "$out/work/classes"
 
 cd "$root"
-env -u BLOOD_CC BLOOD_JOBS="${BLOOD_JOBS:-12}" BLOOD_JOBSERVER_SLOTS="${BLOOD_JOBSERVER_SLOTS:-12}" blood --slot droid build $fast droid --emit cdylib --target android-arm64 -o "$out/work/apk/lib/arm64-v8a/libblud.so"
+env -u BLOOD_CC ANDROID_HOME="$sdk" BLOOD_JOBS="${BLOOD_JOBS:-12}" BLOOD_JOBSERVER_SLOTS="${BLOOD_JOBSERVER_SLOTS:-12}" blood --slot droid build $fast droid --emit cdylib --target android-arm64 -o "$out/work/apk/lib/arm64-v8a/libblud.so"
 cp assets/fonts/*.ttf "$out/work/assets/fonts/"
 mkdir -p "$out/work/assets/plates"
 cp assets/plates/plates.js "$out/work/assets/plates/"

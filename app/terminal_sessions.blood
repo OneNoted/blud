@@ -1,0 +1,193 @@
+namespace blud.terminal
+
+pub fn Hub.ensure(mut h: Hub, thread: str) -> u64 {
+    if h.group(thread) is .Some(i) { return i }
+    h.groups.push(Group { thread: thread.clone() })
+    h.groups.len() - 1
+}
+
+pub fn Hub.pick(mut h: Hub, g: u64, id: str) -> u64 {
+    let key = Key { thread: h.groups[g].thread.clone(), id: id.clone() }
+    h.groups[g].id = id.clone()
+    h.groups[g].empty = false
+    h.groups[g].scripts = false
+    if h.summary(key) is .None { h.list.push(Summary { key: key.clone() }) }
+    if h.at(key) is .Some(i) { return i }
+    h.screens.push(Screen.new(key, h.groups[g].size))
+    h.screens.len() - 1
+}
+
+pub fn Hub.new_tab(mut h: Hub, g: u64, suffix: str) -> u64 {
+    let n: u64 = 1
+    let thread = h.groups[g].thread.clone()
+    while h.list.any({ t => t.key.thread == thread && (t.key.id == "term-$n" || t.key.id == "terminal-$n" || t.key.id.starts_with("term-$n-") || t.key.id.starts_with("terminal-$n-")) }) { n += 1 }
+    h.pick(g, if suffix == "" { "term-$n" } else { "term-$n-$suffix" })
+}
+
+priv fn Hub.visible(mut h: Hub, thread: str, size: vt.GridSize) {
+    if thread == "" { return }
+    let g = h.ensure(thread)
+    h.groups[g].show = true
+    h.groups[g].size = size
+}
+
+pub fn active(s: blud.State, tile: u64) -> bool {
+    tile > 0 && s.terminal.typing == tile && s.desk.focused() == .Some(tile) && blud.panes.tab(s, tile) == .Terminal &&
+        !s.over.open && !s.inbox.keys && !s.palette.open && !s.sheet.open && s.settings == .Closed && !s.usage.open &&
+        s.menu.open is .None && s.menu.naming is .None && s.work.pop is .None && !s.share.open
+}
+
+pub fn Screen.detach(mut p: Screen) {
+    if !p.caught_up() {
+        p.generation = ""
+        p.pending = ""
+        p.offset = 0
+        p.backlog.clear()
+    }
+    p.sent = .None
+    p.resizing = false
+    p.connected = false
+    p.focus = false
+    p.subscribed = ""
+    p.started = 0
+    p.unacked = 0
+    p.stream = 0
+}
+
+pub fn next(s: blud.State) -> i64 {
+    let at = if !s.terminal.loaded && s.terminal.why == "" && s.terminal.began > 0 { s.terminal.began + 15001 } else { 0 }
+    for p in s.terminal.screens {
+        if p.started > 0 && !p.suspended && (at == 0 || p.started + 20001 < at) { at = p.started + 20001 }
+    }
+    at
+}
+
+pub fn streams(mut s: blud.State, mut want: Vec<blud.stream.What>) {
+    if s.terminal.groups.is_empty() && s.panes.terminals.is_empty() && s.terminal.mobile == "" { return }
+    for g in mut s.terminal.groups { g.show = false }
+    if s.host.may("terminal:read") && s.here.visible && !s.over.open {
+        if s.hand.on {
+            let mobile = s.terminal.mobile.clone()
+            let size = s.terminal.phone_size
+            s.terminal.visible(mobile, size)
+        } else {
+            for p in s.panes.visible {
+                if blud.panes.tab(s, p.id) == .Terminal {
+                    let a = p.detail
+                    let thread = s.desk.session(p.id).to_owned()
+                    s.terminal.visible(thread, grid(a.w - 24.0, a.h - BAR - FOOT, PT))
+                }
+            }
+        }
+    }
+    for i in 0..s.terminal.screens.len() {
+        let key = s.terminal.screens[i].key.clone()
+        if s.terminal.groups.any({ g => g.show && !g.scripts && g.thread == key.thread && g.id == key.id }) { continue }
+        if s.terminal.screens[i].waiting { abort(mut s, i) }
+        if s.terminal.screens[i].focus {
+            let data = s.terminal.screens[i].term.encode_focus(false).to_str() ?? ""
+            write(mut s, i, data, true)
+        }
+        if s.terminal.screens[i].subscribed != "" { s.terminal.screens[i].detach() }
+    }
+    if !s.terminal.groups.any({ g => g.show }) {
+        s.terminal.loaded = false
+        s.terminal.began = 0
+        s.terminal.why = ""
+        return
+    }
+    if s.terminal.why == "" {
+        want.push(.Terminals)
+        if !s.terminal.loaded {
+            if s.terminal.began == 0 { s.terminal.began = s.now }
+            if s.now - s.terminal.began > 15000 { s.terminal.why = "terminal list timed out" }
+        }
+    }
+    let operate = s.host.may("terminal:operate")
+    for g in 0..s.terminal.groups.len() {
+        if !s.terminal.groups[g].show || s.terminal.groups[g].scripts { continue }
+        let thread = s.terminal.groups[g].thread.clone()
+        if s.terminal.groups[g].id == "" && s.terminal.loaded {
+            let first = s.terminal.list.find_index({ t => t.key.thread == thread })
+            if first is .Some(k) {
+                let id = s.terminal.list[k].key.id.clone()
+                let _ = s.terminal.pick(g, id)
+            } else if operate && !s.terminal.groups[g].empty {
+                let _ = s.terminal.pick(g, "term-1")
+            }
+        }
+        let i = s.terminal.current(thread) ?? continue
+        let size = s.terminal.groups[g].size
+        let key = s.terminal.screens[i].key.clone()
+        if s.terminal.screens[i].read_only == operate {
+            s.terminal.screens[i].detach()
+            s.terminal.screens[i].read_only = !operate
+        }
+        if s.terminal.screens[i].suspended { continue }
+        if s.terminal.screens[i].subscribed == "" {
+            let session = s.session(thread) ?? continue
+            let x = s.sessions[session]
+            let data = s.terminal.screens[i].attach(s.folder(thread), x.worktree, x.instance, size)
+            s.terminal.screens[i].subscribed = move data
+            s.terminal.screens[i].started = s.now
+        }
+        if s.terminal.screens[i].started > 0 && s.now - s.terminal.screens[i].started > 20000 {
+            s.terminal.screens[i].error = "terminal timed out"
+            s.terminal.screens[i].suspended = true
+            continue
+        }
+        want.push(.Terminal { key, watch: !operate, payload: s.terminal.screens[i].subscribed.clone() })
+        let focus = s.active && (s.hand.on || active(s, s.desk.tile(thread) ?? 0))
+        if s.terminal.screens[i].connected && focus != s.terminal.screens[i].focus {
+            s.terminal.screens[i].focus = focus
+            let data = s.terminal.screens[i].term.encode_focus(focus).to_str() ?? ""
+            write(mut s, i, data, true)
+        }
+        resize(mut s, i, size)
+    }
+}
+
+pub fn incoming(mut s: blud.State, key: Key, id: u64, items: Vec<str>) {
+    let i = s.terminal.at(key) ?? return
+    s.terminal.screens[i].stream = id
+    s.terminal.screens[i].unacked += 1
+    for one in items {
+        if one.contains("\"activity\"") && s.terminal.summary(key) is .Some(k) {
+            let c = std.json.Cursor.new(one)
+            if (c.str_or("type", "") ?? "") == "activity" {
+                s.terminal.list[k].busy = c.bool_or("hasRunningSubprocess", false) ?? false
+                if (try c.field("label")) is .Ok(label) { s.terminal.list[k].label = label.as_str() ?? "" }
+            }
+        }
+        s.terminal.screens[i].backlog.push(one.clone())
+    }
+}
+
+pub fn advance_frames(mut s: blud.State) -> bool {
+    let more = false
+    for i in 0..s.terminal.screens.len() {
+        if s.terminal.screens[i].caught_up() && s.terminal.screens[i].unacked == 0 { continue }
+        let replies = s.terminal.screens[i].feed(8192)
+        if replies != "" { write(mut s, i, replies, true) }
+        if s.terminal.screens[i].caught_up() {
+            let count = std.mem.replace(mut s.terminal.screens[i].unacked, 0)
+            for _ in 0..count { s.terminal.acks.push(s.terminal.screens[i].stream) }
+        } else { more = true }
+    }
+    let gone = [p.key.clone() for p in s.terminal.screens if p.status == "closed"]
+    for key in gone { s.terminal.remove(key) }
+    more
+}
+
+pub fn over(mut s: blud.State, what: blud.stream.What, tag: str, why: str) {
+    if what is .Terminals {
+        s.terminal.why = if why != "" { why.clone() } else { "terminal list stopped" }
+    }
+    if what is .Terminal { key, .. } && s.terminal.at(key) is .Some(i) {
+        s.terminal.screens[i].detach()
+        if tag != "lost" && tag != "offline" && why != "" {
+            s.terminal.screens[i].suspended = true
+            s.terminal.screens[i].error = why.clone()
+        }
+    }
+}

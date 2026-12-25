@@ -1,0 +1,244 @@
+namespace blud.pulls
+
+@derive(Eq, Show, std.Json)
+pub struct Ref {
+    pub project: str = ""
+    pub host: str = ""
+    pub repo: str = ""
+    pub number: u64 = 0
+    pub url: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub key: Ref = Ref {}
+    pub project: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub viewer: str = ""
+    pub state: str = ""
+    pub draft: bool = false
+    pub head: str = ""
+    pub base: str = ""
+    pub sha: str = ""
+    pub merge: str = ""
+    pub checks: str = ""
+    pub review: str = ""
+    pub asked: bool = false
+    pub updated: str = ""
+    pub labels: Vec<str> = []
+}
+
+pub fn Entry.mine(e: Entry) -> bool { e.viewer != "" && std.text.lower(e.author) == std.text.lower(e.viewer) }
+
+pub fn Entry.ready(e: Entry) -> bool {
+    e.state == "open" && !e.draft && e.merge == "mergeable" && !(e.checks is "failing" | "pending") && !(e.review is "changes-requested" | "review-required")
+}
+
+pub fn Entry.rank(e: Entry) -> u64 {
+    if e.state != "open" { return 6 }
+    if e.asked { return 0 }
+    if e.mine() {
+        if e.checks == "failing" { return 1 }
+        if e.review == "changes-requested" { return 2 }
+        if e.ready() { return 3 }
+        return 4
+    }
+    5
+}
+
+pub fn Entry.status(e: Entry) -> str {
+    if e.state != "open" { return e.state.clone() }
+    if e.asked { return "review requested" }
+    if e.checks == "failing" { return "checks failed" }
+    if e.review == "changes-requested" { return "changes requested" }
+    if e.draft { return "draft" }
+    if e.merge == "conflicting" { return "conflicts" }
+    if e.checks == "pending" { return "checks running" }
+    if e.ready() { return "can merge" }
+    if e.review == "approved" { return "approved" }
+    "open"
+}
+
+pub fn Entry.matches(e: Entry, terms: Vec<blud.query.Term>) -> bool {
+    for t in terms {
+        let w = t.want
+        if w == "" { continue }
+        let hit = match t.key {
+            .Project => std.text.lower("${e.project} ${e.key.repo}").contains(w)
+            .Title => std.text.lower(e.title).contains(w)
+            .By => if w is "me" | "@me" { e.mine() } else { std.text.lower(e.author).contains(w) }
+            .Branch => std.text.lower("${e.head} ${e.base}").contains(w)
+            .Is => match w {
+                "mine" => e.mine()
+                "review" | "reviewing" => e.asked
+                "waiting" => e.rank() < 4
+                "draft" => e.draft
+                "failed" => e.checks == "failing"
+                "ready" | "mergeable" => e.ready()
+                _ => w == e.state || w == e.review || w == e.checks || w == e.merge
+            }
+            _ => std.text.lower("${e.title} ${e.author} ${e.project} ${e.key.repo} #${e.key.number} ${e.head} ${std.text.join(e.labels, " ")}").contains(w)
+        }
+        if hit == t.not { return false }
+    }
+    true
+}
+
+pub fn problem(why: str) -> str {
+    let c = std.json.Cursor.new(why)
+    let text = std.text.lower(why)
+    if text.contains("rate limit") || text.contains("rate-limit") || text.contains("rate_limit") { return "the host reached its request limit. wait before trying again" }
+    if text.contains("unauthenticated") || text.contains("not signed") || text.contains("credentials") || text.contains("not logged in") || text.contains("sign in") { return "sign in to your git host on the computer running t3 code" }
+    if text.contains("missing-tool") || text.contains("cli-missing") { return "install the git host's command line tool on the computer running t3 code" }
+    if field(c, "message") != "" { return blud.start.first(field(c, "message")) }
+    if field(c, "detail") != "" { return field(c, "detail") }
+    if why == "" || why.starts_with("{") { return "could not read this pull request" }
+    blud.start.first(why)
+}
+
+pub fn field(c: std.json.Cursor, key: str) -> str { c.str_or(key, "") ?? "" }
+pub fn flag(c: std.json.Cursor, key: str) -> bool { c.bool_or(key, false) ?? false }
+pub fn sub(c: std.json.Cursor, key: str) -> std.json.Cursor { c.field(key) ?? std.json.Cursor.new("{}") }
+
+pub fn items(c: std.json.Cursor, key: str) -> Vec<str> {
+    let list = sub(c, key)
+    let out: Vec<str> = []
+    while (try list.next_elem()) is .Ok(.Some(x)) { out.push(std.text.from_utf8_lossy(x.raw() ?? return out)) }
+    out
+}
+
+pub fn names(c: std.json.Cursor, key: str, part: str = "") -> Vec<str> {
+    let out: Vec<str> = []
+    for row in items(c, key) { let x = std.json.Cursor.new(row)
+        out.push(if part == "" { x.as_str() ?? "" } else { field(x, part) }) }
+    out
+}
+
+pub fn entry(c: std.json.Cursor, host: str = "", viewer: str = "") -> Entry {
+    let e = Entry {
+        key: Ref { project: field(c, "projectId"), host: c.str_or("host", host) ?? "", repo: field(c, "repository"), number: c.u64_or("number", 0) ?? 0, url: field(c, "url") }
+        title: field(c, "title")
+        project: field(c, "projectTitle")
+        author: field(sub(c, "author"), "login")
+        viewer: c.str_or("viewer", viewer) ?? ""
+        state: field(c, "state")
+        draft: flag(c, "isDraft")
+        head: field(c, "headBranch")
+        base: field(c, "baseBranch")
+        sha: field(c, "headSha")
+        merge: field(c, "mergeability")
+        checks: field(c, "checksState")
+        review: field(c, "reviewDecision")
+        asked: flag(c, "viewerReviewRequested")
+        updated: field(c, "updatedAt")
+        labels: names(c, "labels", "name")
+    }
+    let checks = names(c, "checks", "status")
+    if checks.contains("failure") || checks.contains("action-required") { e.checks = "failing" }
+    else if checks.contains("pending") { e.checks = "pending" }
+    e
+}
+
+@derive(Eq, Show)
+pub struct Action {
+    pub verb: str
+    pub label: str
+    pub target: str = ""
+    pub kind: str = ""
+    pub line: u64 = 0
+    pub old: u64 = 0
+    pub was: str = ""
+    pub sha: str = ""
+}
+
+pub fn Action.writes(a: Action) -> bool { a.verb is "comment" | "reply" | "approve" | "request-changes" | "inline" }
+
+@derive(Eq)
+pub enum Act {
+    Open
+    From { session: str, url: str }
+    Read(Ref)
+    Tab(str)
+    Roll { by: f32, most: f32 }
+    Text(str)
+    Edit { event: ui.InputEvent, w: f32 }
+    Back
+    Refresh
+    Next
+    Replies { thread: str, cursor: str }
+    File(u64)
+    Plan(Action)
+    Confirm
+    Send
+    Visit(str)
+    Session(str)
+    Start
+}
+
+@derive(Eq, Show)
+pub struct Job {
+    pub owner: u64
+    pub key: Ref
+    pub method: str
+    pub extra: str = ""
+    pub action: Option<Action> = .None
+    pub body: str = ""
+    pub serial: u64 = 0
+    pub at: i64 = 0
+}
+
+pub struct Panel {
+    pub owner: u64 = 0
+    pub key: Ref = Ref {}
+    pub tab: str = "about"
+    pub at: f32 = 0.0
+    pub file: Option<u64> = .None
+    pub data: Map<str, str> = Map.new()
+    pub replies: Map<str, str> = Map.new()
+    pub dates: Map<str, i64> = Map.new()
+    pub changes: blud.changes.Sheet = blud.changes.Sheet { tile: 0, session: "" }
+    pub cursor: str = ""
+    pub plan: Option<Action> = .None
+    pub plan_at: f32 = 0.0
+    pub sure: bool = false
+    pub note: str = ""
+    pub draft: blud.composer.Draft = blud.composer.Draft.of("")
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Keep {
+    pub host: str = ""
+    pub list: Vec<Entry> = []
+    pub drafts: Map<str, str> = Map.new()
+}
+
+pub fn kept(s: blud.State) -> Keep {
+    if s.pulls_page.held.host != "" { return s.pulls_page.held.clone() }
+    let count = std.num.min(s.pulls_page.list.len(), 100)
+    Keep { host: s.host.id.clone(), list: s.pulls_page.list.slice(0, count), drafts: s.pulls_page.drafts.clone() }
+}
+
+pub struct Pulls {
+    pub held: Keep = Keep {}
+    pub fake: Vec<(str, Action, str)> = []
+    pub waiting: bool = false
+    pub open: bool = false
+    pub list: Vec<Entry> = []
+    pub cursors: str = ""
+    pub updated: i64 = 0
+    pub problem: str = ""
+    pub at: f32 = 0.0
+    pub query: blud.composer.Draft = blud.composer.Draft.of("")
+    pub panels: Vec<Panel> = [Panel {}]
+    pub pending: Vec<Job> = []
+    pub serial: u64 = 0
+    pub drafts: Map<str, str> = Map.new()
+}
+
+pub fn Pulls.index(p: Pulls, id: u64) -> Option<u64> { p.panels.find_index { x => x.owner == id } }
+pub fn Panel.list(p: Panel) -> bool { p.key.number == 0 }
+pub fn Panel.read(p: Panel, name: str) -> std.json.Cursor { if p.data.get_view_str(name) is .Some(raw) { std.json.Cursor.new(raw) } else { std.json.Cursor.new("{}") } }
+pub fn Panel.entry(p: Panel) -> Entry { entry(p.read("detail"), p.key.host) }
+pub fn Panel.editor(p: Panel) -> bool { p.plan is .Some(a) && a.writes() }
+pub fn Panel.offset(p: Panel, all: Pulls) -> f32 { if p.list() { all.at } else if p.plan.is_some() { p.plan_at } else { p.at } }
