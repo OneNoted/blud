@@ -1,0 +1,174 @@
+namespace blud.shared
+
+const GAP: f32 = 12.0
+const MIN_WIDTH: f32 = 104.0
+
+@derive(Copy)
+enum Focus { Off, On, Leaving }
+
+@derive(Copy)
+struct Corner {
+    x: f32 = 1.0
+    y: f32 = 1.0
+    width: f32 = 0.0
+}
+
+@derive(Copy)
+struct Grip {
+    frame: ui.Rect
+    x: f32
+    y: f32
+    across: f32
+    down: f32
+}
+
+priv fn bounds(t: blud.Tile, tall: f32) -> ui.Rect {
+    let h = std.num.max(tall - t.brow - t.foot(), 0.0)
+    let end = if t.flow.away(h) || t.flow.docked { t.flow.latest(t.w, h).y } else { h }
+    ui.Rect { x: GAP, y: t.brow + GAP, w: std.num.max(t.w - GAP * 2.0, 0.0), h: std.num.max(end - GAP * 2.0, 0.0) }
+}
+
+priv fn fit(c: Corner, area: ui.Rect, ratio: f32) -> ui.Rect {
+    let want = if c.width > 0.0 { c.width } else { 320.0 * std.num.min(1.0, ratio) }
+    let share: f32 = if ratio < 1.0 { 0.26 } else { 0.42 }
+    let limit = if c.width > 0.0 { area.w } else { std.num.min(area.w * share, area.w - 280.0) }
+    let w = std.num.min(std.num.min(limit, area.h * ratio), want)
+    let h = w / ratio
+    if area.w < 384.0 || w < MIN_WIDTH || h < 76.0 { return ui.Rect.zero() }
+    ui.Rect { x: area.x + ((area.w - w) * c.x).round(), y: area.y + ((area.h - h) * c.y).round(), w, h }
+}
+
+pub fn Pane.small(p: Pane, t: blud.Tile, tall: f32) -> ui.Rect {
+    if !p.open() { return ui.Rect.zero() }
+    let ratio = if p.grip is .Some(g) { g.frame.w / g.frame.h } else { p.vw / p.vh }
+    fit(p.corner, bounds(t, tall), ratio)
+}
+
+pub fn Pane.radius(p: Pane, r: ui.Rect) -> f32 {
+    if p.current() is .Some(i) && p.tabs[i].gear is .Some(g) && !g.apple { return std.num.max(12.0, (std.num.min(r.w, r.h) * 0.14).round()) }
+    12.0
+}
+
+priv fn edge(x: f32, size: f32) -> f32 { if x <= 6.0 { -1.0 } else if x >= size - 6.0 { 1.0 } else { 0.0 } }
+
+priv fn fraction(offset: f32, room: f32, old: f32) -> f32 {
+    if room < 1.0 { old } else { std.num.clamp(offset / room, 0.0, 1.0) }
+}
+
+priv fn slide(g: Grip, area: ui.Rect, old: Corner, dx: f32, dy: f32) -> Corner {
+    let r = g.frame
+    let x = r.x - area.x
+    let y = r.y - area.y
+    if g.across == 0.0 && g.down == 0.0 {
+        return Corner { x: fraction(x + dx, area.w - r.w, old.x), y: fraction(y + dy, area.h - r.h, old.y), ..old }
+    }
+    let ratio = r.w / r.h
+    let dw = dx * g.across
+    let dh = dy * g.down * ratio
+    let delta = if dw.abs() >= dh.abs() { dw } else { dh }
+    let wide = if g.across < 0.0 { x + r.w } else if g.across > 0.0 { area.w - x } else { area.w }
+    let tall = if g.down < 0.0 { y + r.h } else if g.down > 0.0 { area.h - y } else { area.h }
+    let least = std.num.min(r.w, std.num.max(MIN_WIDTH, 150.0 * ratio))
+    let w = std.num.min(std.num.min(wide, tall * ratio), std.num.max(r.w + delta, least))
+    let h = w / ratio
+    Corner {
+        x: fraction(x + (r.w - w) * (1.0 - g.across) * 0.5, area.w - w, old.x)
+        y: fraction(y + (r.h - h) * (1.0 - g.down) * 0.5, area.h - h, old.y)
+        width: w
+    }
+}
+
+priv fn handle(mut s: blud.State, thread: str, e: ui.InputEvent, mut cmds: ui.Cmds<blud.Msg>) {
+    let .Some(k) = s.shared.at(thread) else { return }
+    let .Some(i) = s.tile_at(tile_of(s, thread)) else { return }
+    let t = s.tiles[i]
+    let (x, y) = (e.rect.x + e.x, e.rect.y + e.y)
+    match e.kind {
+        .Focus => s.shared.panes[k].focus = .On
+        .Blur => {
+            s.shared.panes[k].focus = .Leaving
+            cmds.after(std.time.millis(1), .Shared(.Blur(thread.clone())))
+        }
+        .Down { .. } => {
+            let frame = s.shared.panes[k].small(t, t.h)
+            if frame.w == 0.0 { return }
+            s.shared.panes[k].grip = .Some(Grip { frame, x, y, across: edge(e.x, e.rect.w), down: edge(e.y, e.rect.h) })
+        }
+        .Move => {
+            let .Some(g) = s.shared.panes[k].grip else { return }
+            let (dx, dy) = (x - g.x, y - g.y)
+            if dx * dx + dy * dy < 36.0 { return }
+            s.shared.panes[k].corner = slide(g, bounds(t, t.h), s.shared.panes[k].corner, dx, dy)
+        }
+        .Up { .. } | .Cancel => s.shared.panes[k].grip = .None
+        _ => {}
+    }
+}
+
+priv fn folded(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, t: blud.Tile, x: f32, y: f32, tall: f32, name: str) {
+    let area = bounds(t, tall)
+    if area.h < 28.0 || area.w < 96.0 { return }
+    let short = ui.tokens.fit(name, std.num.min(((area.w - 88.0) / CELL).floor().to_u64(), 18), .Right)
+    let words = "$short, show it"
+    let width = std.num.min(area.w, words.str_width().to_f32() * CELL + 20.0)
+    v.col_at("folded", t.id, blud.sidebar.at(x + area.x + area.w - width, y + area.y + area.h - 28.0, width, 28.0)) { mut v =>
+        let style = v.style(ui.Style { overlay: true, bg: .Some(s.look.raised), hover_bg: .Some(s.look.selected), radius: 8.0 })
+        v.row("show", ui.Box { w: .Fixed(width), h: .Fixed(28.0), align: .Center, justify: .Center, style }) { mut v =>
+            v.on_click(.Shared(.Show(p.thread.clone())))
+            v.describe(0, "$name, show it")
+            say(mut v, "name", words, blud.look.SIDE, s.look.body)
+        }
+    }
+}
+
+priv fn controls(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, r: ui.Rect) {
+    let keys: Vec<blud.toolbar.Key> = [blud.toolbar.Key { key: "expand", sign: .Full, says: "open large", msg: .Shared(.Expand(p.thread.clone())) }]
+    for k in turns(s, p) { keys.push(blud.toolbar.Key { word: false, ..k.clone() }) }
+    keys.push(blud.toolbar.Key { key: "close", sign: .Close, says: "hide it", msg: .Shared(.Hide(p.thread.clone())) })
+    let w = blud.toolbar.wide(keys) + 4.0
+    let inset = std.num.clamp((p.radius(r) * 0.55).round(), 8.0, (r.w - w) * 0.5)
+    v.col("pill", blud.sidebar.at(r.w - inset - w, inset, w, 32.0)) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(s.look.panel), radius: 8.0, shadow_blur: 10.0, shadow_dy: 2.0 })
+        v.row("keys", ui.Box { w: .Fixed(w), h: .Fixed(32.0), align: .Center, justify: .Center, style }) { mut v =>
+            for k in keys {
+                let _ = blud.toolbar.one(mut v, s, k)
+                v.describe(0, k.says)
+                v.on_input() { move e =>
+                    if e.kind is .Focus | .Blur { return .Send(.Shared(.Handle { thread: p.thread.clone(), event: e.clone() })) }
+                    blud.tip.hear(e, s.tip, blud.tip.Tip { words: k.says.clone() })
+                }
+            }
+        }
+    }
+}
+
+priv fn floating(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, t: blud.Tile, x: f32, y: f32, tall: f32) {
+    let .Some(i) = p.current() else { return }
+    let name = p.tabs[i].name()
+    let r = p.small(t, tall)
+    if r.w == 0.0 { return folded(mut v, s, p, t, x, y, tall, name) }
+    v.col_at("mini", t.id, blud.sidebar.at(x + r.x, y + r.y, r.w, r.h)) { mut v =>
+        v.stack("screen", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(ui.Style { overlay: true }) }) { mut v =>
+            let over = v.hover_within(v.scope_id())
+            if !p.shows() {
+                let words = if p.stage is .Stopped || p.trouble() != "" { "unavailable" } else { "connecting" }
+                let style = v.style(ui.Style { bg: .Some(s.look.raised), radius: p.radius(r), fade_enter: true })
+                v.col("wait", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), align: .Center, justify: .Center, style }) { mut v =>
+                    say(mut v, "t", words, blud.look.SIDE, s.look.quiet)
+                }
+            }
+            if (over || !(p.focus is .Off)) && p.grip is .None { controls(mut v, s, p, r) }
+        }
+        v.describe(0, name)
+        v.on_input() { move e => match e.kind {
+            .Down { button: .Left, clicks } if clicks >= 2 => .Send(.Shared(.Expand(p.thread.clone())))
+            .Key { key: .Enter, .. } | .Key { key: .Space, .. } => .Send(.Shared(.Expand(p.thread.clone())))
+            .Key { key: .Escape, .. } => .Send(.Shared(.Hide(p.thread.clone())))
+            .Down { button: .Left, .. } | .Focus | .Blur | .Up { .. } | .Cancel => .Send(.Shared(.Handle { thread: p.thread.clone(), event: e.clone() }))
+            .Move if p.grip is .Some(_) => .Send(.Shared(.Handle { thread: p.thread.clone(), event: e.clone() }))
+            .Move => .Take
+            _ => .Pass
+        } }
+        v.tab_stop()
+    }
+}
