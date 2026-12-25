@@ -1,0 +1,142 @@
+namespace blud.usage
+
+pub fn Usage.slot(mut u: Usage, far: str) -> u64 {
+    u.readings.find_index({ r => r.far == far }) ?? {
+        u.readings.push(Reading { far: far.clone() })
+        u.readings.len() - 1
+    }
+}
+
+pub fn Usage.selected(u: Usage, far: str) -> bool {
+    if far == "" { u.included() } else { !u.choices.excluded.contains(far) }
+}
+
+priv fn selected(s: blud.State) -> Vec<str> {
+    let ids: Vec<str> = []
+    if s.usage.included() { ids.push("") }
+    for p in s.far { if s.usage.selected(p.id) { ids.push(p.id.clone()) } }
+    ids
+}
+
+pub fn Usage.summary(u: Usage, far: str, span: u64) -> Option<view blud.spend.Summary> from { u } {
+    if far == "" { return u.held.get_view(u.held.find_index({ h => h.span == span })?) }
+    u.remote.get_view(u.remote.find_index({ h => h.span == span && h.host == far })?)
+}
+
+priv fn record(mut all: Vec<blud.spend.Summary>, move got: blud.spend.Summary) {
+    if all.find_index({ h => h.host == got.host && h.span == got.span }) is .Some(i) { all[i] = move got }
+    else { all.push(move got) }
+}
+
+pub fn computers(mut s: blud.State) {
+    if s.hand.on { return }
+    let ids = [p.id.clone() for p in s.far]
+    for h in std.mem.take(mut s.usage.saved) {
+        if ids.contains(h.host) && s.usage.summary(h.host, h.span).is_none() { s.usage.remote.push(h.clone()) }
+    }
+    s.usage.remote.retain { h => ids.contains(h.host) }
+    s.usage.hubs.retain { h => h.host == "" || ids.contains(h.host) }
+    s.usage.reporting.retain { id => id == "" || ids.contains(id) }
+    s.usage.readings.retain { r => r.far == "" || ids.contains(r.far) }
+    s.usage.choices.combined = !ids.is_empty()
+    s.usage.choices.excluded.retain { id => if id == "" { !ids.is_empty() } else { ids.contains(id) } }
+    s.usage.off.retain { key => blud.hosts.parts(key).0 == "" || ids.contains(blud.hosts.parts(key).0) }
+    if ids.is_empty() && s.usage.choices.group == .Computer { on_group(mut s, .Model) }
+    if s.usage.price is .Some(p) && p.far != "" && !ids.contains(p.far) { s.usage.price = .None }
+    s.usage.recount()
+}
+
+pub fn rights(mut s: blud.State, far: str) {
+    if s.hand.on { return }
+    let denied = !may(s, far)
+    let i = s.usage.slot(far)
+    if s.usage.readings[i].denied == denied { return }
+    s.usage.readings[i].denied = denied
+    s.usage.recount()
+    if !denied { synced(mut s, far) }
+}
+
+pub fn synced(mut s: blud.State, far: str) {
+    if !s.usage.open || s.hand.on || !s.usage.selected(far) { return }
+    renew_one(mut s, far)
+    limits(mut s, false, far)
+}
+
+pub fn lost(mut s: blud.State, far: str) {
+    let i = s.usage.readings.find_index({ r => r.far == far }) ?? return
+    s.usage.readings[i] = Reading { far: far.clone(), denied: !may(s, far) }
+    if far == "" { s.usage.comparing = .None }
+}
+
+priv fn renew_one(mut s: blud.State, far: str) {
+    let days = s.usage.days
+    if s.usage.summary(far, days) is .Some(h) && s.now - h.at < FRESH && !h.busy() && h.contract > 0 && (days == 1 || h.until == blud.clock.day(s.now, s.offset)) { return }
+    ask_span(mut s, days, .Quick, 0, far)
+}
+
+priv fn renew(mut s: blud.State) {
+    for far in selected(s) { renew_one(mut s, far) }
+}
+
+priv fn refresh(mut s: blud.State) {
+    s.usage.said = ""
+    s.usage.comparing = .None
+    s.usage.prior = .None
+    s.usage.before = .None
+    for far in selected(s) {
+        limits(mut s, true, far)
+        if !s.up(far) || !may(s, far) { continue }
+        let i = s.usage.slot(far)
+        if s.usage.readings[i].asked.contains(s.usage.days) { continue }
+        s.usage.readings[i].asked.push(s.usage.days)
+        s.usage.readings[i].trouble = ""
+        blud.work.ask(mut s, .Usage(.Rates(window(s, s.usage.days))), far)
+    }
+}
+
+priv fn status(s: blud.State, far: str) -> str {
+    if !s.usage.selected(far) { return "excluded" }
+    if !s.up(far) { return if s.net_at(far) is .Starting { "connecting" } else if s.net_at(far) is .Barred(_) { "not allowed" } else { "offline" } }
+    if !s.host_at(far).may(if s.usage.spending { "diagnostics:read" } else { "orchestration:read" }) { return "not allowed" }
+    for r in s.usage.readings {
+        if r.far != far { continue }
+        if s.usage.spending {
+            if r.asked.contains(s.usage.days) { return "counting" }
+            if r.trouble != "" { return "could not read usage" }
+            if s.usage.summary(far, s.usage.days) is .Some(h) {
+                if !h.pleas.is_empty() { return "choose access below" }
+                if current(s.usage) is .Some(win) && prior_window(h) != win { return "different period, refresh" }
+            }
+        } else {
+            if r.limits_busy { return "checking limits" }
+            if r.failure != "" { return "refresh failed" }
+        }
+    }
+    "included"
+}
+
+priv fn visible_accounts(s: blud.State) -> Vec<blud.limits.Account> {
+    let all: Vec<blud.limits.Account> = []
+    let ids = selected(s)
+    if !s.far.is_empty() {
+        let known = s.usage.reporting
+        ids.sort_by { a, b => (known.find_index({ k => k == a }) ?? known.len()).cmp(known.find_index({ k => k == b }) ?? known.len()) }
+    }
+    for far in ids {
+        if !s.host_at(far).may("orchestration:read") { continue }
+        for a in s.host_at(far).limits { all.push(blud.limits.Account { host: far.clone(), ..a.clone() }) }
+        for a in s.usage.hubs { if a.host == far { all.push(a.clone()) } }
+    }
+    if s.usage.choices.combined { all.append_cloned(s.usage.others) }
+    all
+}
+
+priv fn invalidate(mut s: blud.State, far: str, step: Step) {
+    if far == "" {
+        for h in mut s.usage.held { h.pleas = []; h.revision = ""; h.at = 0 }
+    } else {
+        for h in mut s.usage.remote { if h.host == far { h.pleas = []; h.revision = ""; h.at = 0 } }
+    }
+    s.usage.recount()
+    ask_span(mut s, s.usage.days, step, 0, far)
+}

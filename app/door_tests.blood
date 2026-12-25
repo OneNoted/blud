@@ -1,0 +1,113 @@
+namespace blud.door
+
+const LOCAL: str = "Host: 127.0.0.1:8080"
+const AUTH: str = "Authorization: Bearer local"
+const GET: str = "GET /ws?orchestrationProtocol=2 HTTP/1.1"
+
+test "only the local client can use the computer's sign-in" {
+    let ok = "$GET\r\n$LOCAL\r\n$AUTH"
+    assert parse(ok, "local", 8080)?.signed
+    assert parse("$ok\r\nOrigin: http://127.0.0.1:8080", "local", 8080)?.signed
+    for head in [
+        "$GET\r\n$LOCAL", "$GET\r\n$AUTH", "$GET\r\nHost: acacia.test\r\n$AUTH", "$ok\r\n$AUTH",
+        "$ok\r\norigin: null", "$ok\r\nORIGIN: http://127.0.0.1:8081", "$ok\r\nOrigin: https://bamboo.test",
+        "$ok\r\nContent-Length: 1\r\ncontent-length: 0", "$ok\r\nTransfer-Encoding: chunked",
+        "$ok\r\nContent-Length : 12", "$ok\r\n x-test: text", "GET //bamboo.test/ HTTP/1.1\r\n$LOCAL\r\n$AUTH"
+    ] { assert (try parse(head, "local", 8080)) is .Err(err) && err.status == 401 }
+    assert (try parse(ok, "elsewhere", 8080)).is_err()
+}
+
+test "only a signed asset or attachment address can pass without local authorization" {
+    for line in [
+        "GET /api/assets/ab.cd/notes.txt", "HEAD /api/assets/ab.cd/a/b.png?size=2", "POST /api/attachments/upload/a_b.c-d"
+    ] { assert !parse("$line HTTP/1.1\r\n$LOCAL", "local", 8080)?.signed }
+    for line in [
+        "GET /api/assets/", "GET /api/assets/a.b", "GET /api/assets/nosig/a", "GET /api/assets/a.b/../c",
+        "GET /api/assets/a.b/%2e%2E/c", "POST /api/assets/a.b/a", "GET /api/attachments/upload/a.b",
+        "POST /api/attachments/upload/a.b/extra", "GET /api/preview-stream/ws", "GET /api/auth/session"
+    ] { assert (try parse("$line HTTP/1.1\r\n$LOCAL", "local", 8080)).is_err() }
+    assert (try parse("GET /api/assets/a.b/one HTTP/1.1\r\n$LOCAL\r\nUpgrade: websocket", "local", 8080)).is_err()
+}
+
+test "a proof is fresh for each request and local authorization never travels on" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("blud-door")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let device = blud.computers.device(blud.auth.Places.of(dir.path(), dir.path()))?
+        let a = line.route.Address.read("https://bamboo.test")?
+        let r = parse("$GET\r\n$LOCAL\r\n$AUTH\r\nUpgrade: websocket\r\nDPoP: old\r\nCookie: local", "local", 8080)?
+        let first = outgoing(r, a, device, "sample", 1_000)?
+        assert first != outgoing(r, a, device, "sample", 1_000)?
+        assert first.starts_with("$GET\r\nHost: bamboo.test\r\n")
+        assert first.contains("Authorization: DPoP sample\r\nDPoP: ") && first.contains("Upgrade: websocket")
+        assert !first.contains("Bearer ") && !first.contains("Cookie:") && !first.contains("DPoP: old")
+        let encoded = first.split("\r\nDPoP: ")[1].split(".")[1].clone()
+        let claims = std.enc.base64_decode_vec(encoded, .UrlNoPad)?
+        assert std.json.Cursor.new(claims).field("htu")?.as_str()? == "https://bamboo.test/ws"
+        let picture = parse("GET /api/assets/a.b/p.png HTTP/1.1\r\n$LOCAL\r\nRange: bytes=0-100", "local", 8080)?
+        let sent = outgoing(picture, a, device, "sample", 1_000)?
+        assert sent.contains("Range: bytes=0-100") && !sent.contains("DPoP") && !sent.contains("Authorization")
+    }
+}
+
+test "an environment is checked over the same stream before any proof" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host, blud.cdp.Pair } {
+        let stop: Atomic<u32> = Atomic.new(0)
+        let a = line.route.Address.read("http://127.0.0.1:4000")?
+        for (name, protocol, expected) in [("acacia", 2u64, 409u64), ("bamboo", 3u64, 426u64), ("bamboo", 2u64, 200u64)] {
+            let ends = std.sys.PipePair { read: -1, write: -1 }
+            let _ = blud.cdp.Pair.make(1, 524_289, 0, mut ends)?
+            let peer = std.os.from_raw(ends.write)
+            defer std.sys.Net.close_quiet(move peer)
+            let wire = {
+                let fd = std.os.from_raw(ends.read)
+                errdefer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.set_nonblocking(fd, true)?
+                Wire { raw: ends.read, plain: .Some(move fd) }
+            }
+            defer disconnect(move wire)
+            let w = Watch { poll: std.sys.Poll.open()? }
+            defer { let _ = try std.sys.Poll.close(mut w.poll) }
+            let body = "{\"environmentId\":\"$name\",\"orchestrationProtocolVersion\":$protocol}"
+            std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nDate: Wed, 01 Jan 2025 00:00:00 GMT\r\n\r\n$body")?
+            let got = try check(mut wire, mut w, stop, a, "bamboo", std.sys.Clock.now() + SECOND)
+            if expected == 200 {
+                assert got is .Ok(info) && info.0 == "bamboo" && info.2 + wall() >= 1_735_689_600_000 && info.2 + wall() < 1_735_689_610_000
+            } else { assert got is .Err(e) && e.status == expected }
+            let sent = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(peer, mut sent, CHUNK)?
+            assert sent.to_str()? == "GET /.well-known/t3/environment HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n"
+        }
+    }
+}
+
+test "a public plain address cannot shift the device clock by more than fourteen hours" {
+    let plain = line.route.Address.read("http://bamboo.test")?
+    let tls = line.route.Address.read("https://bamboo.test")?
+    let date = "Wed, 01 Jan 2025 00:00:00 GMT"
+    let now: i64 = 1_735_689_600_000
+    assert adjustment(plain, date, now) == 0
+    assert adjustment(plain, date, now - 60_000) == 60_500
+    assert adjustment(plain, date, now + 60_000_000) == 0
+    assert adjustment(tls, date, now + 60_000_000) == -59_999_500
+    assert adjustment(tls, "missing", now) == 0
+}
+
+test "manual entry and every link format reach the same invitation reader" {
+    let i = invite("http://127.0.0.1:4000/", " sample ")?
+    assert i == invite("http://127.0.0.1:4000/pair#token=sample", "")?
+    assert i == invite("t3code://pair?pairingUrl=http%3A%2F%2F127.0.0.1%3A4000%2Fpair%23token%3Dsample", "")?
+    let web = invite("https://app.t3.codes/pair?host=bamboo.test#token=sample", "")?
+    assert web.addresses[0].origin() == "https://bamboo.test" && !web.plain_allowed()
+    let both = invite("blud://pair?id=bamboo&name=bamboo&to=http%3A%2F%2F192.168.1.1&to=https%3A%2F%2Fbamboo.test#token=sample", "")?
+    assert both.environment == "bamboo" && !both.plain_allowed()
+    assert (try invite("https://bamboo.test", "abc&extra=1")).is_err()
+    let typed = [("192.168.1.20:3773", "http://192.168.1.20:3773"), ("100.64.0.7:3773", "http://100.64.0.7:3773"), ("bamboo:3773", "http://bamboo:3773"), ("bamboo.tail1.ts.net", "https://bamboo.tail1.ts.net"), ("bamboo.example.com", "https://bamboo.example.com"), ("192.168.1.20:443", "https://192.168.1.20")]
+    for t in typed { assert invite(t.0, "sample")?.addresses[0].origin() == t.1 }
+    let supplied = take("bamboo", "bamboo", ["http://bamboo.test", "https://app.t3.codes", "https://bamboo.test/mcp", "https://bamboo.test/"], "sample")?
+    assert supplied.addresses == web.addresses && supplied.transient
+    assert (try take("bamboo", "", ["http://bamboo.test"], "sample")).is_err()
+    assert (try take("../acacia", "", ["https://bamboo.test"], "sample")).is_err()
+}

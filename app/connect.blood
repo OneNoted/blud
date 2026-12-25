@@ -1,0 +1,303 @@
+namespace blud.connect
+
+@derive(Eq)
+pub enum Act {
+    Rest
+    Type { code: bool, words: str }
+    Join
+    Again(str)
+    Confirm(str)
+    Forget(str)
+    List
+    Link(str)
+}
+
+pub struct Peer {
+    pub id: str
+    pub name: str
+    pub ways: Vec<str>
+    pub blocked: str = ""
+    pub error: str = ""
+    pub waiting: bool = false
+}
+
+pub struct Page {
+    pub words: str = ""
+    pub code: str = ""
+    pub error: str = ""
+    pub confirm: str = ""
+    pub rows: Vec<Peer> = []
+    pub trouble: str = ""
+    pub listing: u64 = 0
+    pub serial: u64 = 0
+    pub target: str = ""
+}
+
+pub fn field(code: bool) -> ui.Id { blud.sheetframe.focus().child("computers").child(if code { "code" } else { "address" }) }
+
+pub fn address(words: str) -> Option<line.route.Address> {
+    let text = words.trim()
+    let base = if text.ends_with("/mcp") { text[..text.len() - 4].clone() } else { text }
+    (try line.route.Address.read(blud.door.whole(base))).ok()
+}
+
+pub fn way(p: blud.hosts.Post) -> str {
+    let url = if p.way != "" { p.way.clone() } else { p.ways.get_cloned(0) ?? "" }
+    let a = line.route.Address.read(url) ?? return "remote computer"
+    match a.reach() {
+        .Mesh => "over tailscale"
+        .Near => "on your network"
+        .Far => if a.tls && a.host.starts_with("prod-") { "over t3 connect" } else if a.tls { "over https" } else { "over http" }
+    }
+}
+
+pub fn state(net: blud.Net) -> str {
+    match net {
+        .Open => "connected"
+        .Lost(_) => "offline"
+        .Starting => "connecting"
+        .Barred(_) => "signed out"
+    }
+}
+
+pub fn color(s: blud.State, net: blud.Net) -> ui.Color {
+    match net { .Open => s.look.plus, .Starting => s.look.amber, _ => s.look.red }
+}
+
+pub fn count(s: blud.State) -> u64 {
+    let n: u64 = if s.up("") { 1 } else { 0 }
+    for p in s.far { if p.net is .Open { n += 1 } }
+    n
+}
+
+pub fn status(s: blud.State) -> (str, ui.Color) {
+    if !s.up("") { return (state(s.net), color(s, s.net)) }
+    for p in s.far {
+        if !(p.net is .Open) { return ("${p.name} is ${state(p.net)}", color(s, p.net)) }
+    }
+    (if s.far.is_empty() { "connected" } else { "${s.far.len() + 1} computers connected" }, s.look.plus)
+}
+
+pub fn compact(s: blud.State, words: str, room: u64) -> str {
+    if words.str_width() <= room { return words.clone() }
+    if s.up("") {
+        for p in s.far {
+            if p.net is .Open { continue }
+            let note = state(p.net)
+            if note.str_width() + 3 > room { return note }
+            return "${ui.tokens.fit(p.name, room - note.str_width() - 1, .Right)} $note"
+        }
+        if !s.far.is_empty() { return "${s.far.len() + 1} connected" }
+    }
+    words.clone()
+}
+
+priv fn urls(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let each = c.field("urls")?
+    let out: Vec<str> = []
+    while each.next_elem()? is .Some(item) {
+        let url = item.as_str()?.trim()
+        if !url.contains("://") { continue }
+        let .Some(a) = address(url) else { continue }
+        if !a.tls || a.host == "app.t3.codes" || a.host == "nightly.app.t3.codes" { continue }
+        if !out.contains(a.origin()) { out.push(a.origin()) }
+    }
+    out
+}
+
+priv fn peers(body: str) -> Vec<Peer> fails { std.json.Bad } {
+    let rows: Vec<Peer> = []
+    let each = std.json.Cursor.new(body).field("links")?
+    while each.next_elem()? is .Some(item) {
+        let id = item.field("environmentId")?.as_str()?
+        if !blud.computers.safe(id) || rows.any({ r => r.id == id }) { continue }
+        let label = line.pairing.tidy(item.str_or("label", "")?).trim()
+        let ways = urls(item)?
+        let blocked = match item.str_or("status", "")? {
+            "expired" => "link expired"
+            "unreachable" => "t3 code can’t reach it"
+            "reachable" => if item.str_or("access", "")? != "full-access" { "needs full access" } else if ways.is_empty() { "needs an https address" } else { "" }
+            _ => "unknown link state"
+        }
+        rows.push(Peer { id, ways, name: if label == "" { "unnamed computer" } else { label }, blocked })
+    }
+    rows
+}
+
+pub fn offered(s: blud.State, r: Peer) -> bool { s.host.id != r.id && s.peer(r.id) is .None }
+
+priv fn limit(s: blud.State) -> str {
+    if !s.up("") { return "connect to t3 code on this computer first" }
+    if s.host.links_disabled { return "links disabled by policy" }
+    if !s.host.may("access:read") { return "no permission to list links" }
+    if s.host.version != "" && !s.host.does("peerLinks") { return "update t3 code here" }
+    ""
+}
+
+pub fn blocked(s: blud.State, r: Peer) -> str {
+    if r.blocked != "" { return r.blocked.clone() }
+    if !s.host.may("access:write") { return "no pairing permission" }
+    if s.host.does("peerLinks") && !s.host.does("linkClientPairing") { return "update t3 code here" }
+    limit(s)
+}
+
+priv fn request(mut s: blud.State, id: str) -> u64 {
+    let ticket = s.ticket()
+    s.asked.insert(ticket, .Links(ticket))
+    s.out.push(.Links { ticket, id: id.clone() })
+    ticket
+}
+
+pub fn list(mut s: blud.State) {
+    if s.connect.target != "" { return }
+    s.connect.rows = []
+    s.connect.trouble = limit(s)
+    s.connect.listing = 0
+    if s.connect.trouble != "" { return }
+    s.connect.listing = request(mut s, "")
+}
+
+priv fn next(mut s: blud.State) {
+    for i in 0..s.connect.rows.len() {
+        if !s.connect.rows[i].waiting { continue }
+        s.connect.rows[i].waiting = false
+        if !offered(s, s.connect.rows[i]) || blocked(s, s.connect.rows[i]) != "" { continue }
+        let id = s.connect.rows[i].id.clone()
+        let ticket = request(mut s, id)
+        s.connect.serial = ticket
+        s.connect.target = id
+        return
+    }
+}
+
+pub fn finish(mut s: blud.State, serial: u64, why: str) {
+    if serial == 0 || s.connect.serial != serial { return }
+    s.connect.serial = 0
+    let id = std.mem.take(mut s.connect.target)
+    if id == "" {
+        s.connect.error = why.clone()
+        if why == "" {
+            s.connect.words = ""
+            s.connect.code = ""
+            s.calls.push(.Connect(.Rest))
+        }
+        return
+    }
+    for r in mut s.connect.rows { if r.id == id { r.error = why.clone() } }
+    next(mut s)
+}
+
+priv fn take(c: std.json.Cursor, serial: u64, r: Peer, now: i64) -> Result<blud.Effect, str> fails { std.json.Bad } {
+    if c.str_or("environmentId", "")? != r.id { return .Err("wrong computer") }
+    match c.str_or("type", "")? {
+        "unsupported" => .Err(match c.str_or("reason", "")? {
+            "link_access" => "needs full access"
+            "version" | "incompatible" => "update t3 code there"
+            "unreachable" => "t3 code can’t reach it"
+            _ => "pairing refused"
+        })
+        "credential" => {
+            if line.list.millis(c.str_or("expiresAt", "")?) <= now { return .Err("code expired") }
+            let credential = c.field("credential")?.as_str()?.trim()
+            let ways = urls(c)?
+            ways.retain { url => r.ways.contains(url) }
+            if ways.is_empty() { return .Err("the address changed, reopen computers") }
+            if credential == "" || credential.len() > 256 { return .Err("get a new link") }
+            .Ok(.Take { serial, id: r.id.clone(), name: r.name.clone(), urls: ways, credential })
+        }
+        _ => .Err("unexpected answer")
+    }
+}
+
+pub fn reply(mut s: blud.State, serial: u64, body: str, why: str) {
+    if serial == s.connect.listing {
+        s.connect.listing = 0
+        if why != "" { s.connect.trouble = why.clone(); return }
+        match move try peers(body) {
+            .Ok(rows) => s.connect.rows = move rows
+            .Err(_) => s.connect.trouble = "couldn’t read links"
+        }
+        return
+    }
+    if s.connect.serial != serial || s.connect.target == "" { return }
+    if why != "" { return finish(mut s, serial, why) }
+    let i = s.connect.rows.find_index({ r => r.id == s.connect.target }) ?? return
+    match move (take(std.json.Cursor.new(body), serial, s.connect.rows[i], s.now) ?? .Err("couldn’t read the pairing code")) {
+        .Err(error) => finish(mut s, serial, error)
+        .Ok(order) => s.out.push(move order)
+    }
+}
+
+priv fn join(mut s: blud.State, mut cmds: ui.Cmds<blud.Msg>) {
+    if s.connect.serial != 0 { return }
+    let words = s.connect.words.trim()
+    let code = ""
+    if address(words) is .Some(a) {
+        if s.connect.code.trim() == "" { return cmds.focus(field(true)) }
+        words = a.origin()
+        code = s.connect.code.trim()
+    }
+    if words == "" { return cmds.focus(field(false)) }
+    if (try blud.door.invite(words, code)) is .Ok(link) {
+        for p in s.far {
+            if p.net is .Open && (link.environment == p.id || link.addresses.any({ a => p.ways.contains(a.origin()) })) {
+                s.connect.error = "${p.name} is already connected"
+                return
+            }
+        }
+    }
+    let serial = s.ticket()
+    s.connect.serial = serial
+    s.connect.error = ""
+    s.out.push(.Join { serial, words, code })
+}
+
+pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    if s.settings != .Computers { return }
+    s.tip.hush()
+    match move act {
+        .Type { code, words } => {
+            if s.connect.serial != 0 && s.connect.target == "" { return }
+            if code { s.connect.code = words } else {
+                if words != s.connect.words { s.connect.code = "" }
+                s.connect.words = words
+            }
+            s.connect.error = ""
+        }
+        .Join => join(mut s, mut cmds)
+        .Rest => cmds.focus(field(false))
+        .Again(id) => {
+            if id == "" {
+                if s.net is .Lost(_) | .Barred(_) {
+                    s.out.push(if s.net is .Barred(_) { .Pair } else { .Again("") })
+                    s.net = .Starting
+                }
+                return
+            }
+            let .Some(i) = s.peer(id) else { return }
+            if s.far[i].net is .Barred(_) { return cmds.focus(field(false)) }
+            if s.far[i].net is .Lost(_) {
+                s.far[i].net = .Starting
+                s.out.push(.Again(id))
+            }
+        }
+        .Confirm(id) => s.connect.confirm = id
+        .Forget(id) => {
+            if s.connect.confirm != id || s.peer(id) is .None { return }
+            s.connect.confirm = ""
+            s.out.push(.Forget(id))
+        }
+        .List => list(mut s)
+        .Link(id) => {
+            if s.connect.serial != 0 { return }
+            for i in 0..s.connect.rows.len() {
+                let r = s.connect.rows[i]
+                if (id == "" || id == r.id) && offered(s, r) && blocked(s, r) == "" {
+                    s.connect.rows[i].waiting = true
+                    s.connect.rows[i].error = ""
+                }
+            }
+            next(mut s)
+        }
+    }
+}

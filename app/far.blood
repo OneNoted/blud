@@ -1,0 +1,453 @@
+namespace blud.far
+
+@derive(Eq, Show)
+pub struct Computer {
+    pub id: str
+    pub name: str = ""
+    pub ways: Vec<str> = []
+    pub way: str = ""
+}
+
+pub enum News {
+    Known(Vec<Computer>)
+    Note { host: str, note: blud.link.Note }
+    Joined { serial: u64, host: str }
+    Barred { serial: u64, why: str }
+}
+
+pub enum Order {
+    Ask { host: str, order: blud.link.Order }
+    Join { serial: u64, words: str, code: str }
+    Take { serial: u64, id: str, name: str, urls: Vec<str>, credential: str }
+    Forget(str)
+}
+
+const NEWS: u64 = 256
+const WAKE: std.sys.Token = std.sys.Token { raw: 3 }
+
+pub struct Hub {
+    priv news: std.sync.Channel<News>
+    priv orders: std.sync.Channel<Order>
+    priv polls: std.sync.Channel<std.sys.Poller>
+    priv waker: std.sys.Waker
+    priv window: Atomic<u64>
+    priv pending: Atomic<u32>
+}
+
+pub fn Hub.open() -> Hub needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let waker = poll.waker(WAKE)?
+    let polls: std.sync.Channel<std.sys.Poller> = std.sync.Channel.unbounded()
+    let _ = polls.try_send(move poll)
+    Hub { news: std.sync.Channel.new(NEWS), orders: std.sync.Channel.unbounded(), polls, waker, window: Atomic.new(0), pending: Atomic.new(0) }
+}
+
+pub fn Hub.ask(h: Hub, move order: Order) {
+    let _ = h.orders.try_send(move order)
+    h.waker.wake()
+}
+
+pub fn Hub.attach(h: Hub, window: u64) { h.window.store(window, .SeqCst) }
+
+pub fn Hub.drain(h: Hub) -> Vec<News> {
+    h.pending.store(0, .SeqCst)
+    let out: Vec<News> = []
+    let _ = h.news.drain(mut out)
+    out
+}
+
+pub fn Hub.tell(h: Hub, move n: News) needs { blud.link.UiWake } {
+    if h.news.send(move n) is .Err(_) || h.pending.swap(1, .SeqCst) != 0 { return }
+    let window = h.window.load(.SeqCst)
+    if window != 0 { let _ = blud.link.UiWake.post(window, ui.app.FD_WAKE_EVENT_KIND.to_u64(), 0, -1, 0) }
+}
+
+pub fn Hub.next(h: Hub) -> Result<Order, blud.link.Quiet> {
+    match move h.orders.try_recv() {
+        .Ok(order) => .Ok(move order)
+        .Err(e) => .Err(if e is .Empty { .Empty } else { .Shut })
+    }
+}
+
+pub fn Hub.poller(h: Hub) -> Option<std.sys.Poller> {
+    match move h.polls.try_recv() {
+        .Ok(poll) => .Some(move poll)
+        .Err(_) => .None
+    }
+}
+
+pub fn Hub.shut(h: Hub) {
+    h.attach(0)
+    h.orders.close()
+    h.news.close()
+    h.waker.wake()
+}
+
+pub fn Hub.finish(move h: Hub) needs { std.sys.Poll } {
+    let Hub { news, orders, polls, waker, window: _, pending: _ } = move h
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move orders)
+    if polls.try_recv() is .Ok(poll) { let _ = try std.sys.Poll.close(mut poll) }
+    std.sync.Channel.release(move polls)
+    std.sys.Waker.release(move waker)
+}
+
+priv struct Run {
+    link: blud.link.Link
+    stop: Atomic<u32>
+}
+
+priv fn release(move run: std.sync.Shared<Run>) needs { std.sys.Poll } {
+    run.release_with { move r =>
+        let Run { link, .. } = move r
+        link.finish()
+    }
+}
+
+priv struct Peer {
+    id: str
+    run: std.sync.Shared<Run>
+    door: blud.door.Door
+    generation: u64
+    access: Option<blud.computers.Access>
+    started: bool = false
+    renewing: bool = false
+    retry: i64 = 0
+}
+
+priv enum Job {
+    Net { run: std.sync.Shared<Run>, places: blud.auth.Places }
+    Forward { run: std.sync.Shared<Run>, fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, generation: u64 }
+    Pair { serial: u64, invite: line.pairing.Invite }
+    Revoke(blud.computers.Access)
+    Renew { run: std.sync.Shared<Run>, access: blud.computers.Access, generation: u64 }
+}
+
+priv enum Done {
+    Free
+    Revoked
+    Paired { serial: u64, result: Result<blud.computers.Access, blud.computers.Trouble> }
+    Renewed { generation: u64, result: Result<blud.computers.Access, blud.door.Broken> }
+}
+
+priv struct Queue {
+    jobs: std.sync.Channel<Job>
+    done: std.sync.Channel<Done>
+    ways: std.sync.Channel<blud.door.Way>
+    stop: Atomic<u32>
+}
+
+priv fn discard(move job: Job) needs { std.sys.Poll, std.sys.Net } {
+    match move job {
+        .Net { run, .. } => release(move run)
+        .Forward { run, fd, .. } => {
+            blud.door.answer(fd, 502)
+            std.sys.Net.close_quiet(move fd)
+            release(move run)
+        }
+        .Renew { run, .. } => release(move run)
+        .Pair { .. } | .Revoke(_) => {}
+    }
+}
+
+priv fn Queue.add(q: Queue, move job: Job) needs { std.sys.Poll, std.sys.Net } {
+    match move q.jobs.try_send(move job) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => discard(move item)
+    }
+}
+
+priv fn work(q: Queue, device: blud.computers.Device, local: blud.auth.Places, hub: Hub)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
+        std.tasks.Tasks, blud.link.UiWake, blud.road.Road
+    } {
+    loop {
+        let job = q.jobs.recv() ?? return
+        if q.stop.load(.SeqCst) != 0 { discard(move job); continue }
+        let done: Done = match move job {
+            .Net { run, places } => {
+                run.with { r => blud.net.serve(r.link, places) }
+                release(move run)
+                .Free
+            }
+            .Forward { run, fd, token, port, access, generation } => {
+                run.with { r => blud.door.serve(fd, token, port, access, device, r.stop, q.ways, generation) }
+                std.sys.Net.close_quiet(move fd)
+                release(move run)
+                .Free
+            }
+            .Revoke(access) => {
+                blud.door.forget(access, device, q.stop)
+                .Revoked
+            }
+            .Pair { serial, invite } => .Paired { serial, result: try blud.door.pair(invite, blud.computers.here(local), device, q.stop) }
+            .Renew { run, access, generation } => {
+                let result = run.with { r => try blud.door.renew(access, device, r.stop) }
+                release(move run)
+                .Renewed { generation, result }
+            }
+        }
+        let _ = q.done.try_send(move done)
+        hub.waker.wake()
+    }
+}
+
+priv struct Fleet {
+    peers: Vec<Peer>
+    all: Vec<Computer>
+    poll: std.sys.Poller
+    generation: u64 = 10
+    busy: u64 = 0
+    limit: u64
+    revoking: u64 = 0
+    joins: Vec<(u64, line.pairing.Invite)> = []
+}
+
+priv fn Fleet.remove(mut f: Fleet, id: str, places: blud.auth.Places) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let .Some(i) = f.peers.find_index({ p => p.id == id }) else { return }
+    let peer = f.peers.remove(i) ?? return
+    let Peer { run, door, .. } = move peer
+    run.with { r => r.stop.store(1, .SeqCst); r.link.shut() }
+    release(move run)
+    door.close(places.of_far(id), mut f.poll)
+}
+
+priv fn Fleet.start(mut f: Fleet, id: str, places: blud.auth.Places)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } fails { blud.computers.Trouble } {
+    let err = blud.computers.Trouble { why: "close a few connections and try again" }
+    if places.doors == "" || (2 * f.peers.len() + 4 >= f.limit && !f.peers.any({ p => p.id == id })) { fail err }
+    f.remove(id, places)
+    let link = blud.link.Link.open() ?? fail err.clone()
+    errdefer link.finish()
+    f.generation += 1
+    let p = places.of_far(id)
+    let door = blud.door.Door.open(p, mut f.poll, f.generation) ?? fail err.clone()
+    let run = std.sync.Shared.new(Run { link, stop: Atomic.new(0) })
+    let access = blud.computers.access(places, id)
+    f.peers.push(Peer { id: id.clone(), run, door, generation: f.generation, access })
+}
+
+priv fn disk_error(hub: Hub, host: str) needs { blud.link.UiWake } {
+    hub.tell(.Note { host: host.clone(), note: .Failure { ticket: 0, tag: "save", why: line.words.of_disk(false) } })
+}
+
+priv fn changed(hub: Hub, places: blud.auth.Places, all: Vec<Computer>, id: str) needs { std.sys.Fs, blud.link.UiWake } {
+    if (try blud.computers.store(places, all)).is_err() { disk_error(hub, id) }
+    hub.tell(.Known(all.clone()))
+}
+
+priv fn Fleet.save(mut f: Fleet, hub: Hub, places: blud.auth.Places, i: u64, move access: blud.computers.Access)
+    needs { std.sys.Fs, blud.link.UiWake } {
+    let host = access.host.clone()
+    if (try blud.computers.keep(places, access)).is_err() { disk_error(hub, host.id) }
+    f.peers[i].access = .Some(move access)
+    if f.all.find_index({ h => h.id == host.id }) is .Some(j) && f.all[j] != host {
+        f.all[j] = host.clone()
+        changed(hub, places, f.all, host.id)
+    }
+}
+
+priv fn Fleet.accept(mut f: Fleet, generation: u64, q: Queue) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = f.peers.find_index({ p => p.generation == generation }) else { return }
+    let fd = std.sys.Net.accept_nonblocking(f.peers[i].door.fd) ?? return
+    if f.busy >= f.limit {
+        blud.door.answer(fd, 502)
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let p = f.peers[i]
+    f.busy += 1
+    q.add(.Forward { run: p.run.share(), fd, token: p.door.token.clone(), port: p.door.port, access: p.access.clone(), generation })
+}
+
+priv fn Fleet.ask(f: Fleet, hub: Hub, host: str, move order: blud.link.Order) needs { blud.link.UiWake } {
+    let spot = f.peers.find_index { p => p.id == host }
+    if order is .Pair || spot is .None {
+        hub.tell(.Note { host: host.clone(), note: .Refused { why: "get a new pairing link from this computer" } })
+        return
+    }
+    if spot is .Some(i) { f.peers[i].run.with { r => r.link.ask(order.clone()) } }
+}
+
+priv fn Fleet.add(mut f: Fleet, hub: Hub, serial: u64, move input: Result<line.pairing.Invite, blud.computers.Trouble>)
+    needs { blud.link.UiWake } {
+    match move input {
+        .Err(e) => hub.tell(.Barred { serial, why: e.why })
+        .Ok(i) => {
+            if f.busy >= f.limit { return hub.tell(.Barred { serial, why: "close a few connections and try again" }) }
+            f.joins.push((serial, i))
+        }
+    }
+}
+
+priv fn Fleet.orders(mut f: Fleet, hub: Hub, places: blud.auth.Places, q: Queue) -> bool
+    needs { blud.link.UiWake, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    while !hub.orders.is_closed() {
+        let .Ok(order) = hub.next() else { return true }
+        match move order {
+            .Ask { host, order } => f.ask(hub, host, move order)
+            .Join { serial, words, code } => f.add(hub, serial, try blud.door.invite(words, code))
+            .Take { serial, id, name, urls, credential } => f.add(hub, serial, try blud.door.take(id, name, urls, credential))
+            .Forget(id) => {
+                if !f.all.any({ h => h.id == id }) { continue }
+                if f.busy < f.limit && blud.computers.access(places, id) is .Some(a) {
+                    f.busy += 1
+                    f.revoking += 1
+                    q.add(.Revoke(a))
+                }
+                f.remove(id, places)
+                f.all.retain { h => h.id != id }
+                blud.computers.forget(places, id)
+                changed(hub, places, f.all, id)
+            }
+        }
+    }
+    false
+}
+
+priv fn Fleet.paired(mut f: Fleet, hub: Hub, places: blud.auth.Places, access: blud.computers.Access)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, blud.link.UiWake } fails { blud.computers.Trouble } {
+    let id = access.host.id.clone()
+    blud.computers.keep(places, access)?
+    if f.all.find_index({ h => h.id == id }) is .Some(i) { f.all[i] = access.host.clone() } else { f.all.push(access.host.clone()) }
+    changed(hub, places, f.all, id)
+    f.start(id, places)?
+}
+
+priv fn Fleet.finish(mut f: Fleet, hub: Hub, places: blud.auth.Places, q: Queue)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, blud.link.UiWake, std.sys.Clock } {
+    while q.done.try_recv() is .Ok(done) {
+        f.busy -= 1
+        match done {
+            .Free => {}
+            .Revoked => { f.revoking -= 1 }
+            .Paired { serial, result } => {
+                let added = try {
+                    let access = match result { .Ok(a) => a.clone(), .Err(e) => fail e.clone() }
+                    f.paired(hub, places, access)?
+                    access.host.id.clone()
+                }
+                match move added {
+                    .Ok(host) => hub.tell(.Joined { serial, host })
+                    .Err(e) => hub.tell(.Barred { serial, why: e.why })
+                }
+            }
+            .Renewed { generation, result } => {
+                let .Some(i) = f.peers.find_index({ p => p.generation == generation }) else { continue }
+                f.peers[i].renewing = false
+                if result is .Ok(access) {
+                    f.save(hub, places, i, access.clone())
+                    f.peers[i].retry = 0
+                    if f.peers[i].started { f.peers[i].run.with { r => r.link.ask(.Retry) } }
+                } else if result is .Err(err) && err.status == 401 {
+                    f.peers[i].access = .None
+                    hub.tell(.Note { host: f.peers[i].id.clone(), note: .Refused { why: "get a new pairing link from this computer" } })
+                } else { f.peers[i].retry = blud.door.wall() + 15_000 }
+            }
+        }
+    }
+    while q.ways.try_recv() is .Ok(way) {
+        let .Some(i) = f.peers.find_index({ p => p.generation == way.generation }) else { continue }
+        let .Some(access) = f.peers[i].access.take() else { continue }
+        access.offset = way.offset
+        if access.host.way == way.address { f.peers[i].access = .Some(access); continue }
+        access.host.way = way.address.clone()
+        f.save(hub, places, i, move access)
+    }
+}
+
+priv fn Fleet.tick(mut f: Fleet, hub: Hub, places: blud.auth.Places, q: Queue) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, blud.link.UiWake } {
+    while f.revoking == 0 && !f.joins.is_empty() && f.busy < f.limit {
+        let (serial, invite) = f.joins.remove(0) ?? break
+        f.busy += 1
+        q.add(.Pair { serial, invite })
+    }
+    let now = blud.door.wall()
+    for p in mut f.peers {
+        let notes = p.run.with { r => r.link.drain() }
+        for note in move notes { hub.tell(.Note { host: p.id.clone(), note: move note }) }
+        if p.renewing || f.busy >= f.limit { continue }
+        let expired = if p.access is .Some(login) { now + login.offset >= login.pass.until } else { false }
+        if !p.started && (!expired || p.retry > 0) {
+            p.started = true
+            f.busy += 1
+            q.add(.Net { run: p.run.share(), places: places.of_far(p.id) })
+        }
+        if p.retry > now || f.busy >= f.limit { continue }
+        let .Some(a) = p.access else { continue }
+        if !expired && now + a.offset < a.pass.renew_at { continue }
+        p.renewing = true
+        f.busy += 1
+        q.add(.Renew { run: p.run.share(), access: a.clone(), generation: p.generation })
+    }
+}
+
+priv fn Fleet.close(move f: Fleet, places: blud.auth.Places) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let Fleet { peers, poll, .. } = move f
+    peers.drain_with { move peer =>
+        let Peer { id, run, door, .. } = move peer
+        run.with { r => r.stop.store(1, .SeqCst); r.link.shut() }
+        release(move run)
+        door.close(places.of_far(id), mut poll)
+    }
+    let _ = try std.sys.Poll.close(mut poll)
+    if places.doors != "" { let _ = try std.sys.Fs.remove(places.doors) }
+}
+
+pub fn serve(hub: Hub, places: blud.auth.Places)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
+        std.tasks.Tasks, blud.link.UiWake, blud.road.Road
+    } {
+    let all = blud.computers.known(places)
+    hub.tell(.Known(all.clone()))
+    blud.door.sweep(places)
+    let .Some(poll) = hub.poller() else { return }
+    let device = blud.computers.device(places) ?? {
+        let _ = try std.sys.Poll.close(mut poll)
+        for h in all { hub.tell(.Note { host: h.id.clone(), note: .Refused { why: "check that blud can read its device key" } }) }
+        while (try hub.orders.recv()) is .Ok(order) {
+            match order {
+                .Join { serial, .. } | .Take { serial, .. } => hub.tell(.Barred { serial, why: "check that blud can read its device key" })
+                .Forget(id) => {
+                    all.retain { h => h.id != id }
+                    blud.computers.forget(places, id)
+                    changed(hub, places, all, id)
+                }
+                .Ask { host, .. } => hub.tell(.Note { host: host.clone(), note: .Refused { why: "check that blud can read its device key" } })
+            }
+        }
+        return
+    }
+    let q = Queue { jobs: std.sync.Channel.unbounded(), done: std.sync.Channel.unbounded(), ways: std.sync.Channel.unbounded(), stop: Atomic.new(0) }
+    let limit = std.num.min(128u64, std.tasks.Tasks.carrier_limit() / 2)
+    let f = Fleet { all, peers: [], poll, limit }
+    for h in f.all.clone() {
+        if (try f.start(h.id, places)) is .Err(e) { hub.tell(.Note { host: h.id.clone(), note: .Refused { why: e.why.clone() } }) }
+    }
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let ready: Vec<std.sys.PollEvent> = []
+        while f.orders(hub, places, q) {
+            f.finish(hub, places, q)
+            f.tick(hub, places, q)
+            for e in ready { if e.token != WAKE { f.accept(e.token.raw, q) } }
+            while workers.len() < f.busy {
+                let worker = fork { work(q, device, places, hub) }
+                workers.push(move worker)
+            }
+            let wait: Option<u64> = if f.peers.is_empty() { .None } else { .Some(16_000_000) }
+            let _ = std.sys.Poll.wait(mut f.poll, mut ready, wait) ?? break
+            if std.tasks.scope_cancelled() { break }
+        }
+        q.stop.store(1, .SeqCst)
+        q.jobs.close()
+        f.close(places)
+        workers.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
+    }
+    let Queue { jobs, done, ways, .. } = move q
+    jobs.close_drain { move job => discard(move job) }
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move ways)
+}

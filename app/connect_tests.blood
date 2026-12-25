@@ -1,0 +1,140 @@
+namespace blud.connect
+
+priv fn desktop() -> blud.State {
+    let s = blud.State { look: blud.look.Look.of(.Dark), w: 1280.0, h: 800.0, net: .Open, settings: .Computers }
+    s.host.id = "home"
+    s.own.name = "acacia"
+    s
+}
+
+priv fn press(mut s: blud.State, move a: Act) {
+    let cmds = ui.Cmds.new<blud.Msg>()
+    blud.on(mut s, .Connect(move a), mut cmds)
+}
+
+test "a link needs no code and a rejected address keeps both fields" {
+    let s = desktop()
+    let link = "https://bamboo.test/pair#token=sample"
+    assert address(link).is_none() && address("").is_none()
+    assert address("bamboo.test/mcp") is .Some(a) && a.origin() == "https://bamboo.test"
+    press(mut s, .Type { words: "https://bamboo.test", code: false })
+    press(mut s, .Type { words: "sample", code: true })
+    press(mut s, .Join)
+    let serial = s.connect.serial
+    press(mut s, .Join)
+    assert s.out == [.Join { serial, words: "https://bamboo.test", code: "sample" }]
+    finish(mut s, serial, "make another link")
+    assert s.connect.error == "make another link" && s.connect.words == "https://bamboo.test" && s.connect.code == "sample"
+    press(mut s, .Type { words: link.clone(), code: false })
+    press(mut s, .Join)
+    finish(mut s, serial, "")
+    assert s.connect.serial != serial && s.connect.words == link && s.connect.code == ""
+    assert s.out[1] is .Join { words, code, .. } && words == link && code == ""
+    finish(mut s, s.connect.serial, "")
+    assert s.connect.words == "" && s.connect.error == "" && s.connect.serial == 0
+}
+
+const LINKS: str = r#"{"links":[{"environmentId":"b","label":"bamboo","status":"reachable","access":"full-access","urls":["https://bamboo.test"]},{"environmentId":"c","label":"harbour","status":"reachable","access":"full-access","urls":["https://harbour.test"]},{"environmentId":"d","label":"acacia","status":"reachable","access":"read-only","urls":["https://acacia.test"]}]}"#
+
+test "opening lists linked computers once and connecting all requests each code just in time" {
+    let s = desktop()
+    s.settings = .Closed
+    let cmds = ui.Cmds.new<blud.Msg>()
+    blud.on(mut s, .Settings(.Computers), mut cmds)
+    let list_id = s.connect.listing
+    assert s.out == [.Links { ticket: list_id, id: "" }]
+    s.hear(.Reply { ticket: list_id, body: LINKS.clone() })
+    assert s.out.len() == 1 && s.connect.rows.len() == 3 && blocked(s, s.connect.rows[2]) == "needs full access"
+    press(mut s, .Link(""))
+    let first = s.connect.serial
+    assert s.out.len() == 2 && s.out[1] == .Links { ticket: first, id: "b" }
+    s.hear(.Reply { ticket: first, body: r#"{"type":"unsupported","environmentId":"b","reason":"version"}"# })
+    let second = s.connect.serial
+    assert s.connect.rows[0].error == "update t3 code there" && s.out[2] == .Links { ticket: second, id: "c" }
+    s.hear(.Reply { ticket: second, body: r#"{"type":"credential","environmentId":"c","credential":"sample","urls":["https://harbour.test"],"expiresAt":"2030-01-01T00:00:00Z"}"# })
+    assert s.out[3] == .Take { serial: second, id: "c", name: "harbour", urls: ["https://harbour.test"], credential: "sample" }
+    blud.hosts.known(mut s, [blud.far.Computer { id: "c", name: "harbour" }])
+    finish(mut s, second, "")
+    assert s.connect.serial == 0 && s.out.len() == 4 && !offered(s, s.connect.rows[1])
+    press(mut s, .Link("c"))
+    assert s.out.len() == 4
+}
+
+test "late lists and wrong or expired codes never connect another computer" {
+    let s = desktop()
+    list(mut s)
+    let ticket = s.connect.listing
+    s.now = 31_000
+    list(mut s)
+    s.hear(.Reply { ticket, body: r#"{"links":[]}"# })
+    assert s.connect.listing != 0
+    s.hear(.Reply { ticket: s.connect.listing, body: LINKS.clone() })
+    press(mut s, .Link("b"))
+    s.hear(.Reply { ticket: s.connect.serial, body: r#"{"type":"credential","environmentId":"c"}"# })
+    assert s.connect.rows[0].error == "wrong computer"
+    press(mut s, .Link("b"))
+    s.hear(.Reply { ticket: s.connect.serial, body: r#"{"type":"credential","environmentId":"b","expiresAt":"1970-01-01T00:00:01Z"}"# })
+    assert s.connect.rows[0].error == "code expired"
+    press(mut s, .Link("b"))
+    s.hear(.Reply { ticket: s.connect.serial, body: r#"{"type":"credential","environmentId":"b","credential":"sample","urls":["https://harbour.test"],"expiresAt":"2030-01-01T00:00:00Z"}"# })
+    assert s.connect.rows[0].error.contains("address changed") && !s.out.any({ e => e is .Take { .. } })
+}
+
+test "a retry leaves the list and the open session in place and forget waits for confirmation" {
+    let s = desktop()
+    blud.hosts.known(mut s, [blud.far.Computer { id: "b", name: "bamboo", way: "https://bamboo.ts.net" }])
+    assert status(s).0 == "bamboo is connecting" && way(s.far[0]) == "over tailscale"
+    s.hear(.Sessions { reset: true, projects: [], sessions: [blud.session.Session { id: "t", project: "p", title: "harbour" }], gone: [], gone_projects: [] }, "b")
+    s.hear(.Synced, "b")
+    let _ = s.desk.open("t")
+    let pane = s.desk.tile("t")
+    assert count(s) == 2 && status(s).0 == "2 computers connected"
+    s.hear(.Lost { why: "asleep", retry_ms: 10 }, "b")
+    assert status(s).0 == "bamboo is offline" && count(s) == 1
+    press(mut s, .Again("b"))
+    assert s.out.contains(.Again("b")) && s.far[0].net is .Starting && s.session("t").is_some() && s.desk.tile("t") == pane
+    s.hear(.Refused { why: "expired" }, "b")
+    assert status(s).0 == "bamboo is signed out"
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .Again("b"), mut cmds)
+    assert cmds.pop() is .Some(.Focus { key }) && key == field(false)
+    s.net = .Lost("no answer")
+    assert status(s).0 == "offline"
+    press(mut s, .Forget("b"))
+    assert !s.out.contains(.Forget("b"))
+    press(mut s, .Confirm("b"))
+    assert s.escape() == .Some(.Connect(.Confirm("")))
+    press(mut s, .Forget("b"))
+    assert s.out.contains(.Forget("b")) && s.session("t").is_some()
+    blud.hosts.known(mut s, [])
+    assert s.session("t").is_none()
+}
+
+test "search finds computers by the names people use for links" {
+    let s = desktop()
+    let p = blud.palette.Palette.show(s.entries())
+    for q in ["connect a computer", "add computer", "environment", "link"] {
+        let _ = p.typed(q.clone())
+        assert p.rows.any({ r => p.entries[r.entry].id == "a:computers" })
+    }
+}
+
+test "links without an https address or permission never ask for a code" {
+    let s = desktop()
+    list(mut s)
+    s.hear(.Failure { ticket: s.connect.listing, tag: "timeout", why: "no answer" })
+    assert s.connect.trouble == "no answer" && s.connect.listing == 0
+    press(mut s, .List)
+    s.hear(.Reply { ticket: s.connect.listing, body: r#"{"links":[{"environmentId":"b","label":"bamboo","status":"reachable","access":"full-access","urls":["http://bamboo.test","https://app.t3.codes"]}]}"# })
+    assert blocked(s, s.connect.rows[0]) == "needs an https address"
+    press(mut s, .Link(""))
+    assert s.out.len() == 2 && s.connect.serial == 0
+    list(mut s)
+    s.hear(.Reply { ticket: s.connect.listing, body: LINKS.clone() })
+    s.host.rights = .Some(["access:read"])
+    press(mut s, .Link(""))
+    assert s.out.len() == 3 && blocked(s, s.connect.rows[0]) == "no pairing permission"
+    s.host.rights = .Some([])
+    list(mut s)
+    assert s.out.len() == 3 && s.connect.trouble == "no permission to list links"
+}

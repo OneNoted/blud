@@ -9,6 +9,7 @@ const SLOW: u64 = 20 * SECOND
 
 @derive(Eq, Show)
 pub struct Aim {
+    pub far: str = ""
     pub key: str
     pub thread: str
     pub tab: str
@@ -27,8 +28,8 @@ pub enum Order {
     Say { key: str, body: str }
     Detach(str)
     Took(str)
-    Upload { key: str, thread: str, tab: str, chooser: str, paths: Vec<str> }
-    Save { thread: str, tab: str, id: str, name: str }
+    Upload { key: str, thread: str, tab: str, chooser: str, paths: Vec<str>, far: str = "" }
+    Save { thread: str, tab: str, id: str, name: str, far: str = "" }
     Keep { name: str, body: str, coded: bool }
 }
 
@@ -306,13 +307,27 @@ priv fn spot(dir: str, name: str) -> str needs { std.sys.Fs } {
     first
 }
 
-priv fn save(places: blud.auth.Places, home: str, thread: str, tab: str, id: str, name: str) -> str needs { std.sys.Fs, http.Client } fails { Broken } {
+priv fn save(places: blud.auth.Places, home: str, thread: str, tab: str, id: str, name: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
     let d = door(places)?
     let from = download_path(thread, tab, id)
-    let options = http.RequestOptions { bearer: .Some(d.token), max_response_bytes: .Some(1_073_741_824) }
-    let r = try { http.Client.get("http://127.0.0.1:${d.port}$from", options)? } catch { _ => fail Broken { why: "$name could not be fetched" } }
-    if r.status != 200 { fail Broken { why: "$name is no longer there" } }
-    put_down(home, name, r.body)?
+    let missed = Broken { why: "$name could not be fetched" }
+    let full = Broken { why: "$name could not be saved" }
+    let request = http.ClientRequest.get("http://127.0.0.1:${d.port}$from").with_timeout(http.ClientTimeout { total_ms: 0 }).with_bearer(d.token) ?? fail missed.clone()
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: CHUNK, max_body_bytes: .Some(1_073_741_824) }
+    provide { http.LiteralLookup, http.TlsNone } {
+        let stream = http.HttpStream.open(request, config) ?? fail missed.clone()
+        defer stream.close()
+        if stream.status() != 200 { fail Broken { why: "$name is no longer there" } }
+        let dir = downloads(home)
+        std.sys.Fs.make_dir_all(dir) ?? fail Broken { why: "there is no downloads folder" }
+        let to = spot(dir, clean_name(name))
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o600) ?? fail full.clone()
+        errdefer { let _ = try std.sys.Fs.remove(to) }
+        defer std.sys.Fs.close_quiet(move fd)
+        while (stream.next_chunk() ?? fail missed.clone()) is .Some(bytes) { std.sys.Fs.write_all(fd, bytes) ?? fail full.clone() }
+        to
+    }
 }
 
 priv fn put_down(home: str, name: str, body: Vec<u8>) -> str needs { std.sys.Fs } fails { Broken } {
@@ -385,7 +400,7 @@ priv fn work(link: blud.link.Link, line: blud.live.Line<Order>, pages: blud.live
                     .Attach(a) => {
                         if wires.find_index({ w => w.key == a.key }) is .Some(i) { cut(mut wires, mut p, i) }
                         made += 1
-                        let got = try dial(places, a, made, mut p)
+                        let got = try dial(places.of_far(a.far), a, made, mut p)
                         match move got {
                             .Ok(w) => wires.push(move w)
                             .Err(e) => link.tell(.View(.Over { key: a.key.clone(), code: 0, why: e.why.clone() }))
@@ -399,12 +414,12 @@ priv fn work(link: blud.link.Link, line: blud.live.Line<Order>, pages: blud.live
                             cut(mut wires, mut p, i)
                         }
                     }
-                    .Upload { key, thread, tab, chooser, paths } => {
-                        let done = try upload(places, thread, tab, chooser, paths)
+                    .Upload { key, thread, tab, chooser, paths, far } => {
+                        let done = try upload(places.of_far(far), thread, tab, chooser, paths)
                         link.tell(.View(.Sent { key, why: if done is .Err(e) { e.why.clone() } else { "" } }))
                     }
-                    .Save { thread, tab, id, name } => {
-                        let done = try save(places, home, thread, tab, id, name)
+                    .Save { thread, tab, id, name, far } => {
+                        let done = try save(places.of_far(far), home, thread, tab, id, name)
                         link.tell(.View(match done {
                             .Ok(to) => .Kept { name: if home != "" && to.starts_with("$home/") { "~${to[home.len()..]}" } else { to.clone() }, why: "" }
                             .Err(e) => .Kept { name: name.clone(), why: e.why.clone() }

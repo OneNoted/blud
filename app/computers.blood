@@ -1,0 +1,135 @@
+namespace blud.computers
+
+pub struct Trouble { pub why: str }
+
+pub struct Access {
+    pub host: blud.far.Computer
+    pub pass: line.pass.Pass
+    pub offset: i64 = 0
+}
+
+pub struct Device {
+    pub secret: [u8; 32]
+    pub key: line.proof.Key
+}
+
+pub fn safe(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+pub fn here(p: blud.auth.Places) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(p.runtime) ?? return ""
+    let raw = std.sys.Fs.read_regular_bounded(std.path.join(dir, "environment-id"), 256) ?? return ""
+    (std.bytes.to_str(raw) ?? "").trim()
+}
+
+priv fn file(p: blud.auth.Places, name: str) -> blud.auth.Places {
+    let dir = std.path.parent(p.token) ?? ""
+    blud.auth.Places { token: std.path.join(dir, name), ..p.clone() }
+}
+
+priv fn put(p: blud.auth.Places, name: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    let at = file(p, name)
+    let dir = std.path.parent(at.token) ?? fail Trouble { why: "choose a state folder for blud" }
+    if (try std.sys.Fs.stat(dir)) is .Ok(st) && (!(st.kind is .Dir) || (st.mode & 0o077) != 0) {
+        fail Trouble { why: "make blud's sign-in folder private and try again" }
+    }
+    blud.auth.keep(at, text) ?? fail Trouble { why: "check that blud can save in its state folder and try again" }
+}
+
+pub fn device(p: blud.auth.Places) -> Device needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let problem = Trouble { why: "check that blud can read its device key and pair again" }
+    let old = blud.auth.token(file(p, "sign-ins/device")) ?? fail problem.clone()
+    let secret: [u8; 32] = [0; 32]
+    if old is .Some(text) {
+        if (std.enc.hex_decode(text, mut secret) ?? 0) != 32 || !tls.p256_scalar_valid(secret) { fail problem }
+    } else {
+        let bytes = std.sys.Random.bytes(32) ?? fail problem.clone()
+        for i in 0..32u64 { secret[i] = bytes[i] }
+        std.crypto.Wipe.wipe_in_place(mut bytes)
+        if !tls.p256_scalar_valid(secret) { fail problem }
+        put(p, "sign-ins/device", std.enc.hex_str(secret))?
+    }
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(secret, mut point)
+    Device { secret, key: line.proof.Key { x: [point[i] for i in 1..33u64], y: [point[i] for i in 33..65u64] } }
+}
+
+priv fn describe(mut w: std.json.Writer, h: blud.far.Computer) {
+    w.field_str("id", h.id)
+    w.field_str("name", h.name)
+    w.field_str("way", h.way)
+    w.field_array("ways") { mut w => for way in h.ways { w.str(way) } }
+}
+
+priv fn read(c: std.json.Cursor) -> blud.far.Computer fails { std.json.Bad } {
+    let h = blud.far.Computer { id: c.field("id")?.as_str()?, name: line.pairing.tidy(c.str_or("name", "")?), way: c.str_or("way", "")? }
+    let ways = c.field("ways")?
+    while ways.next_elem()? is .Some(one) {
+        if (try line.route.Address.read(one.as_str()?)) is .Ok(a) && !h.ways.contains(a.origin()) && h.ways.len() < 16 { h.ways.push(a.origin()) }
+    }
+    if !h.ways.contains(h.way) { h.way = "" }
+    h
+}
+
+pub fn store(p: blud.auth.Places, all: Vec<blud.far.Computer>) needs { std.sys.Fs } fails { Trouble } {
+    let w = std.json.Writer.new()
+    w.array { mut w => for h in all { w.object { mut w => describe(mut w, h) } } }
+    blud.auth.keep(file(p, "computers.json"), w.finish()) ?? fail Trouble { why: "check that blud can save its list of computers" }
+}
+
+pub fn keep(p: blud.auth.Places, access: Access) needs { std.sys.Fs } fails { Trouble } {
+    if !safe(access.host.id) { fail Trouble { why: "make a new link on that computer" } }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        describe(mut w, access.host)
+        access.pass.save(mut w)
+        w.field_i64("offset", access.offset)
+    }
+    put(p, "sign-ins/${access.host.id}.json", w.finish())?
+}
+
+pub fn forget(p: blud.auth.Places, id: str) needs { std.sys.Fs } {
+    if safe(id) { let _ = try std.sys.Fs.remove(file(p, "sign-ins/$id.json").token) }
+}
+
+priv fn saved(p: blud.auth.Places, id: str) -> str needs { std.sys.Fs } {
+    if !safe(id) { return "" }
+    (blud.auth.token(file(p, "sign-ins/$id.json")) ?? .None) ?? ""
+}
+
+pub fn access(p: blud.auth.Places, id: str) -> Option<Access> needs { std.sys.Fs } {
+    let text = saved(p, id)
+    let c = std.json.Cursor.new(text)
+    let host = read(c) ?? return .None
+    let pass = line.pass.Pass.load(c) ?? return .None
+    let offset = c.i64_or("offset", 0) ?? 0
+    if host.id != id || !pass.bound || offset < -31_536_000_000 || offset > 31_536_000_000 { return .None }
+    .Some(Access { host, pass, offset })
+}
+
+pub fn known(p: blud.auth.Places) -> Vec<blud.far.Computer> needs { std.sys.Fs } {
+    let all: Vec<blud.far.Computer> = []
+    let path = file(p, "computers.json").token
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) ?? std.bytes.Bytes.new()
+    let each = std.json.Cursor.new(raw)
+    while (each.next_elem() ?? .None) is .Some(one) {
+        let h = read(one) ?? continue
+        if safe(h.id) && !all.any({ x => x.id == h.id }) { all.push(h) }
+    }
+    let folder = file(p, "sign-ins").token
+    let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) ?? return all
+    for f in files {
+        if !(f.kind is .File) || !f.name.ends_with(".json") { continue }
+        let id = f.name[..f.name.len() - 5].clone()
+        if all.any({ x => x.id == id }) { continue }
+        let text = saved(p, id)
+        if (try read(std.json.Cursor.new(text))) is .Ok(h) && h.id == id { all.push(h.clone()) }
+    }
+    all
+}

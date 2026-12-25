@@ -5,14 +5,17 @@ pub fn Pulls.busy(p: Pulls, key: Ref) -> bool {
 }
 
 pub fn queue(mut s: blud.State, move j: Job) {
-    if !(s.net is .Open) { s.pulls_page.waiting = true; return }
-    if !s.host.may("orchestration:read") { return }
+    let far = j.key.far.clone()
+    if !s.up(far) { return }
+    if !s.host_at(far).may("orchestration:read") { return }
+    if j.action is .Some(a) && !may(s, a, far) { return }
+    if j.key.number != 0 && s.projects.any({ p => p.id == j.key.project }) && s.far_by(j.key.project) != far { return }
     if s.pulls_page.pending.any({ x => x.owner == j.owner && x.key == j.key && x.method == j.method }) { return }
     s.pulls_page.serial += 1
     j.serial = s.pulls_page.serial
     j.at = s.now
     s.pulls_page.pending.push(j.clone())
-    blud.work.ask(mut s, .Pull(move j))
+    blud.work.ask(mut s, .Pull(move j), far)
 }
 
 @derive(Copy, Eq)
@@ -24,10 +27,8 @@ pub fn refresh(mut s: blud.State, k: u64, how: Fetch = .Cached) {
     let owner = s.pulls_page.panels[k].owner
     let key = s.pulls_page.panels[k].key.clone()
     if key.number == 0 {
-        if !force && !more && s.pulls_page.updated != 0 && s.now < s.pulls_page.updated + 30_000 { return }
-        let extra = if more { s.pulls_page.cursors.clone() } else { "" }
-        s.pulls_page.problem = ""
-        return queue(mut s, Job { owner, key, method: "list", extra })
+        for far in computers(s) { read_list(mut s, far, how) }
+        return
     }
     let tab = s.pulls_page.panels[k].tab.clone()
     if tab == "files" && !flag(sub(s.pulls_page.panels[k].read("detail"), "capabilities"), "diff") { return s.pulls_page.panels[k].note = "this host does not share file changes. open in the browser" }
@@ -47,7 +48,7 @@ pub fn refresh(mut s: blud.State, k: u64, how: Fetch = .Cached) {
     }
 }
 
-pub fn receive_list(mut p: Pulls, body: str, more: bool, now: i64) {
+priv fn receive_list(mut p: Feed, body: str, more: bool, now: i64) {
     let c = std.json.Cursor.new(body)
     if !((try sub(c, "entries").kind()) is .Ok(.Array)) { return p.problem = problem(body) }
     let rows: Vec<Entry> = if more { std.mem.take(mut p.list) } else { [] }
@@ -55,11 +56,10 @@ pub fn receive_list(mut p: Pulls, body: str, more: bool, now: i64) {
     for row in items(c, "entries") {
         let r = std.json.Cursor.new(row)
         let e = entry(r, "", field(viewers, field(r, "host")))
+        e.key.far = p.far.clone()
         if e.key.number == 0 || e.key.host == "" || e.key.project == "" || e.key.repo == "" { continue }
         if rows.find_index({ x => x.key == e.key }) is .Some(i) { rows[i] = move e } else { rows.push(move e) }
     }
-    rows.sort_by { a, b => if a.rank() != b.rank() { a.rank().cmp(b.rank()) } else { b.updated.cmp(a.updated) } }
-    p.list = move rows
     p.updated = now
     p.cursors = if flag(c, "truncated") { std.text.from_utf8_lossy(sub(c, "nextCursors").raw() ?? []) } else { "" }
     if p.cursors == "{}" || p.cursors == "null" { p.cursors = "" }
@@ -73,12 +73,14 @@ pub fn receive_list(mut p: Pulls, body: str, more: bool, now: i64) {
         if !flag(r, "configured") { errors.push("${field(r, "host")}: ${problem(field(r, "detail"))}") }
     }
     p.problem = std.text.join(errors, "\n")
+    if flag(c, "truncated") && p.cursors == "" { p.problem = "only part of the list was available" }
+    if p.problem == "" || !rows.is_empty() { p.list = move rows }
 }
 
 pub fn key_of(parts: Vec<str>) -> str { std.json.encode(parts) }
 
 pub fn draft_key(key: Ref, a: Action) -> str {
-    key_of([key.url.clone(), a.verb.clone(), a.target.clone(), a.kind.clone(), "${a.old}/${a.line}"])
+    blud.hosts.key(key.far, key_of([key.url.clone(), a.verb.clone(), a.target.clone(), a.kind.clone(), "${a.old}/${a.line}"]))
 }
 
 pub fn visible(s: blud.State, owner: u64) -> bool {
@@ -90,7 +92,7 @@ priv fn finish(mut s: blud.State, j: Job, a: Action) {
     let name = draft_key(j.key, a)
     if s.pulls_page.drafts.get_cloned_str(name) == .Some(j.body.clone()) { let _ = s.pulls_page.drafts.shift_remove(name) }
     s.due.touch(s.now)
-    s.pulls_page.updated = 0
+    for f in mut s.pulls_page.feeds { if f.far == j.key.far { f.updated = 0 } }
     for p in mut s.pulls_page.panels {
         if p.key != j.key { continue }
         if j.method == "setFilesViewed" { let _ = p.dates.shift_remove("filesViewed") }
@@ -112,12 +114,14 @@ pub fn heard(mut s: blud.State, j: Job, body: str) {
     if !s.pulls_page.pending.any({ x => x.serial == j.serial }) { return }
     s.pulls_page.pending.retain { x => x.serial != j.serial }
     if j.method == "list" {
-        let c = std.json.Cursor.new(body)
-        let old = s.pulls_page.list.clone()
-        receive_list(mut s.pulls_page, body, j.extra != "", s.now)
-        if s.pulls_page.problem != "" && s.pulls_page.list.is_empty() { s.pulls_page.list = move old }
-        if flag(c, "truncated") && s.pulls_page.cursors == "" { s.pulls_page.problem = "only part of the list was available" }
+        let i = feed(mut s.pulls_page, j.key.far)
+        receive_list(mut s.pulls_page.feeds[i], body, j.extra != "", s.now)
+        join_lists(mut s)
         s.due.touch(s.now)
+        return
+    }
+    if j.method == "invalidate" && j.key.number == 0 {
+        if visible(s, j.owner) { read_list(mut s, j.key.far, .Fresh) }
         return
     }
     let k = s.pulls_page.index(j.owner) ?? return
@@ -181,7 +185,10 @@ pub fn refused(mut s: blud.State, j: Job, tag: str, why: str) {
     if !s.pulls_page.pending.any({ x => x.serial == j.serial }) { return }
     s.pulls_page.pending.retain { x => x.serial != j.serial }
     let said = if tag is "rate-limited" | "unauthenticated" | "missing-tool" { problem(tag) } else { problem(why) }
-    if j.key.number == 0 { return s.pulls_page.problem = said }
+    if j.key.number == 0 {
+        let i = feed(mut s.pulls_page, j.key.far)
+        return s.pulls_page.feeds[i].problem = said
+    }
     let k = s.pulls_page.index(j.owner) ?? return
     if s.pulls_page.panels[k].key != j.key { return }
     s.pulls_page.panels[k].sure = false
@@ -191,7 +198,7 @@ pub fn refused(mut s: blud.State, j: Job, tag: str, why: str) {
 pub fn tend(mut s: blud.State) {
     recall(mut s)
     for j in [x.clone() for x in s.pulls_page.pending if s.now > x.at + 90_000] { refused(mut s, j, "timeout", "t3 code took too long. try again") }
-    if !(s.net is .Open) || !s.active && !s.hand.on || !s.host.may("orchestration:read") { return }
+    if !s.any_up() || !s.active && !s.hand.on { return }
     let resume = std.mem.replace(mut s.pulls_page.waiting, false)
     for k in 0..s.pulls_page.panels.len() {
         let owner = s.pulls_page.panels[k].owner
@@ -213,15 +220,22 @@ pub fn tend(mut s: blud.State) {
     }
 }
 
-pub fn lost(mut s: blud.State) {
+pub fn lost(mut s: blud.State, far: str = "") {
     s.pulls_page.waiting = true
-    for j in s.pulls_page.pending.clone() { refused(mut s, j, "lost", "connection lost") }
+    for j in s.pulls_page.pending.clone() { if j.key.far == far { refused(mut s, j, "lost", "connection lost") } }
+    for f in mut s.pulls_page.feeds { if f.far == far { f.updated = 0 } }
+    join_lists(mut s)
 }
 
 pub fn recall(mut s: blud.State) {
     if s.pulls_page.held.host != "" && s.host.id != "" {
         if s.host.id == s.pulls_page.held.host {
-            if s.pulls_page.updated == 0 { s.pulls_page.list = std.mem.take(mut s.pulls_page.held.list) }
+            for e in std.mem.take(mut s.pulls_page.held.list) {
+                if e.key.far != "" && s.peer(e.key.far).is_none() { continue }
+                let i = feed(mut s.pulls_page, e.key.far)
+                if s.pulls_page.feeds[i].updated == 0 { s.pulls_page.feeds[i].list.push(e.clone()) }
+            }
+            join_lists(mut s)
             s.pulls_page.drafts = std.mem.take(mut s.pulls_page.held.drafts)
         }
         s.pulls_page.held = Keep {}

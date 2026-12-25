@@ -157,14 +157,14 @@ test "first scan reserves the total, period, chart and first model, and refresh 
     let s = desk("")
     s.net = .Open
     s.usage.spending = true
-    s.usage.asked = [30]
+    s.usage.readings[0].asked = [30]
     let pending = page(s, 324.0, true)
     assert says(pending).contains("counting usage") && !says(pending).contains("$$0.00")
     sample(mut s, "filled")
     let fresh = page(s, 324.0, true)
     assert pending.span_y == fresh.span_y
     assert [t.y for t in pending.words if t.words == "by model"] == [t.y for t in fresh.words if t.words == "by model"]
-    s.usage.asked = []
+    s.usage.readings[0].asked = []
     let done = page(s, 324.0, true)
     assert [k.at.y for k in fresh.spots] == [k.at.y for k in done.spots]
     s.usage.spending = false
@@ -250,7 +250,7 @@ test "a late comparison never crosses spans or replaces the current total" {
     heard(mut s, .Compare(month.clone()), sample_summary(month, s.now))
     assert s.usage.comparing == .Some(week.clone()) && s.usage.before.is_none()
     refused(mut s, .Compare(week), "timeout", "timeout")
-    assert s.usage.trouble == "" && s.usage.total.cost == cost && s.usage.comparing.is_none()
+    assert s.usage.readings[0].trouble == "" && s.usage.total.cost == cost && s.usage.comparing.is_none()
 }
 
 test "the selected day has a per-agent reading and can be stepped in a quarter" {
@@ -348,4 +348,141 @@ test "a small time table opens all providers together without clipping" {
     let p = page(s, 226.0, true)
     assert p.spots.any({ k => k.msg is .Usage(.Fold(key)) && key == s.usage.fold && k.on })
     check_layout(p, 226.0)
+}
+
+test "the first computer fills the chart and the second shares a folder without counting it twice" {
+    let s = desk("")
+    s.own.name = "acacia"
+    s.far = [blud.hosts.Post { id: "b", name: "bamboo", net: .Open }]
+    blud.hosts.gather(mut s)
+    s.usage.spending = true
+    show(mut s)
+    let w = window(s, 30)
+    let body = sample_summary(w, s.now)
+    let jobs = std.mem.take(mut s.out)
+    assert jobs.len() == 4 && jobs.filter({ e => blud.hosts.whither(s, e) == "b" }).len() == 2
+    for e in jobs {
+        if e is .Work { ticket, job: .Usage(.Sum { .. }) } && blud.hosts.whither(s, e) == "b" {
+            s.hear(.Reply { ticket, body: body.clone() }, "b")
+        }
+    }
+    let one = s.usage.total.cost
+    let first = page(s, 992.0)
+    assert one > 0.0 && status(s, "") == "counting" && status(s, "b") == "included"
+    for e in jobs {
+        if e is .Work { ticket, job: .Usage(.Sum { .. }) } && blud.hosts.whither(s, e) == "" {
+            s.hear(.Reply { ticket, body: body.clone() })
+        }
+    }
+    let both = page(s, 992.0)
+    assert s.usage.total.cost == one && s.usage.total.shared
+    assert first.plot is .Some(a) && both.plot is .Some(b) && a.at.y == b.at.y
+    assert !says(both).contains("counting") && says(both).contains("shared usage folders counted once")
+}
+
+test "computer totals and filters use only the selected computers and drop a forgotten one" {
+    let s = desk("filled usage")
+    show(mut s)
+    let cmds = ui.Cmds.new<blud.Msg>()
+    let total = s.usage.total.tokens.all()
+    let both = rows(s.usage, s.hosts)
+    assert both.len() == 2 && both[0].tokens.all() + both[1].tokens.all() == total
+    on(mut s, .Sort(.Name), mut cmds)
+    assert rows(s.usage, s.hosts)[0].model == "acacia"
+    on(mut s, .Sort(.Name), mut cmds)
+    assert rows(s.usage, s.hosts)[0].model == "bamboo"
+    on(mut s, .Computer(""), mut cmds)
+    assert s.usage.total.tokens == both[1].tokens && s.usage.total.cost == both[1].cost
+    assert visible_accounts(s).len() == 1
+    s.far = []
+    blud.hosts.gather(mut s)
+    computers(mut s)
+    assert s.usage.total.tokens == both[0].tokens && s.usage.choices.excluded.is_empty() && s.usage.remote.is_empty()
+    assert s.usage.choices.group == .Model && !s.usage.kept([]).choices.combined
+    while cmds.pop() is .Some(_) {}
+}
+
+test "limits and writes follow the session computer and recheck its rights" {
+    let s = desk("filled usage low")
+    let cmds = ui.Cmds.new<blud.Msg>()
+    s.sessions[s.session("s4") ?? 0].host = "bamboo"
+    assert warning(s, "claudeAgent", "claude-opus-5-6").len() > 0
+    assert session_warning(s, s.sessions[s.session("s4") ?? 0]).is_empty()
+    let a = blud.limits.Account { host: "bamboo", ..s.far[0].host.limits[0].clone() }
+    on(mut s, .Credit(credit_key(a, a.credits[0])), mut cmds)
+    on(mut s, .Spend, mut cmds)
+    assert s.out.len() == 1 && blud.hosts.whither(s, s.out[0]) == "bamboo"
+    on(mut s, .Edit("gpt", "bamboo"), mut cmds)
+    s.far[0].host.rights = .Some(["orchestration:read"])
+    on(mut s, .Save(true), mut cmds)
+    assert s.out.len() == 1
+    s.far[0].host.rights = .Some(["settings:write"])
+    on(mut s, .Save(true), mut cmds)
+    assert s.out.len() == 2 && blud.hosts.whither(s, s.out[1]) == "bamboo"
+    while cmds.pop() is .Some(_) {}
+}
+
+test "saved totals wait for known computers and cannot return after forgetting one" {
+    let source = desk("filled usage")
+    let kept = std.json.decode<Keep>(std.json.encode(source.usage.kept(source.host.limits)))?
+    assert kept.remote.len() == 1
+    let s = desk("")
+    recall(mut s, kept)
+    let home = s.usage.total.tokens.all()
+    assert home > 0 && home < source.usage.total.tokens.all()
+    s.far = [blud.hosts.Post { id: "bamboo", name: "bamboo", net: .Open }]
+    computers(mut s)
+    assert source.usage.total.tokens == s.usage.total.tokens
+    s.hear(.Rights(["orchestration:read"]), "bamboo")
+    assert s.usage.total.tokens.all() == home
+    s.hear(.Rights(["orchestration:read", "diagnostics:read"]), "bamboo")
+    assert source.usage.total.tokens == s.usage.total.tokens
+    s.far = []
+    computers(mut s)
+    assert s.usage.kept([]).remote.is_empty() && s.usage.total.tokens.all() == home
+}
+
+test "access answers and retried counts stay on the computer that asked" {
+    let s = desk("filled usage ask")
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .Allow(true, "bamboo"), mut cmds)
+    assert s.out.len() == 1 && blud.hosts.whither(s, s.out[0]) == "bamboo"
+    let job = s.out[0].clone()
+    s.out = []
+    s.far[0].host.rights = .Some(["diagnostics:read"])
+    blud.demo.answer(mut s, job)
+    assert s.out.is_empty()
+    ask_span(mut s, 7, .Quick, 0, "bamboo")
+    assert s.out[0] is .Work { .. }
+    if s.out[0] is .Work { ticket, .. } {
+        s.hear(.Failure { ticket, tag: "timeout", why: "timeout" }, "bamboo")
+    }
+    assert s.out.len() == 2 && blud.hosts.whither(s, s.out[1]) == "bamboo"
+    while cmds.pop() is .Some(_) {}
+}
+
+test "a saved day from home does not hide a new day on another computer" {
+    let s = desk("filled usage")
+    for h in mut s.usage.held { h.since -= 1; h.until -= 1 }
+    s.usage.recount()
+    assert s.usage.shown().len() == 1 && s.usage.shown()[0].host == "bamboo"
+    assert status(s, "") == "different period, refresh"
+    let cost: f64 = 0.0
+    for b in bins(s) { cost += b.cost }
+    assert cost > 0.0 && (cost - s.usage.total.cost).abs() < 0.0001
+}
+
+test "limits already shown stay at the top when another computer replies" {
+    let s = desk("filled usage")
+    s.usage.spending = false
+    let home = std.mem.take(mut s.host.limits)
+    hear(mut s, "{}", "bamboo")
+    let first = page(s, 992.0)
+    s.host.limits = move home
+    hear(mut s, "{}")
+    let both = page(s, 992.0)
+    assert visible_accounts(s)[0].host == "bamboo"
+    let before = first.words.filter({ t => t.words == "bamboo" })
+    let after = both.words.filter({ t => t.words == "bamboo" })
+    assert before.len() == 2 && after.len() == 2 && before[1].y == after[1].y
 }

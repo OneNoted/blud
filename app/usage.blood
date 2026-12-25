@@ -48,7 +48,7 @@ pub enum Act {
     Hide(str)
     Computer(str)
     Model(str)
-    Edit(str)
+    Edit(str, str)
     Type(u64, str)
     Save(bool)
     Cancel
@@ -58,7 +58,7 @@ pub enum Act {
     Used(bool)
     Refresh
     Turn(str)
-    Allow(bool)
+    Allow(bool, str)
     Credit(str)
     Spend
     Never
@@ -75,9 +75,24 @@ pub struct Keep {
     pub tokens: bool = false
     pub accounts: Vec<blud.limits.Account> = []
     pub summaries: Vec<blud.spend.Summary> = []
+    pub remote: Vec<blud.spend.Summary> = []
+}
+
+pub struct Reading {
+    pub far: str = ""
+    pub asked: Vec<u64> = []
+    pub trouble: str = ""
+    pub limits_at: i64 = 0
+    pub limits_busy: bool = false
+    pub failure: str = ""
+    pub denied: bool = false
+    pub answers: bool = false
 }
 
 pub struct Usage {
+    pub saved: Vec<blud.spend.Summary> = []
+    pub reporting: Vec<str> = []
+    pub readings: Vec<Reading> = [Reading {}]
     pub choices: Choices = Choices {}
     pub model: str = ""
     pub previous_at: f32 = 0.0
@@ -104,31 +119,46 @@ pub struct Usage {
     pub total: blud.spend.Total = blud.spend.Total {}
     pub whole: blud.spend.Total = blud.spend.Total {}
     pub hubs: Vec<blud.limits.Account> = []
-    pub asked: Vec<u64> = []
-    pub trouble: str = ""
     pub off: Vec<str> = []
-    pub answers: bool = false
-    pub limits_at: i64 = 0
-    pub limits_busy: bool = false
     pub sure: str = ""
     pub spends: bool = false
     pub said: str = ""
     pub hot: Option<u64> = .None
 }
 
-pub fn Usage.counting(u: Usage) -> bool { u.asked.contains(u.days) }
+pub fn Usage.local(u: Usage) -> view Reading { u.readings[0] }
+
+pub fn Usage.counting(u: Usage) -> bool { u.local().asked.contains(u.days) }
 
 pub fn Usage.included(u: Usage) -> bool { !u.choices.combined || !u.choices.excluded.contains(u.home) }
 
+priv fn Usage.allowed(u: Usage, far: str) -> bool {
+    u.selected(far) && !u.readings.any({ r => r.far == far && r.denied })
+}
+
+priv fn current(u: Usage) -> Option<Window> {
+    let win: Option<Window> = .None
+    if u.allowed("") && u.summary("", u.days) is .Some(h) { win = .Some(prior_window(h)) }
+    for h in u.remote {
+        if h.span != u.days || !u.allowed(h.host) { continue }
+        if win is .Some(w) && (if u.days == 1 { h.from <= w.from } else { h.until <= w.until }) { continue }
+        win = .Some(prior_window(h))
+    }
+    win
+}
+
 pub fn Usage.shown(u: Usage) -> Vec<blud.spend.Summary> {
-    let out = [h.clone() for h in u.held if h.span == u.days && u.included()]
-    for h in u.remote { if h.span == u.days && !u.choices.excluded.contains(h.host) { out.push(h.clone()) } }
+    let .Some(win) = current(u) else { return [] }
+    let out = [h.clone() for h in u.held if h.span == u.days && u.allowed("") && prior_window(h) == win]
+    if u.choices.combined && u.home == "" { for h in mut out { h.host = "" } }
+    for h in u.remote {
+        if h.span == u.days && u.allowed(h.host) && prior_window(h) == win { out.push(h.clone()) }
+    }
     out
 }
 
-pub fn Usage.pleas(u: Usage) -> Vec<blud.spend.Plea> {
-    if !u.included() { return [] }
-    for h in u.held { if h.span == u.days { return h.pleas.clone() } }
+pub fn Usage.pleas(u: Usage, far: str = "") -> Vec<blud.spend.Plea> {
+    if u.allowed(far) && u.summary(far, u.days) is .Some(h) { return h.pleas.clone() }
     []
 }
 
@@ -163,6 +193,10 @@ pub fn Usage.kept(u: Usage, accounts: Vec<blud.limits.Account>) -> Keep {
         out.summaries.retain { k => k.host != h.host || (k.span == u.days && h.span != u.days) }
         if !out.summaries.any({ k => k.host == h.host }) { out.summaries.push(h.clone()) }
     } }
+    if u.home == "" {
+        out.remote = [h.clone() for h in u.remote if h.span == u.days && h.span > 1 && !u.readings.any({ r => r.far == h.host && r.denied }) && !h.busy() && h.buckets.len() <= KEPT]
+        out.remote.append_cloned(u.saved)
+    }
     out
 }
 
@@ -172,6 +206,7 @@ pub fn recall(mut s: blud.State, k: Keep) {
     s.usage.used = k.used
     s.usage.days = if SPANS.any({ x => x.0 == k.days }) { k.days } else { 30 }
     s.usage.tokens = k.tokens
+    if !s.hand.on { s.usage.saved = k.remote.clone() }
     if s.host.limits.is_empty() { s.host.limits = k.accounts.clone() }
     if s.usage.held.is_empty() { s.usage.held = k.summaries.clone() }
     s.usage.recount()
@@ -179,17 +214,29 @@ pub fn recall(mut s: blud.State, k: Keep) {
 
 pub fn accounts(s: blud.State) -> Vec<blud.limits.Account> {
     let all = s.host.limits.clone()
-    for h in s.usage.hubs { all.push(h.clone()) }
+    for h in s.usage.hubs { if h.host == "" { all.push(h.clone()) } }
     all
 }
 
-pub fn hear(mut s: blud.State, part: str) {
+pub fn hear(mut s: blud.State, part: str, far: str = "") {
+    if far == "" && !s.hand.on && s.host.id != "" && s.usage.held.any({ h => h.host != "" && h.host != s.host.id }) {
+        s.usage.held.retain { h => h.host == s.host.id }
+        s.usage.recount()
+    }
     let c = std.json.Cursor.new(part)
-    let list = try c.opt_field("sources")
-    if list is .Ok(.Some(k)) { if (try blud.limits.read_hubs(k)).ok() is .Some(all) { s.usage.hubs = all.clone() } }
+    let list = c.opt_field("usageLimitSources") ?? .None
+    if list.is_none() { list = c.opt_field("sources") ?? .None }
+    if list is .Some(k) && (try blud.limits.read_hubs(k)).ok() is .Some(all) {
+        s.usage.hubs.retain { a => a.host != far }
+        for a in all { s.usage.hubs.push(blud.limits.Account { host: far.clone(), ..a.clone() }) }
+    }
+    if !s.hand.on && !s.usage.reporting.contains(far) && (!s.host_at(far).limits.is_empty() || s.usage.hubs.any({ a => a.host == far })) {
+        s.usage.reporting.push(far.clone())
+    }
     let told = try c.opt_field("providers")
     if told is .Ok(.Some(_)) {
-        s.usage.limits_busy = false
+        let i = s.usage.slot(far)
+        s.usage.readings[i].limits_busy = false
         s.due.touch(s.now)
     }
 }
@@ -237,36 +284,43 @@ priv fn compare(mut s: blud.State) {
     blud.work.ask(mut s, .Usage(.Compare(win)))
 }
 
-priv fn held(s: blud.State, span: u64) -> Option<u64> { s.usage.held.find_index { h => h.span == span && h.host == s.host.id } }
+pub fn may(s: blud.State, far: str = "") -> bool { s.host_at(far).may("diagnostics:read") }
 
-pub fn may(s: blud.State) -> bool { s.host.may("diagnostics:read") }
-
-pub fn ask(mut s: blud.State, step: Step, tries: u64 = 0) {
-    let span = s.usage.days
-    ask_span(mut s, span, step, tries)
+pub fn ask_span(mut s: blud.State, span: u64, step: Step, tries: u64 = 0, far: str = "") {
+    if !s.up(far) || !may(s, far) { return }
+    let win = window(s, span)
+    if span == 1 && !s.far.is_empty() && step is .Quick {
+        for id in selected(s) {
+            if s.usage.summary(id, span) is .Some(h) && s.now - h.at < FRESH {
+                win.from = h.from
+                win.to = h.to
+                win.since = h.since
+                win.until = h.until
+                break
+            }
+        }
+    }
+    request(mut s, far, win, step, tries)
 }
 
-pub fn ask_span(mut s: blud.State, span: u64, step: Step, tries: u64 = 0) {
-    if !(s.net is .Open) || !may(s) { return }
-    if step is .Quick && s.usage.asked.contains(span) { return }
-    if !s.usage.asked.contains(span) { s.usage.asked.push(span) }
-    let had = held(s, span)
-    let revision = if span > 1 && had is .Some(i) && s.usage.held[i].until == blud.clock.day(s.now, s.offset) { s.usage.held[i].revision.clone() } else { "" }
-    s.usage.trouble = ""
-    blud.work.ask(mut s, .Usage(.Sum { window: window(s, span), step, tries, revision }))
+priv fn request(mut s: blud.State, far: str, win: Window, step: Step, tries: u64) {
+    let span = win.span
+    let i = s.usage.slot(far)
+    if s.usage.readings[i].asked.contains(span) { return }
+    s.usage.readings[i].asked.push(span)
+    let revision = if span > 1 && s.usage.summary(far, span) is .Some(h) && h.until == blud.clock.day(s.now, s.offset) { h.revision.clone() } else { "" }
+    s.usage.readings[i].trouble = ""
+    blud.work.ask(mut s, .Usage(.Sum { window: win.clone(), step, tries, revision }), far)
 }
 
-priv fn renew(mut s: blud.State) {
-    let had = held(s, s.usage.days)
-    if had is .Some(i) && s.now - s.usage.held[i].at < FRESH && !s.usage.held[i].busy() && s.usage.held[i].contract > 0 { return }
-    ask(mut s, .Quick)
-}
-
-pub fn limits(mut s: blud.State, fresh: bool) {
-    if !(s.net is .Open) || s.usage.limits_busy || (!fresh && s.now - s.usage.limits_at < LIMITS_FRESH) { return }
-    s.usage.limits_at = s.now
-    s.usage.limits_busy = true
-    blud.work.ask(mut s, .Usage(.Limits(fresh)))
+pub fn limits(mut s: blud.State, fresh: bool, far: str = "") {
+    if !s.up(far) || !s.host_at(far).may("orchestration:read") { return }
+    let i = s.usage.slot(far)
+    if s.usage.readings[i].limits_busy || (!fresh && s.now - s.usage.readings[i].limits_at < LIMITS_FRESH) { return }
+    s.usage.readings[i].limits_at = s.now
+    s.usage.readings[i].limits_busy = true
+    s.usage.readings[i].failure = ""
+    blud.work.ask(mut s, .Usage(.Limits(fresh)), far)
 }
 
 pub fn call(j: Job) -> blud.commands.Call {
@@ -310,26 +364,27 @@ pub fn call(j: Job) -> blud.commands.Call {
     }
 }
 
-priv fn settled(mut s: blud.State, span: u64) { s.usage.asked.retain { k => k != span } }
+priv fn settled(mut s: blud.State, span: u64, i: u64) { s.usage.readings[i].asked.retain { k => k != span } }
 
-pub fn heard(mut s: blud.State, j: Job, body: str) {
+pub fn heard(mut s: blud.State, j: Job, body: str, far: str = "") {
+    let i = s.usage.slot(far)
     match j {
         .Sum { window, step, .. } => {
-            let old = held(s, window.span)
-            let read = try blud.spend.Summary.read(body, window.span, s.host.id, if old is .Some(i) { s.usage.held.get_view(i) } else { .None })
+            let host = if far == "" { s.host.id.clone() } else { far.clone() }
+            let read = try blud.spend.Summary.read(body, window.span, host, s.usage.summary(far, window.span))
             let .Ok(got) = read else {
-                settled(mut s, window.span)
-                s.usage.trouble = "blud cannot read this computer's usage"
+                settled(mut s, window.span, i)
+                s.usage.readings[i].trouble = "blud cannot read this computer's usage"
                 return
             }
             got.from = window.from
             got.to = window.to
             let busy = got.busy()
-            if got.contract > blud.spend.CONTRACT { s.usage.trouble = "this computer runs a newer t3 code than blud can read. update blud" }
-            if old is .Some(i) { s.usage.held[i] = got.clone() } else { s.usage.held.push(got.clone()) }
+            if got.contract > blud.spend.CONTRACT { s.usage.readings[i].trouble = "this computer runs a newer t3 code than blud can read. update blud" }
+            if far == "" { record(mut s.usage.held, move got) } else { record(mut s.usage.remote, move got) }
             s.usage.recount()
-            settled(mut s, window.span)
-            if busy && step is .Quick { again(mut s, window.span, .Whole, 0) }
+            settled(mut s, window.span, i)
+            if busy && step is .Quick { again(mut s, far, window, .Whole, 0) }
             if !busy { s.due.touch(s.now) }
             compare(mut s)
         }
@@ -344,43 +399,34 @@ pub fn heard(mut s: blud.State, j: Job, body: str) {
             }
         }
         .Rates(window) => {
-            settled(mut s, window.span)
-            again(mut s, window.span, .Forced, 0)
+            settled(mut s, window.span, i)
+            again(mut s, far, window, .Forced, 0)
         }
         .Price(_) => {
-            if s.usage.price is .Some(p) && p.busy {
+            if s.usage.price is .Some(p) && p.far == far && p.busy {
                 s.usage.price = .None
                 s.usage.model = ""
                 s.usage.at = 0.0
             }
             s.usage.prior = .None
             s.usage.comparing = .None
-            for h in mut s.usage.held { h.revision = ""; h.at = 0 }
-            s.usage.recount()
-            ask(mut s, .Forced)
+            invalidate(mut s, far, .Forced)
         }
-        .Limits(_) => s.usage.limits_busy = false
+        .Limits(_) => s.usage.readings[i].limits_busy = false
         .Allow { rest, .. } => {
-            if !rest.is_empty() { return allow(mut s, rest.clone()) }
-            s.usage.answers = false
+            if !rest.is_empty() { return allow(mut s, rest.clone(), far) }
+            s.usage.readings[i].answers = false
             s.usage.comparing = .None
             s.usage.prior = .None
             s.usage.before = .None
-            s.usage.off = []
-            for h in mut s.usage.held {
-                h.pleas = []
-                h.revision = ""
-                h.at = 0
-            }
-            ask(mut s, .Quick)
-            s.usage.limits_at = 0
-            limits(mut s, true)
+            s.usage.off.retain { key => blud.hosts.parts(key).0 != far }
+            invalidate(mut s, far, .Quick)
+            limits(mut s, true, far)
         }
         .Credit { .. } => {
             s.usage.spends = false
             s.usage.said = outcome(body)
-            s.usage.limits_at = 0
-            limits(mut s, true)
+            limits(mut s, true, far)
         }
     }
 }
@@ -397,31 +443,36 @@ priv fn outcome(body: str) -> str {
     }
 }
 
-priv fn again(mut s: blud.State, span: u64, step: Step, tries: u64) { if s.usage.days == span || !s.usage.open { ask_span(mut s, span, step, tries) } }
+priv fn again(mut s: blud.State, far: str, win: Window, step: Step, tries: u64) {
+    if !s.up(far) || !may(s, far) || (s.usage.days != win.span && s.usage.open) { return }
+    request(mut s, far, win, step, tries)
+}
 
-pub fn refused(mut s: blud.State, j: Job, tag: str, why: str) {
+pub fn refused(mut s: blud.State, j: Job, tag: str, why: str, far: str = "") {
+    let i = s.usage.slot(far)
     match j {
         .Sum { window, step, tries, .. } => {
-            settled(mut s, window.span)
-            if step is .Quick { return again(mut s, window.span, .Whole, 0) }
-            if (tag == "timeout" || why.contains("in time")) && tries < TRIES && s.usage.open { return again(mut s, window.span, step, tries + 1) }
-            s.usage.trouble = blud.start.first(why)
+            settled(mut s, window.span, i)
+            if step is .Quick { return again(mut s, far, window, .Whole, 0) }
+            if (tag == "timeout" || why.contains("in time")) && tries < TRIES && s.usage.open { return again(mut s, far, window, step, tries + 1) }
+            s.usage.readings[i].trouble = blud.start.first(why)
         }
         .Compare(win) => if s.usage.comparing == .Some(win.clone()) { s.usage.comparing = .None }
         .Rates(window) => {
-            settled(mut s, window.span)
-            again(mut s, window.span, .Forced, 0)
+            settled(mut s, window.span, i)
+            again(mut s, far, window, .Forced, 0)
         }
         .Price(_) => {
-            if s.usage.price is .Some(p) && p.busy { s.usage.price = .Some(Price { busy: false, error: blud.start.first(why), ..p.clone() }) } else { s.usage.trouble = blud.start.first(why) }
+            if s.usage.price is .Some(p) && p.far == far && p.busy { s.usage.price = .Some(Price { busy: false, error: blud.start.first(why), ..p.clone() }) } else { s.usage.readings[i].trouble = blud.start.first(why) }
         }
         .Limits(_) => {
-            s.usage.limits_busy = false
-            s.usage.said = "could not refresh limits. try again"
+            s.usage.readings[i].limits_busy = false
+            s.usage.readings[i].failure = "could not refresh limits. try again"
+            if far == "" { s.usage.said = s.usage.readings[i].failure.clone() }
         }
         .Allow { .. } => {
-            s.usage.answers = false
-            s.usage.trouble = "your answer could not be saved: ${blud.start.first(why)}"
+            s.usage.readings[i].answers = false
+            s.usage.readings[i].trouble = "your answer could not be saved: ${blud.start.first(why)}"
         }
         .Credit { .. } => {
             s.usage.spends = false
@@ -454,16 +505,19 @@ pub fn allowed(settings: str, p: blud.spend.Plea, yes: bool) -> str fails { std.
     w.finish()
 }
 
-priv fn allow(mut s: blud.State, move all: Vec<(str, str)>) {
+priv fn allow(mut s: blud.State, move all: Vec<(str, str)>, far: str) {
+    let i = s.usage.slot(far)
+    if !s.up(far) || !s.host_at(far).may("providers:manage") { return s.usage.readings[i].answers = false }
     let rest = move all
     let .Ok(first) = try rest.remove(0) else { return }
-    s.usage.answers = true
-    blud.work.ask(mut s, .Usage(.Allow { instance: first.0.clone(), config: first.1.clone(), rest }))
+    s.usage.readings[i].answers = true
+    blud.work.ask(mut s, .Usage(.Allow { instance: first.0.clone(), config: first.1.clone(), rest }), far)
 }
 
-pub fn credit_key(a: blud.limits.Account, c: blud.limits.Credit) -> str { "${a.hub_id}\n${a.instance}\n${c.id}" }
+pub fn credit_key(a: blud.limits.Account, c: blud.limits.Credit) -> str { "${a.host}\n${a.hub_id}\n${a.instance}\n${c.id}" }
 
 pub fn show(mut s: blud.State) {
+    if !s.far.is_empty() { computers(mut s) }
     s.usage.open = true
     s.usage.only = ""
     s.usage.model = ""
@@ -478,7 +532,7 @@ pub fn show(mut s: blud.State) {
     s.usage.recount()
     renew(mut s)
     compare(mut s)
-    limits(mut s, false)
+    for far in selected(s) { limits(mut s, false, far) }
 }
 
 pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
@@ -534,7 +588,11 @@ pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
             s.due.touch(s.now)
         }
         .Hide(k) | .Computer(k) => {
-            if a is .Hide(_) { toggle(mut s.usage.choices.hidden, k) } else if k == "" {
+            if a is .Hide(_) { toggle(mut s.usage.choices.hidden, k) } else if !s.far.is_empty() {
+                if s.usage.choices.excluded.contains(k) { s.usage.choices.excluded.retain { id => id != k } }
+                else { s.usage.choices.excluded.push(k.clone()) }
+                if s.usage.selected(k) { synced(mut s, k) }
+            } else if k == "" {
                 s.usage.choices.combined = !s.usage.choices.combined
                 s.usage.choices.excluded = []
             } else { toggle(mut s.usage.choices.excluded, k) }
@@ -549,12 +607,12 @@ pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
             s.usage.day = .None
             s.usage.recount()
         }
-        .Edit(model) => if writable(s) && !(s.usage.price is .Some(p) && p.busy) { s.usage.price = .Some(price_of(s.offers.settings, model) ?? Price { model: model.clone() }) }
+        .Edit(model, far) => if writable(s, far) && !(s.usage.price is .Some(p) && p.far == far && p.busy) { s.usage.price = .Some(Price { far: far.clone(), ..(price_of(s.offers_at(far).settings, model) ?? Price { model: model.clone() }) }) }
         .Type(i, words) => if s.usage.price is .Some(had) && !had.busy {
             let p = had.clone()
             if i < 4 { p.rates[i] = words.clone() } else if i == 4 { p.alias = words.clone() } else {
-                let found = price_of(s.offers.settings, words) ?? Price { model: words.clone() }
-                if found.custom || found.alias != "" || p.custom { p = found.clone() } else { p.model = words.clone() }
+                let found = price_of(s.offers_at(p.far).settings, words) ?? Price { model: words.clone() }
+                if found.custom || found.alias != "" || p.custom { p = Price { far: p.far.clone(), ..found.clone() } } else { p.model = words.clone() }
             }
             s.usage.price = .Some(p)
         }
@@ -572,23 +630,15 @@ pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
             s.usage.used = on
             s.due.touch(s.now)
         }
-        .Refresh => {
-            s.usage.said = ""
-            limits(mut s, true)
-            if s.usage.counting() || !(s.net is .Open) || !may(s) { return }
-            s.usage.comparing = .None
-            s.usage.prior = .None
-            s.usage.before = .None
-            s.usage.asked.push(s.usage.days)
-            s.usage.trouble = ""
-            blud.work.ask(mut s, .Usage(.Rates(window(s, s.usage.days))))
-        }
+        .Refresh => refresh(mut s)
         .Turn(id) => if s.usage.off.contains(id) { s.usage.off.retain { x => x != id } } else { s.usage.off.push(id.clone()) }
-        .Allow(yes) => {
-            if s.usage.answers || s.offers.settings == "" { return }
+        .Allow(yes, far) => {
+            let i = s.usage.slot(far)
+            let settings = s.offers_at(far).settings.clone()
+            if s.usage.readings[i].answers || settings == "" { return }
             let all: Vec<(str, str)> = []
-            for p in s.usage.pleas() { if (try allowed(s.offers.settings, p, yes && !s.usage.off.contains(p.instance))).ok() is .Some(one) { all.push((p.instance.clone(), one.clone())) } }
-            allow(mut s, move all)
+            for p in s.usage.pleas(far) { if (try allowed(settings, p, yes && !s.usage.off.contains(blud.hosts.key(far, p.instance)))).ok() is .Some(one) { all.push((p.instance.clone(), one.clone())) } }
+            allow(mut s, move all, far)
         }
         .Credit(key) => {
             s.usage.sure = key.clone()
@@ -597,9 +647,11 @@ pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
         .Never => s.usage.sure = ""
         .Spend => {
             let key = std.mem.take(mut s.usage.sure)
-            for x in accounts(s) { for c in x.credits { if credit_key(x, c) == key {
+            if s.usage.spends { return }
+            for x in visible_accounts(s) { for c in x.credits { if credit_key(x, c) == key {
+                if !s.up(x.host) || !s.host_at(x.host).may("providers:manage") { return }
                 s.usage.spends = true
-                blud.work.ask(mut s, .Usage(.Credit { instance: x.instance.clone(), account: x.instance.clone(), hub: x.hub_id.clone(), credit: c.id.clone() }))
+                blud.work.ask(mut s, .Usage(.Credit { instance: x.instance.clone(), account: x.instance.clone(), hub: x.hub_id.clone(), credit: c.id.clone() }), x.host)
                 return
             } } }
         }
@@ -610,10 +662,10 @@ pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
 
 pub fn focus() -> ui.Id { blud.sheetframe.focus() }
 
-pub fn tightest(s: blud.State, instance: str, model: str) -> Option<blud.limits.Window> {
+pub fn tightest(s: blud.State, instance: str, model: str, far: str = "") -> Option<blud.limits.Window> {
     let best: Option<blud.limits.Window> = .None
-    for a in s.host.limits { if a.instance == instance { best = worse(best, a, model, s.now) } }
-    for a in s.usage.hubs { if a.serves == instance { best = worse(best, a, model, s.now) } }
+    for a in s.host_at(far).limits { if a.instance == instance { best = worse(best, a, model, s.now) } }
+    for a in s.usage.hubs { if a.host == far && a.serves == instance { best = worse(best, a, model, s.now) } }
     best
 }
 
@@ -623,19 +675,19 @@ priv fn worse(had: Option<blud.limits.Window>, a: blud.limits.Account, model: st
     if had is .Some(b) && b.share >= w.share { had.clone() } else { .Some(w) }
 }
 
-pub fn warning(s: blud.State, instance: str, model: str) -> Vec<str> { if tightest(s, instance, model) is .Some(w) { w.warning(s.now, s.offset, s.usage.used) } else { [] } }
+pub fn warning(s: blud.State, instance: str, model: str, far: str = "") -> Vec<str> { if tightest(s, instance, model, far) is .Some(w) { w.warning(s.now, s.offset, s.usage.used) } else { [] } }
 
-pub fn warns(s: blud.State, instance: str, model: str) -> blud.limits.Level { if tightest(s, instance, model) is .Some(w) { w.level(s.now) } else { .Fine } }
+pub fn warns(s: blud.State, instance: str, model: str, far: str = "") -> blud.limits.Level { if tightest(s, instance, model, far) is .Some(w) { w.level(s.now) } else { .Fine } }
 
 pub fn session_warning(s: blud.State, x: blud.session.Session) -> Vec<str> {
     if x.kin is .Agent || x.settled || x.state() is .Limited { return [] }
     let picked = blud.menu.chosen(s, x).model
-    if picked is .Some(m) { warning(s, m.instance, m.model) } else { warning(s, x.instance, "") }
+    if picked is .Some(m) { warning(s, m.instance, m.model, s.far_of(x.id)) } else { warning(s, x.instance, "", s.far_of(x.id)) }
 }
 
 pub fn session_level(s: blud.State, x: blud.session.Session) -> blud.limits.Level {
     let picked = blud.menu.chosen(s, x).model
-    if picked is .Some(m) { warns(s, m.instance, m.model) } else { warns(s, x.instance, "") }
+    if picked is .Some(m) { warns(s, m.instance, m.model, s.far_of(x.id)) } else { warns(s, x.instance, "", s.far_of(x.id)) }
 }
 
 pub fn ink(l: blud.look.Look, level: blud.limits.Level) -> ui.Color {
@@ -660,11 +712,11 @@ pub fn foot_words(all: Vec<str>, room: u64, mut hint: str) -> str {
 
 pub fn foot_ink(s: blud.State, x: blud.session.Session, words: str) -> ui.Color { if words.starts_with("context") { s.look.faint } else { ink(s.look, session_level(s, x)) } }
 
-pub fn mark_rows(s: blud.State, mut rows: Vec<blud.start.Row>) {
+pub fn mark_rows(s: blud.State, mut rows: Vec<blud.start.Row>, far: str = "") {
     let told: Map<str, str> = Map.new()
     for r in mut rows {
         if r.of == "" || r.id == "" || r.why != "" { continue }
-        let said = blud.limits.fit(warning(s, r.of, r.id), 38)
+        let said = blud.limits.fit(warning(s, r.of, r.id, far), 38)
         if said == "" || (told.get_view_str(r.of) is .Some(had) && had == said) { continue }
         told.insert(r.of.clone(), said.clone())
         r.note = if r.note == "" { said } else { "${r.note}, $said" }
@@ -696,7 +748,7 @@ test "a quick answer that is still counting is followed by the whole one" {
     let s = blud.State { look: blud.look.Look.of(.Dark), now: T0, net: .Open }
     s.host.id = "e1"
     show(mut s)
-    assert s.usage.counting() && s.usage.limits_busy
+    assert s.usage.counting() && s.usage.readings[0].limits_busy
     let first = Job.Sum { window: window(s, 30), step: .Quick, tries: 0, revision: "" }
     heard(mut s, first, "{\"contractVersion\":6,\"readAt\":\"2026-12-24T14:30:00.000Z\",\"sinceDay\":\"2026-11-25\",\"untilDay\":\"2026-12-24\",\"buckets\":[{\"day\":\"2026-12-24\",\"provider\":\"codex\",\"model\":\"m\",\"totals\":{\"uncachedInputTokens\":10,\"cachedInputTokens\":90,\"cacheCreationTokens\":0,\"outputTokens\":5,\"reasoningTokens\":2},\"costUsd\":1.5,\"cacheSavingsUsd\":0.2,\"costSource\":\"modelPriced\",\"records\":1,\"unpricedRecords\":0,\"sessions\":1}],\"sources\":[{\"fingerprint\":{\"hostId\":\"h\",\"provider\":\"codex\",\"resolvedHomePath\":\"/c\",\"volumeId\":\"1\"},\"status\":\"ok\",\"scannedFiles\":1,\"skippedFiles\":0,\"malformedRecords\":0,\"distinctSessions\":1,\"message\":null,\"refreshing\":true}],\"pricing\":{\"status\":\"fresh\"},\"revision\":\"r7\"}")
     assert s.usage.counting() && s.usage.total.cost == 1.5 && s.usage.total.tokens.all() == 105 && s.usage.total.kinds[0].sessions == 1

@@ -12,6 +12,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **You find it by typing.** `Ctrl K` goes to the search box above the list. Write a few letters, also with a typing slip, or combine filters: `project:web is:waiting`, `by:codex has:pr since:monday`. It suggests them as you type, `Tab` takes one, and a minus in front leaves something out.
 - **You tell things apart before you read.** Each row shows its project's icon, the kind of agent, the branch, the pull request with its checks, and the lines changed. Your own messages stand on the right in the project's colour. Group the list by project, and give a project an icon that T3 Code shows as well.
 - **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first.
+- **All your computers are in one list.** Connect another machine that runs T3 Code with a pairing link, or with one press when the two are already linked there. Its sessions stand beside your own and do everything yours do: start, answer, terminal, files, changes, pictures. Put them side by side or on the same canvas. When a machine is off, its panes say so and your messages wait for it.
 - **You can follow the work.** A light shows what the agent does right now, in words: thinking, running a command, paused, waiting for a limit to end. Its thinking can be read in full, and nothing jumps while you read further up. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
 - **A session keeps everything in its own pane.** Its conversation, terminal, files, changes, agents and pull request are tabs in it, and a picture grows out of its message over the view. Nothing you open moves or covers the session next to it.
 - **You drag things where you want them.** Take a row from the list and drop it left, right or on top of a session: the place lights up and says what will happen. Move a session by its title, or drop it on the list to put it away while it keeps running.
@@ -57,6 +58,8 @@ Then connect it once, and open it:
 blud pair
 blud
 ```
+
+To add another computer, click this computer's name at the bottom of the list and paste a pairing link from the other one. blud talks to it directly over https, Tailscale or your own network, with a key that never leaves this machine.
 
 Just looking? `BLUD_DEMO=1 blud` opens it with made-up sessions and doesn't need T3 Code.
 
@@ -143,7 +146,7 @@ Then choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it s
 
 ## Not there yet
 
-The desktop app is Linux only. The Android app is still being tested and has no download yet. Files are dropped on the window under Wayland only, and iOS simulators open in T3 Code. Pairing lasts 30 days, then you run `blud pair` again. It gives blud the rights of T3 Code's own window on this machine, such as changing settings and committing, but not the ones for remote access.
+The desktop app is Linux only. The Android app is still being tested and has no download yet. Files are dropped on the window under Wayland only, and iOS simulators open in T3 Code. Pairing lasts 30 days, then you run `blud pair` again. It gives blud the rights of T3 Code's own window on this machine, such as changing settings and committing, but not the ones for remote access. Another computer stays connected as long as you use it once a month. Files of another computer are read in blud, not in your own editor.
 
 ## Reading the code
 

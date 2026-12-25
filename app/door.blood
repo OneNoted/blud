@@ -1,0 +1,547 @@
+namespace blud.door
+
+const CHUNK: u64 = 65_536
+const MAX_HEAD: u64 = 32_768
+const SECOND: u64 = 1_000_000_000
+const POLL: u64 = 100_000_000
+const ENVIRONMENT: str = "/.well-known/t3/environment"
+
+pub struct Door {
+    pub fd: std.os.Fd
+    pub token: str
+    pub port: u16
+}
+
+@derive(Copy)
+pub struct Broken { pub status: u64 = 502 }
+
+pub fn Door.open(p: blud.auth.Places, mut poll: std.sys.Poller, n: u64)
+    -> Door needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } fails { Broken } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) ?? fail Broken {}
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? fail Broken {}
+    let port = std.sys.Net.local_port(fd) ?? fail Broken {}
+    let token = std.enc.hex_str(std.sys.Random.bytes(32) ?? fail Broken {})
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: n }, std.sys.Interest.of(.Readable)) ?? fail Broken {}
+    blud.auth.keep(p, token) ?? fail Broken {}
+    errdefer { let _ = try std.sys.Fs.remove(p.token) }
+    blud.auth.keep(blud.auth.Places { token: p.runtime.clone(), ..p.clone() }, "{\"port\":$port}") ?? fail Broken {}
+    Door { fd, token, port }
+}
+
+pub fn Door.close(move d: Door, p: blud.auth.Places, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let _ = try std.sys.Poll.deregister_fd(mut poll, d.fd.borrow())
+    let Door { fd, .. } = move d
+    std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Fs.remove(p.runtime)
+    let _ = try std.sys.Fs.remove(p.token)
+    if (try std.path.parent(p.token)) is .Ok(dir) { let _ = try std.sys.Fs.remove(dir) }
+}
+
+priv struct Request {
+    method: str
+    target: str
+    headers: str = ""
+    length: u64 = 0
+    signed: bool = false
+    upgrade: bool = false
+}
+
+priv fn signed_path(method: str, target: str) -> bool {
+    let path = target[..target.find("?") ?? target.len()].clone()
+    let parts = path.split("/")
+    let upload = method == "POST" && path.starts_with("/api/attachments/upload/") && parts.len() == 5
+    let asset = (method == "GET" || method == "HEAD") && path.starts_with("/api/assets/") && parts.len() >= 5
+    if !asset && !upload { return false }
+    let proof = parts[if asset { 3u64 } else { 4u64 }].split(".")
+    if proof.len() != 2 || proof[0].is_empty() || proof[1].is_empty() { return false }
+    for word in proof {
+        for i in 0..word.len() {
+            let b = word.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+        }
+    }
+    for part in parts[4..] {
+        let lower = std.text.ascii_lower_str(part).replace("%2e", ".")
+        if lower == "" || lower == "." || lower == ".." { return false }
+    }
+    true
+}
+
+priv fn parse(head: str, token: str, port: u16) -> Request fails { Broken } {
+    let bad = Broken { status: 401 }
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[2] != "HTTP/1.1" || !line.http.on_one_line(lines[0]) { fail bad }
+    let r = Request { method: first[0].clone(), target: first[1].clone() }
+    if !r.target.starts_with("/") || r.target.starts_with("//") || r.target.contains("\\") || r.target.contains("#") { fail bad }
+    let sized = false
+    let host = false
+    for row in lines[1..] {
+        if !line.http.on_one_line(row) { fail bad }
+        let at = row.find(":") ?? fail bad
+        let key = std.text.ascii_lower_str(row[..at].clone())
+        let value = row[at + 1..].trim()
+        if key.is_empty() || key.contains(" ") { fail bad }
+        match key {
+            "host" => {
+                if host || value != "127.0.0.1:$port" { fail bad }
+                host = true
+            }
+            "origin" => if value != "http://127.0.0.1:$port" { fail bad }
+            "authorization" => {
+                if r.signed || value != "Bearer $token" { fail bad }
+                r.signed = true
+            }
+            "content-length" => {
+                if sized { fail bad }
+                sized = true
+                r.length = std.num.parse_u64(value) ?? fail bad
+            }
+            "upgrade" => {
+                if !std.text.eq_ignore_ascii_case(value, "websocket") { fail bad }
+                r.upgrade = true
+            }
+            "transfer-encoding" | "expect" => fail bad
+            "connection" | "dpop" | "cookie" | "proxy-authorization" | "forwarded" | "keep-alive" => {}
+            _ => if !key.starts_with("x-forwarded-") { r.headers.push("$row\r\n") }
+        }
+    }
+    if !host || (!r.signed && (r.upgrade || !signed_path(r.method, r.target))) { fail bad }
+    if r.upgrade && (r.method != "GET" || r.length != 0) { fail bad }
+    if sized { r.headers.push("Content-Length: ${r.length}\r\n") }
+    r.headers.push(if r.upgrade { "Connection: Upgrade\r\nUpgrade: websocket\r\n" } else { "Connection: close\r\n" })
+    r
+}
+
+pub fn wall() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn proof(device: blud.computers.Device, method: str, url: str, token: str, now: i64) -> str needs { std.sys.Random } fails { Broken } {
+    let claim = line.proof.Claim { method: method.clone(), url: url[..url.find("?") ?? url.len()].clone() }
+    let signed = if token.is_empty() { claim } else { claim.carrying(token) }
+    let jti = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail Broken {})
+    let text = signed.text(device.key, jti, now)
+    let der = tls.ecdsa_p256_sign(device.secret, std.crypto.sha256(text))
+    let sealed = line.proof.Proof.seal(text, der) ?? fail Broken {}
+    sealed.spend()
+}
+
+priv fn outgoing(r: Request, a: line.route.Address, device: blud.computers.Device, token: str, now: i64) -> str needs { std.sys.Random } fails { Broken } {
+    let text = "${r.method} ${r.target} HTTP/1.1\r\nHost: ${a.authority()}\r\n${r.headers}"
+    if r.signed {
+        let dpop = proof(device, r.method, "${a.origin()}${r.target}", token, now)?
+        text.push("Authorization: DPoP $token\r\nDPoP: $dpop\r\n")
+    }
+    text.push("\r\n")
+    text
+}
+
+priv struct Wire {
+    raw: i32
+    plain: Option<std.os.Fd> = .None
+    tls: Option<tls.io.Stream> = .None
+}
+
+priv struct Watch {
+    poll: std.sys.Poller
+    ready: Vec<std.sys.PollEvent> = []
+}
+
+priv fn Watch.wait(mut w: Watch, stop: Atomic<u32>, until: u64, raw: i32, read: bool, write: bool, near: i32 = -1, up: bool = false, down: bool = false)
+    needs { std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let now = std.sys.Clock.now()
+    if now >= until || stop.load(.SeqCst) != 0 { fail Broken {} }
+    for i in 0..2u64 {
+        let interest = std.sys.Interest.empty()
+        if (if i == 0 { read } else { up }) { interest = interest.with(.Readable) }
+        if (if i == 0 { write } else { down }) { interest = interest.with(.Writable) }
+        if interest != std.sys.Interest.empty() {
+            std.sys.Poll.register(mut w.poll, if i == 0 { raw } else { near }, std.sys.Token { raw: i }, interest) ?? fail Broken {}
+        }
+    }
+    let _ = std.sys.Poll.wait(mut w.poll, mut w.ready, .Some(std.num.min(POLL, until - now))) ?? fail Broken {}
+    if read || write { let _ = try std.sys.Poll.deregister(mut w.poll, raw) }
+    if up || down { let _ = try std.sys.Poll.deregister(mut w.poll, near) }
+}
+
+priv fn disconnect(move wire: Wire) needs { std.sys.Net } {
+    let Wire { plain, tls, .. } = move wire
+    if move plain is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move tls is .Some(s) { s.close() }
+}
+
+priv fn addresses(a: line.route.Address) -> Vec<std.sys.SocketAddr> needs { std.sys.Process } {
+    let host = a.host.replace("[", "").replace("]", "")
+    if (try std.sys.SocketAddr.parse_ip(host, a.port)) is .Ok(addr) { return [addr] }
+    let cmd = std.sys.command("/usr/bin/getent")
+    for arg in ["ahosts", "--", host.clone()] { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 600_000_000
+    let out = std.sys.Process.run_status(cmd) ?? return []
+    let all: Vec<std.sys.SocketAddr> = []
+    for row in out.stdout.lines() {
+        let ip = row.split(" ")[0].clone()
+        if (try std.sys.SocketAddr.parse_ip(ip, a.port)) is .Ok(addr) && !all.contains(addr) { all.push(addr) }
+    }
+    all
+}
+
+priv fn open(mut w: Watch, stop: Atomic<u32>, a: line.route.Address, addr: std.sys.SocketAddr, until: u64)
+    -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+    let start = std.sys.Net.connect_start(addr) ?? fail Broken {}
+    let fd = match move start {
+        .Connected { fd } => move fd
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            loop {
+                w.wait(stop, until, fd.borrow().raw_fd(), false, true)?
+                if !w.ready.is_empty() { break }
+            }
+            std.sys.Net.connect_finish(fd) ?? fail Broken {}
+            move fd
+        }
+    }
+    let raw = fd.borrow().raw_fd()
+    if !a.tls { return Wire { raw, plain: .Some(move fd) } }
+    let hs = try {
+        errdefer std.sys.Net.close_quiet(move fd)
+        let roots = tls.TrustStore.system() ?? fail Broken {}
+        let name = tls.ServerName.parse(a.host.replace("[", "").replace("]", "")) ?? fail Broken {}
+        let seed: [u8; 32] = [0; 32]
+        let bytes = std.sys.Random.bytes(32) ?? fail Broken {}
+        for i in 0..32u64 { seed[i] = bytes[i] }
+        let cfg = tls.ClientConfig { roots, server_name: name, alpn: ["http/1.1"] }
+        tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())
+    } catch { _ => ? }
+    loop (next: tls.io.Handshake = hs) {
+        let step = next.advance() ?? fail Broken {}
+        match move step {
+            .Open { stream } => return Wire { raw, tls: .Some(move stream) }
+            .Waiting { hs } => {
+                if (try w.wait(stop, until, raw, true, hs.wants_write())).is_err() { hs.close(); fail Broken {} }
+                continue(hs)
+            }
+        }
+    }
+}
+
+priv fn read(fd: std.os.Fd, mut buf: std.bytes.Bytes, size: u64) -> u64 needs { std.sys.Net } fails { Broken } {
+    try {
+        let n = std.sys.Net.recv_upto(fd, mut buf, size)?
+        if n == 0 { fail Broken {} }
+        n
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { fail Broken {} }
+        _ => ?
+    }
+}
+
+priv fn write(fd: std.os.Fd, buf: [u8]) -> u64 needs { std.sys.Net } fails { Broken } {
+    try { std.sys.Net.send_vectored2(fd, buf, [])? } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { fail Broken {} }
+    }
+}
+
+priv fn Wire.pull(mut wire: Wire, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { Broken } {
+    if wire.plain is .Some(fd) { return read(fd, mut buf, CHUNK)? }
+    let .Some(s) = wire.tls.take() else { fail Broken {} }
+    let (stream, flow) = s.read(mut buf)
+    if move std.mem.replace(mut wire.tls, .Some(move stream)) is .Some(old) { old.close() }
+    match flow { .Moved { n } => n, .Blocked => 0, _ => fail Broken {} }
+}
+
+priv fn Wire.push(mut wire: Wire, buf: [u8]) -> u64 needs { std.sys.Net } fails { Broken } {
+    if wire.plain is .Some(fd) { return if buf.is_empty() { 0 } else { write(fd, buf)? } }
+    let .Some(s) = wire.tls.take() else { fail Broken {} }
+    if buf.is_empty() {
+        let done = s.flush()
+        if move std.mem.replace(mut wire.tls, .Some(move s)) is .Some(old) { old.close() }
+        if done is .Failed { .. } { fail Broken {} }
+        return 0
+    }
+    let (stream, flow) = s.write(buf)
+    if move std.mem.replace(mut wire.tls, .Some(move stream)) is .Some(old) { old.close() }
+    match flow { .Moved { n } => n, .Blocked => 0, _ => fail Broken {} }
+}
+
+priv fn Wire.pending(wire: Wire) -> bool { wire.tls is .Some(s) && s.wants_write() }
+
+priv fn Wire.call(mut wire: Wire, mut w: Watch, stop: Atomic<u32>, req: [u8], until: u64)
+    -> line.http.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let reader = line.http.Reader.new(131_072)
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        if stop.load(.SeqCst) != 0 || std.sys.Clock.now() >= until { fail Broken {} }
+        at += wire.push(req[at..])?
+        if wire.pull(mut buf)? > 0 {
+            reader.take(buf)
+            buf.clear()
+            if (reader.next() ?? fail Broken {}) is .Some(r) { return r.clone() }
+            continue
+        }
+        w.wait(stop, until, wire.raw, true, at < req.len() || wire.pending())?
+    }
+}
+
+priv struct Contact {
+    wire: Wire
+    at: line.route.Address
+    id: str
+    label: str
+    offset: i64
+}
+
+priv fn adjustment(a: line.route.Address, date: str, now: i64) -> i64 {
+    let .Some(server) = line.proof.read_date(date) else { return 0 }
+    let off = server + 500 - now
+    if !a.is_private() && (off > 50_400_000 || off < -50_400_000) { return 0 }
+    if off < -2_000 || off > 2_000 { off } else { 0 }
+}
+
+priv fn check(mut wire: Wire, mut w: Watch, stop: Atomic<u32>, a: line.route.Address, id: str, until: u64)
+    -> (str, str, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let probe = line.http.request("GET", a.authority(), ENVIRONMENT, [], []) ?? fail Broken {}
+    let r = wire.call(mut w, stop, probe, until)?
+    if r.status != 200 || !r.goes_on() { fail Broken {} }
+    let c = std.json.Cursor.new(r.body)
+    let said = try { c.field("environmentId")?.as_str()? } catch { _ => fail Broken {} }
+    if !blud.computers.safe(said) || (id != "" && id != said) { fail Broken { status: 409 } }
+    if (c.u64_or("orchestrationProtocolVersion", 0) ?? 0) != 2 { fail Broken { status: 426 } }
+    let offset = adjustment(a, r.header("Date") ?? "", wall())
+    (said, line.pairing.tidy(c.str_or("label", "") ?? ""), offset)
+}
+
+priv fn contact(mut w: Watch, stop: Atomic<u32>, id: str, routes: line.route.Routes, plain: bool)
+    -> Contact needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+    let reason = Broken {}
+    let deadline = std.sys.Clock.now() + 10 * SECOND
+    for i in routes.order(.Local) {
+        let a = routes.all[i].address.clone()
+        if !a.allowed(plain) || (!plain && !a.tls) { continue }
+        if stop.load(.SeqCst) != 0 || std.sys.Clock.now() >= deadline { break }
+        for addr in addresses(a) {
+            if stop.load(.SeqCst) != 0 || std.sys.Clock.now() >= deadline { break }
+            let until = std.num.min(deadline, std.sys.Clock.now() + 3 * SECOND)
+            let wire = open(mut w, stop, a, addr, until) ?? continue
+            let got = try check(mut wire, mut w, stop, a, id, until)
+            if got is .Ok(info) { return Contact { wire, at: a.clone(), id: info.0.clone(), label: info.1.clone(), offset: info.2 } }
+            if got is .Err(err) && err.status != 502 { reason = err }
+            disconnect(move wire)
+        }
+    }
+    fail reason
+}
+
+priv fn Contact.close(move c: Contact) needs { std.sys.Net } {
+    let Contact { wire, .. } = move c
+    disconnect(move wire)
+}
+
+priv fn routes(h: blud.far.Computer) -> line.route.Routes {
+    let out = line.route.Routes { good: h.way.clone() }
+    for way in h.ways { if (try line.route.Address.read(way)) is .Ok(a) { out.add(a) } }
+    out
+}
+
+priv fn exchange(mut c: Contact, mut w: Watch, stop: Atomic<u32>, device: blud.computers.Device, form: str)
+    -> line.pass.Pass needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Broken } {
+    let now = wall() + c.offset
+    let dpop = proof(device, "POST", "${c.at.origin()}${line.pass.PATH}", "", now)?
+    let req = line.http.request("POST", c.at.authority(), line.pass.PATH, [("Content-Type", line.pass.FORM), ("DPoP", dpop)], form) ?? fail Broken {}
+    let r = c.wire.call(mut w, stop, req, std.sys.Clock.now() + 8 * SECOND)?
+    if r.status >= 400 && r.status < 500 { fail Broken { status: 401 } }
+    if r.status != 200 { fail Broken {} }
+    line.pass.Pass.read(r.text(), !c.at.tls, now) ?? fail Broken { status: 401 }
+}
+
+priv fn near(host: str) -> bool {
+    let a = (try line.route.Address.read("http://$host")).ok() ?? return false
+    !(a.reach() is .Far) && a.port != 443 && !a.host.ends_with(".ts.net")
+}
+
+pub fn whole(typed: str) -> str { if typed.contains("://") { typed.clone() } else { "${if near(typed) { "http" } else { "https" }}://$typed" } }
+
+pub fn sweep(places: blud.auth.Places) needs { std.sys.Fs } {
+    let base = std.path.parent(places.doors) ?? return
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list(base) ?? return
+    for d in all {
+        if !(d.kind is .Dir) || !d.name.starts_with("doors-") { continue }
+        let pid = std.num.parse_u64(d.name[6..]) ?? continue
+        if !(std.sys.Fs.exists("/proc/$pid") ?? true) { let _ = try std.sys.Fs.remove_tree(std.path.join(base, d.name)) }
+    }
+}
+
+pub fn invite(words: str, code: str) -> line.pairing.Invite fails { blud.computers.Trouble } {
+    let link = words.trim()
+    if code.trim() == "" || link.contains("#") || link.contains("?") {
+        return line.pairing.read(link) ?? fail blud.computers.Trouble { why: "paste a pairing link from the other computer" }
+    }
+    let a = line.route.Address.read(whole(link)) ?? fail blud.computers.Trouble { why: "enter the address of the other computer including http:// or https://" }
+    let bad = blud.computers.Trouble { why: "copy the whole code from the other computer" }
+    let i = line.pairing.read("${a.origin()}/pair#token=${code.trim()}") ?? fail bad.clone()
+    if i.code != code.trim() { fail bad }
+    i
+}
+
+pub fn take(id: str, name: str, urls: Vec<str>, credential: str) -> line.pairing.Invite fails { blud.computers.Trouble } {
+    let i = line.pairing.Invite { environment: id.clone(), name: line.pairing.tidy(name), addresses: [], code: credential.trim(), transient: true }
+    if !blud.computers.safe(id) || i.code.is_empty() || i.code.len() > 256 { fail blud.computers.Trouble { why: "make a new pairing link on the other computer" } }
+    for raw in urls {
+        let url = raw.trim()
+        let base = if url.ends_with("/mcp") { url[..url.len() - 4].clone() } else { url }
+        let a = line.route.Address.read(base) ?? continue
+        if !a.tls || a.host == "app.t3.codes" || a.host == "nightly.app.t3.codes" { continue }
+        if !i.addresses.contains(a) && i.addresses.len() < 16 { i.addresses.push(a) }
+    }
+    if i.addresses.is_empty() { fail blud.computers.Trouble { why: "get a pairing link with an https address from the other computer" } }
+    i
+}
+
+pub fn pair(i: line.pairing.Invite, home: str, device: blud.computers.Device, stop: Atomic<u32>) -> blud.computers.Access
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { blud.computers.Trouble } {
+    let offline = blud.computers.Trouble { why: "check that t3 code is running at this address and try again" }
+    let w = Watch { poll: std.sys.Poll.open() ?? fail offline.clone() }
+    defer { let _ = try std.sys.Poll.close(mut w.poll) }
+    let c = try { contact(mut w, stop, i.environment, line.route.Routes.of(i.addresses), i.plain_allowed())? } catch {
+        Broken { status } => fail match status {
+            409 => blud.computers.Trouble { why: "a different computer answered, so get a new link from the one you want" }
+            426 => blud.computers.Trouble { why: "update t3 code on the other computer and try again" }
+            _ => offline.clone()
+        }
+    }
+    defer c.close()
+    if c.id == home { fail blud.computers.Trouble { why: "this is your own computer, so use a link from another one" } }
+    let rights = [s.clone() for s in blud.auth.SCOPES]
+    rights.push("relay:read")
+    let client = line.pass.Client { label: blud.auth.LABEL, kind: "desktop", system: "linux", rights }
+    let pass = try { exchange(mut c, mut w, stop, device, line.pass.pairing(i.code, client))? } catch {
+        Broken { status } => fail if status == 401 { blud.computers.Trouble { why: "get a fresh pairing code on the other computer and try again" } } else { offline }
+    }
+    let host = blud.far.Computer { id: c.id.clone(), name: if c.label != "" { c.label.clone() } else { i.name.clone() }, ways: [a.origin() for a in i.addresses], way: c.at.origin() }
+    blud.computers.Access { host, pass, offset: c.offset }
+}
+
+pub fn renew(old: blud.computers.Access, device: blud.computers.Device, stop: Atomic<u32>) -> blud.computers.Access
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+    let w = Watch { poll: std.sys.Poll.open() ?? fail Broken {} }
+    defer { let _ = try std.sys.Poll.close(mut w.poll) }
+    let c = contact(mut w, stop, old.host.id, routes(old.host), old.pass.plain)?
+    defer c.close()
+    let pass = exchange(mut c, mut w, stop, device, line.pass.renewal(old.pass))?
+    let host = blud.far.Computer { way: c.at.origin(), ..old.host.clone() }
+    blud.computers.Access { host, pass, offset: c.offset }
+}
+
+priv fn request(fd: std.os.Fd, mut w: Watch, stop: Atomic<u32>, port: u16, token: str, mut up: std.bytes.Bytes)
+    -> Request needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let end = std.sys.Clock.now() + 5 * SECOND
+    loop {
+        if read(fd, mut up, CHUNK)? == 0 { w.wait(stop, end, fd.borrow().raw_fd(), true, false)?; continue }
+        let at = std.bytes.find(up, 0, up.len(), "\r\n\r\n")
+        if at > MAX_HEAD { fail Broken { status: 401 } }
+        if at == up.len() { continue }
+        let head = std.bytes.to_str_ascii(up.view_range(0, at)) ?? fail Broken { status: 401 }
+        up.consume(at + 4)
+        let r = parse(head, token, port)?
+        if up.len() > r.length { fail Broken { status: 401 } }
+        return r
+    }
+}
+
+priv fn carry(fd: std.os.Fd, mut w: Watch, stop: Atomic<u32>, mut wire: Wire, mut up: std.bytes.Bytes, left: u64, upgrade: bool, mut answered: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let down = std.bytes.Bytes.with_capacity(CHUNK)
+    let remains = left
+    let duplex = false
+    let until = std.sys.Clock.now() + 60 * SECOND
+    loop {
+        if stop.load(.SeqCst) != 0 { return }
+        let busy = false
+        if up.len() < CHUNK && (duplex || remains != 0) {
+            let got = read(fd, mut up, if duplex { CHUNK } else { std.num.min(CHUNK, remains) })?
+            if !duplex { remains -= got }
+            busy = got > 0
+        }
+        let sent = wire.push(up)?
+        if sent > 0 { up.consume(sent); busy = true }
+        if down.is_empty() || (!answered && upgrade) {
+            if wire.pull(mut down)? > 0 {
+                busy = true
+                if !answered && upgrade {
+                    if down.len() < 13 { continue }
+                    duplex = (std.bytes.to_str_ascii(down.view_range(0, 13)) ?? "") == "HTTP/1.1 101 "
+                }
+                answered = true
+            }
+        }
+        if answered && !down.is_empty() {
+            let n = write(fd, down)?
+            if n > 0 { down.consume(n); busy = true }
+        }
+        if busy { until = if duplex { std.u64.MAX } else { std.sys.Clock.now() + 120 * SECOND }; continue }
+        let more = up.len() < CHUNK && (duplex || remains != 0)
+        w.wait(stop, until, wire.raw, !answered || down.is_empty(), !up.is_empty() || wire.pending(), fd.borrow().raw_fd(), more, answered && !down.is_empty())?
+    }
+}
+
+pub struct Way { pub address: str, pub offset: i64, pub generation: u64 }
+
+priv fn forward(fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, device: blud.computers.Device, stop: Atomic<u32>, ways: std.sync.Channel<Way>, generation: u64, mut answered: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+    let w = Watch { poll: std.sys.Poll.open() ?? fail Broken {} }
+    defer { let _ = try std.sys.Poll.close(mut w.poll) }
+    let body = std.bytes.Bytes.new()
+    let r = request(fd, mut w, stop, port, token, mut body)?
+    let .Some(login) = access else { fail Broken { status: 401 } }
+    let c = contact(mut w, stop, login.host.id, routes(login.host), login.pass.plain)?
+    defer c.close()
+    let _ = ways.try_send(Way { address: c.at.origin(), offset: c.offset, generation })
+    let now = wall() + c.offset
+    if r.signed && login.pass.expired(now) { fail Broken {} }
+    let head = outgoing(r, c.at, device, login.pass.token, now)?
+    let up = std.bytes.Bytes.with_capacity(CHUNK)
+    up.push_str(head)
+    up.push_bytes(body)
+    carry(fd, mut w, stop, mut c.wire, mut up, r.length - body.len(), r.upgrade, mut answered)?
+}
+
+pub fn answer(fd: std.os.Fd, status: u64) needs { std.sys.Net } {
+    let reason = match status {
+        401 => "401 Unauthorized"
+        426 => "426 Upgrade Required"
+        _ => "502 Bad Gateway"
+    }
+    let _ = try std.sys.Net.send(fd, "HTTP/1.1 $reason\r\nContent-Type: text/plain\r\nContent-Length: ${reason.len()}\r\nConnection: close\r\n\r\n$reason")
+}
+
+pub fn serve(fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, device: blud.computers.Device, stop: Atomic<u32>, ways: std.sync.Channel<Way>, generation: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let answered = false
+    let result = try forward(fd, token, port, access, device, stop, ways, generation, mut answered)
+    if !answered && result is .Err(err) { answer(fd, err.status) }
+}
+
+priv fn thumbprint(key: line.proof.Key) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("crv", "P-256")
+        w.field_str("kty", "EC")
+        w.field_str("x", std.enc.base64_str(key.x, .UrlNoPad))
+        w.field_str("y", std.enc.base64_str(key.y, .UrlNoPad))
+    }
+    std.enc.base64_str(std.crypto.sha256(w.finish()), .UrlNoPad)
+}
+
+pub fn forget(old: blud.computers.Access, device: blud.computers.Device, stop: Atomic<u32>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+    let w = Watch { poll: std.sys.Poll.open() ?? return }
+    defer { let _ = try std.sys.Poll.close(mut w.poll) }
+    let c = contact(mut w, stop, old.host.id, routes(old.host), old.pass.plain) ?? return
+    defer c.close()
+    let path = "/api/auth/connect-devices/revoke"
+    let dpop = proof(device, "POST", "${c.at.origin()}$path", old.pass.token, wall() + c.offset) ?? return
+    let body = "{\"proofKeyThumbprint\":\"${thumbprint(device.key)}\"}"
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "DPoP ${old.pass.token}"), ("DPoP", dpop)]
+    let req = line.http.request("POST", c.at.authority(), path, headers, body) ?? return
+    let _ = try c.wire.call(mut w, stop, req, std.sys.Clock.now() + 3 * SECOND)
+}
