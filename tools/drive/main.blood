@@ -1,0 +1,321 @@
+namespace drive
+
+const CHUNK: u64 = 65_536
+const LISTENS_EVERY: i64 = 10
+
+pub struct Trouble { pub why: str }
+
+priv struct Plug {
+    pipe: u64
+    fd: i32
+    open: bool = false
+    waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub struct Host {
+    line: line.Line
+    home: str
+    orders: str
+    read: u64 = 0
+    ports: Map<u64, u16> = Map.new()
+    plugs: Vec<Plug> = []
+    queue: Vec<line.In> = []
+    log: Vec<u8> = []
+    logged: Vec<u64> = []
+    alarm: i64 = line.NEVER
+    skew: i64 = 0
+}
+
+priv fn random() -> [u8; 32] needs { std.sys.Random } fails { Trouble } {
+    let raw = std.sys.Random.bytes(32) ?? fail Trouble { why: "this machine has no random numbers" }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    out
+}
+
+priv fn public_key(home: str) -> line.proof.Key needs { std.sys.Fs } fails { Trouble } {
+    let halves = held("$home/key")
+    if halves.len() != 64 { fail Trouble { why: "there is no key" } }
+    line.proof.Key { x: halves.view_of()[..32].to_vec(), y: halves.view_of()[32..].to_vec() }
+}
+
+priv fn file_name(home: str, file: line.File) -> str {
+    match file {
+        .Computer => "$home/computer"
+        .List => "$home/list"
+        .Outbox => "$home/outbox"
+    }
+}
+
+priv fn held(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) ?? [] }
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn computer(home: str) -> line.Computer needs { std.sys.Fs } fails { Trouble } {
+    if line.disk.open(.Computer, held("$home/computer")) is .Whole(body) {
+        return line.Computer.load(body) ?? fail Trouble { why: "the saved computer cannot be read" }
+    }
+    let link = std.sys.Fs.read_text("$home/invite") ?? fail Trouble { why: "there is no invitation" }
+    line.Computer.invited(line.pairing.read(link) ?? fail Trouble { why: "the invitation cannot be read" })
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+priv fn tell(n: line.Note) needs { std.sys.Stdio } {
+    match n {
+        .Status(s) => say("status $s")
+        .Item { id, state, .. } => match state {
+            .Refused(why) => say("item $id refused $why")
+            .Held(why) => say("item $id held $why")
+            _ => say("item $id $state")
+        }
+        .Unsaved(id) => say("item $id unsaved")
+        .Dropped(id) => say("item $id dropped")
+        .Disk { works } => say("disk $works")
+        .NewAddress(ways) => say("new ${std.text.join(ways, " ")}")
+        .Unpaired(why) => say("unpaired $why")
+        .WrongInvite => say("wrong invite")
+        .Rows { reset, rows } => say("rows $reset ${rows.len()}")
+        .Config(_) => say("config")
+        .Session { id, items, cursor, .. } => say("session $id $cursor [${std.text.join(items, ",")}]")
+        .SessionLost { id, .. } => say("gone $id")
+        .Answer { ticket, .. } => say("answer $ticket")
+        .Refusal { ticket, .. } => say("refusal $ticket")
+        .Fetched { ticket, status, body, .. } => say("fetched $ticket $status ${body.len()}")
+        .Unanswered(ticket) => say("unanswered $ticket")
+        _ => ()
+    }
+}
+
+pub fn Host.now(h: Host) -> line.Now needs { std.sys.Clock } {
+    line.Now { mono: (std.sys.Clock.now() / 1_000_000).to_i64(), wall: std.sys.Clock.wall().ns / 1_000_000 + h.skew }
+}
+
+pub fn Host.watch(mut h: Host, mut poll: std.sys.Poller, i: u64, fresh: bool) needs { std.sys.Poll } {
+    let readable = std.sys.Interest.of(.Readable)
+    let want = if h.plugs[i].open && h.plugs[i].waiting.is_empty() { readable } else { readable.with(.Writable) }
+    let token = std.sys.Token { raw: h.plugs[i].pipe }
+    let done = if fresh { try std.sys.Poll.register(mut poll, h.plugs[i].fd, token, want) } else { try std.sys.Poll.modify(mut poll, h.plugs[i].fd, token, want) }
+    if done is .Err(_) { h.queue.push(.Closed(h.plugs[i].pipe)) }
+}
+
+pub fn Host.dial(mut h: Host, mut poll: std.sys.Poller, pipe: u64, port: u16) needs { std.sys.Net, std.sys.Poll } {
+    let .Ok(started) = try std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port)) else { return h.queue.push(.Closed(pipe)) }
+    let (fd, open) = match move started {
+        .Connected(fd) => (std.os.into_raw(move fd), true)
+        .InProgress(fd) => (std.os.into_raw(move fd), false)
+    }
+    h.plugs.push(Plug { pipe, fd, open })
+    if open { h.queue.push(.Opened(pipe)) }
+    h.watch(mut poll, h.plugs.len() - 1, true)
+}
+
+pub fn Host.unplug(mut h: Host, mut poll: std.sys.Poller, pipe: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = h.plugs.find_index({ p => p.pipe == pipe }) else { return }
+    let p = h.plugs.remove(i) ?? return
+    std.sys.Poll.deregister(mut poll, p.fd) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(p.fd))
+}
+
+pub fn Host.lost(mut h: Host, mut poll: std.sys.Poller, pipe: u64) needs { std.sys.Net, std.sys.Poll } {
+    h.unplug(mut poll, pipe)
+    h.queue.push(.Closed(pipe))
+}
+
+priv fn send_some(fd: i32, bytes: [u8]) -> Option<u64> needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.os.from_raw(fd)
+    let sent = try std.sys.Net.send_vectored2(socket, bytes, [])
+    let _ = std.os.into_raw(move socket)
+    match move sent {
+        .Ok(n) => .Some(n)
+        .Err(e) => if e.kind is .WouldBlock { .None } else { fail e }
+    }
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.os.from_raw(fd)
+    let got = try std.sys.Net.recv_upto(socket, mut into, CHUNK)
+    let _ = std.os.into_raw(move socket)
+    match move got {
+        .Ok(n) => .Some(n)
+        .Err(e) => if e.kind is .WouldBlock { .None } else { fail e }
+    }
+}
+
+pub fn Host.push_out(mut h: Host, mut poll: std.sys.Poller, pipe: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = h.plugs.find_index({ p => p.pipe == pipe }) else { return }
+    while h.plugs[i].open && !h.plugs[i].waiting.is_empty() {
+        let .Ok(sent) = try send_some(h.plugs[i].fd, h.plugs[i].waiting) else { return h.lost(mut poll, pipe) }
+        let .Some(n) = sent else { break }
+        h.plugs[i].waiting.consume(n)
+        h.queue.push(.Sent(pipe))
+    }
+    h.watch(mut poll, i, false)
+}
+
+pub fn Host.finish_dial(mut h: Host, mut poll: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let socket = std.os.from_raw(h.plugs[i].fd)
+    let done = try std.sys.Net.connect_finish(socket)
+    let _ = std.os.into_raw(move socket)
+    let pipe = h.plugs[i].pipe
+    if done is .Err(_) { return h.lost(mut poll, pipe) }
+    h.plugs[i].open = true
+    h.queue.push(.Opened(pipe))
+    h.push_out(mut poll, pipe)
+}
+
+pub fn Host.stir(mut h: Host, mut poll: std.sys.Poller, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = h.plugs.find_index({ p => p.pipe == e.token.raw }) else { return }
+    if !h.plugs[i].open { return h.finish_dial(mut poll, i) }
+    if e.readable || e.hangup || e.error {
+        let got = std.bytes.Bytes.with_capacity(CHUNK)
+        let .Ok(.Some(n)) = try read_some(h.plugs[i].fd, mut got) else { return h.lost(mut poll, e.token.raw) }
+        if n == 0 { return h.lost(mut poll, e.token.raw) }
+        h.queue.push(.Heard { pipe: e.token.raw, bytes: std.bytes.Bytes.into_vec(move got) })
+    }
+    if e.writable { h.push_out(mut poll, e.token.raw) }
+}
+
+pub fn Host.write_log(mut h: Host) needs { std.sys.Fs } {
+    if h.logged.is_empty() { return }
+    let bytes = std.mem.take(mut h.log)
+    let fine = (try append(file_name(h.home, .Outbox), bytes)) is .Ok(_)
+    for ticket in std.mem.take(mut h.logged) { h.queue.push(if fine { .Kept(ticket) } else { .Unkept(ticket) }) }
+}
+
+pub fn Host.obey(mut h: Host, mut poll: std.sys.Poller, move o: line.Out)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
+    match move o {
+        .Dial { pipe, network, .. } => h.dial(mut poll, pipe, h.ports.get_cloned(network) ?? 1)
+        .Write { pipe, bytes } => {
+            let .Some(i) = h.plugs.find_index({ p => p.pipe == pipe }) else { return }
+            h.plugs[i].waiting.push_bytes(bytes)
+            h.push_out(mut poll, pipe)
+        }
+        .Close(pipe) => h.unplug(mut poll, pipe)
+        .Keep { ticket, file, bytes } => {
+            h.write_log()
+            let fine = (try std.sys.Fs.write_atomic(file_name(h.home, file), bytes)) is .Ok(_)
+            h.queue.push(if fine { .Kept(ticket) } else { .Unkept(ticket) })
+        }
+        .Append { ticket, bytes, .. } => {
+            h.log.push_bytes(bytes)
+            h.logged.push(ticket)
+        }
+        .Sign { id, text } => say("sign $id $text")
+        .Alarm(at) => h.alarm = at
+        .Note(n) => tell(n)
+    }
+}
+
+pub fn Host.think(mut h: Host, mut poll: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    while !h.queue.is_empty() {
+        for e in move std.mem.take(mut h.queue) {
+            let out: Vec<line.Out> = []
+            h.line.step(h.now(), move e, mut out)
+            for o in move out { h.obey(mut poll, move o) }
+        }
+        h.write_log()
+    }
+}
+
+priv fn after(text: str, words: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..words { at = (text.find_from(" ", at) ?? return "") + 1 }
+    text[at..].trim()
+}
+
+pub fn Host.order(mut h: Host, said: str) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let words = said.split(" ")
+    match words[0] {
+        "quit" => return false
+        "network" => {
+            let id = std.num.parse_u64(words[1]) ?? fail Trouble { why: "a network has a number" }
+            h.ports.insert(id, std.num.parse_u16(words[2]) ?? fail Trouble { why: "a network has a port" })
+            h.queue.push(.Network(.Some(line.Network { id, kind: if words[3] == "mobile" { .Mobile } else { .Local } })))
+        }
+        "offline" => h.queue.push(.Network(.None))
+        "front" => h.queue.push(.Presence(.Front))
+        "behind" => h.queue.push(.Presence(.Behind))
+        "away" => h.queue.push(.Presence(.Away))
+        "skew" => h.skew = std.num.parse_i64(words[1]) ?? 0
+        "signed" => h.queue.push(.Signed { id: std.num.parse_u64(words[1]) ?? 0, der: std.enc.base64_decode_vec(words[2], .Standard) ?? [] })
+        "write" => h.queue.push(.Order(.Write(line.outbox.Item.of(words[1], after(said, 2)) ?? fail Trouble { why: "a command that cannot wait" })))
+        "drop" => h.queue.push(.Order(.Drop(words[1].clone())))
+        "agree" => h.queue.push(.Order(.Agree(words[1] == "yes")))
+        "pair" => h.queue.push(.Order(.Pair(line.pairing.read(words[1]) ?? fail Trouble { why: "a link that cannot be read" })))
+        "confirm" => h.queue.push(.Order(.Confirm(words[1].clone())))
+        "watch" => h.queue.push(.Order(.Watch { session: words[1].clone(), cursor: std.num.parse_u64(words[2]) ?? 0, stamp: h.line.stamp.clone() }))
+        "ask" => h.queue.push(.Order(.Ask { ticket: std.num.parse_u64(words[1]) ?? 0, tag: words[2].clone(), payload: after(said, 3), repeat: true }))
+        "upload" => h.queue.push(.Order(.Fetch(line.Errand { ticket: std.num.parse_u64(words[1]) ?? 0, method: "POST", path: words[2].clone(), kind: "application/octet-stream", body: held(words[3]) })))
+        "fetch" => h.queue.push(.Order(.Fetch(line.Errand { ticket: std.num.parse_u64(words[1]) ?? 0, path: words[2].clone() })))
+        _ => fail Trouble { why: "an unknown order" }
+    }
+    true
+}
+
+pub fn Host.read_orders(mut h: Host) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let raw = held(h.orders)
+    while h.read < raw.len() {
+        let end = std.bytes.find_byte(raw, h.read, raw.len(), '\n')
+        if end == raw.len() { return true }
+        let said = std.text.from_utf8_lossy(raw.view_of()[h.read..end])
+        h.read = end + 1
+        if !h.order(said)? { return false }
+    }
+    true
+}
+
+pub fn Host.run(mut h: Host, mut poll: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble } {
+    let events: Vec<std.sys.PollEvent> = []
+    while h.read_orders()? {
+        h.think(mut poll)
+        let wait = std.num.clamp(h.alarm - h.now().mono, 0, LISTENS_EVERY)
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait.to_u64() * 1_000_000)) ?? fail Trouble { why: "nothing can be waited for" }
+        for e in events { h.stir(mut poll, e) }
+        if h.now().mono >= h.alarm {
+            h.alarm = line.NEVER
+            h.queue.push(.Tick)
+        }
+    }
+}
+
+priv fn begin(home: str, orders: str) -> Host needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Trouble } {
+    let client = line.pass.Client { label: "blud drive", kind: "mobile", system: "Linux", rights: ["orchestration:read", "orchestration:operate"] }
+    let out: Vec<line.Out> = []
+    let setup = line.Setup { seed: random()?, key: public_key(home)?, client, computer: computer(home)?, list: held("$home/list"), outbox: held("$home/outbox") }
+    let l = line.Line.start(move setup, mut out)
+    for o in out { if o is .Note(n) { tell(n) } }
+    Host { line: l, home: home.clone(), orders: orders.clone() }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let words = std.os.args()
+    if words.len() != 2 {
+        std.sys.Stdio.eprintln("usage: drive HOME ORDERS")
+        return 2
+    }
+    try {
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        let h = begin(words[0], words[1])?
+        h.run(mut poll)?
+        0
+    } catch {
+        Trouble { why } => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("$path: ${kind.message()}")
+            1
+        }
+    }
+}

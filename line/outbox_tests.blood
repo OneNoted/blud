@@ -1,0 +1,325 @@
+namespace line.outbox
+
+const DISPATCHED: str = "orchestration.dispatchCommand"
+
+priv fn message(id: str, lane: str = "s1") -> Item fails { Unfit } {
+    Item.of(DISPATCHED, "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":\"$lane\",\"messageId\":\"m$id\",\"text\":\"hi\"}")?
+}
+
+priv fn launch(id: str, lane: str) -> Item fails { Unfit } {
+    Item.of("orchestration.launchThread", "{\"commandId\":\"$id\",\"threadId\":\"$lane\",\"projectId\":\"p\"}")?
+}
+
+priv fn answer(id: str, request: str) -> Item fails { Unfit } {
+    Item.of(DISPATCHED, "{\"type\":\"runtime-request.respond\",\"commandId\":\"$id\",\"threadId\":\"s1\",\"requestId\":\"$request\",\"decision\":\"accept\"}")?
+}
+
+priv fn simple(id: str, kind: str) -> Item fails { Unfit } { Item.of(DISPATCHED, "{\"type\":\"$kind\",\"commandId\":\"$id\",\"threadId\":\"s1\"}")? }
+
+priv fn flown(move i: Item, at: i64) -> Item {
+    i.state = .Flying
+    i.at = at
+    i.flown_at = at
+    i.doubt = true
+    i
+}
+
+test "only a session's command with an id can wait" {
+    assert message("a")?.kind == .Message("ma") && message("a")?.lane == "s1"
+    assert launch("a", "new")?.lane == "new" && answer("a", "r")?.kind == .Answer("r")
+    assert simple("a", "thread.stop")?.kind is .Stop && simple("a", "thread.settle")?.kind is .Change
+    for undoes in ["checkpoint.rollback", "thread.delete", "queued-run.cancel", "something.new"] { assert simple("a", undoes)?.kind is .Rework }
+    for bad in [
+        ("orchestration.forceStopThread", "{\"commandId\":\"a\",\"threadId\":\"s\"}"), ("secrets.answerRequest", "{\"commandId\":\"a\",\"threadId\":\"s\",\"type\":\"x\"}"),
+        ("projects.createNew", "{\"title\":\"x\"}"), (DISPATCHED, "{\"type\":\"thread.stop\",\"threadId\":\"s\"}"), (DISPATCHED, "{\"type\":\"thread.stop\",\"commandId\":\"a\"}"),
+        (DISPATCHED, "{\"commandId\":\"a\",\"threadId\":\"s\"}"), (DISPATCHED, "{\"type\":\"message.dispatch\",\"commandId\":\"a\",\"threadId\":\"s\"}"), (DISPATCHED, "{} {}"), (DISPATCHED, "[]"),
+        (DISPATCHED, "{\"type\":"),
+    ] { assert (try Item.of(bad.0, bad.1)) is .Err(_) }
+}
+
+test "a message waits for its word when the session moved on" {
+    for i in [message("a")?, simple("a", "checkpoint.rollback")?] {
+        let i = i.clone()
+        i.after = 50
+        assert i.verdict(Facts { user_at: 60 }, STALE) == .Fly
+        assert i.verdict(Facts { user_at: 50 }, STALE + 1) == .Fly
+        assert i.verdict(Facts { user_at: 60 }, STALE + 1) == .Look && i.verdict(Facts { user_at: 60 }, -1) == .Look
+        assert i.verdict(Facts { user_at: 60, others_at: .Some(50) }, STALE + 1) == .Fly
+        assert i.verdict(Facts { user_at: 60, others_at: .Some(60) }, STALE + 1) == .Hold(.MovedOn)
+        i.found = .Missing { others_at: 50 }
+        assert i.verdict(Facts { user_at: 60, others_at: .Some(60) }, STALE + 1) == .Fly
+        i.found = .Missing { others_at: 60 }
+        assert i.verdict(Facts { user_at: 60 }, STALE + 1) == .Hold(.MovedOn)
+        i.found = .Unclear
+        assert i.verdict(Facts { user_at: 60 }, STALE + 1) == .Hold(.MovedOn)
+        i.found = .Unknown
+        i.misses = MOST_DROPS
+        assert i.verdict(Facts { user_at: 60 }, STALE + 1) == .Hold(.CannotTell)
+    }
+}
+
+test "within one life the age of an item does not depend on the clock" {
+    let b = Box.open([]).0
+    let _ = b.write(message("a")?, 5_000_000, 50, 1_000)
+    assert b.items[0].verdict(Facts { user_at: 60, mono: 1_000 + STALE }, 9_999_999_999) == .Fly
+    assert b.items[0].verdict(Facts { user_at: 60, mono: 1_001 + STALE }, 5_000_000) == .Look
+    assert b.reclock(2_000_000, 11_000) && b.items[0].at == 1_990_000 && !b.reclock(2_001_000, 12_000)
+}
+
+test "a doubtful message goes again at once, and is looked up after two minutes" {
+    let i = flown(message("a")?, 0)
+    assert i.verdict(Facts {}, STALE) == .Send
+    assert i.verdict(Facts {}, STALE + 1) == .Look && i.verdict(Facts {}, -1) == .Look
+    i.found = .Missing { others_at: 0 }
+    assert i.verdict(Facts {}, STALE + 1) == .Send && i.verdict(Facts { user_at: 9 }, STALE + 1) == .Send
+    i.found = .Missing { others_at: 9 }
+    assert i.verdict(Facts { user_at: 9 }, STALE + 1) == .Hold(.MovedOn)
+    i.found = .Missing { others_at: 0 }
+    i.wanted = true
+    assert i.verdict(Facts {}, STALE + 1) == .Renew
+    i.tried_at = 2
+    assert i.verdict(Facts {}, STALE + 1) == .Send
+    i.wanted = false
+    i.unwanted = true
+    assert i.verdict(Facts {}, STALE + 1) == .Drop
+    i.found = .Unknown
+    assert i.verdict(Facts {}, 1) == .Look
+    i.unwanted = false
+    i.found = .Unclear
+    assert i.verdict(Facts {}, STALE + 1) == .Send && i.verdict(Facts { user_at: 9 }, STALE + 1) == .Hold(.KeptBreaking)
+    i.drops = MOST_DROPS
+    assert i.verdict(Facts {}, 0) == .Hold(.KeptBreaking)
+}
+
+test "a doubtful launch is always looked up first" {
+    let i = flown(launch("a", "new")?, 0)
+    assert i.verdict(Facts {}, 1) == .Look
+    i.found = .Missing { others_at: 0 }
+    assert i.verdict(Facts {}, 1) == .Send
+}
+
+test "an answer goes only while exactly its question is open" {
+    let i = answer("a", "r1")?
+    let open = Facts { request: "r1" }
+    let other = Facts { request: "r2" }
+    assert i.verdict(open, 0) == .Fly && i.verdict(other, 0) == .Look && i.verdict(Facts {}, 0) == .Look
+    assert i.verdict(open, ANSWER_STALE + 1) == .Hold(.AskAgain)
+    i.found = .There
+    assert i.verdict(other, 0) == .Fly && i.verdict(other, ANSWER_STALE + 1) == .Hold(.AskAgain)
+    i.found = .Missing { others_at: 0 }
+    assert i.verdict(other, 0) is .Refuse(_)
+}
+
+test "a doubtful answer is sent again to learn what became of it, never late as a new yes" {
+    let i = flown(answer("a", "r1")?, 0)
+    assert i.verdict(Facts {}, ANSWER_STALE) == .Send
+    assert i.verdict(Facts { request: "r1" }, ANSWER_STALE + 1) == .Look
+    i.found = .There
+    assert i.verdict(Facts {}, ANSWER_STALE + 1) == .Hold(.AskAgain)
+    i.found = .Missing { others_at: 0 }
+    assert i.verdict(Facts {}, ANSWER_STALE + 1) == .Send
+}
+
+test "a stop that waited too long is not sent by itself, a tidy-up is" {
+    assert simple("a", "thread.stop")?.verdict(Facts {}, STALE) == .Fly
+    assert simple("a", "thread.stop")?.verdict(Facts {}, STALE + 1) == .Hold(.TooLate)
+    assert flown(simple("a", "thread.stop")?, 0).verdict(Facts {}, STALE + 1) == .Hold(.KeptBreaking)
+    assert simple("a", "thread.settle")?.verdict(Facts {}, 9 * STALE) == .Fly
+    assert flown(simple("a", "thread.settle")?, 0).verdict(Facts {}, 9 * STALE) == .Send
+}
+
+priv fn planned(b: Box, now: i64 = 0) -> Vec<(u64, Verdict)> { b.plan(now) { _ => Facts {} } }
+
+test "one thing at a time per session, sessions side by side" {
+    let b = Box.open([]).0
+    for i in [message("a")?, message("b")?, message("c", "s2")?] { let _ = b.write(i.clone(), 0, 0) }
+    assert !b.write(message("a")?, 0, 0)
+    assert planned(b) == [(0, .Fly), (2, .Fly)]
+    b.items[0].waits_for = 1
+    assert planned(b) == [(2, .Fly)]
+    b.items[0].waits_for = 0
+    b.items[0].state = .Refused("no")
+    b.items[2].pipe = 4
+    assert planned(b) == [(1, .Fly)]
+    b.items[0].state = .Held(.MovedOn)
+    assert planned(b) == [] && b.is_behind(1) && !b.is_behind(2)
+}
+
+test "a held message holds back what would act on the same session, not a stop or an answer" {
+    let b = Box.open([]).0
+    for i in [message("a")?, message("b")?, simple("c", "thread.stop")?, answer("d", "r")?, simple("e", "checkpoint.rollback")?, simple("f", "thread.pin")?] { let _ = b.write(i.clone(), 0, 0) }
+    b.items[0].state = .Held(.MovedOn)
+    assert [b.is_behind(n) for n in 0..6u64] == [false, true, false, false, true, false]
+    b.items[0].state = .Held(.MovedOn)
+    b.items[1].state = .Held(.Behind)
+    assert !b.confirm("b", "new", 7, 7) && b.confirm("a", "new", 7, 9)
+    assert b.items[1].at == 7 && b.items[1].after == 9
+}
+
+test "what follows a launch waits for it, and is held when it goes away" {
+    let b = Box.open([]).0
+    for i in [launch("a", "new")?, message("b", "new")?] { let _ = b.write(i.clone(), 0, 0) }
+    b.items[0].state = .Refused("no")
+    assert planned(b) == []
+    assert b.is_behind(1)
+    assert b.remove("a") == ["b"]
+    assert b.items[0].state == .Held(.NoSession) && !b.confirm("b", "new", 0, 0)
+}
+
+test "a refused launch can be tried again under a new id, and keeps what follows it" {
+    let b = Box.open([]).0
+    for i in [launch("a", "new")?, message("b", "new")?] { let _ = b.write(i.clone(), 0, 0) }
+    b.items[0].state = .Refused("no")
+    b.items[0].doubt = true
+    assert b.confirm("a", "fresh", 5, 0)
+    assert b.items[0].id == "a" && b.items[0].payload.contains("\"commandId\":\"fresh\"") && !b.items[0].payload.contains("\"commandId\":\"a\"")
+    assert b.items[0].state is .Written && !b.items[0].doubt && planned(b) == [(0, .Fly)] && !b.is_behind(1)
+    let (again, _) = Box.open(b.whole())
+    assert again.items[0].id == "a" && again.items[0].payload == b.items[0].payload
+}
+
+test "a launch waits for its project, a fork for the session it comes from" {
+    let b = Box.open([]).0
+    let _ = b.write(Item.of("projects.mutate", "{\"type\":\"project.create\",\"commandId\":\"p1\",\"projectId\":\"p\"}")?, 0, 0)
+    let _ = b.write(launch("a", "new")?, 0, 0)
+    let _ = b.write(Item.of(DISPATCHED, "{\"type\":\"thread.fork\",\"commandId\":\"f\",\"sourceThreadId\":\"new\",\"targetThreadId\":\"copy\"}")?, 0, 0)
+    let _ = b.write(message("m", "copy")?, 0, 0)
+    assert planned(b) == [(0, .Fly)]
+    b.items[0].state = .Refused("no")
+    assert planned(b) == [] && b.is_behind(1)
+    let _ = b.remove("p1")
+    assert planned(b) == [(0, .Fly)]
+    let _ = b.items.remove(0)?
+    assert planned(b) == [(0, .Fly)] && b.items[0].lane == "copy"
+}
+
+test "the user's word sends a held item, with a new age" {
+    let b = Box.open([]).0
+    let _ = b.write(message("a")?, 0, 0)
+    assert !b.confirm("a", "new", 5, 5)
+    b.items[0].state = .Held(.MovedOn)
+    assert b.confirm("a", "new", 9 * STALE, 70)
+    assert b.items[0].verdict(Facts { user_at: 70 }, 9 * STALE) == .Fly
+    b.items[0] = flown(message("a")?, 0)
+    b.items[0].state = .Held(.KeptBreaking)
+    b.items[0].drops = 3
+    assert b.confirm("a", "new", 1, 70)
+    assert b.items[0].state is .Flying && b.items[0].drops == 0 && b.items[0].payload.contains("\"commandId\":\"a\"")
+    b.items[0].state = .Held(.MovedOn)
+    b.items[0].found = .Missing { others_at: 5 }
+    assert b.confirm("a", "new", 1 + STALE, 70)
+    assert b.items[0].state is .Written && !b.items[0].doubt && b.items[0].payload.contains("\"commandId\":\"new\"")
+}
+
+test "own messages are known by their ids, also after a restart" {
+    let b = Box.open([]).0
+    let _ = b.write(message("a")?, 0, 10)
+    assert b.is_own("ma") && !b.is_own("mb") && !b.is_own("")
+    let raw = b.whole()
+    raw.push_bytes(farewell("a", "ma"))
+    let (again, clean) = Box.open(raw)
+    assert clean && again.items.is_empty() && again.is_own("ma")
+    let (later, _) = Box.open(again.whole())
+    assert later.is_own("ma") && !later.is_own("mb")
+    for n in 0..400u64 {
+        let _ = later.write(message("x$n")?, 0, 0)
+        let _ = later.remove("x$n")
+    }
+    assert !later.is_own("ma") && later.is_own("mx399") && Box.open(later.whole()).0.is_own("mx399")
+}
+
+test "only a break while sending counts against an item, and a burst of them once" {
+    let b = Box.open([]).0
+    let _ = b.write(flown(message("a")?, 0), 0, 0)
+    b.items[0].pipe = 3
+    assert b.dropped(3, true, 0) == []
+    b.items[0].pipe = 3
+    b.items[0].doing = true
+    assert b.dropped(2, true, 0) == [] && b.dropped(3, false, 40) == [] && b.items[0].pipe == 0 && b.items[0].waited == 40
+    for step in [(1_000i64, 1u64), (1_900, 1), (5_999, 1), (6_000, 2), (12_000, 3)] {
+        b.items[0].pipe = 3
+        b.items[0].doing = true
+        let _ = b.dropped(3, true, step.0)
+        assert b.items[0].drops == step.1 && b.items[0].pipe == 0 && !b.items[0].doing
+    }
+}
+
+test "after a second break things go one at a time, so the one that breaks it is found" {
+    let b = Box.open([]).0
+    for i in [message("a")?, message("b", "s2")?, message("c", "s3")?] { let _ = b.write(i.clone(), 0, 0) }
+    assert planned(b).len() == 3
+    b.items[1].drops = 1
+    assert planned(b).len() == 3
+    b.items[1].drops = 2
+    assert planned(b) == [(0, .Fly)]
+    b.items[0].doing = true
+    b.items[0].pipe = 1
+    assert planned(b) == []
+    b.items[0].state = .Done
+    b.items[0].doing = false
+    b.items[1].state = .Held(.KeptBreaking)
+    assert planned(b) == [(2, .Fly)]
+}
+
+test "a look that breaks or goes unanswered three times is given up" {
+    let b = Box.open([]).0
+    let _ = b.write(flown(message("a")?, 0), 0, 0)
+    for step in [(10_000i64, 1u64), (12_000, 1), (16_000, 2), (22_000, 3)] {
+        b.items[0].pipe = 3
+        let _ = b.dropped(3, true, step.0)
+        assert b.items[0].misses == step.1 && b.items[0].drops == 0 && b.items[0].pipe == 0
+    }
+    assert planned(b) == [(0, .Hold(.KeptBreaking))]
+}
+
+priv fn stored() -> Vec<u8> fails { Unfit } {
+    let raw: Vec<u8> = []
+    let a = flown(message("a")?, 7)
+    a.drops = 2
+    raw.push_bytes(a.record())
+    raw.push_bytes(message("b")?.record())
+    raw.push_bytes(message("c")?.record())
+    raw.push_bytes(farewell("b", "mb"))
+    raw
+}
+
+test "the box comes back from disk in its order and in doubt" {
+    let (b, clean) = Box.open(stored()?)
+    assert clean && b.items.len() == 2
+    assert b.items[0].id == "a" && b.items[0].state is .Flying && b.items[0].doubt && b.items[0].drops == 2 && b.items[0].flown_at == 7
+    assert b.items[1].id == "c" && b.items[1].state is .Written && !b.items[1].doubt
+    let (again, _) = Box.open(b.whole())
+    assert again.items == b.items
+}
+
+test "a cut write costs at most the record it cut" {
+    let raw = stored()?
+    let full = Box.open(raw).0.items.len()
+    for n in 0..raw.len() {
+        let (b, clean) = Box.open(raw.view_of()[..n])
+        assert b.items.len() <= full + 1 && (clean || n > 0)
+        let patched = raw.view_of()[..n].to_vec()
+        patched.push_bytes(message("late")?.record())
+        assert Box.open(patched).0.find("late") is .Some(_)
+    }
+}
+
+test "records of a newer blud are kept, not sent and not lost" {
+    let raw = message("a")?.record()
+    line.disk.push(mut raw, .Outbox, 9, "from the future")
+    let (b, clean) = Box.open(raw)
+    assert clean && b.items.len() == 1 && b.from_newer() == 1
+    let (again, _) = Box.open(b.whole())
+    assert again.from_newer() == 1 && again.items == b.items
+}
+
+test "a long log is written anew once it is mostly history" {
+    let b = Box.open([]).0
+    let _ = b.write(message("a")?, 0, 0)
+    b.note_written(60_000)
+    assert !b.should_rewrite()
+    b.note_written(60_000)
+    assert b.should_rewrite()
+    let _ = b.whole()
+    assert !b.should_rewrite()
+}

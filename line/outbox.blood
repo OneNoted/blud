@@ -1,0 +1,524 @@
+namespace line.outbox
+
+pub const STALE: i64 = 120_000
+pub const ANSWER_STALE: i64 = 900_000
+pub const MOST_DROPS: u64 = 3
+pub const ONE_BREAK: i64 = 5_000
+pub const NOT_OPEN: str = "no longer open"
+
+const REWRITE_AT: u64 = 65_536
+const MOST_OWN: u64 = 300
+const CLOCK_SLACK: i64 = 2_000
+const DISPATCH: str = "orchestration.dispatchCommand"
+const LAUNCH: str = "orchestration.launchThread"
+const PROJECTS: str = "projects.mutate"
+const STOPS: [str; 3] = ["thread.stop", "subagent.stop", "run.interrupt"]
+const FOUNDERS: [str; 3] = ["thread.create", "thread.fork", "project.create"]
+const NAMES: [str; 5] = ["threadId", "targetThreadId", "sourceThreadId", "parentThreadId", "projectId"]
+const TIDY: [str; 23] = [
+    "thread.create", "thread.fork", "thread.archive", "thread.unarchive", "thread.settle", "thread.unsettle", "thread.auto-settle.set", "thread.snooze",
+    "thread.unsnooze", "thread.pin", "thread.unpin", "thread.pin.reorder", "thread.active.reorder", "thread.tag.set", "thread.group.set", "thread.visit",
+    "thread.mark-unread", "thread.metadata.update", "thread.pull-request.link", "thread.pull-request.unlink", "thread.pull-request.watch", "thread.issue.link",
+    "thread.issue.unlink",
+]
+
+pub struct Unfit { pub why: str }
+
+@derive(Eq, Show)
+pub enum Kind { Message(str), Launch, Answer(str), Stop, Rework, Change }
+
+@derive(Copy, Eq, Show)
+pub enum Why { MovedOn, KeptBreaking, AskAgain, TooLate, NoSession, Behind, CannotTell }
+
+@derive(Eq, Show)
+pub enum State { Written, Flying, Checking, Held(Why), Refused(str), Done }
+
+@derive(Copy, Eq, Show)
+pub enum Found { Unknown, There, Missing { others_at: i64 }, Unclear }
+
+@derive(Eq, Show)
+pub enum Verdict { Fly, Send, Look, Renew, Drop, Hold(Why), Refuse(str) }
+
+@derive(Eq, Show)
+pub struct Facts {
+    pub user_at: i64 = 0
+    pub request: str = ""
+    pub others_at: Option<i64> = .None
+    pub mono: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    pub id: str
+    pub lane: str
+    pub kind: Kind
+    pub tag: str
+    pub payload: str
+    pub word: str = ""
+    pub founds: bool = false
+    pub refs: Vec<str> = []
+    pub state: State = .Written
+    pub at: i64 = 0
+    pub born: i64 = line.NEVER
+    pub after: i64 = 0
+    pub flown_at: i64 = 0
+    pub tried_at: i64 = 0
+    pub drops: u64 = 0
+    pub misses: u64 = 0
+    pub waits_for: u64 = 0
+    pub pipe: u64 = 0
+    pub doubt: bool = false
+    pub found: Found = .Unknown
+    pub doing: bool = false
+    pub wanted: bool = false
+    pub unwanted: bool = false
+    pub answered: bool = false
+    pub sent_at: i64 = 0
+    pub waited: i64 = 0
+    pub broke_at: i64 = 0
+    pub stored: bool = false
+}
+
+pub struct Box {
+    pub items: Vec<Item> = []
+    priv own: Vec<str> = []
+    priv newer: Vec<line.disk.Record> = []
+    priv written: u64 = 0
+}
+
+priv fn text_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(f) = c.opt_field(key)? else { return "" }
+    if f.kind()? is .Str { f.as_str()? } else { "" }
+}
+
+priv fn among(words: [str], one: str) -> bool {
+    for w in words { if w == one { return true } }
+    false
+}
+
+priv fn kind_of(tag: str, named: str, c: std.json.Cursor) -> Kind fails { std.json.Bad, Unfit } {
+    if tag == LAUNCH { return .Launch }
+    if tag == PROJECTS && !named.is_empty() { return .Change }
+    if tag != DISPATCH || named.is_empty() { fail Unfit { why: "Only commands of a session can wait to be sent." } }
+    if named == "message.dispatch" { return .Message(text_of(c, "messageId")?) }
+    if named == "runtime-request.respond" { return .Answer(text_of(c, "requestId")?) }
+    if among(STOPS, named) { .Stop } else if among(TIDY, named) { .Change } else { .Rework }
+}
+
+priv fn word_of(kind: Kind, c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match kind {
+        .Message(id) => id.clone()
+        .Launch => if c.opt_field("initialMessage")? is .Some(first) && first.kind()? is .Object { text_of(first, "messageId")? } else { "" }
+        _ => ""
+    }
+}
+
+pub fn Item.of(tag: str, payload: str) -> Item fails { Unfit } {
+    try {
+        let c = std.json.Cursor.new(payload)
+        if c.kind()? != .Object { fail Unfit { why: "A command must be one JSON object." } }
+        let whole = c
+        whole.skip_value()?
+        if !whole.at_end() { fail Unfit { why: "A command must be one JSON object." } }
+        let named = text_of(c, "type")?
+        let kind = kind_of(tag, named, c)?
+        let id = text_of(c, "commandId")?
+        if id.is_empty() { fail Unfit { why: "Without a command id nothing may be sent twice." } }
+        if kind is .Message("") | .Answer("") { fail Unfit { why: "The command does not say what it answers or sends." } }
+        let refs: Vec<str> = []
+        for key in NAMES {
+            let named = text_of(c, key)?
+            if !named.is_empty() && !refs.contains(named) { refs.push(named) }
+        }
+        if refs.is_empty() { fail Unfit { why: "The command does not say which session it is for." } }
+        let lane = refs[0].clone()
+        refs.retain { r => r != lane }
+        Item { id, lane, word: word_of(kind, c)?, founds: tag == LAUNCH || among(FOUNDERS, named), refs, kind, tag: tag.clone(), payload: payload.clone() }
+    } catch {
+        std.json.Bad { .. } => fail Unfit { why: "The command is not valid JSON." }
+        _ => ?
+    }
+}
+
+pub fn Item.at_rest(i: Item) -> bool { i.state is .Held(_) | .Refused(_) | .Done }
+
+pub fn Item.can_be_found(i: Item) -> bool { i.kind is .Message(_) | .Launch | .Answer(_) }
+
+priv fn Item.acts(i: Item) -> bool { i.kind is .Message(_) | .Rework }
+
+priv fn Item.weary(i: Item) -> bool { i.drops + i.misses >= MOST_DROPS }
+
+priv fn old(now: i64, since: i64, limit: i64) -> bool { now < since || now - since > limit }
+
+priv fn Item.old(i: Item, f: Facts, now: i64, limit: i64) -> bool { if i.born == line.NEVER { old(now, i.at, limit) } else { old(f.mono, i.born, limit) } }
+
+priv fn Item.others_at(i: Item, f: Facts) -> Option<i64> {
+    match i.found {
+        .Missing { others_at } => .Some(others_at)
+        .Unclear => .Some(line.NEVER)
+        _ => f.others_at
+    }
+}
+
+priv fn Item.fits_in(i: Item, f: Facts, now: i64, why: Why) -> Verdict {
+    if !i.old(f, now, STALE) || f.user_at <= i.after { return .Fly }
+    let .Some(others) = i.others_at(f) else { return if i.weary() { .Hold(.CannotTell) } else { .Look } }
+    if others > i.after { .Hold(why) } else { .Fly }
+}
+
+priv fn Item.before_flying(i: Item, f: Facts, now: i64) -> Verdict {
+    match i.kind {
+        .Message(_) | .Rework => i.fits_in(f, now, .MovedOn)
+        .Stop => if i.old(f, now, STALE) { .Hold(.TooLate) } else { .Fly }
+        .Answer(request) => {
+            if i.found is .Missing { .. } { return .Refuse(NOT_OPEN) }
+            if f.request != request && !(i.found is .There) { return if i.weary() { .Hold(.CannotTell) } else { .Look } }
+            if i.old(f, now, ANSWER_STALE) { .Hold(.AskAgain) } else { .Fly }
+        }
+        .Launch | .Change => .Fly
+    }
+}
+
+priv fn Item.found_out(i: Item, f: Facts, now: i64) -> Verdict {
+    let tried_lately = !old(now, std.num.max(i.flown_at, i.tried_at), STALE)
+    match i.found {
+        .Missing { .. } if i.unwanted => .Drop
+        .Missing { others_at } if others_at > i.after => .Hold(.MovedOn)
+        .Missing { .. } if i.wanted && !tried_lately => .Renew
+        .Unclear if i.unwanted || f.user_at > i.after => .Hold(.KeptBreaking)
+        _ => .Send
+    }
+}
+
+priv fn Item.in_doubt(i: Item, f: Facts, now: i64) -> Verdict {
+    if i.answered && !i.unwanted && i.found is .Missing { .. } { return .Renew }
+    if i.weary() { return .Hold(.KeptBreaking) }
+    if i.unwanted && !i.can_be_found() { return .Drop }
+    match i.kind {
+        .Message(_) => if i.found is .Unknown && (i.unwanted || i.answered || old(now, i.flown_at, STALE)) { .Look } else { i.found_out(f, now) }
+        .Launch => if i.found is .Unknown { .Look } else { i.found_out(f, now) }
+        .Answer(_) => {
+            if i.unwanted && i.found is .Unknown { return .Look }
+            if i.unwanted && i.found is .There { return .Drop }
+            if !i.old(f, now, ANSWER_STALE) || i.found is .Missing { .. } { return .Send }
+            if i.found is .There { .Hold(.AskAgain) } else { .Look }
+        }
+        .Rework => {
+            let v = i.fits_in(f, now, .KeptBreaking)
+            if v is .Fly { .Send } else { v }
+        }
+        .Stop => if i.old(f, now, STALE) { .Hold(.KeptBreaking) } else { .Send }
+        .Change => .Send
+    }
+}
+
+pub fn Item.verdict(i: Item, f: Facts, now: i64) -> Verdict {
+    if i.state is .Written { return i.before_flying(f, now) }
+    if i.doubt { i.in_doubt(f, now) } else { .Send }
+}
+
+priv fn Item.starts_anew(mut i: Item) {
+    i.state = .Written
+    i.doubt = false
+    i.found = .Unknown
+    i.flown_at = 0
+    i.tried_at = 0
+    i.drops = 0
+    i.misses = 0
+    i.waited = 0
+    i.broke_at = 0
+    i.wanted = false
+    i.unwanted = false
+    i.answered = false
+}
+
+pub fn Item.renew(mut i: Item, command: str) {
+    i.payload = line.list.merge(i.payload, "{\"commandId\":\"$command\"}") ?? return
+    i.starts_anew()
+}
+
+pub fn Box.find(b: Box, id: str) -> Option<u64> { b.items.find_index({ i => i.id == id }) }
+
+pub fn Box.waiting(b: Box) -> bool { b.items.any({ i => !i.at_rest() }) }
+
+pub fn Box.is_own(b: Box, message: str) -> bool { b.own.contains(message) || b.items.any({ i => i.word == message && !i.word.is_empty() }) }
+
+priv fn Item.holds_up(j: Item, i: Item) -> bool {
+    if j.founds { return j.lane == i.lane || i.refs.contains(j.lane) }
+    j.state is .Held(_) && j.acts() && i.acts() && j.lane == i.lane
+}
+
+pub fn Box.is_behind(b: Box, n: u64) -> bool {
+    for k in 0..n { if b.items[k].at_rest() && !(b.items[k].state is .Done) && b.items[k].holds_up(b.items[n]) { return true } }
+    false
+}
+
+priv fn Box.waits_for_founder(b: Box, n: u64) -> bool {
+    for k in 0..n { if !b.items[k].at_rest() && b.items[k].founds && b.items[n].refs.contains(b.items[k].lane) { return true } }
+    false
+}
+
+pub fn Box.plan(b: Box, now: i64, facts: str -> Facts) -> Vec<(u64, Verdict)> {
+    let out: Vec<(u64, Verdict)> = []
+    let taken = [i.lane.clone() for i in b.items if i.waits_for != 0 || i.pipe != 0]
+    for n in 0..b.items.len() {
+        let i = b.items[n]
+        if i.at_rest() || taken.contains(i.lane) { continue }
+        taken.push(i.lane.clone())
+        if b.waits_for_founder(n) || b.is_behind(n) { continue }
+        out.push((n, i.verdict(facts(i.lane), now)))
+    }
+    if b.items.any({ i => i.drops + 1 >= MOST_DROPS && !i.at_rest() }) { out.truncate(if b.items.any({ i => i.doing }) { 0 } else { 1 }) }
+    out
+}
+
+pub fn Box.write(mut b: Box, move item: Item, now: i64, user_at: i64, mono: i64 = line.NEVER) -> bool {
+    if b.find(item.id) is .Some(_) { return false }
+    item.at = now
+    item.born = mono
+    item.after = user_at
+    b.items.push(move item)
+    true
+}
+
+priv fn Item.asked_again(mut i: Item, now: i64, user_at: i64, mono: i64) {
+    i.at = now
+    i.born = mono
+    i.after = user_at
+    i.drops = 0
+    i.misses = 0
+    i.waited = 0
+}
+
+pub fn Box.confirm(mut b: Box, id: str, command: str, now: i64, user_at: i64, mono: i64 = line.NEVER) -> bool {
+    let .Some(n) = b.find(id) else { return false }
+    let refused = b.items[n].state is .Refused(_) && !(b.items[n].kind is .Answer(_))
+    let held = b.items[n].state is .Held(why) && !(why is .NoSession | .Behind)
+    if !refused && !held { return false }
+    let gone = b.items[n].doubt && b.items[n].found is .Missing { .. } && old(now, std.num.max(b.items[n].flown_at, b.items[n].tried_at), STALE)
+    if refused || gone {
+        b.items[n].renew(command)
+    } else {
+        b.items[n].state = if b.items[n].doubt { .Flying } else { .Written }
+        b.items[n].found = .Unknown
+        b.items[n].wanted = b.items[n].doubt
+        b.items[n].unwanted = false
+    }
+    let lane = b.items[n].lane.clone()
+    b.items[n].asked_again(now, user_at, mono)
+    for k in n + 1..b.items.len() { if b.items[k].lane == lane && b.items[k].state is .Held(.Behind) { b.items[k].asked_again(now, user_at, mono) } }
+    true
+}
+
+priv fn Box.remember(mut b: Box, word: str) {
+    if word.is_empty() || b.own.contains(word) { return }
+    if b.own.len() >= MOST_OWN { let _ = b.own.remove(0) ?? return }
+    b.own.push(word.clone())
+}
+
+pub fn Box.remove(mut b: Box, id: str) -> Vec<str> {
+    let orphans: Vec<str> = []
+    let .Some(n) = b.find(id) else { return orphans }
+    let gone = b.items.remove(n) ?? return orphans
+    b.remember(gone.word)
+    if !gone.founds || gone.tag == PROJECTS || gone.state is .Done { return orphans }
+    for i in mut b.items {
+        if (i.lane == gone.lane || i.refs.contains(gone.lane)) && !(i.state is .Done) {
+            i.state = .Held(.NoSession)
+            orphans.push(i.id.clone())
+        }
+    }
+    orphans
+}
+
+pub fn Box.forget_looks(mut b: Box) { for i in mut b.items { if !i.at_rest() { i.found = .Unknown } } }
+
+pub fn Box.reclock(mut b: Box, now: i64, mono: i64) -> bool {
+    let changed = false
+    for i in mut b.items {
+        if i.born == line.NEVER { continue }
+        let at = now - (mono - i.born)
+        if at - i.at <= CLOCK_SLACK && i.at - at <= CLOCK_SLACK { continue }
+        i.at = at
+        changed = true
+    }
+    changed
+}
+
+priv fn Item.may_count(i: Item, now: i64) -> bool { i.broke_at == 0 || now - i.broke_at >= ONE_BREAK }
+
+pub fn Item.breaks(mut i: Item, now: i64) -> bool {
+    let counts = i.doing && i.may_count(now)
+    if counts {
+        i.drops += 1
+        i.broke_at = now
+        i.waited = 0
+    }
+    i.pipe = 0
+    i.doing = false
+    counts
+}
+
+pub fn Item.goes_unanswered(mut i: Item, now: i64) {
+    i.misses += 1
+    i.broke_at = now
+    i.waited = 0
+    i.pipe = 0
+    i.doing = false
+    i.found = .Unknown
+}
+
+pub fn Box.dropped(mut b: Box, pipe: u64, broke: bool, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in mut b.items {
+        if i.pipe != pipe { continue }
+        if broke && !i.doing && i.may_count(now) { i.goes_unanswered(now) }
+        if !broke {
+            i.waited += now - i.sent_at
+            i.doing = false
+        }
+        if i.breaks(now) { out.push(i.id.clone()) }
+    }
+    out
+}
+
+priv fn state_word(s: State) -> (str, str) {
+    match s {
+        .Written => ("written", "")
+        .Flying => ("flying", "")
+        .Checking => ("checking", "")
+        .Held(why) => ("held", match why {
+            .MovedOn => "moved on"
+            .KeptBreaking => "kept breaking"
+            .AskAgain => "ask again"
+            .TooLate => "too late"
+            .NoSession => "no session"
+            .Behind => "behind"
+            .CannotTell => "cannot tell"
+        })
+        .Refused(why) => ("refused", why.clone())
+        .Done => ("done", "")
+    }
+}
+
+priv fn read_state(word: str, why: str) -> State fails { std.json.Bad } {
+    match word {
+        "written" => .Written
+        "flying" => .Flying
+        "checking" => .Checking
+        "refused" => .Refused(why.clone())
+        "held" => .Held(match why {
+            "moved on" => .MovedOn
+            "ask again" => .AskAgain
+            "too late" => .TooLate
+            "no session" => .NoSession
+            "behind" => .Behind
+            "cannot tell" => .CannotTell
+            _ => .KeptBreaking
+        })
+        _ => fail std.json.Bad { at: 0, expected: "a state", found: .Other }
+    }
+}
+
+pub fn Item.record(i: Item) -> Vec<u8> {
+    let w = std.json.Writer.with_capacity(256 + i.payload.len())
+    let (state, why) = state_word(i.state)
+    w.object { mut w =>
+        w.field_str("id", i.id)
+        w.field_str("tag", i.tag)
+        w.field_str("payload", i.payload)
+        w.field_str("state", state)
+        w.field_str("why", why)
+        w.field_i64("at", i.at)
+        w.field_i64("after", i.after)
+        w.field_i64("flownAt", i.flown_at)
+        w.field_u64("drops", i.drops)
+        w.field_u64("misses", i.misses)
+        w.field_bool("wanted", i.wanted)
+        w.field_bool("unwanted", i.unwanted)
+        w.field_bool("doubt", i.doubt || i.state is .Flying)
+    }
+    line.disk.seal(.Outbox, w.finish())
+}
+
+pub fn farewell(id: str, word: str) -> Vec<u8> {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w =>
+        w.field_str("gone", id)
+        w.field_str("word", word)
+    }
+    line.disk.seal(.Outbox, w.finish())
+}
+
+priv fn Box.own_words(b: Box) -> Vec<u8> {
+    let w = std.json.Writer.with_capacity(64 + 40 * b.own.len())
+    w.object { mut w => w.field_array("own") { mut w => for word in b.own { w.str(word) } } }
+    line.disk.seal(.Outbox, w.finish())
+}
+
+priv fn read_item(c: std.json.Cursor) -> Item fails { std.json.Bad, Unfit } {
+    let i = Item.of(c.field("tag")?.as_str()?, c.field("payload")?.as_str()?)?
+    i.id = c.str_or("id", i.id)?
+    i.state = read_state(c.field("state")?.as_str()?, c.str_or("why", "")?)?
+    i.at = c.i64_or("at", 0)?
+    i.after = c.i64_or("after", 0)?
+    i.flown_at = c.i64_or("flownAt", 0)?
+    i.drops = c.u64_or("drops", 0)?
+    i.misses = c.u64_or("misses", 0)?
+    i.wanted = c.bool_or("wanted", false)?
+    i.unwanted = c.bool_or("unwanted", false)?
+    i.doubt = c.bool_or("doubt", false)?
+    i.stored = true
+    i
+}
+
+priv fn Box.recall(mut b: Box, body: [u8]) fails { std.json.Bad, Unfit } {
+    let c = std.json.Cursor.new(body)
+    if c.opt_field("gone")? is .Some(id) {
+        let gone = id.as_str()?
+        b.items.retain { i => i.id != gone }
+        b.remember(c.str_or("word", "")?)
+        return
+    }
+    if c.opt_field("own")? is .Some(words) {
+        let each = words
+        while each.next_elem()? is .Some(word) { b.remember(word.as_str()?) }
+        return
+    }
+    let item = read_item(c)?
+    if b.find(item.id) is .Some(n) { b.items[n] = item } else { b.items.push(item) }
+}
+
+pub fn Box.open(raw: [u8]) -> (Box, bool) {
+    let b = Box { written: raw.len() }
+    let log = line.disk.read_log(.Outbox, raw)
+    let clean = log.clean
+    for r in log.records {
+        if r.version != line.disk.Kind.Outbox.version() {
+            b.newer.push(r.clone())
+        } else {
+            let read: Option<()> = try b.recall(r.body)
+            if read is .None { clean = false }
+        }
+    }
+    (b, clean)
+}
+
+pub fn Box.note_written(mut b: Box, bytes: u64) { b.written += bytes }
+
+pub fn Box.should_rewrite(b: Box) -> bool {
+    let kept: u64 = 48 * b.own.len()
+    for i in b.items { kept += i.payload.len() }
+    b.written > REWRITE_AT && b.written > 4 * kept
+}
+
+pub fn Box.whole(mut b: Box) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in b.newer { line.disk.push(mut out, .Outbox, r.version, r.body) }
+    if !b.own.is_empty() { out.push_bytes(b.own_words()) }
+    for i in b.items { if !(i.state is .Done) { out.push_bytes(i.record()) } }
+    b.written = out.len()
+    out
+}
+
+pub fn Box.from_newer(b: Box) -> u64 { b.newer.len() }

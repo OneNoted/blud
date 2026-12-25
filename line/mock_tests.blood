@@ -1,0 +1,613 @@
+namespace line.mock
+
+pub const ID: str = "0b1c-22"
+pub const CODE: str = "first-code"
+
+const MAGIC: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const TOKEN_LASTS: i64 = 240_000
+const LIST_LAGS: i64 = 55
+const LONGEST_THOUGHT: i64 = 400_000
+
+@derive(Copy, Eq, Show)
+pub enum End { Open, Shut }
+
+const MOST_REPLAYED: u64 = 6
+
+@derive(Eq)
+priv struct Followed {
+    lane: str
+    request: str
+    upto: u64
+    told: u64 = 0
+}
+
+@derive(Eq)
+priv struct Event {
+    seq: u64
+    lane: str
+    message: str = ""
+    typed: u64 = 0
+}
+
+pub struct Conn {
+    pub id: u64
+    pub tls: bool
+    pub folds: bool = true
+    pub stranger: bool
+    pub end: End = .Open
+    pub out: Vec<(i64, Vec<u8>)> = []
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    upgraded: bool = false
+    list: str = ""
+    open_chunks: u64 = 0
+    waiting: Vec<str> = []
+    told: Set<str> = Set.new()
+    sessions: Vec<Followed> = []
+}
+
+pub struct Lane {
+    pub user_at: i64 = 0
+    pub requests: Vec<str> = []
+    pub messages: Vec<str> = []
+    pub times: Vec<i64> = []
+    pub text: str = ""
+    pub settled: bool = false
+    pub torn: bool = false
+}
+
+priv fn Lane.settle_request(mut l: Lane, request: str) { l.requests.retain { r => r != request } }
+
+priv fn Lane.forget(mut l: Lane, name: str) {
+    l.torn = true
+    let .Some(at) = l.messages.find_index({ m => m == name }) else { return }
+    let _ = l.messages.remove(at) ?? ""
+    let _ = l.times.remove(at) ?? 0
+}
+
+@derive(Copy)
+priv struct Token {
+    until: i64
+    tls: bool
+}
+
+pub struct Server {
+    pub seq: u64 = 0
+    pub up: bool = true
+    pub crashing: bool = false
+    pub ahead: i64 = 0
+    pub lanes: Map<str, Lane> = Map.new()
+    pub effects: Map<str, u64> = Map.new()
+    pub runs: Map<str, u64> = Map.new()
+    pub sins: Vec<str> = []
+    pub version: u64 = 1
+    pub slow: bool = true
+    pub busy_for: i64 = 0
+    pub conns: Vec<Conn> = []
+    pub codes: Vec<str> = [CODE]
+    pub revoked: bool = false
+    pub renewals: u64 = 0
+    pub resent: u64 = 0
+    pub crash_odds: i64 = 5
+    pub pages: u64 = 0
+    pub wholes: u64 = 0
+    pub dying: u64 = 0
+    pub streams: u64 = 0
+    log: Vec<Event> = []
+    pruned: u64 = 0
+    receipts: Map<str, str> = Map.new()
+    launched: Map<str, u64> = Map.new()
+    tokens: Map<str, Token> = Map.new()
+    names: Set<str> = Set.new()
+    last_token: u64 = 0
+    dice: line.dice.Dice
+}
+
+pub fn Server.new(seed: [u8; 32]) -> Server { Server { dice: line.dice.Dice.new(seed) } }
+
+priv fn frame(first: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [first]
+    if payload.len() < 126 {
+        out.push_byte(payload.len().to_u8())
+    } else if payload.len() < 65_536 {
+        out.push_byte(126)
+        out.push_u16_be(payload.len().to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(payload.len())
+    }
+    out.push_bytes(payload)
+    out
+}
+
+priv fn message(text: str, folds: bool) -> Vec<u8> {
+    if text.len() < 80 || !folds { return frame(0x81, text) }
+    let packed = std.compress.deflate.deflate_level(text, 1)
+    packed.push_byte(0)
+    frame(0xc1, packed)
+}
+
+priv fn Server.say(mut s: Server, i: u64, text: str, delay: i64) {
+    let raw: Vec<u8> = []
+    let cut = text.floor_char_boundary(text.len() / 2)
+    if text.len() > 300 && s.dice.below(2) == 0 {
+        raw.push_bytes(message("\u{1e}${text[..cut]}", s.conns[i].folds))
+        raw.push_bytes(message(text[cut..], s.conns[i].folds))
+    } else {
+        raw.push_bytes(message(text, s.conns[i].folds))
+    }
+    s.conns[i].out.push((delay, raw))
+}
+
+priv fn Server.reply_delay(mut s: Server) -> i64 {
+    if !s.slow { return s.busy_for }
+    match s.dice.below(200) {
+        0 => s.dice.below(LONGEST_THOUGHT)
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 => s.dice.below(2_000)
+        _ => 0
+    }
+}
+
+priv fn Server.exit(mut s: Server, i: u64, request: str, exit: str) {
+    let delay = s.reply_delay()
+    s.say(i, "{\"_tag\":\"Exit\",\"requestId\":\"$request\",\"exit\":$exit}", delay)
+}
+
+priv fn success(value: str) -> str { "{\"_tag\":\"Success\",\"value\":$value}" }
+
+pub fn failure(why: str) -> str { "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"OrchestrationV2DispatchCommandError\",\"message\":\"$why\"}}]}" }
+
+const NOBODY: str = "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"OrchestrationV2GetThreadProjectionError\",\"message\":\"Failed to load\",\"cause\":{\"name\":\"ProjectionStoreThreadNotFoundError\"}}}]}"
+const DIED: str = "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Die\",\"defect\":\"busy\"}]}"
+
+priv fn Server.push_chunk(mut s: Server, i: u64, values: str) {
+    if s.conns[i].open_chunks >= 8 { return s.conns[i].waiting.push(values.clone()) }
+    s.conns[i].open_chunks += 1
+    let request = s.conns[i].list.clone()
+    s.say(i, "{\"_tag\":\"Chunk\",\"requestId\":\"$request\",\"values\":$values}", LIST_LAGS)
+    if s.dice.below(25) == 0 { s.say(i, "{\"_tag\":\"Chunk\",\"requestId\":\"$request\",\"values\":$values}", LIST_LAGS) }
+}
+
+priv fn stamp(ms: i64) -> str {
+    let part = "${1000 + ms % 1000}"
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
+    "${whole[..whole.len() - 1]}.${part[1..]}Z"
+}
+
+priv fn Server.patch(s: Server, lane: str) -> str {
+    let .Some(l) = s.lanes.get_view_str(lane) else { return "{}" }
+    let asks = if l.requests.is_empty() { "null" } else { "{\"id\":\"${l.requests[0]}\",\"kind\":\"command\"}" }
+    let user = if l.user_at == 0 { "null" } else { "\"${stamp(l.user_at)}\"" }
+    "{\"latestUserAuthoredMessageAt\":$user,\"pendingRuntimeRequest\":$asks,\"settled\":${l.settled}}"
+}
+
+pub fn Server.row(s: Server, lane: str) -> str {
+    let changing = s.patch(lane)
+    "{\"id\":\"$lane\",\"title\":\"Session $lane å\",${changing[1..]}"
+}
+
+priv fn Server.updated(s: Server, seq: u64, lane: str) -> str { "{\"kind\":\"thread.updated\",\"sequence\":$seq,\"location\":\"active\",\"thread\":${s.row(lane)}}" }
+
+priv fn Server.news(s: Server, f: Followed) -> (Vec<str>, u64) {
+    let items: Vec<str> = []
+    let told = f.told
+    let missed = [e.clone() for e in s.log if e.lane == f.lane && e.seq > f.upto]
+    let typed: u64 = 0
+    for e in missed { if e.typed > 0 { typed = e.seq } }
+    let text = if s.lanes.get_view_str(f.lane) is .Some(l) { l.text.clone() } else { "" }
+    for e in missed {
+        if e.typed == 0 {
+            items.push("{\"kind\":\"event\",\"sequence\":${e.seq},\"event\":{\"message\":\"${e.message}\"}}")
+        } else if e.seq == typed {
+            items.push(if told == 0 { "{\"kind\":\"event\",\"sequence\":${e.seq},\"event\":{\"text\":\"$text\"}}" } else { "{\"kind\":\"text-delta\",\"sequence\":${e.seq},\"offset\":$told,\"chunk\":\"${text[told..]}\"}" })
+            told = text.len()
+        }
+    }
+    (items, told)
+}
+
+priv fn Server.tell_sessions(mut s: Server, lane: str, may_wait: bool) {
+    for i in 0..s.conns.len() {
+        for n in 0..s.conns[i].sessions.len() {
+            let f = s.conns[i].sessions[n].clone()
+            if f.lane != lane || (may_wait && s.dice.below(3) == 0) { continue }
+            let (items, told) = s.news(f)
+            if items.is_empty() { continue }
+            s.conns[i].sessions[n].told = told
+            s.conns[i].sessions[n].upto = s.seq
+            s.say(i, "{\"_tag\":\"Chunk\",\"requestId\":\"${f.request}\",\"values\":[${std.text.join(items, ",")}]}", 0)
+        }
+    }
+}
+
+priv fn Server.follow(mut s: Server, i: u64, request: str, lane: str, from: u64) {
+    let .Some(l) = s.lanes.get_view_str(lane) else { return s.exit(i, request, failure("no such thread")) }
+    let f = Followed { lane: lane.clone(), request: request.clone(), upto: from }
+    let (items, told) = s.news(f)
+    if from == 0 || from < s.pruned || from > s.seq || items.len() > MOST_REPLAYED {
+        items = ["{\"kind\":\"snapshot\",\"snapshotSequence\":${s.seq},\"projection\":{\"messages\":[${quoted(l.messages, "")}],\"text\":\"${l.text}\"}}"]
+        told = l.text.len()
+    }
+    items.push("{\"kind\":\"synchronized\"}")
+    f.upto = s.seq
+    f.told = told
+    s.conns[i].sessions.push(f)
+    s.say(i, "{\"_tag\":\"Chunk\",\"requestId\":\"$request\",\"values\":[${std.text.join(items, ",")}]}", 0)
+}
+
+pub fn Server.commit(mut s: Server, lane: str, events: u64, message: str = "") {
+    for left in 0..events {
+        s.seq += 1
+        s.log.push(Event { seq: s.seq, lane: lane.clone(), message: if left == 0 { message.clone() } else { "" } })
+    }
+    s.tell_sessions(lane, false)
+    s.tell_lists(lane)
+}
+
+pub fn Server.type_on(mut s: Server, lane: str, last: bool) {
+    let at = s.lanes.ensure(lane.clone(), Lane {})
+    let word = "w${s.seq} "
+    s.lanes.with_value_mut(at) { mut l => l.text.push(word) }
+    s.seq += 1
+    let typed = if s.lanes.get_view_str(lane) is .Some(l) { l.text.len() } else { 0 }
+    s.log.push(Event { seq: s.seq, lane: lane.clone(), typed })
+    s.tell_sessions(lane, !last)
+    if last { s.tell_lists(lane) }
+}
+
+priv fn Server.tell_lists(mut s: Server, lane: str) {
+    for i in 0..s.conns.len() {
+        if s.conns[i].list.is_empty() || s.conns[i].end is .Shut { continue }
+        let item = if s.conns[i].told.contains(lane) {
+            "{\"kind\":\"thread.patched\",\"sequence\":${s.seq},\"location\":\"active\",\"threadId\":\"$lane\",\"patch\":${s.patch(lane)}}"
+        } else {
+            s.updated(s.seq, lane)
+        }
+        s.conns[i].told.insert(lane.clone())
+        s.push_chunk(i, "[$item]")
+    }
+}
+
+pub fn Server.clean_log(mut s: Server) {
+    for lane in s.lanes.keys() { s.tell_sessions(lane, false) }
+    s.pruned = s.seq
+    s.log.clear()
+    s.launched.clear()
+}
+
+pub fn Server.restart(mut s: Server, newer: bool) {
+    s.up = true
+    s.crashing = false
+    if newer { s.version += 1 }
+}
+
+pub fn Server.ask(mut s: Server, lane: str, request: str) {
+    let at = s.lanes.ensure(lane.clone(), Lane {})
+    s.lanes.with_value_mut(at) { mut l => l.requests.push(request.clone()) }
+    s.commit(lane, 1)
+}
+
+pub fn Server.elsewhere(mut s: Server, lane: str, at: i64) {
+    let i = s.lanes.ensure(lane.clone(), Lane {})
+    let name = "elsewhere${s.seq}"
+    s.lanes.with_value_mut(i) { mut l =>
+        l.user_at = at
+        l.messages.push(name.clone())
+        l.times.push(at)
+    }
+    s.commit(lane, 2, name)
+}
+
+pub fn Server.cancel(mut s: Server, lane: str, name: str) {
+    let i = s.lanes.ensure(lane.clone(), Lane {})
+    s.lanes.with_value_mut(i) { mut l => l.forget(name) }
+    s.runs.insert(name.clone(), 0)
+    s.commit(lane, 1)
+}
+
+pub fn Server.resolve(mut s: Server, lane: str) {
+    let i = s.lanes.ensure(lane.clone(), Lane {})
+    s.lanes.with_value_mut(i) { mut l => l.requests.clear() }
+    s.commit(lane, 1)
+}
+
+priv fn Server.descriptor(s: Server) -> str {
+    "{\"environmentId\":\"$ID\",\"label\":\"acacia\",\"serverVersion\":\"1.${s.version}\",\"orchestrationProtocolVersion\":2,\"databaseMigration\":${s.version},\"capabilities\":{\"wsAckWindow\":4}}"
+}
+
+priv fn Server.config(s: Server, now: i64) -> str {
+    "{\"environment\":${s.descriptor()},\"serverTime\":\"${stamp(now)}\",\"settings\":{\"theme\":\"dark\"},\"providers\":[{\"instanceId\":\"codex\",\"checkedAt\":\"$now\"}]}"
+}
+
+priv fn Server.picture(s: Server) -> str {
+    let rows = [s.row(lane) for lane in s.lanes.keys()]
+    "{\"schemaVersion\":1,\"snapshotSequence\":${s.seq},\"projects\":[{\"id\":\"p1\",\"title\":\"harbour\"}],\"threads\":[${std.text.join(rows, ",")}],\"archivedThreads\":[]}"
+}
+
+priv fn Server.subscribe_list(mut s: Server, i: u64, request: str, from: u64, far: bool) {
+    s.conns[i].list = request.clone()
+    s.conns[i].open_chunks = 0
+    s.conns[i].waiting.clear()
+    s.conns[i].told.clear()
+    if from == 0 || from < s.pruned || from > s.seq {
+        if from > 0 && far { return s.push_chunk(i, "[{\"kind\":\"snapshot-required\"}]") }
+        s.wholes += 1
+        for lane in s.lanes.keys() { s.conns[i].told.insert(lane.clone()) }
+        s.push_chunk(i, "[{\"kind\":\"snapshot\",\"snapshot\":${s.picture()}}]")
+    } else {
+        let latest: Map<str, u64> = Map.new()
+        for e in s.log { if e.seq > from { latest.insert(e.lane.clone(), e.seq) } }
+        let all = latest.entries()
+        all.sort_by { a, b => a.1.cmp(b.1) }
+        for e in all {
+            s.push_chunk(i, "[${s.updated(e.1, e.0)}]")
+            s.conns[i].told.insert(e.0.clone())
+        }
+    }
+    s.push_chunk(i, "[{\"kind\":\"synchronized\",\"throughSequence\":${s.seq}}]")
+}
+
+priv fn Server.apply(mut s: Server, id: str, payload: std.json.Cursor, now: i64) -> str fails { std.json.Bad } {
+    let kind = payload.str_or("type", "")?
+    let lane = payload.field("threadId")?.as_str()?
+    let said = ""
+    if s.lanes.get_view_str(lane) is .None { return failure("no such thread") }
+    let at = s.lanes.ensure(lane.clone(), Lane {})
+    if kind == "runtime-request.respond" {
+        let request = payload.field("requestId")?.as_str()?
+        let open = s.lanes.get_view_str(lane) is .Some(l) && l.requests.contains(request)
+        if !open { return failure("Runtime request $request is resolved") }
+        s.lanes.with_value_mut(at) { mut l => l.settle_request(request) }
+        s.runs.insert(request.clone(), (s.runs.get_cloned_str(request) ?? 0) + 1)
+    } else if kind == "message.dispatch" {
+        let name = payload.field("messageId")?.as_str()?
+        said = name.clone()
+        s.lanes.with_value_mut(at) { mut l =>
+            l.user_at = now
+            l.messages.push(name.clone())
+            l.times.push(now)
+        }
+        s.runs.insert(name.clone(), (s.runs.get_cloned_str(name) ?? 0) + 1)
+    } else {
+        s.lanes.with_value_mut(at) { mut l => l.settled = !l.settled }
+    }
+    s.effects.insert(id.clone(), (s.effects.get_cloned_str(id) ?? 0) + 1)
+    s.commit(lane, 2, said)
+    success("{\"sequence\":${s.seq}}")
+}
+
+priv fn Server.dispatch(mut s: Server, payload: std.json.Cursor, now: i64) -> str fails { std.json.Bad } {
+    let id = payload.field("commandId")?.as_str()?
+    if s.receipts.get_cloned_str(id) is .Some(old) {
+        s.resent += 1
+        return old
+    }
+    let exit = s.apply(id, payload, now)?
+    s.receipts.insert(id, exit.clone())
+    exit
+}
+
+priv fn Server.launch(mut s: Server, payload: std.json.Cursor, now: i64) -> str fails { std.json.Bad } {
+    let id = payload.field("commandId")?.as_str()?
+    let lane = payload.field("threadId")?.as_str()?
+    if s.launched.get_cloned_str(id) is .Some(seq) {
+        s.resent += 1
+        return success("{\"resumed\":true,\"sequence\":$seq}")
+    }
+    let name = payload.field("initialMessage")?.field("messageId")?.as_str()?
+    let at = s.lanes.ensure(lane.clone(), Lane {})
+    s.lanes.with_value_mut(at) { mut l =>
+        l.user_at = now
+        l.messages.push(name.clone())
+        l.times.push(now)
+    }
+    s.runs.insert(name.clone(), (s.runs.get_cloned_str(name) ?? 0) + 1)
+    s.effects.insert(id.clone(), (s.effects.get_cloned_str(id) ?? 0) + 1)
+    s.commit(lane, 3, name)
+    s.launched.insert(id, s.seq)
+    success("{\"resumed\":false,\"sequence\":${s.seq}}")
+}
+
+priv fn quoted(items: Vec<str>, extra: str) -> str { std.text.join(["{\"id\":\"$i\"$extra}" for i in items], ",") }
+
+priv fn Server.projection(s: Server, lane: str) -> str {
+    let .Some(l) = s.lanes.get_view_str(lane) else { return NOBODY }
+    let from = l.messages.len() - std.num.min(l.messages.len(), 10)
+    let messages = ["{\"id\":\"${l.messages[i]}\",\"createdBy\":\"user\",\"createdAt\":\"${stamp(l.times[i])}\"}" for i in from..l.messages.len()]
+    success("{\"projection\":{\"messages\":[${std.text.join(messages, ",")}],\"runtimeRequests\":[${quoted(l.requests, ",\"status\":\"pending\"")}]}}")
+}
+
+priv fn Server.serve(mut s: Server, i: u64, c: std.json.Cursor, now: i64) fails { std.json.Bad } {
+    let request = c.field("id")?.as_str()?
+    let payload = c.field("payload")?
+    let tag = c.field("tag")?.as_str()?
+    match tag {
+        "subscribeServerConfig" => {
+            let config = s.config(now)
+            let same = payload.str_or("knownConfigDigest", "")? == line.digest.of_config(config)?
+            let item = if same { "{\"type\":\"snapshotUnchanged\",\"serverTime\":\"${stamp(now)}\"}" } else { "{\"type\":\"snapshot\",\"config\":$config}" }
+            s.say(i, "{\"_tag\":\"Chunk\",\"requestId\":\"$request\",\"values\":[$item]}", 0)
+        }
+        "orchestration.subscribeShell" => s.subscribe_list(i, request, payload.u64_or("afterSequence", 0)?, payload.bool_or("httpSnapshotFallback", false)?)
+        "orchestration.subscribeThread" => s.follow(i, request, payload.field("threadId")?.as_str()?, payload.u64_or("afterSequence", 0)?)
+        "orchestration.dispatchCommand" => {
+            let exit = s.dispatch(payload, now)?
+            if s.dice.below(100) < s.crash_odds { s.crashing = true } else { s.exit(i, request, exit) }
+        }
+        "orchestration.launchThread" => {
+            let exit = s.launch(payload, now)?
+            if s.dice.below(100) < s.crash_odds { s.crashing = true } else { s.exit(i, request, exit) }
+        }
+        "orchestration.getThreadProjection" => s.exit(i, request, s.projection(payload.field("threadId")?.as_str()?))
+        "orchestration.getThreadTitles" => {
+            let lane = payload.field("threadIds")?.index(0)?.as_str()?
+            s.exit(i, request, success(if s.lanes.contains_str(lane) { "{\"$lane\":\"a title\"}" } else { "{}" }))
+        }
+        "a.stream" => {
+            s.streams += 1
+            if s.dying > 0 {
+                s.dying -= 1
+                s.exit(i, request, DIED)
+            } else { s.say(i, "{\"_tag\":\"Chunk\",\"requestId\":\"$request\",\"values\":[1]}", 0) }
+        }
+        _ => s.exit(i, request, success("{\"tag\":\"$tag\"}"))
+    }
+}
+
+priv fn Server.hear_text(mut s: Server, i: u64, text: str, now: i64) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    match c.field("_tag")?.as_str()? {
+        "Ping" => s.say(i, "{\"_tag\":\"Pong\"}", 0)
+        "Request" => s.serve(i, c, now)?
+        "Interrupt" => {
+            let request = c.field("requestId")?.as_str()?
+            if request == s.conns[i].list { s.conns[i].list = "" }
+            s.conns[i].sessions.retain { f => f.request != request }
+        }
+        "Ack" => {
+            if c.field("requestId")?.as_str()? != s.conns[i].list { return }
+            s.conns[i].open_chunks -= std.num.min(s.conns[i].open_chunks, 4)
+            let waiting = std.mem.take(mut s.conns[i].waiting)
+            for values in waiting { s.push_chunk(i, values) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Server.http(mut s: Server, i: u64, status: str, body: str, now: i64) {
+    let date = std.time.format_rfc3339(std.time.Timestamp { ns: now * 1_000_000 })
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month = months[(std.num.parse_u64(date[5..7]) ?? 1) - 1]
+    let said = "HTTP/1.1 $status\r\nDate: Thu, ${date[8..10]} $month ${date[..4]} ${date[11..19]} GMT\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    s.conns[i].out.push((0, std.bytes.of_str(said)))
+}
+
+priv fn header(lines: Vec<str>, name: str) -> str {
+    for l in lines {
+        let whole = l.clone()
+        if std.text.ascii_lower_str(whole).starts_with("$name:") { return whole[name.len() + 1..].trim() }
+    }
+    ""
+}
+
+pub fn sign(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x30, 0]
+    for half in [text.clone(), "$text again"] {
+        let n = std.crypto.sha256(half).to_vec()
+        n[0] = n[0] & 0x7f | 1
+        out.push_bytes([0x02, 32])
+        out.push_bytes(n)
+    }
+    out[1] = (out.len() - 2).to_u8()
+    out
+}
+
+priv fn decoded(part: str) -> str { std.text.from_utf8_lossy(std.enc.base64_decode_vec(part, .UrlNoPad) ?? []) }
+
+priv fn Server.check_proof(mut s: Server, proof: str, method: str, url: str, token: str, now: i64) -> str fails { std.json.Bad } {
+    let parts = proof.split(".")
+    if parts.len() != 3 { return "invalid_proof" }
+    let good = std.enc.base64_str(line.proof.flat(sign("${parts[0]}.${parts[1]}")) ?? [], .UrlNoPad)
+    if parts[2] != good { return "invalid_proof" }
+    let c = std.json.Cursor.new(decoded(parts[1]))
+    if c.field("htm")?.as_str()? != method || c.field("htu")?.as_str()? != url { return "request_mismatch" }
+    let ath = if token.is_empty() { "" } else { std.enc.base64_str(std.crypto.sha256(token), .UrlNoPad) }
+    if c.str_or("ath", "")? != ath { return "token_mismatch" }
+    let off = now / 1000 - c.field("iat")?.as_i64()?
+    if off > 300 || off < -300 { return "time_window" }
+    if !s.names.insert(c.field("jti")?.as_str()?) {
+        s.sins.push("a proof was used twice")
+        return "replay"
+    }
+    ""
+}
+
+priv fn Server.refuse(mut s: Server, i: u64, proof: str, session: str, now: i64) {
+    let a = if proof.is_empty() { "" } else { ",\"dpopFailureReason\":\"$proof\"" }
+    let b = if session.is_empty() { "" } else { ",\"credentialFailureReason\":\"$session\"" }
+    s.http(i, "401 Unauthorized", "{\"code\":\"auth_invalid\",\"reason\":\"invalid_credential\"$a$b}", now)
+}
+
+priv fn Server.hand_out(mut s: Server, i: u64, body: str, now: i64) {
+    let subject = std.url.query_param(body, "subject_token") ?? ""
+    let tls = s.conns[i].tls
+    let old = s.tokens.get_view_str(subject) is .Some(_)
+    if s.revoked || (!old && !s.codes.contains(subject)) { return s.refuse(i, "", if s.revoked { "session_revoked" } else { "" }, now) }
+    if old { s.renewals += 1 }
+    s.codes.retain { c => c != subject }
+    s.last_token += 1
+    let token = "sample-${s.last_token}"
+    let from_tls = if s.tokens.get_view_str(subject) is .Some(t) { t.tls } else { tls }
+    s.tokens.insert(token.clone(), Token { until: now + TOKEN_LASTS, tls: from_tls })
+    s.http(i, "200 OK", "{\"access_token\":\"$token\",\"token_type\":\"DPoP\",\"expires_in\":${TOKEN_LASTS / 1000}}", now)
+}
+
+priv fn Server.answer_http(mut s: Server, i: u64, head: str, body: str, now: i64) fails { std.json.Bad } {
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    let secret = header(lines, "authorization")
+    let proof = header(lines, "dpop")
+    if s.conns[i].stranger {
+        if !secret.is_empty() || !proof.is_empty() || !body.is_empty() { s.sins.push("a secret went to another computer") }
+        return s.http(i, "200 OK", "{\"environmentId\":\"stranger\",\"label\":\"printer\",\"serverVersion\":\"1.0\",\"orchestrationProtocolVersion\":2,\"capabilities\":{}}", now)
+    }
+    let path = first[1].split("?")[0]
+    if path == "/.well-known/t3/environment" { return s.http(i, "200 OK", s.descriptor(), now) }
+    let scheme = if s.conns[i].tls { "https" } else { "http" }
+    let url = "$scheme://${header(lines, "host")}$path"
+    let token = if secret.starts_with("DPoP ") { secret[5..].clone() } else { "" }
+    let wrong = s.check_proof(proof, first[0], url, token, now)?
+    if !wrong.is_empty() { return s.refuse(i, wrong, "", now) }
+    if path == "/oauth/token" { return s.hand_out(i, body, now) }
+    let .Some(held) = s.tokens.get_view_str(token) else { return s.refuse(i, "", "", now) }
+    if held.tls && !s.conns[i].tls { s.sins.push("a token from https went over plain http") }
+    if s.revoked { return s.refuse(i, "", "session_revoked", now) }
+    if now > held.until { return s.refuse(i, "", "session_expired", now) }
+    if path == "/api/orchestration/shell" {
+        s.pages += 1
+        return if s.seq == 0 || (s.slow && s.dice.below(30) == 0) { s.http(i, "500 Internal Server Error", "{}", now) } else { s.http(i, "200 OK", s.picture(), now) }
+    }
+    if path != "/ws" { return s.http(i, "200 OK", "{\"path\":\"$path\"}", now) }
+    let accept = std.enc.base64_str(std.crypto.sha1("${header(lines, "sec-websocket-key")}$MAGIC"), .Standard)
+    s.conns[i].upgraded = true
+    s.conns[i].out.push((0, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: $accept\r\n${if s.conns[i].folds { "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n" } else { "" }}\r\n")))
+}
+
+priv fn Server.next_http(mut s: Server, i: u64, now: i64) -> bool fails { std.json.Bad } {
+    let end = std.bytes.find(s.conns[i].held, 0, s.conns[i].held.len(), "\r\n\r\n")
+    if end == s.conns[i].held.len() { return false }
+    let head = std.text.from_utf8_lossy(s.conns[i].held.view_range(0, end))
+    let size = std.num.parse_u64(header(head.split("\r\n"), "content-length")) ?? 0
+    if s.conns[i].held.len() < end + 4 + size { return false }
+    let body = std.text.from_utf8_lossy(s.conns[i].held.view_range(end + 4, end + 4 + size))
+    s.conns[i].held.consume(end + 4 + size)
+    s.answer_http(i, head, body, now)?
+    true
+}
+
+priv fn Server.next_frame(mut s: Server, i: u64, now: i64) -> bool fails { std.json.Bad } {
+    let held = s.conns[i].held.view_of().to_vec()
+    if held.len() < 6 { return false }
+    let short = (held[1] & 0x7f).to_u64()
+    let from: u64 = if short < 126 { 2 } else if short == 126 { 4 } else { 10 }
+    if held.len() < from + 4 { return false }
+    let size = if short < 126 { short } else if short == 126 { std.bytes.load_u16_be(held, 2).to_u64() } else { std.bytes.load_u64_be(held, 2) }
+    if held.len() < from + 4 + size { return false }
+    let plain = [held[from + 4 + k] ^ held[from + k % 4] for k in 0..size]
+    s.conns[i].held.consume(from + 4 + size)
+    if held[0] == 0x81 { s.hear_text(i, std.text.from_utf8_lossy(plain), now)? }
+    true
+}
+
+pub fn Server.hear(mut s: Server, id: u64, bytes: [u8], now: i64) {
+    let .Some(i) = s.conns.find_index({ c => c.id == id }) else { return }
+    s.conns[i].held.push_bytes(bytes)
+    let more = true
+    while more && s.conns[i].end is .Open && !s.crashing {
+        let read = if s.conns[i].upgraded { try s.next_frame(i, now) } else { try s.next_http(i, now) }
+        let .Ok(found) = read else {
+            s.sins.push("the server could not read a message")
+            return
+        }
+        more = found
+    }
+}

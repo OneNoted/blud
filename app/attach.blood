@@ -188,6 +188,7 @@ pub struct Parcel {
     pub text: str = ""
     pub shots: Vec<Shot> = []
     pub fresh: bool = false
+    pub id: str = ""
 }
 
 pub fn size(bytes: u64) -> str {
@@ -522,7 +523,10 @@ priv fn fit_of(s: blud.State, w: f32, h: f32) -> Fit {
     Fit { w: std.num.max((w * s.pics.scale).round(), 1.0).to_u32(), h: std.num.max((h * s.pics.scale).round(), 1.0).to_u32() }
 }
 
-priv fn whole(s: blud.State) -> Fit { fit_of(s, std.num.max(s.w - 48.0, 64.0), std.num.max(s.h - 96.0, 64.0)) }
+priv fn whole(s: blud.State) -> Fit {
+    if s.hand.on { return fit_of(s, s.w * 1.6, s.h * 1.2) }
+    fit_of(s, std.num.max(s.w - 48.0, 64.0), std.num.max(s.h - 96.0, 64.0))
+}
 
 priv fn place(mut s: blud.State, shot: u64) {
     let .Some(at) = spot(s, shot) else { return }
@@ -632,6 +636,7 @@ pub fn learn(mut s: blud.State, move n: News) {
                 if shot_of(p.key) is .Some(id) && spot(s, id) is .None { return }
                 let had = s.pics.prints.get_cloned_str(p.key) ?? Print { used: s.pics.turn }
                 s.pics.prints.insert(p.key.clone(), Print { full: p.full, here: true, lost: false, ..had })
+                if s.hand.on { for i in 0..s.tiles.len() { if s.tiles[i].flow.learned(p.key, p.full.w, p.full.h) { s.tiles[i].fit(true) } } }
             }
             s.pics.fresh.push(move p)
         }
@@ -651,6 +656,10 @@ pub fn lose(mut s: blud.State, key: str, big: bool) {
 }
 
 priv fn fetch(mut s: blud.State, key: str, big: bool) {
+    if key.starts_with("https://") || key.starts_with("http://") {
+        let fit = if big { whole(s) } else { fit_of(s, HUNG, HIGH) }
+        return s.out.push(.Shot(.Get { key: key.clone(), path: key.clone(), fit, big }))
+    }
     let ticket = s.expect(.Asset { key: key.clone(), big })
     s.out.push(.Asset { ticket, file: key.clone() })
 }
@@ -658,8 +667,14 @@ priv fn fetch(mut s: blud.State, key: str, big: bool) {
 pub fn found(mut s: blud.State, key: str, big: bool, body: str) {
     let path = std.json.Cursor.new(body).str_or("relativeUrl", "") ?? ""
     if !path.starts_with("/api/") { return lose(mut s, key, big) }
-    let fit = if big { whole(s) } else { fit_of(s, HUNG, HIGH) }
+    let fit = if big { whole(s) } else if s.hand.on { fit_of(s, std.num.max(s.hand.w - blud.look.PAD * 2.0, HUNG), HAND_HIGH) } else { fit_of(s, HUNG, HIGH) }
     s.out.push(.Shot(.Get { key: key.clone(), path, fit, big }))
+}
+
+pub fn open_at(mut s: blud.State, key: str, name: str, at: str, full: Fit) {
+    shut(mut s)
+    s.pics.shown = .Some(Shown { key: key.clone(), name: name.clone(), full })
+    s.out.push(.Shot(.Get { key: key.clone(), path: at.clone(), fit: whole(s), big: true }))
 }
 
 pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) -> bool {
@@ -771,14 +786,22 @@ pub fn tend(mut s: blud.State) {
     }
     for f in s.pics.shelves { for x in f.shots { if x.far && x.kind is .Image && !want.contains(x.file) { want.push(x.file.clone()) } } }
     let turn = s.pics.turn
+    let known: Vec<(str, u32, u32)> = []
     for id in want {
         if s.pics.prints.index_of_str_opt(id) is .Some(i) {
             s.pics.prints.with_value_mut(i) { mut p => p.used = turn }
+            let p = s.pics.prints.values_view()[i]
+            if p.here && p.full.h > 0 { known.push((id.clone(), p.full.w, p.full.h)) }
             continue
         }
         s.pics.prints.insert(id.clone(), Print { used: turn })
         fetch(mut s, id, false)
     }
+    if s.hand.on { for i in 0..s.tiles.len() {
+        let new = false
+        for k in known { if s.tiles[i].flow.learned(k.0, k.1, k.2) { new = true } }
+        if new { s.tiles[i].fit(true) }
+    } }
     while s.pics.prints.len() > HELD {
         let oldest = ""
         let when = turn
@@ -1013,10 +1036,46 @@ pub fn shelf_print(mut p: ui.Picture, s: blud.State, home: str, x: f32, y: f32, 
     art
 }
 
-pub fn blud.transcript.Block.hang(mut b: blud.transcript.Block, files: Vec<blud.thread.Attached>, columns: u64) {
+const HAND_HIGH: f32 = 260.0
+const HAND_ROW: f32 = 110.0
+
+pub fn seats_in_hand(files: Vec<blud.thread.Attached>, room: f32, sizes: Vec<(str, u32, u32)>, scale: f32) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let shapes: Vec<(f32, f32)> = []
+    for f in files {
+        if !picture(f) { continue }
+        shapes.push(if sizes.find_index({ z => z.0 == f.id && z.1 > 0 && z.2 > 0 }) is .Some(k) { (sizes[k].1.to_f32(), sizes[k].2.to_f32()) } else { (0.0f32, 0.0f32) })
+    }
+    if shapes.len() == 1 {
+        let (w, h) = shapes[0]
+        if w <= 0.0 { return [ui.Rect { x: 0.0, y: 0.0, w: std.num.min(room, 200.0), h: 150.0 }] }
+        let by = std.num.min(std.num.min(room / w, HAND_HIGH / h), 1.0 / std.num.max(scale, 0.5))
+        return [ui.Rect { x: 0.0, y: 0.0, w: std.num.max((w * by).round(), 1.0), h: std.num.max((h * by).round(), 1.0) }]
+    }
+    let (x, y) = (0.0f32, 0.0f32)
+    for z in shapes {
+        let w = if z.0 <= 0.0 { HAND_ROW * 1.33 } else { std.num.clamp(HAND_ROW * z.0 / z.1, 60.0, room) }
+        if x > 0.0 && x + w > room {
+            x = 0.0
+            y += HAND_ROW + blud.look.GAP
+        }
+        out.push(ui.Rect { x, y, w: w.round(), h: HAND_ROW })
+        x += w.round() + blud.look.GAP
+    }
+    out
+}
+
+priv fn hand_rows(files: Vec<blud.thread.Attached>, room: f32, facts: blud.figures.Facts) -> u64 {
+    let low: f32 = 0.0
+    for r in seats_in_hand(files, room, facts.sizes, facts.scale) { low = std.num.max(low, r.y + r.h) }
+    if low <= 0.0 { 0 } else { ((low + 12.0) / blud.transcript.LINE).ceil().to_u64() }
+}
+
+pub fn blud.transcript.Block.hang(mut b: blud.transcript.Block, files: Vec<blud.thread.Attached>, columns: u64, facts: blud.figures.Facts) {
     let n: u64 = 0
     for f in files { if picture(f) { n += 1 } }
-    b.hung = rows_of(n, across(columns.to_f32() * blud.transcript.CELL, HUNG)) * ROWS
+    let room = columns.to_f32() * blud.transcript.CELL
+    b.hung = if facts.wide { hand_rows(files, room - blud.transcript.SAID, facts) } else { rows_of(n, across(room, HUNG)) * ROWS }
     b.chips = files.len() - n
     if b.hung + b.chips > 0 && b.lines == b.head() { b.lines += 1 }
     b.lines += b.hung + b.chips
@@ -1036,6 +1095,18 @@ pub fn hung_at(s: blud.State, t: blud.Tile, start: f32, room: f32) -> Vec<Hung> 
         if top > room || top + b.hung.to_f32() * line < 0.0 { continue }
         let n: u64 = 0
         let mine = b.body is .You(_)
+        if t.flow.facts.wide {
+            let files = blud.figures.hung_files(t.thread, b.key)
+            let seats = seats_in_hand(files, t.flow.columns.to_f32() * blud.transcript.CELL - blud.transcript.SAID, t.flow.facts.sizes, t.flow.facts.scale)
+            for f in files {
+                if !picture(f) || n >= seats.len() { continue }
+                let r = seats[n]
+                n += 1
+                let p = s.pics.prints.get_cloned_str(f.id) ?? Print {}
+                out.push(Hung { at: ui.Rect { x: blud.look.PAD + (if mine { blud.transcript.SAID } else { 0.0 }) + r.x, y: top + 6.0 + r.y, w: r.w, h: r.h }, key: f.id.clone(), name: f.name.clone(), image: p.image, lost: p.lost })
+            }
+            continue
+        }
         for f in blud.figures.hung_files(t.thread, b.key) {
             if !picture(f) { continue }
             let x = blud.look.PAD + (if mine { blud.transcript.SAID } else { 0.0 }) + (n % per).to_f32() * (HUNG + blud.look.GAP)

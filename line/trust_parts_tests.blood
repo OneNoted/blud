@@ -1,0 +1,113 @@
+namespace line
+
+test "a token that says it lasts for ever is refused or shortened, not a crash" {
+    for lasts in ["9223372036854775807", "9000000000000000", "1800000000000000"] {
+        let got = try line.pass.Pass.read("{\"access_token\":\"sample\",\"token_type\":\"DPoP\",\"expires_in\":$lasts}", false, 1_798_113_600_000)
+        assert !(got is .Ok(p) && p.until < 0)
+    }
+}
+
+test "dates at the edges are no crash" {
+    for text in ["Fri, 31 Dec 9999 23:59:59 GMT", "Sat, 01 Jan 0000 00:00:00 GMT", "Tue, 12 Apr 2262 23:47:17 GMT", "Mon, 01 Jan 1600 00:00:00 GMT"] { assert (line.proof.read_date(text) ?? 0) < 9_300_000_000_000 }
+    for text in ["9999-12-31T23:59:59.999Z", "0001-01-01T00:00:00Z", "2262-04-12T00:00:00+23:59"] { assert line.list.millis(text) < 9_300_000_000_000 }
+}
+
+test "an address in brackets carries nothing but an address" {
+    for text in ["http://[::1\r\nX: y]", "http://[::1%0d%0aX]", "http://[::1]\r\nX", "http://[v1.a\r\nb]", "http://[fe80::1%25eth0]", "http://[::1]x", "http://[::1]@a.example"] {
+        assert (try line.route.Address.read(text)) is .Err(_)
+    }
+    for text in ["blud://pair?id=x&to=http%3A%2F%2F%5B%3A%3A1%0D%0AX%3A%5D#token=abc", "blud://pair?id=x&to=https%3A%2F%2Fa.example%0D%0AX%3A1#token=abc", "https://APP.T3.CODES/pair#token=abc"] { assert (try line.pairing.read(text)) is .Err(_) }
+    assert line.pairing.read("https://APP.T3.CODES/pair?host=a.example#token=abc")?.addresses[0].host == "a.example"
+}
+
+test "a long way of writing an address is refused or written the way T3 writes it" {
+    let got = try line.route.Address.read("http://[FD7A:115C:A1E0:0:0:0:0:1]:3773")
+    assert !(got is .Ok(a) && a.origin() != "http://[fd7a:115c:a1e0::1]:3773")
+    assert line.route.Address.read("http://[fd7a:115c:a1e0::1]:3773")?.origin() == "http://[fd7a:115c:a1e0::1]:3773"
+}
+
+test "an answer in parts without an end is given up at the limit" {
+    let r = line.http.Reader.new(1_000)
+    r.take("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;")
+    let filler = "a".repeat(1_000_000)
+    let stopped = false
+    for _ in 0..8u64 {
+        r.take(filler)
+        if (try r.next()) is .Err(_) {
+            stopped = true
+            break
+        }
+    }
+    assert stopped
+}
+
+test "trailers without an end are given up at the limit" {
+    let r = line.http.Reader.new(1_000)
+    r.take("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
+    let filler = "x: y\r\n".repeat(100_000)
+    let stopped = false
+    for _ in 0..8u64 {
+        r.take(filler)
+        if (try r.next()) is .Err(_) {
+            stopped = true
+            break
+        }
+    }
+    assert stopped
+}
+
+priv fn nested(depth: u64, size: u64) -> str { "${"{\"a\":".repeat(depth)}\"${"x".repeat(size)}\"${"}".repeat(depth)}" }
+
+test "a nested config is not copied once for every level" {
+    let config = nested(100, 1_000_000)
+    let before = std.perf.heap_bytes()
+    let _ = line.digest.of_config(config)?
+    let spent = std.perf.heap_bytes() - before
+    assert spent < 30_000_000
+}
+
+priv fn removals(n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n * 80)
+    out.push_str("[")
+    for i in 0..n {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"kind\":\"project.removed\",\"sequence\":${i + 1},\"projectId\":\"p$i\"}")
+    }
+    out.push_str("]")
+    out.to_str() ?? ""
+}
+
+@budget(max_steps: 1_000_000_000)
+priv fn read_many(mut l: line.list.List, rows: str) -> u64 fails { std.json.Bad } { l.hear(rows, 0)?.rows.len() }
+
+@budget(max_steps: 25_000_000)
+priv fn read_few(mut l: line.list.List, rows: str) -> u64 fails { std.json.Bad } { l.hear(rows, 0)?.rows.len() }
+
+test "five hundred rows at once take no more than fifty thousand steps each" {
+    let l = line.list.List.new()
+    assert read_few(mut l, removals(500))? == 500
+}
+
+test "twenty thousand rows at once take no more than fifty thousand steps each" {
+    let l = line.list.List.new()
+    assert read_many(mut l, removals(20_000))? == 20_000
+}
+
+test "a packed page cannot grow past its limit by being packed in pieces" {
+    let one = std.compress.gzip.compress(std.Vec.zeroed_u8(600))
+    let both = one.clone()
+    both.push_bytes(one)
+    assert (try std.compress.gzip.decompress(both, 1_000)) is .Err(_)
+    assert std.compress.gzip.decompress(both, 1_200)?.len() == 1_200
+}
+
+test "an extension in a second header is seen" {
+    let nonce: [u8; 16] = b"the sample nonce"
+    let r = line.http.Reply { status: 101, headers: [("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), ("Sec-WebSocket-Extensions", "permessage-deflate"), ("Sec-WebSocket-Extensions", "x-other")] }
+    assert (try line.socket.Socket.open(r, nonce, 100)) is .Err(_)
+}
+
+test "showing a claim or a waiting item shows no token" {
+    let shown = std.text.show(line.proof.Claim { method: "GET", url: "https://a.example/ws" }.carrying("own-token"))
+    assert !shown.contains("own-token")
+}

@@ -1,0 +1,131 @@
+namespace line.digest
+
+const PASSING: [str; 5] = ["serverTime", "lastEventLoopStall", "environmentThemes", "usageLimitSources", "hostPressure"]
+const CATALOG: [str; 2] = ["slashCommands", "skills"]
+const PROVIDER_PASSING: [str; 2] = ["checkedAt", "loadedCatalogDigest"]
+const STAMPED: [str; 2] = ["usageLimits", "versionAdvisory"]
+
+@derive(Copy)
+priv enum Place { Config, Providers, Provider { catalogued: bool }, Stamped, Plain }
+
+priv fn among(words: [str], key: str) -> bool {
+    for w in words { if w == key { return true } }
+    false
+}
+
+priv fn Place.keeps(p: Place, key: str) -> bool {
+    match p {
+        .Config => !among(PASSING, key)
+        .Provider { catalogued } => !among(PROVIDER_PASSING, key) && !(catalogued && among(CATALOG, key))
+        .Stamped => key != "checkedAt"
+        _ => true
+    }
+}
+
+priv fn Place.inside(p: Place, key: str) -> Place {
+    if p is .Config && key == "providers" { return .Providers }
+    if p is .Provider { .. } && among(STAMPED, key) { return .Stamped }
+    .Plain
+}
+
+priv fn rank(c: u32) -> u32 { if c > 0xffff { 0xd800 + ((c - 0x10000) >> 10) } else { c } }
+
+priv fn order(a: str, b: str) -> Ordering {
+    let left = a.chars()
+    let right = b.chars()
+    loop {
+        let x = left.next()
+        let y = right.next()
+        let .Some(c) = x else { return if y is .None { .Equal } else { .Less } }
+        let .Some(d) = y else { return .Greater }
+        if c == d { continue }
+        let before = if rank(c) == rank(d) { c < d } else { rank(c) < rank(d) }
+        return if before { .Less } else { .Greater }
+    }
+}
+
+priv struct Entry {
+    key: str
+    key_from: u64
+    key_to: u64
+    from: u64
+    to: u64
+}
+
+priv fn push(mut out: std.bytes.Bytes, src: [u8], place: Place) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(src)
+    match c.kind()? {
+        .Object => push_object(mut out, src, place)?
+        .Array => {
+            let each = c
+            let first = true
+            out.push_str("[")
+            while each.next_elem()? is .Some(one) {
+                if !first { out.push_str(",") }
+                first = false
+                let inner: Place = if place is .Providers { .Provider { catalogued: one.get_field("catalogDigest")? is .Some(_) } } else { .Plain }
+                push(mut out, one.raw()?, inner)?
+            }
+            out.push_str("]")
+        }
+        _ => out.push_bytes(c.raw()?)
+    }
+}
+
+priv fn entries_of(src: [u8], place: Place) -> Vec<Entry> fails { std.json.Bad } {
+    let entries: Vec<Entry> = []
+    let each = std.json.Cursor.new(src)
+    let before: u64 = 0
+    loop {
+        let .Some(f) = each.next_field()? else { break }
+        let key = f.key_str()?
+        let key_size = f.key_raw.len()
+        let size = f.value.raw()?.len()
+        let to = each.offset()
+        let key_from = std.bytes.find_byte(src, before, to, '"') + 1
+        if place.keeps(key) { entries.push(Entry { key, key_from, key_to: key_from + key_size, from: to - size, to }) }
+        before = to
+    }
+    entries
+}
+
+priv fn push_object(mut out: std.bytes.Bytes, src: [u8], place: Place) fails { std.json.Bad } {
+    let entries = entries_of(src, place)?
+    entries.sort_by { a, b => order(a.key, b.key) }
+    let first = true
+    out.push_str("{")
+    for e in entries {
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("\"")
+        out.push_bytes(src[e.key_from..e.key_to])
+        out.push_str("\":")
+        push(mut out, src[e.from..e.to], place.inside(e.key))?
+    }
+    out.push_str("}")
+}
+
+priv fn hash(text: str) -> str {
+    let units: Vec<u8> = Vec.with_capacity(text.len() * 2)
+    for c in text.chars() {
+        if c > 0xffff {
+            units.push_u16_le((0xd800 + ((c - 0x10000) >> 10)).to_u16())
+            units.push_u16_le((0xdc00 + (c & 0x3ff)).to_u16())
+        } else {
+            units.push_u16_le(c.to_u16())
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_hex(std.hash.fnv1a(units), 16, .Lower)
+    out.to_str() ?? ""
+}
+
+priv fn digest(json: str, place: Place) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    push(mut out, json, place)?
+    hash(std.text.from_utf8_lossy(out))
+}
+
+pub fn of_value(json: str) -> str fails { std.json.Bad } { digest(json, .Plain)? }
+
+pub fn of_config(json: str) -> str fails { std.json.Bad } { digest(json, .Config)? }

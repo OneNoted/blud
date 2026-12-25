@@ -1,0 +1,80 @@
+namespace line.route
+
+priv fn at(text: str) -> Address fails { Odd } { Address.read(text)? }
+
+test "addresses are read strictly" {
+    assert at("http://192.168.1.5:3773")? == Address { host: "192.168.1.5", port: 3773, tls: false }
+    assert at(" HTTPS://Acacia.Example/ ")? == Address { host: "acacia.example", port: 443, tls: true }
+    assert at("https://a.example:443")?.origin() == "https://a.example" && at("http://[::1]:3773")?.authority() == "[::1]:3773"
+    for bad in [
+        "", "acacia", "ftp://a.example", "ws://a.example", "http://u:p@a.example", "http://@a.example", "http://a.example/x", "http://a.example/?x", "http://a.example#x",
+        "http://a.example:0", "http://a.example:70000", "http://a..b", "http://a.example.", "http://%61.example", "http://ä.example", "http://0x7f.1", "http://1.2.3", "http:///a", "http:a",
+        "http://a b", "javascript://a", "http://a\\b", "file:///etc/passwd",
+    ] { assert (try at(bad)) is .Err(_) }
+    assert (try at("http://${"a".repeat(400)}")) is .Err(_)
+}
+
+test "addresses are sorted by where they work" {
+    for near in ["http://192.168.1.5", "http://10.0.0.1", "http://172.16.0.1", "http://172.31.9.9", "http://127.0.0.1", "http://169.254.1.1", "http://acacia", "http://acacia.local", "http://[::1]", "http://[fd00::1]", "http://[fe80::1]"] {
+        assert at(near)?.reach() is .Near
+    }
+    for mesh in ["http://100.64.0.1", "http://100.127.255.1", "https://acacia.tail1234.ts.net", "http://[fd7a:115c:a1e0::1]"] { assert at(mesh)?.reach() is .Mesh }
+    for far in ["https://prod-1.example.com", "http://100.128.0.1", "http://172.32.0.1", "http://8.8.8.8", "http://[2001:db8::1]"] { assert at(far)?.reach() is .Far }
+}
+
+priv fn three() -> Routes fails { Odd } { Routes.of([at("https://tunnel.example")?, at("https://acacia.tail.ts.net")?, at("http://192.168.1.5:3773")?]) }
+
+test "direct ways go first, and the last good one right behind or before them" {
+    let r = three()?
+    assert r.order(.Local) == [2, 1, 0]
+    assert r.order(.Mobile) == [1, 0, 2]
+    r.worked(at("https://tunnel.example")?)
+    assert r.order(.Local) == [2, 0, 1]
+    assert r.order(.Mobile) == [0, 1, 2]
+    r.worked(at("https://acacia.tail.ts.net")?)
+    assert r.order(.Local) == [1, 2, 0]
+}
+
+test "a silent way waits behind the others until the network changes" {
+    let r = three()?
+    r.all[2].silent = true
+    assert r.order(.Local) == [1, 0, 2]
+    r.moved()
+    assert r.order(.Local) == [2, 1, 0]
+}
+
+priv fn round(mut r: Routes, plain: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    while r.next(.Local, plain) is .Some(a) { out.push(a.host.clone()) }
+    out
+}
+
+test "every way is tried once a round, plain ones only when they may be" {
+    let r = three()?
+    assert round(mut r, true) == ["192.168.1.5", "acacia.tail.ts.net", "tunnel.example"]
+    r.again()
+    assert round(mut r, false) == ["acacia.tail.ts.net", "tunnel.example"]
+    assert !r.waiting(false) && r.waiting(true) && r.usable(false) == 2 && r.usable(true) == 3
+    assert r.nearer(true) is .Some(a) && a.host == "192.168.1.5"
+    assert r.nearer(false) is .Some(b) && b.host == "acacia.tail.ts.net"
+    assert Routes.of([at("https://tunnel.example")?]).nearer(true) is .None
+}
+
+test "only https and this device itself are private" {
+    for good in ["https://tunnel.example", "http://127.0.0.1:3773", "http://[::1]:3773", "http://localhost:3773"] { assert at(good)?.is_private() }
+    for bad in ["http://192.168.1.5", "http://100.64.0.1", "http://acacia.tail1234.ts.net", "http://[fd7a:115c:a1e0::1]", "http://localhost.example"] { assert !at(bad)?.is_private() }
+}
+
+test "a checked address stays checked for an hour over https and for half a minute without it" {
+    let r = three()?
+    let far = at("https://tunnel.example")?
+    let near = at("http://192.168.1.5:3773")?
+    r.checked(far, 1_000)
+    r.checked(near, 1_000)
+    assert r.sure(far, 3_600_999) && !r.sure(far, 3_601_000) && r.sure(near, 30_999) && !r.sure(near, 31_000)
+    assert !r.sure(at("https://acacia.tail.ts.net")?, 1_000) && !r.sure(at("https://other.example")?, 1_000)
+    r.moved()
+    assert r.sure(far, 1_000) && !r.sure(near, 1_000)
+    r.doubt(far)
+    assert !r.sure(far, 1_000)
+}

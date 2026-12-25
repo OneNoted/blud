@@ -1,0 +1,111 @@
+namespace line.disk
+
+const MARK: [u8; 4] = b"BLUD"
+const HEAD: u64 = 16
+const LARGEST: u64 = 134_217_728
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Computer, List, Session, Outbox, Drafts, Front }
+
+@derive(Eq, Show)
+pub enum Opened { Nothing, Whole(Vec<u8>), Damaged, Newer(u8) }
+
+@derive(Eq, Show)
+pub struct Record {
+    pub version: u8
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct Log {
+    pub records: Vec<Record> = []
+    pub clean: bool = true
+}
+
+priv enum Found { Good { record: Record, end: u64 }, Bad }
+
+priv fn Kind.code(k: Kind) -> u8 {
+    match k {
+        .Computer => 1
+        .List => 2
+        .Session => 3
+        .Outbox => 4
+        .Drafts => 5
+        .Front => 6
+    }
+}
+
+priv fn Kind.folds(k: Kind) -> bool { k is .List | .Session }
+
+pub fn Kind.version(k: Kind) -> u8 {
+    match k {
+        .Computer | .List | .Session | .Outbox | .Drafts | .Front => 1
+    }
+}
+
+pub fn push(mut out: Vec<u8>, kind: Kind, version: u8, body: [u8]) {
+    let folded = kind.folds()
+    let kept: Vec<u8> = if folded { std.compress.deflate.deflate_level(body, 1) } else { body.to_vec() }
+    out.push_bytes(MARK)
+    out.push_byte(kind.code())
+    out.push_byte(version)
+    out.push_byte(if folded { 1 } else { 0 })
+    out.push_byte(0)
+    out.push_u32_le(kept.len().to_u32())
+    out.push_u32_le(std.hash.crc32c(kept))
+    out.push_bytes(kept)
+}
+
+pub fn seal(kind: Kind, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(HEAD + body.len())
+    push(mut out, kind, kind.version(), body)
+    out
+}
+
+priv fn read_at(raw: [u8], at: u64, kind: Kind) -> Found {
+    if raw.len() - at < HEAD || !raw[at..].starts_with(MARK) || raw[at + 4] != kind.code() { return .Bad }
+    let size = std.bytes.load_u32_le(raw, at + 8).to_u64()
+    let from = at + HEAD
+    if size > raw.len() - from { return .Bad }
+    let kept = raw[from..from + size]
+    if std.hash.crc32c(kept) != std.bytes.load_u32_le(raw, at + 12) { return .Bad }
+    let version = raw[at + 5]
+    if raw[at + 6] != 1 || version != kind.version() { return .Good { record: Record { version, body: kept.to_vec() }, end: from + size } }
+    let body = std.compress.deflate.inflate_raw(kept, LARGEST) ?? return .Bad
+    .Good { record: Record { version, body }, end: from + size }
+}
+
+pub fn open(kind: Kind, raw: [u8]) -> Opened {
+    if raw.len() == 0 { return .Nothing }
+    match move read_at(raw, 0, kind) {
+        .Bad => .Damaged
+        .Good { record, .. } => if record.version == kind.version() { .Whole(record.body) } else { .Newer(record.version) }
+    }
+}
+
+pub fn read_log(kind: Kind, raw: [u8]) -> Log {
+    let log = Log {}
+    let at: u64 = 0
+    while at < raw.len() {
+        match move read_at(raw, at, kind) {
+            .Good { record, end } => {
+                log.records.push(record)
+                at = end
+            }
+            .Bad => {
+                log.clean = false
+                at = std.bytes.find(raw, at + 1, raw.len(), MARK)
+            }
+        }
+    }
+    log
+}
+
+pub fn name(id: str) -> str {
+    let plain = !id.is_empty() && id.len() <= 80
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-') { plain = false }
+    }
+    if plain { id.clone() } else { "_${std.enc.hex_32(std.crypto.sha256(id))}" }
+}

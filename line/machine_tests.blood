@@ -1,0 +1,702 @@
+namespace line
+
+priv fn calm(seed: u64, minutes: i64 = 1, plain: bool = false) -> World {
+    let w = World.new(seed, 1, minutes, Faults { cuts: false, people: false, plain })
+    w.server.crash_odds = 0
+    w.server.slow = false
+    w
+}
+
+pub fn World.say(mut w: World, id: str, lane: str = "s1") fails { line.outbox.Unfit } {
+    let item = line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":\"$lane\",\"messageId\":\"m$id\",\"text\":\"hello\"}")?
+    w.devices[0].wrote.push(Wrote { id: id.clone(), lane: lane.clone(), kind: item.kind.clone(), wrote_at: w.now })
+    w.feed(0, .Order(.Write(move item)))
+}
+
+pub fn World.poke(mut w: World, move e: In, mut out: Vec<Out>) {
+    let now = Now { mono: w.now, wall: w.wall(0) }
+    w.devices[0].line.step(now, move e, mut out)
+}
+
+pub fn World.state(w: World, id: str) -> line.outbox.State fails { std.NotFound } {
+    let at = w.devices[0].wrote.find_index({ x => x.id == id }) ?? fail std.NotFound {}
+    w.devices[0].wrote[at].state.clone()
+}
+
+test "an app killed after any step sends what it saved, once" {
+    let steps: u64 = 0
+    for k in 0..200u64 {
+        let w = calm(3)
+        w.pass(5_000)
+        assert w.devices[0].status is .Live
+        w.say("one")?
+        w.say("two")?
+        let before = w.steps
+        while w.steps < before + k && w.next(20_000) {}
+        steps = w.steps - before
+        w.kill(0)
+        w.run()
+        w.judge()
+        assert std.text.join(w.bad, "\n") == ""
+        if steps < k { break }
+    }
+    assert steps > 8
+}
+
+priv fn hour_away(presence: Presence) -> World {
+    let w = calm(5, 100)
+    w.pass(5_000)
+    w.feed(0, .Presence(presence))
+    w.server.up = false
+    for conn in [c.id for c in w.server.conns] { w.hang_up(conn, false) }
+    w.devices[0].dials.clear()
+    w.pass(3_600_000)
+    w
+}
+
+test "a server that is away for an hour is asked patiently, and found again" {
+    let seen = hour_away(.Front)
+    assert seen.devices[0].dials.len() >= 100 && seen.devices[0].dials.len() <= 300
+    seen.server.up = true
+    seen.pass(62_000)
+    assert seen.devices[0].status is .Live
+    let hidden = hour_away(.Behind)
+    assert hidden.devices[0].dials.len() >= 100 && hidden.devices[0].dials.len() <= 260
+    assert hidden.devices[0].status is .Pausing { .. } | .Trying(_)
+    hidden.server.up = true
+    hidden.pass(62_000)
+    assert hidden.devices[0].status is .Live
+}
+
+test "a server that opens and drops at once is not hammered" {
+    let w = calm(6, 30)
+    let drops: u64 = 0
+    for _ in 0..6_000u64 {
+        w.pass(100)
+        if w.devices[0].status is .Live {
+            drops += 1
+            for conn in [c.id for c in w.server.conns] { w.hang_up(conn, false) }
+        }
+    }
+    assert drops > 5 && w.devices[0].dials.len() < 90
+}
+
+test "an idle hour in front costs a ping every five seconds, behind hardly anything" {
+    let w = calm(7, 200)
+    w.pass(5_000)
+    let before = w.steps
+    w.pass(3_600_000)
+    assert w.steps - before < 4_000
+    w.feed(0, .Presence(.Behind))
+    let quiet = w.steps
+    w.pass(3_600_000)
+    assert w.steps - quiet < 400 && w.devices[0].status is .Live
+    w.feed(0, .Presence(.Away))
+    let gone = w.steps
+    w.pass(3_600_000)
+    assert w.steps - gone < 5 && w.devices[0].status is .Off && w.devices[0].plugs.len() == 0
+}
+
+test "a phone in the pocket connects for what it still has to send, then leaves" {
+    let w = calm(8, 10)
+    w.pass(5_000)
+    w.feed(0, .Presence(.Away))
+    w.pass(5_000)
+    assert w.devices[0].plugs.len() == 0
+    w.say("late")?
+    w.pass(5_000)
+    assert w.state("late")? is .Done && w.devices[0].plugs.len() == 0
+}
+
+test "after an update of the server the list is read anew while the old one stays in sight" {
+    let w = calm(9, 10)
+    w.pass(5_000)
+    let shown = w.devices[0].picture.len()
+    for conn in [c.id for c in w.server.conns] { w.hang_up(conn, false) }
+    w.server.restart(true)
+    let least = shown
+    while !(w.devices[0].line.stamp.migration == 2 && w.devices[0].status is .Live) && w.next(120_000) { least = std.num.min(least, w.devices[0].picture.len()) }
+    assert w.devices[0].line.stamp == Stamp { server: "1.2", migration: 2 }
+    assert least == shown && w.devices[0].line.list.cursor == w.server.seq
+}
+
+test "a message meets a session that moved on, and waits for the user's word" {
+    let w = calm(10, 60)
+    w.pass(5_000)
+    w.vanish(0)
+    w.say("old")?
+    w.say("older", "s2")?
+    w.pass(600_000)
+    w.server.elsewhere("s1", w.server_wall())
+    w.connect(0, 0)
+    let by = w.now + 5_000
+    while (w.state("old")? is .Written || !(w.state("older")? is .Done)) && w.next(by) {}
+    assert w.state("old")? == .Held(.MovedOn)
+    assert w.state("older")? == .Done
+    w.feed(0, .Order(.Confirm("old")))
+    w.pass(2_000)
+    assert w.state("old")? is .Done
+}
+
+test "two messages written away from the network go one after the other, the first does not hold the second" {
+    let w = calm(11, 60)
+    w.pass(5_000)
+    w.vanish(0)
+    w.say("first")?
+    w.say("second")?
+    w.pass(600_000)
+    w.connect(0, 0)
+    w.pass(3_000)
+    assert w.state("first")? is .Done && w.state("second")? is .Done
+}
+
+test "a wrong clock is corrected from what the server says" {
+    for off in [-3_600_000i64, 900_000, 86_400_000 * 40] {
+        let w = calm(12)
+        w.devices[0].jump = off
+        w.kill(0)
+        w.pass(5_000)
+        assert w.devices[0].status is .Live
+        assert w.devices[0].line.computer.ahead + off < 2_000 && w.devices[0].line.computer.ahead + off > -2_000
+    }
+}
+
+test "a sign-in renews itself on the open socket" {
+    let w = calm(13, 30)
+    w.pass(5_000)
+    w.pass(1_200_000)
+    assert w.server.renewals >= 5 && w.conns < 15 && w.devices[0].status is .Live
+}
+
+test "a revoked sign-in stops everything until it is paired again, and keeps what was unsent" {
+    let w = calm(14, 60)
+    w.pass(5_000)
+    w.server.revoked = true
+    for conn in [c.id for c in w.server.conns] { w.hang_up(conn, false) }
+    w.pass(1_500)
+    w.say("kept")?
+    assert w.devices[0].status == .Stuck(.SignedOut)
+    let sockets = w.conns
+    w.server.revoked = false
+    w.pass(400)
+    assert w.conns == sockets
+    w.pass(5_000)
+    assert w.devices[0].status is .Live && w.state("kept")? is .Done
+}
+
+test "a sign-in made over https is not used at home without it" {
+    let w = calm(15, 60)
+    let out: Vec<Out> = []
+    w.devices[0].life += 1
+    w.devices[0].plugs.clear()
+    w.devices[0].line = w.boot(Computer.invited(invite_to([HOME, TUNNEL])), [], [], mut out)
+    w.connect(0, 1)
+    w.feed(0, .Presence(.Front))
+    w.pass(5_000)
+    assert w.devices[0].status is .Live && w.server.conns.all({ c => c.tls })
+    w.connect(0, 0)
+    w.pass(10_000)
+    assert w.devices[0].status is .Live && w.server.conns.all({ c => c.tls }) && w.server.sins == []
+}
+
+test "another computer at the same address learns nothing" {
+    let w = calm(16, 60, true)
+    w.pass(5_000)
+    w.connect(0, 2)
+    w.pass(5_000)
+    assert w.devices[0].status is .Live && w.server.sins == []
+    assert w.server.conns.any({ c => !c.stranger })
+}
+
+priv fn secret() -> Vec<(str, line.secret.Secret)> { [("", line.secret.Secret.new("sample"))] }
+
+priv fn told_secret(ticket: u64) -> In { .Order(.Tell { ticket, session: "s1", item: "i", values: secret() }) }
+
+test "a secret goes over a safe way or not at all, and never waits" {
+    let plain = calm(17, 60, true)
+    plain.pass(5_000)
+    let out: Vec<Out> = []
+    plain.poke(told_secret(4), mut out)
+    assert out.any({ o => o is .Note(.Unsafe(4)) }) && !out.any({ o => o is .Write { .. } })
+    let w = calm(17, 60)
+    w.pass(5_000)
+    out.clear()
+    w.poke(told_secret(5), mut out)
+    assert out.any({ o => o is .Write { .. } }) && !out.any({ o => o is .Append { .. } | .Keep { .. } })
+    w.poke(.Network(.None), mut out)
+    w.poke(.Closed(w.devices[0].line.main), mut out)
+    w.poke(told_secret(6), mut out)
+    assert out.any({ o => o is .Note(.Unanswered(6)) })
+}
+
+priv fn seen_in(i: line.outbox.Item, value: str) -> line.outbox.Found fails { std.json.Bad } { find(i, value, { id => id == "mine" })? }
+
+test "a lookup knows when it could not see far enough back" {
+    let item = line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"c\",\"threadId\":\"s\",\"messageId\":\"m\"}")?
+    item.flown_at = 1_798_113_600_000
+    item.doubt = true
+    let old = "{\"id\":\"a\",\"createdBy\":\"user\",\"createdAt\":\"2026-12-24T11:00:00.000Z\"}"
+    let new = "{\"id\":\"b\",\"createdBy\":\"agent\",\"createdAt\":\"2026-12-24T13:00:00.000Z\"}"
+    assert seen_in(item, "{\"messages\":[$old,$new]}")? is .Missing { others_at: 1_798_110_000_000 }
+    assert seen_in(item, "{\"messages\":[]}")? is .Missing { others_at: 0 }
+    assert seen_in(item, "{\"projection\":{\"messages\":[$new]}}")? is .Unclear
+    assert seen_in(item, "{\"projection\":{\"messages\":[$new,{\"id\":\"m\",\"createdAt\":\"2026-12-24T12:00:01.000Z\"}]}}")? is .There
+    assert (try seen_in(item, "{}")) is .Err(_)
+    let own = "{\"id\":\"mine\",\"createdBy\":\"user\",\"createdAt\":\"2026-12-24T13:00:00.000Z\"}"
+    assert seen_in(item, "{\"messages\":[$own]}")? is .Unclear
+    item.doubt = false
+    assert seen_in(item, "{\"messages\":[$own]}")? is .Missing { others_at: 0 } && seen_in(item, "{\"messages\":[$new]}")? is .Unclear
+    item.after = 1_798_113_600_000
+    assert seen_in(item, "{\"messages\":[$new]}")? is .Unclear
+    assert seen_in(item, "{\"messages\":[$own,${own.replace("mine", "other")}]}")? is .Missing { others_at: 1_798_117_200_000 }
+}
+
+test "a phone that came home over the tunnel finds the short way" {
+    let w = calm(18, 60)
+    w.pass(5_000)
+    w.devices[0].line.pipes[0].address = line.route.Address.read(TUNNEL)?
+    let long_way = w.devices[0].line.main
+    w.pass(50_000)
+    assert w.devices[0].line.main == long_way
+    w.pass(12_000)
+    assert w.devices[0].line.main != long_way && w.devices[0].status is .Live
+    let short_way = w.devices[0].line.main
+    w.pass(300_000)
+    assert w.devices[0].line.main == short_way
+}
+
+test "a link for another computer changes nothing" {
+    let w = calm(19, 60)
+    w.pass(5_000)
+    let other = w.invite()
+    other.environment = "another"
+    let out: Vec<Out> = []
+    w.poke(.Order(.Pair(other)), mut out)
+    assert out.any({ o => o is .Note(.WrongInvite) }) && w.devices[0].line.status() is .Live
+}
+
+test "a link that was used already does not cost the sign-in that works" {
+    let w = calm(19, 60)
+    w.pass(5_000)
+    let stale = w.invite()
+    stale.code = "used-up"
+    w.feed(0, .Order(.Pair(stale)))
+    w.pass(5_000)
+    assert w.devices[0].line.status() is .Live && w.devices[0].line.computer.login is .Pass(_)
+    let fresh = w.invite()
+    fresh.code = "another-code"
+    w.server.codes.push(fresh.code.clone())
+    w.feed(0, .Order(.Pair(fresh)))
+    w.pass(5_000)
+    assert w.devices[0].line.status() is .Live && !w.server.codes.contains("another-code")
+}
+
+test "addresses a computer tells about itself are kept once" {
+    let w = calm(20, 60)
+    w.pass(5_000)
+    let before = w.devices[0].line.computer.routes.all.len()
+    let new = line.route.Address { host: "blud-1.example.com", port: 443, tls: true }
+    w.feed(0, .Order(.Learn([new.clone(), new.clone()])))
+    w.pass(1_000)
+    assert w.devices[0].line.computer.routes.all.len() == before + 1 && w.devices[0].line.status() is .Live
+    w.kill(0)
+    w.pass(1_000)
+    assert w.devices[0].line.computer.routes.all.any({ r => r.address == new })
+}
+
+test "a screen that comes back is told everything again" {
+    let w = calm(21, 60)
+    w.pass(5_000)
+    let all: Vec<Note> = []
+    w.devices[0].line.recap(mut all)
+    assert all.any({ n => n is .Rows { reset, rows } && reset && !rows.is_empty() }) && all.any({ n => n is .Config(_) }) && all.any({ n => n is .Status(.Live) })
+}
+
+priv fn dialed(out: Vec<Out>) -> u64 {
+    let last: u64 = 0
+    for o in out { if o is .Dial { pipe, .. } { last = pipe } }
+    last
+}
+
+priv fn dials(out: Vec<Out>) -> u64 { [o is .Dial { .. } for o in out if o is .Dial { .. }].len() }
+
+priv fn closed(out: Vec<Out>, n: u64) -> bool { out.any({ o => o is .Close(pipe) && pipe == n }) }
+
+priv fn unanswered(out: Vec<Out>) -> bool { out.any({ o => o is .Note(.Unanswered(9)) }) }
+
+priv fn asks_page(method: str, body: Vec<u8>) -> In { .Order(.Fetch(Errand { ticket: 9, method: method.clone(), path: "/x", body: body.clone() })) }
+
+const PONG: [u8; 2] = [0x8a, 0x00]
+
+pub fn World.sign_all(mut w: World, mut out: Vec<Out>) {
+    let asked: Vec<(u64, str)> = []
+    for o in out { if o is .Sign { id, text } { asked.push((id, text.clone())) } }
+    out.clear()
+    for a in asked { w.poke(.Signed { id: a.0, der: line.mock.sign(a.1) }, mut out) }
+}
+
+pub fn World.fetches(mut w: World, method: str, body: Vec<u8>) -> u64 {
+    let out: Vec<Out> = []
+    w.poke(asks_page(method, body), mut out)
+    let n = dialed(out)
+    w.poke(.Opened(n), mut out)
+    w.sign_all(mut out)
+    n
+}
+
+test "a long upload lives as long as it moves" {
+    let w = calm(20, 60)
+    w.pass(5_000)
+    let out: Vec<Out> = []
+    let n = w.fetches("PUT", [1, 2, 3])
+    for _ in 0..30u64 {
+        w.now += 4_000
+        w.poke(.Heard { pipe: w.devices[0].line.main, bytes: PONG.to_vec() }, mut out)
+        w.poke(.Sent(n), mut out)
+    }
+    assert !closed(out, n) && !unanswered(out)
+    w.poke(.Heard { pipe: n, bytes: b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok" }, mut out)
+    assert out.any({ o => o is .Note(.Fetched { ticket: 9, status: 201, body, .. }) && body == b"ok" })
+}
+
+test "a silent upload is given up after a minute, a silent page is asked for twice more" {
+    for body in [b"abc".to_vec(), []] {
+        let w = calm(21, 60)
+        w.pass(5_000)
+        let n = w.fetches(if body.is_empty() { "GET" } else { "PUT" }, body)
+        let out: Vec<Out> = []
+        for _ in 0..12u64 {
+            w.now += 5_000
+            w.poke(.Heard { pipe: w.devices[0].line.main, bytes: PONG.to_vec() }, mut out)
+            if w.now < 5_000 + (if body.is_empty() { 15_000i64 } else { 60_000 }) { assert !closed(out, n) }
+        }
+        assert closed(out, n) && unanswered(out) && dials(out) == (if body.is_empty() { 2u64 } else { 0u64 })
+    }
+}
+
+test "an errand ends with the connection it was started beside" {
+    let w = calm(27, 60)
+    w.pass(5_000)
+    let n = w.fetches("PUT", [1])
+    let out: Vec<Out> = []
+    w.poke(.Closed(w.devices[0].line.main), mut out)
+    assert closed(out, n) && unanswered(out)
+}
+
+test "a page that arrives damaged is not passed on as an empty one" {
+    let w = calm(22, 60)
+    w.pass(5_000)
+    let n = w.fetches("GET", [])
+    let out: Vec<Out> = []
+    w.poke(.Heard { pipe: n, bytes: b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nno" }, mut out)
+    assert unanswered(out)
+}
+
+test "a request that would break its own line is not made" {
+    let w = calm(23, 60)
+    w.pass(5_000)
+    for path in ["", "x", "https://a.example/", "/a\r\nHost: b", "/å"] {
+        let out: Vec<Out> = []
+        w.poke(.Order(.Fetch(Errand { ticket: 9, path: path.clone() })), mut out)
+        assert unanswered(out) && dialed(out) == 0
+    }
+}
+
+test "a device that lost its key says so instead of signing on and on" {
+    let w = calm(24, 60)
+    w.keyless = true
+    w.pass(30_000)
+    assert w.devices[0].status == .Stuck(.NoKey) && w.devices[0].line.last_signature == 3
+    w.keyless = false
+    w.feed(0, .Presence(.Behind))
+    w.feed(0, .Presence(.Front))
+    w.pass(5_000)
+    assert w.devices[0].status is .Live
+}
+
+test "a session that keeps losing its thread is asked for in whole texts" {
+    let w = calm(25, 60)
+    w.pass(5_000)
+    for n in 0..4u64 {
+        w.feed(0, .Order(.Watch { session: "s1", cursor: 0, stamp: Stamp {} }))
+        assert session_request(w.devices[0].line.watched[0]).contains("acceptTextDeltas") == (n < 2)
+    }
+    w.feed(0, .Order(.Leave("s1")))
+    w.feed(0, .Order(.Watch { session: "s1", cursor: 0, stamp: Stamp {} }))
+    assert session_request(w.devices[0].line.watched[0]).contains("acceptTextDeltas")
+}
+
+test "a stream that dies is opened again after a rest, a few times" {
+    for dying in [2u64, 3] {
+        let w = calm(26, 60)
+        w.pass(5_000)
+        w.server.dying = dying
+        w.feed(0, .Order(.Hold { id: 3, tag: "a.stream", payload: "{}" }))
+        w.pass(900)
+        assert w.server.dying == dying - 1
+        w.pass(10_000)
+        let holds = w.devices[0].line.holds.len()
+        assert w.server.dying == 0 && holds == (if dying == 2 { 1u64 } else { 0u64 })
+    }
+}
+
+test "after a restart the app can show what is unsent, and what only a newer blud can send" {
+    let w = calm(28, 60, true)
+    w.pass(5_000)
+    assert w.devices[0].line.way() is .Some(way) && way.origin() == "http://192.168.1.5:3773"
+    w.vanish(0)
+    w.say("kept")?
+    w.pass(1_000)
+    line.disk.push(mut w.devices[0].outbox, .Outbox, 9, "from the future")
+    w.kill(0)
+    assert w.devices[0].line.way() is .None && w.devices[0].line.from_newer() == 1
+    assert w.devices[0].line.item("kept") is .Some(item) && item.payload.contains("hello")
+    w.pass(5_000)
+    assert w.state("kept")? is .Done && w.devices[0].line.item("kept") is .None
+}
+
+pub fn World.fall_silent(mut w: World) { for conn in [c.id for c in w.server.conns] { w.hang_up(conn, true) } }
+
+test "a socket that falls silent is replaced within seconds, and kept until then" {
+    let w = calm(29, 60)
+    w.pass(5_000)
+    let old = w.devices[0].line.main
+    let from = w.now
+    w.fall_silent()
+    while w.devices[0].line.main == old && w.next(from + 20_000) { assert w.devices[0].status is .Live | .Unsure }
+    assert w.now - from < 8_000 && w.devices[0].status is .Live
+}
+
+test "a silent socket is not believed in for long when nothing else answers" {
+    let w = calm(30, 60)
+    w.pass(5_000)
+    w.server.up = false
+    w.fall_silent()
+    w.pass(10_000)
+    assert w.devices[0].status is .Unsure
+    w.pass(12_000)
+    assert w.devices[0].status is .Connecting | .Trying(_) | .Pausing { .. } && w.devices[0].line.main == 0
+}
+
+test "own messages never make a session look moved on, whatever the clock does" {
+    for jump in [0i64, -7_200_000, 7_200_000] {
+        let w = calm(31, 90)
+        w.pass(5_000)
+        w.devices[0].jump = jump
+        w.say("first")?
+        w.pass(3_000)
+        assert w.state("first")? is .Done
+        w.vanish(0)
+        w.say("second")?
+        w.pass(600_000)
+        w.connect(0, 0)
+        w.pass(3_000)
+        assert w.state("second")? is .Done
+    }
+}
+
+test "a tidy-up of mine does not hide what someone else wrote" {
+    let w = calm(32, 90)
+    w.pass(5_000)
+    w.vanish(0)
+    w.say("old")?
+    w.pass(600_000)
+    w.server.elsewhere("s1", w.server_wall())
+    let settle = line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"thread.settle\",\"commandId\":\"tidy\",\"threadId\":\"s1\"}")?
+    let _ = w.devices[0].line.box.write(settle, 0, 0)
+    w.devices[0].line.box.items.swap(0, 1)
+    w.connect(0, 0)
+    let by = w.now + 5_000
+    while w.state("old")? is .Written && w.next(by) {}
+    assert w.state("old")? == .Held(.MovedOn)
+}
+
+test "an app killed a second after its message landed still knows whose it was" {
+    let w = calm(33, 90)
+    w.pass(5_000)
+    w.say("first")?
+    while !(w.state("first")? is .Done) && w.next(20_000) {}
+    w.pass(1_000)
+    w.vanish(0)
+    w.kill(0)
+    w.vanish(0)
+    w.say("second")?
+    w.pass(600_000)
+    w.connect(0, 0)
+    w.pass(3_000)
+    assert w.state("second")? is .Done
+}
+
+test "on mobile data the address at home does not stand in the way" {
+    let w = calm(34, 60, true)
+    w.pass(5_000)
+    w.server.up = false
+    w.connect(0, 1)
+    w.pass(4_000)
+    let home = [p.born for p in w.devices[0].line.pipes if p.talks() && p.address.reach() is .Near && p.network % 10 == 1]
+    for born in home { assert w.now - born <= 2_500 }
+    w.server.up = true
+    w.pass(12_000)
+    assert w.devices[0].status is .Live
+}
+
+test "an answer from the old network vouches for no address on the new one" {
+    for moves in [false, true] {
+        let w = calm(35, 60, true)
+        w.pass(60_000)
+        let main = w.devices[0].line.main
+        let home = w.devices[0].line.pipes[0].address.clone()
+        let out: Vec<Out> = []
+        if moves { w.poke(.Network(.Some(Network { id: 92, kind: .Local })), mut out) }
+        assert !w.devices[0].line.computer.routes.sure(home, w.now)
+        assert recognise(mut w.devices[0].line, main, Descriptor { id: line.mock.ID, name: "acacia", protocol: 2 }, mut out)
+        assert w.devices[0].line.computer.routes.sure(home, w.now) != moves
+    }
+}
+
+test "a better way does not cut off what the computer is still working on" {
+    for asked_late in [false, true] {
+        let w = calm(36, 60)
+        w.pass(5_000)
+        w.devices[0].line.pipes[0].address = line.route.Address.read(TUNNEL)?
+        let long_way = w.devices[0].line.main
+        if asked_late { while w.devices[0].line.pipes.len() == 1 && w.next(100_000) {} } else { w.pass(40_000) }
+        w.server.busy_for = 30_000
+        w.say("slow")?
+        w.pass(29_000)
+        assert w.devices[0].line.main == long_way && w.state("slow")? is .Flying
+        w.server.busy_for = 0
+        w.pass(100_000)
+        assert w.state("slow")? is .Done && w.devices[0].line.main != long_way && w.server.resent == 0
+    }
+}
+
+test "an alarm that rings too early is set again" {
+    let w = calm(37, 60)
+    w.pass(5_000)
+    let out: Vec<Out> = []
+    w.poke(.Tick, mut out)
+    assert out.any({ o => o is .Alarm(at) && at > w.now })
+    out.clear()
+    w.poke(.Tick, mut out)
+    assert out.any({ o => o is .Alarm(at) && at > w.now })
+}
+
+test "a clock over plain http is followed for hours, not for days" {
+    for off in [3_600_000i64, 86_400_000 * 40] {
+        let w = calm(38, 1, true)
+        w.devices[0].jump = off
+        w.kill(0)
+        w.pass(5_000)
+        assert (w.devices[0].status is .Live) == (off == 3_600_000)
+        assert w.devices[0].line.computer.ahead > -50_400_001
+    }
+}
+
+test "over a relayed way the list comes as one packed page, and only changes come after it" {
+    let w = calm(22, 60)
+    let out: Vec<Out> = []
+    w.devices[0].life += 1
+    w.devices[0].plugs.clear()
+    w.devices[0].line = w.boot(Computer.invited(w.invite()), [], [], mut out)
+    w.server.pages = 0
+    w.server.wholes = 0
+    w.connect(0, 1)
+    w.feed(0, .Presence(.Front))
+    w.pass(5_000)
+    assert w.devices[0].status is .Live && w.server.conns.all({ c => c.tls }) && !w.devices[0].line.folds()
+    assert w.server.pages >= 1 && w.server.wholes == 0
+    w.server.clean_log()
+    w.server.commit("s1", 1)
+    for conn in [c.id for c in w.server.conns] { w.hang_up(conn, false) }
+    w.server.clean_log()
+    let before = w.server.pages
+    w.pass(10_000)
+    assert w.devices[0].status is .Live && w.server.pages > before && w.server.wholes == 0
+}
+
+test "an update of the server read over a relayed way costs one more page" {
+    let w = calm(23, 60)
+    w.connect(0, 1)
+    w.pass(8_000)
+    w.server.pages = 0
+    w.server.wholes = 0
+    w.server.restart(true)
+    for conn in [c.id for c in w.server.conns] { w.hang_up(conn, false) }
+    w.pass(10_000)
+    assert w.devices[0].status == .Live
+    assert w.server.wholes == 0
+    assert w.server.pages >= 1
+    assert w.server.pages <= 3
+}
+
+test "how old the stored things are is never more than minutes wrong" {
+    let w = calm(24, 60)
+    w.pass(400_000)
+    let last = w.devices[0].line.now.wall
+    w.kill(0)
+    w.connect(0, 0)
+    assert w.devices[0].line.computer.seen > last - 180_000
+}
+
+test "a clock that is set while the app runs changes no age and no request" {
+    for off in [-86_400_000i64, 86_400_000] {
+        let w = calm(39, 60)
+        w.pass(5_000)
+        w.devices[0].jump = off
+        w.pass(1_000)
+        assert w.devices[0].line.computer.ahead == -off
+        w.say("one")?
+        w.pass(2_000)
+        assert w.state("one")? is .Done
+        w.vanish(0)
+        w.kill(0)
+        w.pass(1_000)
+        assert w.devices[0].status is .Live && w.devices[0].line.computer.ahead == -off
+    }
+}
+
+test "after an update of the server no session goes on from its old place, on whatever socket" {
+    let w = calm(40, 60)
+    w.pass(5_000)
+    w.open(0, "s1")
+    w.pass(1_000)
+    let asked: u64 = 0
+    for n in 1..100u64 { if w.devices[0].line.pipes[0].talk.goes_on(n) { asked = n } }
+    assert asked > 2 && w.devices[0].line.pipes[0].talk.asked(.Session("s1"))
+    w.devices[0].line.pipes[0].address = line.route.Address.read(TUNNEL)?
+    w.server.version += 1
+    let old = w.devices[0].line.main
+    while w.devices[0].line.pipes.len() == 1 && w.next(100_000) {}
+    w.devices[0].line.list.forget_place()
+    while w.devices[0].line.stamp.migration < 2 && w.next(100_000) {}
+    assert w.devices[0].line.pipes.any({ p => p.n == old })
+    assert w.devices[0].line.stamp.migration == 2
+    for p in w.devices[0].line.pipes { assert p.n != old || !p.talk.goes_on(asked) }
+    w.pass(5_000)
+    w.judge_session(0)
+    assert w.bad == []
+}
+
+test "a run that must happen once is never asked for again, whatever becomes of its line" {
+    for silent in [false, true] {
+        let w = calm(29, 60)
+        w.pass(5_000)
+        w.feed(0, .Order(.Hold { id: 3, tag: "a.stream", payload: "{}", once: true }))
+        w.pass(1_000)
+        assert w.server.streams == 1 && w.devices[0].line.holds.len() == 1
+        w.feed(0, .Presence(.Behind))
+        w.feed(0, .Presence(.Front))
+        w.pass(1_000)
+        assert w.server.streams == 1
+        for conn in [c.id for c in w.server.conns] { w.hang_up(conn, silent) }
+        w.pass(60_000)
+        assert w.server.streams == 1 && w.devices[0].line.holds.is_empty() && w.devices[0].status is .Live
+    }
+    let w = calm(30, 60)
+    w.pass(5_000)
+    w.server.dying = 1
+    w.feed(0, .Order(.Hold { id: 4, tag: "a.stream", payload: "{}", once: true }))
+    w.pass(20_000)
+    assert w.server.streams == 1 && w.devices[0].line.holds.is_empty()
+}

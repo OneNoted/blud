@@ -1,0 +1,115 @@
+namespace droid.core
+
+const GLANCE: str = "orchestration.subscribeThread"
+const GLANCE_AGAIN: i64 = 30_000
+const GLANCE_SOON: i64 = 2_000
+const UNSURE: i64 = 3_000
+
+priv struct Glance {
+    id: u64
+    session: str
+    payload: str
+    known: i64 = 0
+    asked_at: i64 = 0
+    request: str = ""
+    opened: bool = false
+    asks: bool = false
+    held: bool = false
+    next: i64 = 0
+}
+
+pub fn Host.glance(mut h: Host, id: u64, tag: str, payload: str) {
+    let session = if tag == GLANCE { std.json.Cursor.new(payload).str_or("threadId", "") ?? "" } else { "" }
+    if session == "" { return h.take(.Order(.Hold { id, tag: tag.clone(), payload: payload.clone() })) }
+    let again = h.glances.any { g => g.id == id }
+    h.glances.retain { g => g.id != id }
+    h.glances.push(Glance { id, session: session.clone(), payload: payload.clone(), opened: again, request: h.bell.request(session), next: if again { h.now.mono + GLANCE_SOON } else { 0 } })
+    if !again { h.out.push(.Load(session)) }
+}
+
+pub fn Host.look_away(mut h: Host, id: u64) {
+    h.glances.retain { g => g.id != id }
+    h.take(.Order(.Release(id)))
+}
+
+pub fn Host.glances_open(mut h: Host, session: str, w: line.shelf.Window) {
+    for n in 0..h.glances.len() {
+        if h.glances[n].session != session || h.glances[n].opened { continue }
+        h.glances[n].opened = true
+        let at = h.bell.updated(session)
+        let items = split(w.body)
+        if at > 0 && !items.is_empty() && (w.heard == at || w.heard >= at + UNSURE) {
+            h.glances[n].known = at
+            h.glances[n].request = h.bell.request(session)
+            h.note(.Held { id: h.glances[n].id, fresh: true, items })
+        }
+    }
+    h.look_again()
+}
+
+priv fn Glance.due(g: Glance, h: Host) -> bool {
+    if !g.opened || g.asks || g.held { return false }
+    let at = h.bell.updated(g.session)
+    if at > 0 && at <= g.known { return false }
+    h.now.mono >= g.next || h.bell.request(g.session) != g.request
+}
+
+pub fn Host.look_again(mut h: Host) {
+    if !h.live || !(h.presence is .Front) { return }
+    for id in [g.id for g in h.glances if g.due(h)] {
+        let .Some(n) = h.glances.find_index({ g => g.id == id }) else { continue }
+        let g = h.glances[n].clone()
+        h.glances[n].asked_at = h.bell.updated(g.session)
+        h.glances[n].request = h.bell.request(g.session)
+        if h.unpacked() {
+            h.glances[n].asks = true
+            h.fetch("GET", page_path(g.session), .Glance(id))
+        } else {
+            h.glances[n].held = true
+            h.take(.Order(.Hold { id, tag: GLANCE.clone(), payload: g.payload }))
+        }
+    }
+}
+
+pub fn Host.glances_at(h: Host) -> i64 {
+    let at = line.NEVER
+    if !h.live || !(h.presence is .Front) { return at }
+    for g in h.glances {
+        if !g.opened || g.asks || g.held || h.bell.updated(g.session) <= g.known { continue }
+        at = std.num.min(at, g.next)
+    }
+    at
+}
+
+pub fn Host.keep_glance(mut h: Host, session: str, item: str, cursor: u64, heard: i64) {
+    if heard == 0 || cursor == 0 || h.room(session) is .Some(_) { return }
+    let bytes = line.shelf.Window { stamp: h.line.stamp.clone(), cursor, heard, body: "[$item]" }.save()
+    h.out.push(.Keep { ticket: 0, name: shelf_name(session), bytes })
+}
+
+pub fn Host.glanced(mut h: Host, id: u64, status: u64, body: str) {
+    let .Some(n) = h.glances.find_index({ g => g.id == id }) else { return }
+    h.glances[n].asks = false
+    h.glances[n].next = h.now.mono + GLANCE_AGAIN
+    let g = h.glances[n].clone()
+    let at = std.json.Cursor.new(body).u64_or("snapshotSequence", 0) ?? 0
+    if status == 200 && at > 0 && body.starts_with("{") {
+        let item = "{\"kind\":\"snapshot\",${body[1..]}"
+        h.glances[n].known = g.asked_at
+        h.keep_glance(g.session, item, at, g.asked_at)
+        return h.note(.Held { id, fresh: true, items: [item] })
+    }
+    if status == 0 { return }
+    h.glances.retain { x => x.id != id }
+    h.note(.Over { id, tag: "", why: "" })
+}
+
+pub fn Host.held(mut h: Host, id: u64, fresh: bool, items: str) {
+    let all = split(items)
+    if fresh && !all.is_empty() && kind(all[0]) == "snapshot" && h.glances.find_index({ g => g.id == id }) is .Some(n) {
+        let g = h.glances[n].clone()
+        let c = std.json.Cursor.new(all[0])
+        h.keep_glance(g.session, all[0], c.u64_or("snapshotSequence", 0) ?? 0, g.asked_at)
+    }
+    h.note(.Held { id, fresh, items: all })
+}

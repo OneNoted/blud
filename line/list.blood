@@ -1,0 +1,231 @@
+namespace line.list
+
+@derive(Eq, Show)
+pub enum Row {
+    Session { id: str, json: str }
+    NoSession(str)
+    Project { id: str, json: str }
+    NoProject(str)
+}
+
+@derive(Eq, Show)
+pub struct News {
+    pub reset: bool = false
+    pub synced: bool = false
+    pub torn: bool = false
+    pub rewound: bool = false
+    pub beyond: bool = false
+    pub rows: Vec<Row> = []
+}
+
+@derive(Eq, Show)
+priv enum Touched { Session(str), Project(str) }
+
+pub struct List {
+    pub cursor: u64 = 0
+    priv key: std.crypto.SipKey
+    priv sessions: std.SecureMap<str, str>
+    priv projects: std.SecureMap<str, str>
+}
+
+pub fn List.new(seed: [u8; 16] = [0; 16]) -> List {
+    let key = std.crypto.SipKey.from_bytes(seed)
+    List { key, sessions: std.SecureMap.with_key(key), projects: std.SecureMap.with_key(key) }
+}
+
+priv fn written(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_lossy(c.raw()?) }
+
+priv fn push_field(mut out: std.bytes.Bytes, f: std.json.Field) fails { std.json.Bad } {
+    if out.len() > 1 { out.push_str(",") }
+    out.push_str("\"")
+    out.push_bytes(f.key_raw)
+    out.push_str("\":")
+    out.push_bytes(f.value.raw()?)
+}
+
+pub fn merge(base: str, patch: str) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.with_capacity(base.len() + patch.len())
+    out.push_str("{")
+    let changed: Vec<str> = []
+    let new = std.json.Cursor.new(patch)
+    while new.next_field()? is .Some(f) {
+        changed.push(f.key_str()?)
+        push_field(mut out, f)?
+    }
+    changed.sort()
+    let old = std.json.Cursor.new(base)
+    while old.next_field()? is .Some(f) { if (try changed.binary_search(f.key_str()?)) is .Err(_) { push_field(mut out, f)? } }
+    out.push_str("}")
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn Touched.key(t: Touched) -> str {
+    match t {
+        .Session(id) => "s$id"
+        .Project(id) => "p$id"
+    }
+}
+
+priv fn once(seen: Vec<Touched>) -> Vec<u64> {
+    let order = [(seen[i].key(), i) for i in 0..seen.len()]
+    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    order.dedup_by { a, b => a.0 == b.0 }
+    let out = [x.1 for x in order]
+    out.sort_u64()
+    out
+}
+
+priv fn List.replace(mut l: List, snapshot: std.json.Cursor, asked_from: u64) -> bool fails { std.json.Bad } {
+    let at = snapshot.u64_or("snapshotSequence", 0)?
+    if at < l.cursor && at >= asked_from { return false }
+    let sessions: std.SecureMap<str, str> = std.SecureMap.with_key(l.key)
+    let projects: std.SecureMap<str, str> = std.SecureMap.with_key(l.key)
+    if snapshot.opt_field("projects")? is .Some(all) {
+        let each = all
+        while each.next_elem()? is .Some(p) { projects.insert(p.field("id")?.as_str()?, written(p)?) }
+    }
+    if snapshot.opt_field("threads")? is .Some(all) {
+        let each = all
+        while each.next_elem()? is .Some(s) { sessions.insert(s.field("id")?.as_str()?, written(s)?) }
+    }
+    l.sessions = sessions
+    l.projects = projects
+    l.cursor = at
+    true
+}
+
+pub fn List.rows(l: List) -> Vec<Row> {
+    let out: Vec<Row> = []
+    l.projects.for_each { id, json => out.push(.Project { id: id.clone(), json: json.clone() }) }
+    l.sessions.for_each { id, json => out.push(.Session { id: id.clone(), json: json.clone() }) }
+    out
+}
+
+priv fn List.row(l: List, of: Touched) -> Row {
+    match of {
+        .Session(id) => if l.sessions.get_view_str(id) is .Some(json) { .Session { id: id.clone(), json: json.to_owned() } } else { .NoSession(id.clone()) }
+        .Project(id) => if l.projects.get_view_str(id) is .Some(json) { .Project { id: id.clone(), json: json.to_owned() } } else { .NoProject(id.clone()) }
+    }
+}
+
+priv fn List.apply(mut l: List, item: std.json.Cursor, mut news: News, mut seen: Vec<Touched>) fails { std.json.Bad } {
+    let active = item.str_or("location", "active")? == "active"
+    match item.str_or("kind", "")? {
+        "project.updated" => {
+            let p = item.field("project")?
+            let id = p.field("id")?.as_str()?
+            seen.push(.Project(id.clone()))
+            l.projects.insert(id, written(p)?)
+        }
+        "project.removed" => {
+            let id = item.field("projectId")?.as_str()?
+            let _ = l.projects.remove(id)
+            seen.push(.Project(id))
+        }
+        "thread.updated" => {
+            let s = item.field("thread")?
+            let id = s.field("id")?.as_str()?
+            if active { l.sessions.insert(id.clone(), written(s)?) } else { let _ = l.sessions.remove(id) }
+            seen.push(.Session(id))
+        }
+        "thread.patched" => {
+            let id = item.field("threadId")?.as_str()?
+            if !active {
+                let _ = l.sessions.remove(id)
+            } else {
+                let .Some(base) = l.sessions.get_cloned_str(id) else {
+                    news.torn = true
+                    return
+                }
+                l.sessions.insert(id.clone(), merge(base, written(item.field("patch")?)?)?)
+            }
+            seen.push(.Session(id))
+        }
+        "thread.removed" => {
+            let id = item.field("threadId")?.as_str()?
+            let _ = l.sessions.remove(id)
+            seen.push(.Session(id))
+        }
+        _ => {}
+    }
+}
+
+pub fn List.hear(mut l: List, values: str, asked_from: u64) -> News fails { std.json.Bad } {
+    let news = News {}
+    let seen: Vec<Touched> = []
+    let each = std.json.Cursor.new(values)
+    while each.next_elem()? is .Some(item) {
+        match item.str_or("kind", "")? {
+            "snapshot" => {
+                if item.opt_field("resolvedRepositoryIdentityRoots")? is .Some(_) { continue }
+                let before = l.cursor
+                if l.replace(item.field("snapshot")?, asked_from)? {
+                    news.reset = true
+                    news.rewound = l.cursor < before
+                    seen.clear()
+                }
+            }
+            "snapshot-required" => news.beyond = true
+            "synchronized" => {
+                l.cursor = std.num.max(l.cursor, item.u64_or("throughSequence", 0)?)
+                news.synced = true
+            }
+            _ => {
+                let at = item.u64_or("sequence", 0)?
+                if at <= l.cursor { continue }
+                l.apply(item, mut news, mut seen)?
+                if news.torn { break }
+                l.cursor = at
+            }
+        }
+    }
+    news.rows = if news.reset { l.rows() } else { [l.row(seen[i]) for i in once(seen)] }
+    news
+}
+
+pub fn millis(said: str) -> i64 {
+    let .Ok(at) = try std.time.parse_rfc3339(said) else { return 0 }
+    at.ns / 1_000_000
+}
+
+priv fn time(row: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    let .Some(f) = row.opt_field(key)? else { return 0 }
+    if f.kind()? is .Str { millis(f.as_str()?) } else { 0 }
+}
+
+pub fn List.user_at(l: List, session: str) -> i64 {
+    let .Some(json) = l.sessions.get_view_str(session) else { return 0 }
+    let row = std.json.Cursor.new(json)
+    let own = time(row, "latestUserAuthoredMessageAt") ?? 0
+    if own > 0 { own } else { time(row, "latestUserMessageAt") ?? 0 }
+}
+
+priv fn asks(row: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(f) = row.opt_field("pendingRuntimeRequest")? else { return "" }
+    if f.kind()? is .Object { f.str_or("id", "")? } else { "" }
+}
+
+pub fn List.request(l: List, session: str) -> str {
+    let .Some(json) = l.sessions.get_view_str(session) else { return "" }
+    asks(std.json.Cursor.new(json)) ?? ""
+}
+
+pub fn List.is_empty(l: List) -> bool { l.sessions.is_empty() && l.projects.is_empty() }
+
+pub fn List.forget_place(mut l: List) { l.cursor = 0 }
+
+pub fn List.save(l: List, mut w: std.json.Writer) fails { std.json.Bad } {
+    w.field_u64("cursor", l.cursor)
+    w.field_array("projects") { mut w => for json in l.projects.values_view() { w.raw(json)? } }
+    w.field_array("sessions") { mut w => for json in l.sessions.values_view() { w.raw(json)? } }
+}
+
+pub fn List.load(c: std.json.Cursor, seed: [u8; 16] = [0; 16]) -> List fails { std.json.Bad } {
+    let l = List.new(seed)
+    l.cursor = c.field("cursor")?.as_u64()?
+    let projects = c.field("projects")?
+    while projects.next_elem()? is .Some(p) { l.projects.insert(p.field("id")?.as_str()?, written(p)?) }
+    let sessions = c.field("sessions")?
+    while sessions.next_elem()? is .Some(s) { l.sessions.insert(s.field("id")?.as_str()?, written(s)?) }
+    l
+}

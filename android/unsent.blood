@@ -1,0 +1,280 @@
+namespace droid
+
+const UNSENT_LINE: f32 = 22.0
+const UNSENT_STATE: f32 = 24.0
+const UNSENT_MOST: u64 = 5
+const UNSENT_QUIET: i64 = 1_200
+const UNSENT_ECHO: i64 = 4_000
+const SORRY_FOR: i64 = 6_000
+
+@derive(Copy, Eq, Show)
+pub enum Fate { Send, Back, Drop }
+
+@derive(Eq, Show)
+pub struct Unsent {
+    pub id: str
+    pub lane: str
+    pub kind: line.outbox.Kind
+    pub state: line.outbox.State = .Written
+    pub words: str = ""
+    pub files: u64 = 0
+    pub ticket: u64 = 0
+    pub since: i64 = 0
+    pub done: i64 = 0
+}
+
+priv struct Read { words: str = "", files: u64 = 0, project: str = "", title: str = "", model: Option<blud.commands.Selection> = .None, runtime: Option<blud.commands.Runtime> = .None }
+
+priv fn read_said(c: std.json.Cursor) -> Read fails { std.json.Bad } {
+    let words = c.str_or("text", "")?
+    let files: u64 = 0
+    if c.opt_field("attachments")? is .Some(held) {
+        let each = held
+        while each.next_elem()? is .Some(_) { files += 1 }
+    }
+    Read { words: if words == blud.commands.BARE { "" } else { words }, files }
+}
+
+priv fn deed(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.str_or("type", "")? {
+        "runtime-request.respond" => match c.str_or("decision", "")? {
+            "" => "your answer"
+            "accept" | "acceptForSession" | "acceptAlways" => "approve"
+            _ => "decline"
+        }
+        "thread.stop" => "stop"
+        "subagent.stop" => "stop an agent"
+        "run.interrupt" => "stop this turn"
+        "thread.settle" => "settle"
+        "thread.archive" => "archive"
+        "thread.snooze" => "later"
+        "thread.metadata.update" | "thread.rename" => "a new name"
+        _ => "a change"
+    }
+}
+
+priv fn read_unsent(i: line.outbox.Item) -> Read fails { std.json.Bad } {
+    let c = std.json.Cursor.new(i.payload)
+    match i.kind {
+        .Message(_) => read_said(c)?
+        .Launch => Read { project: c.str_or("projectId", "")?, title: c.str_or("title", "")?, model: .Some(blud.commands.Selection.read(c.field("modelSelection")?)?), runtime: blud.commands.Runtime.parse(c.str_or("runtimeMode", "")?), ..read_said(c.field("initialMessage")?)? }
+        _ => Read { words: deed(c)? }
+    }
+}
+
+pub fn Unsent.of(i: line.outbox.Item, now: i64) -> Unsent {
+    let r = read_unsent(i) ?? Read {}
+    Unsent { id: i.id.clone(), lane: i.lane.clone(), kind: i.kind.clone(), state: i.state.clone(), words: r.words, files: r.files, since: now }
+}
+
+pub fn Unsent.speaks(u: Unsent) -> bool { u.kind is .Message(_) | .Launch }
+
+pub fn waits(tag: str) -> bool { tag == "orchestration.dispatchCommand" || tag == "orchestration.launchThread" || tag == "projects.mutate" }
+
+pub fn Phone.live_line(p: Phone) -> bool { p.sample || p.stance.state is .Live | .Unsure }
+
+pub fn Unsent.says(u: Unsent, p: Phone) -> line.words.Said {
+    if u.state is .Done { return line.words.Said { text: "sent" } }
+    line.words.of_item(u.state, p.live_line(), p.places.name())
+}
+
+pub fn Phone.put_out(mut p: Phone, ticket: u64, c: blud.commands.Call) -> Option<line.outbox.Item> {
+    let made = try line.outbox.Item.of(c.tag, c.payload)
+    let .Ok(item) = made else { return .None }
+    p.unsent.push(Unsent { ticket, ..Unsent.of(item, p.s.now) })
+    .Some(item)
+}
+
+priv fn Phone.unsent_at(p: Phone, id: str) -> Option<u64> { p.unsent.find_index({ u => u.id == id }) }
+
+priv fn Phone.revive(mut p: Phone, n: u64, item: line.outbox.Item) {
+    let r = read_unsent(item) ?? return
+    if !(item.kind is .Launch) || p.s.session(item.lane) is .Some(_) { return }
+    let sent = blud.start.Sent { session: item.lane.clone(), project: r.project.clone(), text: r.words.clone(), choice: blud.start.Choice {} }
+    let (instance, model) = if r.model is .Some(m) { (m.instance.clone(), m.model.clone()) } else { ("", "") }
+    p.s.sessions.push(blud.session.Session { id: item.lane.clone(), project: r.project, title: r.title, instance, model, picked: r.model, runtime: r.runtime, run: .Starting, live: .Some(.Starting), live_since: p.s.now, created: p.s.now })
+    p.unsent[n].ticket = p.s.expect(.Launch(sent))
+    p.s.refresh()
+}
+
+pub fn Phone.heard_item(mut p: Phone, id: str, state: line.outbox.State, item: Option<line.outbox.Item>) {
+    if p.unsent_at(id) is .None {
+        let .Some(i) = item else { return }
+        if state is .Done || (i.kind is .Change | .Rework && !(state is .Held(_))) { return }
+        blud.doubt.kept_safe(mut p.s, if i.kind is .Message(word) { word.clone() } else { i.lane.clone() })
+        p.unsent.push(Unsent.of(i, p.s.now))
+        p.revive(p.unsent.len() - 1, i)
+    }
+    let .Some(n) = p.unsent_at(id) else { return }
+    p.unsent[n].state = state.clone()
+    if p.unsent[n].ticket > 0 && p.unsent[n].speaks() && !p.s.hand.kept.contains(p.unsent[n].ticket) {
+        p.s.hand.kept.retain { t => p.s.asked.contains(t) }
+        p.s.hand.kept.push(p.unsent[n].ticket)
+        p.acts.push(.Save)
+    }
+    let u = p.unsent[n].clone()
+    match state {
+        .Done => {
+            if u.kind is .Message(_) { p.unsent[n].done = p.s.now } else { let _ = try p.unsent.remove(n) }
+            if u.ticket > 0 { p.s.hear(.Reply { ticket: u.ticket, body: "null" }) }
+        }
+        .Refused(why) => if !u.speaks() {
+            let words = if u.kind is .Answer(_) { droid.bell.too_late(u.words == "approve", why, p.places.name()) } else { u.says(p).text }
+            let _ = try p.unsent.remove(n)
+            p.orders.push(.Drop(id.clone()))
+            if u.ticket > 0 { p.s.hear(.Failure { ticket: u.ticket, tag: "refused", why: words.clone() }) }
+            if u.kind is .Answer(request) {
+                p.overruled.push((u.lane.clone(), request.clone()))
+                p.overrule()
+            }
+            if u.kind is .Answer(_) || (u.ticket == 0 && !(u.kind is .Change | .Rework)) { p.sorry(words) }
+        }
+        _ => {}
+    }
+}
+
+pub fn Phone.sorry(mut p: Phone, words: str) {
+    if p.s.active { p.s.menu.sorry = .Some(blud.menu.Sorry { words: words.clone(), x: 0.0, y: 0.0, until: p.s.now + SORRY_FOR }) } else { p.missed = words.clone() }
+}
+
+pub fn Phone.overrule(mut p: Phone) { for x in p.overruled { if p.s.tiles.find_index({ t => t.session == x.0 }) is .Some(i) { p.s.tiles[i].thread.overrule(x.1) } } }
+
+pub fn Phone.looked_at(mut p: Phone) { if p.missed != "" { p.sorry(std.mem.take(mut p.missed)) } }
+
+pub fn Phone.lost_item(mut p: Phone, id: str, why: str) {
+    let .Some(n) = p.unsent_at(id) else { return }
+    let u = p.unsent[n].clone()
+    let _ = try p.unsent.remove(n)
+    if u.ticket > 0 && p.s.asked.contains(u.ticket) { p.s.hear(.Failure { ticket: u.ticket, tag: "back", why: why.clone() }) }
+}
+
+pub fn Phone.decide(mut p: Phone, id: str, f: Fate) {
+    let .Some(n) = p.unsent_at(id) else { return }
+    let u = p.unsent[n].clone()
+    if f is .Send { return p.orders.push(.Confirm(id.clone())) }
+    if u.state is .Flying | .Done { return p.sorry("it is on its way already") }
+    p.orders.push(.Drop(id.clone()))
+    let _ = try p.unsent.remove(n)
+    if f is .Drop {
+        let want = p.s.asked.remove(u.ticket)
+        if u.kind is .Launch {
+            p.s.sessions.retain { x => x.id != u.lane }
+            if p.on == u.lane { p.leave() }
+        }
+        if want is .Some(w) && w is .Send(q) { blud.attach.let_go(mut p.s, q.shots) }
+        return p.s.refresh()
+    }
+    if u.ticket > 0 && p.s.asked.contains(u.ticket) { p.s.hear(.Failure { ticket: u.ticket, tag: "back", why: "" }) } else if u.kind is .Message(_) { p.s.unsent(blud.attach.Parcel { home: u.lane.clone(), text: u.words.clone() }, "back", "") }
+    if u.kind is .Launch && p.on == u.lane { p.leave() }
+    if u.speaks() { p.acts.push(.Focus(pen_id(if u.kind is .Launch { "prompt" } else { "reply" }))) }
+}
+
+priv fn echoed(t: blud.thread.Thread, u: Unsent) -> bool { if u.kind is .Message(id) { t.holds(id) } else { true } }
+
+pub fn Phone.sweep_unsent(mut p: Phone) {
+    if p.unsent.is_empty() { return }
+    let over: Vec<str> = []
+    for u in p.unsent {
+        if u.done == 0 { continue }
+        let seen = if p.s.tiles.find_index({ t => t.session == u.lane }) is .Some(i) { echoed(p.s.tiles[i].thread, u) } else { true }
+        if seen || p.s.now >= u.done + UNSENT_ECHO { over.push(u.id.clone()) }
+    }
+    if !over.is_empty() { p.unsent.retain { u => !over.contains(u.id) } }
+}
+
+pub fn Phone.unsent_shown(p: Phone, session: str) -> Vec<Unsent> {
+    let out: Vec<Unsent> = []
+    for u in p.unsent {
+        if u.lane != session { continue }
+        let loud = u.state is .Held(_) | .Refused(_) || !p.live_line() || p.s.now >= u.since + UNSENT_QUIET
+        let shows = match u.kind {
+            .Message(_) => true
+            .Launch | .Answer(_) | .Stop => loud
+            .Change | .Rework => u.state is .Held(_)
+        }
+        if shows { out.push(u.clone()) }
+    }
+    out
+}
+
+pub fn Phone.answer_waits(p: Phone, request: str) -> bool { request != "" && p.unsent.any({ u => u.kind is .Answer(r) && r == request }) }
+
+pub fn Phone.unsent_count(p: Phone) -> u64 { [u.id.clone() for u in p.unsent if u.speaks() && u.done == 0 || u.state is .Held(_) || (!p.live_line() && !(u.kind is .Change | .Rework))].len() }
+
+priv fn fates(u: Unsent, act: str) -> Vec<(Fate, str)> {
+    match u.state {
+        .Written => if u.speaks() { [(.Back, "take back")] } else { [(.Back, "undo")] }
+        .Held(_) => {
+            let out: Vec<(Fate, str)> = []
+            if act == "send" { out.push((.Send, "send")) }
+            if u.speaks() { out.push((.Back, "edit")) }
+            out.push((.Drop, "drop"))
+            out
+        }
+        .Refused(_) => if u.speaks() && act == "send" { [(.Send, "send"), (.Back, "edit"), (.Drop, "drop")] } else if u.speaks() { [(.Back, "edit"), (.Drop, "drop")] } else { [(.Drop, "drop")] }
+        _ => []
+    }
+}
+
+pub struct UnsentRow { pub id: str, pub lines: Vec<str>, pub state: str, pub bad: bool, pub speaks: bool, pub does: Vec<(Fate, str)>, pub tall: f32 }
+
+pub fn Phone.unsent_rows(p: Phone, session: str) -> Vec<UnsentRow> {
+    let out: Vec<UnsentRow> = []
+    let room = cells(p.pane_w() - blud.look.PAD * 2.0 - blud.transcript.SAID, BODY)
+    for u in p.unsent_shown(session) {
+        let says = u.says(p)
+        let lines: Vec<str> = []
+        if !(u.kind is .Launch) {
+            for one in u.words.lines() { for w in blud.inbox.wrap(one, room, room, UNSENT_MOST) { lines.push(w.clone()) } }
+            if lines.len() > UNSENT_MOST {
+                lines.truncate(UNSENT_MOST)
+                lines[UNSENT_MOST - 1] = ui.tokens.fit("${lines[UNSENT_MOST - 1]} and more", room, .Right)
+            }
+            if u.files > 0 { lines.push(if u.files == 1 { "1 file" } else { "${u.files} files" }) }
+        }
+        let quick = u.state is .Written && p.live_line() && p.s.now < u.since + UNSENT_QUIET
+        let does = if quick { [] } else { fates(u, says.act) }
+        let words = does.len() > 0 && wide(says.text, SLIM) + (wide(std.text.join([d.1.clone() for d in does], ""), SLIM) + does.len().to_f32() * 18.0) > p.pane_w() - blud.look.PAD * 2.0 - blud.transcript.SAID
+        out.push(UnsentRow { id: u.id.clone(), state: says.text, bad: u.state is .Refused(_) || (u.state is .Held(why) && !(why is .Behind)), speaks: u.speaks(), does, tall: lines.len().to_f32() * UNSENT_LINE + UNSENT_STATE + (if words { 30.0 } else { 0.0 }) + 10.0, lines })
+    }
+    out
+}
+
+pub fn Phone.unsent_h(p: Phone, i: u64) -> f32 {
+    let h: f32 = 0.0
+    for r in p.unsent_rows(p.s.tiles[i].session) { h += r.tall }
+    std.num.min(h, std.num.max(p.h * 0.45, 80.0))
+}
+
+pub fn unsent(mut v: ui.View<Msg>, p: Phone, i: u64, w: f32) {
+    let rows = p.unsent_rows(p.s.tiles[i].session)
+    if rows.is_empty() { return }
+    let l = p.s.look
+    let need = p.need_h(i)
+    let tall = p.unsent_h(i)
+    let low = p.marks_box().y - p.queue_h(i) - need - (if need > 0.0 { 8.0 } else { 0.0 }) - tall
+    let t = p.s.tiles[i]
+    let y0 = if t.flow.offset > 0.0 { low } else { std.num.min(p.brow_of(t.session) + (t.flow.solid() + 1).to_f32() * blud.select.LINE, low) }
+    let all: f32 = 0.0
+    for r in rows { all += r.tall }
+    layer(mut v, "unsent", 0.0, y0, w, tall, ui.Style { bg: .Some(l.desk), blocks_input: true, clip_children: true }) { mut v =>
+        let y = tall - all
+        let x = blud.look.PAD
+        for r in rows {
+            if !r.lines.is_empty() { fill(mut v, x, y + 3.0, 3.0, r.lines.len().to_f32() * UNSENT_LINE - 6.0, l.line, 1.5) }
+            for n in 0..r.lines.len() { body(mut v, r.lines[n], if r.speaks { l.text } else { l.body }, x + blud.transcript.SAID, y + n.to_f32() * UNSENT_LINE) }
+            let at_y = y + r.lines.len().to_f32() * UNSENT_LINE + 2.0
+            slim(mut v, ui.tokens.fit(r.state, cells(w - x * 2.0 - blud.transcript.SAID, SLIM), .Right), if r.bad { l.red } else { l.faint }, x + blud.transcript.SAID, at_y)
+            let under = r.tall > r.lines.len().to_f32() * UNSENT_LINE + UNSENT_STATE + 20.0
+            let long: f32 = 0.0
+            for d in r.does { long += wide(d.1, SLIM) + 18.0 }
+            let bx = if under { x + 5.0 } else { w - x - long + 8.0 }
+            for d in r.does {
+                let bw = wide(d.1, SLIM) + 16.0
+                press(mut v, l, "${r.id} ${d.1}", d.1, bx, if under { at_y + 24.0 } else { at_y - 4.0 }, bw, .Word, true, .Fate { id: r.id.clone(), what: d.0 }, 28.0)
+                bx += bw + 2.0
+            }
+            y += r.tall
+        }
+    }
+}

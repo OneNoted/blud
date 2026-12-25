@@ -26,9 +26,21 @@ Carry these over when updating to a newer Blood release, unless it already has t
 | `ui/linux/wayland_linux.c`, `shell_linux.h`, `protocols_linux.c`, `third_party/pointer-gestures-unstable-v1-*` | A pinch on a touchpad arrives as precise scrolling with Ctrl held |
 | `ui/linux/glyphs_linux.inc`, `text_linux.c`, `wgpu_linux.c`, `ui_linux.h` | Emoji in colour, fonts for every script the app's own font lacks, and wide characters that take exactly two cells |
 | `ui/package.blood` and the other manifests | Test batches and the test-only `verify` dependency are left out |
+| `ui/ios/surface.blood`, `ui/android/*.blood` | Taken from v0.0.22 for the Android app. `Surface.fresh` and `Surface.repaint` move the comets without drawing again |
+| `ui/android/host`, `ui/android/java`, `ui/android/access.blood`, `ui/android/AndroidApp.h` | Taken from Blood's `dev` at 8e21fca, which blends like Android, reports predictive back and keyboard motion, and asks for the display's highest rate. `ui/ui_clips.h` has the two helpers it needs |
+| `ui/android/java/org/bloodlang/ui/BloodView.java`, `ui/android/host/vulkan_android.c` | `setWindowListener` says whether the graphics could be started, and `blood_android_chip` names the graphics chip and its driver |
+| `ui/android/package.blood`, `ui/android/host/*.c` | Builds the C host here, so the app does not have to copy it. The files are empty on other systems and `host/none` stands in for the two Android libraries, so tests run on a computer |
+| `ui/android/view.blood`, `ui/android/editor.blood` | The constants and `Editor.receive_checked` from `dev`, and a colour for the label of an empty field |
+| `ui/android/access.blood` | Text the app paints itself is read aloud by what `View.describe` said, and its `HEADING` flag makes a heading |
+| `ui/window/core.blood`, `ui/window/shell.blood` | `Window.lent` uploads images during a callback of a host that runs the app |
+| `ui/android/host/text_android.c` | Letters advance by their true width, so a monospaced column stays on its grid at every size |
+| `ui/android/host/image_store.h` | Images may take 40 MB instead of 16, so a few pictures at the density of a phone fit |
+| `ui/android/java/.../BloodView.java` | `setZoom` scales the whole surface, for the system's text size and the app's own |
+| `ui/android/java/.../BloodView.java` | Saving waits up to 150 ms for the app instead of 16, so a busy phone does not lose its place |
+| `ui/android/java/.../BloodEditor.java` | Password fields ask the keyboard not to learn and the system not to fill them in |
 | `ui/linux/wayland_linux.c`, `shell_linux.c`, `shell_linux.h`, `ui/ui_host_abi_gen.h`, `ui/host/abi.blood`, `ui/window/core.blood` | `Window.drag` says where files are dragged over the window on Wayland, and `Window.dropped` gives the list that was let go |
 | `ui/linux/wayland_linux.c`, `shell_linux.c` | `blood_ui_clipboard_beside` puts html or a picture on the clipboard beside the text |
 | `ui/gpu/paint_rect.blood`, `ui/picture.blood` | An image in a `PaintRect` takes the rect's radius and the colour of its fill, also where nothing clips it, and `Window.trace` keeps that colour |
-| `ui/routing/projection.blood` | A control that names no other place for its focus ring wears the ring itself |
+| `ui/routing/projection.blood` | A control that names no other place for its focus ring wears the ring itself, except a text field, which has a caret |
 | `ui/view.blood`, `ui/routing/routes.blood` | Tab passes over nodes that only listen, unless `View.tab_stop` says they take the keyboard |
 | `ui/linux/wgpu_linux.c`, `pictures_linux.inc` | Two window pictures instead of three, fewer drawing steps, and one picture shown at two sizes in a frame |

@@ -1,0 +1,181 @@
+namespace line
+
+priv fn World.times_ran(w: World, id: str) -> u64 { w.server.runs.get_cloned_str("m$id") ?? 0 }
+
+priv fn World.begins(mut w: World, id: str, lane: str) fails { line.outbox.Unfit } {
+    let item = line.outbox.Item.of("orchestration.launchThread", "{\"commandId\":\"$id\",\"threadId\":\"$lane\",\"projectId\":\"p1\",\"initialMessage\":{\"messageId\":\"m$id\",\"text\":\"go\"}}")?
+    w.devices[0].wrote.push(Wrote { id: id.clone(), lane: lane.clone(), kind: item.kind.clone(), wrote_at: w.now })
+    w.feed(0, .Order(.Write(move item)))
+}
+
+priv fn World.replies(mut w: World, id: str, request: str) fails { line.outbox.Unfit } {
+    let item = line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"runtime-request.respond\",\"commandId\":\"$id\",\"threadId\":\"s1\",\"requestId\":\"$request\",\"decision\":\"accept\"}")?
+    w.devices[0].wrote.push(Wrote { id: id.clone(), lane: "s1", kind: item.kind.clone(), wrote_at: w.now })
+    w.feed(0, .Order(.Write(move item)))
+}
+
+priv fn World.messages(w: World, lane: str) -> str { if w.server.lanes.get_view_str(lane) is .Some(l) { std.text.join(l.messages, " ") } else { "" } }
+
+priv fn kill_after(k: u64, cleaned: bool, crashes: bool) -> (World, u64) fails { line.outbox.Unfit } {
+    let w = calm(201)
+    w.pass(5_000)
+    w.vanish(0)
+    w.begins("start", "new1")?
+    w.say("then", "new1")?
+    w.say("last", "new1")?
+    w.pass(500)
+    w.connect(0, 0)
+    let before = w.steps
+    while w.steps < before + k && w.next(20_000) {}
+    let done = w.steps - before
+    if crashes { w.crash() }
+    if cleaned { w.server.clean_log() }
+    w.kill(0)
+    w.run()
+    w.judge()
+    (w, done)
+}
+
+test "a session begun away from the network and its next words survive a kill after any step" {
+    for mode in 0..4u64 {
+        let steps: u64 = 0
+        for k in 0..150u64 {
+            let (w, done) = kill_after(k, mode % 2 == 1, mode >= 2)?
+            assert std.text.join(w.bad, "\n") == ""
+            assert w.messages("new1") == "mstart mthen mlast"
+            steps = done
+            if done < k { break }
+        }
+        assert steps > 8
+    }
+}
+
+test "two kills in a row, at any two steps, lose and repeat nothing" {
+    for k in 0..24u64 {
+        for n in 0..12u64 {
+            let w = calm(202)
+            w.pass(5_000)
+            w.say("one")?
+            w.say("two")?
+            let before = w.steps
+            while w.steps < before + k && w.next(20_000) {}
+            w.kill(0)
+            let again = w.steps
+            while w.steps < again + 2 * n && w.next(25_000) {}
+            w.kill(0)
+            w.run()
+            w.judge()
+            assert std.text.join(w.bad, "\n") == ""
+        }
+    }
+}
+
+test "a clock set back a day at any step holds nothing back and repeats nothing" {
+    for k in 0..60u64 {
+        let w = calm(203)
+        w.pass(5_000)
+        w.server.ask("s1", "q1")
+        w.pump()
+        w.pass(1_000)
+        w.vanish(0)
+        w.replies("yes", "q1")?
+        w.say("one", "s2")?
+        w.say("two", "s2")?
+        w.pass(500)
+        w.connect(0, 0)
+        let before = w.steps
+        while w.steps < before + k && w.next(20_000) {}
+        w.devices[0].jump = -86_400_000
+        w.run()
+        w.judge()
+        assert std.text.join(w.bad, "\n") == ""
+        assert w.state("yes")? is .Done && w.state("one")? is .Done && w.state("two")? is .Done
+    }
+}
+
+test "a server put back from a backup gets what was in doubt, once" {
+    for k in 0..40u64 {
+        let w = calm(204)
+        w.pass(5_000)
+        let lanes = w.server.lanes.clone()
+        let receipts = w.server.receipts.clone()
+        let seq = w.server.seq
+        w.say("one")?
+        w.say("two")?
+        let before = w.steps
+        while w.steps < before + k && w.next(20_000) {}
+        let told = [w.state("one")? is .Done, w.state("two")? is .Done]
+        w.vanish(0)
+        w.server.conns.clear()
+        w.server.lanes = lanes
+        w.server.receipts = receipts
+        w.server.runs.clear()
+        w.server.effects.clear()
+        w.server.seq = seq
+        w.server.pruned = seq
+        w.server.log.clear()
+        w.connect(0, 0)
+        w.pass(60_000)
+        assert w.devices[0].status is .Live && w.devices[0].line.list.cursor == w.server.seq
+        assert w.times_ran("one") == (if told[0] { 0u64 } else { 1u64 })
+        assert w.times_ran("two") == (if told[1] { 0u64 } else { 1u64 })
+    }
+}
+
+test "an approval given away from the network answers only its own question" {
+    for changes in [false, true] {
+        let w = calm(205, 60)
+        w.pass(5_000)
+        w.server.ask("s1", "q1")
+        w.pump()
+        w.pass(1_000)
+        w.vanish(0)
+        w.replies("yes", "q1")?
+        w.pass(60_000)
+        if changes {
+            w.server.resolve("s1")
+            w.server.ask("s1", "q2")
+        }
+        w.connect(0, 0)
+        w.pass(5_000)
+        assert (w.server.runs.get_cloned_str("q1") ?? 0) == (if changes { 0u64 } else { 1u64 })
+        assert w.server.runs.get_cloned_str("q2") is .None
+        assert w.state("yes")? is .Refused(_) || !changes
+    }
+}
+
+test "a refused message leaves the ones behind it alone, and a new id sends it" {
+    let w = calm(206, 60)
+    w.pass(5_000)
+    w.say("no", "nowhere")?
+    w.pass(3_000)
+    assert w.state("no")? is .Refused(_)
+    w.server.elsewhere("nowhere", 0)
+    w.pump()
+    w.feed(0, .Order(.Drop("no")))
+    w.say("again", "nowhere")?
+    w.pass(3_000)
+    assert w.times_ran("again") == 1 && w.times_ran("no") == 0
+}
+
+test "old copies that reach the server late change nothing" {
+    let w = calm(207, 60)
+    w.pass(5_000)
+    w.say("one")?
+    let by = w.now + 20_000
+    while w.times_ran("one") == 0 && w.next(by) {}
+    w.fall_silent()
+    w.pass(20_000)
+    w.say("two")?
+    w.pass(5_000)
+    let late = "{\"type\":\"message.dispatch\",\"commandId\":\"one\",\"threadId\":\"s1\",\"messageId\":\"mone\",\"text\":\"hello\"}"
+    let raw: Vec<u8> = []
+    line.socket.frame(mut raw, .Text, "{\"_tag\":\"Request\",\"id\":\"9999\",\"tag\":\"orchestration.dispatchCommand\",\"payload\":$late,\"headers\":[]}", w.dice.mask())
+    let resent = w.server.resent
+    w.server.hear(w.server.conns[w.server.conns.len() - 1].id, raw, w.server_wall())
+    w.pump()
+    assert w.server.resent == resent + 1
+    w.pass(5_000)
+    w.judge()
+    assert std.text.join(w.bad, "\n") == "" && w.times_ran("one") == 1 && w.times_ran("two") == 1
+}

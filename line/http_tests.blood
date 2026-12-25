@@ -1,0 +1,87 @@
+namespace line.http
+
+priv fn whole(text: str, step: u64, most: u64 = 1_000) -> Option<Reply> fails { Garbled } {
+    let r = Reader.new(most)
+    let raw = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(at + step, raw.len())
+        r.take(raw.view_of()[at..end])
+        at = end
+        if r.next()? is .Some(reply) { return .Some(reply.clone()) }
+    }
+    .None
+}
+
+test "an answer reads the same however the network cuts it" {
+    let sized = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: Thu, 24 Dec 2026 12:00:00 GMT\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+    let parts = "HTTP/1.1 401 Unauthorized\r\ntransfer-encoding: chunked\r\n\r\n5;x=1\r\nhello\r\n6\r\n there\r\n0\r\nTrailer: no\r\n\r\n"
+    for step in [1u64, 2, 7, 1_000] {
+        let .Some(a) = whole(sized, step)? else { fail std.NotFound {} }
+        assert a.status == 200 && a.text() == "{\"ok\":true}" && a.header("DATE") == .Some("Thu, 24 Dec 2026 12:00:00 GMT")
+        let .Some(b) = whole(parts, step)? else { fail std.NotFound {} }
+        assert b.status == 401 && b.text() == "hello there"
+    }
+}
+
+test "two answers on one connection come one after the other" {
+    let r = Reader.new(100)
+    r.take("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiHTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 101 Switching\r\n\r\nrest")
+    assert r.next()? is .Some(a) && a.text() == "hi"
+    assert r.next()? is .Some(b) && b.status == 204
+    assert r.next()? is .Some(c) && c.status == 101
+    assert std.text.from_utf8_lossy(r.rest()) == "rest"
+}
+
+test "a word in between is skipped until the real answer comes" {
+    let r = Reader.new(100)
+    r.take("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+    assert r.next()? is .Some(a) && a.status == 200 && a.text() == "hi" && r.next()? is .None
+}
+
+test "nothing that is not a bounded HTTP answer is waited for" {
+    let bad = [
+        "SSH-2.0-OpenSSH_9.9\r\n\r\n",
+        "HTTP/1.1 99 No\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffff\r\n",
+    ]
+    for text in bad { assert (try whole(text, 1_000)) is .Err(_) }
+    assert (try whole("x".repeat(40_000), 1_000)) is .Err(_)
+}
+
+test "a request carries its headers and the length of its body" {
+    let get = std.text.from_utf8_lossy(request("GET", "a.example:80", "/x", [("A", "1")], [])?)
+    assert get == "GET /x HTTP/1.1\r\nHost: a.example:80\r\nA: 1\r\n\r\n"
+    let post = std.text.from_utf8_lossy(request("POST", "a", "/", [], "body")?)
+    assert post == "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody"
+}
+
+test "a request that breaks its own line is not made" {
+    for bad in ["a\r\nX: y", "a\nb", "å"] {
+        assert (try request("GET", "a", "/", [("A", bad.clone())], [])) is .Err(_)
+        assert (try request("GET", "a", bad, [], [])) is .Err(_)
+    }
+}
+
+test "a body in single bytes is read, and wrapping without end is not" {
+    assert whole("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${"1\r\nx\r\n".repeat(900)}0\r\n\r\n", 5)? is .Some(r) && r.body.len() == 900
+    let r = Reader.new(1_000_000)
+    r.take("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let stopped = false
+    for _ in 0..200u64 {
+        r.take("1;${"a".repeat(1_000)}\r\nx\r\n")
+        if (try r.next()) is .Err(_) { stopped = true }
+        if stopped { break }
+    }
+    assert stopped
+}
+
+test "an answer says whether the connection goes on" {
+    assert Reply {}.goes_on() && Reply { headers: [("Connection", "keep-alive")] }.goes_on()
+    assert !Reply { headers: [("connection", "Close")] }.goes_on() && !Reply { headers: [("Connection", "x"), ("connection", "close")] }.goes_on()
+}

@@ -1,0 +1,487 @@
+namespace line
+
+const DISPATCH_TAG: str = "orchestration.dispatchCommand"
+const LAUNCH_TAG: str = "orchestration.launchThread"
+const WAITS: i64 = 300_000
+
+priv fn World.lose_saves(mut w: World) { for p in std.mem.take(mut w.devices[0].pending) { w.feed(0, .Unkept(p.ticket)) } }
+
+priv fn World.write_but_report_failure(mut w: World) {
+    for p in std.mem.take(mut w.devices[0].pending) {
+        w.devices[0].put(p, p.bytes.len())
+        w.feed(0, .Unkept(p.ticket))
+    }
+}
+
+priv fn World.ran(w: World, id: str) -> u64 { w.server.runs.get_cloned_str("m$id") ?? 0 }
+
+priv fn World.send_launch(mut w: World, id: str, lane: str) fails { line.outbox.Unfit } {
+    let item = line.outbox.Item.of(LAUNCH_TAG, "{\"commandId\":\"$id\",\"threadId\":\"$lane\",\"projectId\":\"p1\",\"initialMessage\":{\"messageId\":\"m$id\",\"text\":\"go\"}}")?
+    w.devices[0].wrote.push(Wrote { id: id.clone(), lane: lane.clone(), kind: item.kind.clone(), wrote_at: w.now })
+    w.feed(0, .Order(.Write(move item)))
+}
+
+priv fn World.until_ran(mut w: World, id: str) {
+    let by = w.now + 20_000
+    while w.ran(id) == 0 && w.next(by) {}
+}
+
+priv fn World.until_decided(mut w: World, id: str, span: i64) fails { std.NotFound } {
+    let by = w.now + span
+    while w.state(id)? is .Written | .Flying && w.next(by) {}
+}
+
+priv fn World.withhold_list(mut w: World) { for c in mut w.server.conns { c.open_chunks = 8 } }
+
+priv fn after_mine(row_comes: bool, ahead: i64, gap: i64 = WAITS) -> line.outbox.State fails { line.outbox.Unfit, std.NotFound } {
+    let w = calm(101, 90)
+    w.pass(5_000)
+    if !row_comes { w.withhold_list() }
+    w.devices[0].jump = ahead
+    w.say("mine")?
+    w.until_decided("mine", 20_000)?
+    w.devices[0].jump = 0
+    if row_comes { w.pass(1_000) }
+    w.vanish(0)
+    w.say("late")?
+    w.pass(gap)
+    w.server.elsewhere("s1", w.server_wall())
+    w.pass(WAITS)
+    w.connect(0, 0)
+    w.until_decided("late", 5_000)?
+    w.state("late")?
+}
+
+test "control: a message from elsewhere holds back what was written before it" { assert after_mine(true, 0)? == .Held(.MovedOn) }
+
+test "a message from elsewhere is not taken for mine when my own row never came" { assert after_mine(false, 0)? == .Held(.MovedOn) }
+
+test "a message from elsewhere seconds after mine counts too" { assert after_mine(true, 0, 5_000)? == .Held(.MovedOn) }
+
+test "a clock that ran a day ahead does not hide what others write once it is set back" { assert after_mine(true, 86_400_000)? == .Held(.MovedOn) }
+
+test "a message from elsewhere is not taken for mine when only my resend was answered" {
+    let w = calm(102, 90)
+    w.pass(5_000)
+    w.vanish(0)
+    w.say("first")?
+    w.say("second")?
+    w.pass(2 * WAITS)
+    w.connect(0, 0)
+    w.until_ran("first")
+    assert w.ran("first") == 1 && w.state("first")? is .Flying
+    w.vanish(0)
+    w.pass(20_000)
+    w.server.elsewhere("s1", w.server_wall())
+    w.pass(5_000)
+    w.connect(0, 0)
+    w.until_decided("second", 10_000)?
+    assert w.state("first")? is .Done
+    assert w.state("second")? == .Held(.MovedOn)
+}
+
+test "a message the user threw away stays away when the disk was full at that moment" {
+    let w = calm(104, 90)
+    w.pass(5_000)
+    w.vanish(0)
+    w.say("gone")?
+    w.pass(1_000)
+    w.feed(0, .Order(.Drop("gone")))
+    assert w.devices[0].line.item("gone") is .None
+    w.lose_saves()
+    assert !w.devices[0].wrote[0].gone
+    w.pass(60_000)
+    assert w.devices[0].wrote[0].gone
+    w.kill(0)
+    w.pass(10_000)
+    assert w.ran("gone") == 0
+}
+
+priv fn World.kill_after(mut w: World, steps: u64) {
+    let before = w.steps
+    while w.steps < before + steps && w.next(w.now + 20_000) {}
+    w.kill(0)
+    w.pass(30_000)
+}
+
+test "after a failed save, a kill at any step brings back the old text or the new one, never both" {
+    for k in 0..40u64 {
+        let edit = calm(123, 90)
+        edit.pass(5_000)
+        edit.vanish(0)
+        edit.say("old")?
+        edit.pass(1_000)
+        edit.feed(0, .Order(.Drop("old")))
+        edit.lose_saves()
+        edit.say("new")?
+        edit.connect(0, 0)
+        edit.kill_after(k)
+        assert edit.ran("old") + edit.ran("new") <= 1
+        let again = calm(124, 90)
+        again.pass(5_000)
+        again.vanish(0)
+        again.say("try1")?
+        again.write_but_report_failure()
+        again.say("try2")?
+        again.connect(0, 0)
+        again.kill_after(k)
+        assert again.ran("try1") + again.ran("try2") <= 1
+    }
+}
+
+test "an edit runs once when the disk was full while the old text was taken back" {
+    let w = calm(105, 90)
+    w.pass(5_000)
+    w.vanish(0)
+    w.say("old")?
+    w.pass(1_000)
+    w.feed(0, .Order(.Drop("old")))
+    w.lose_saves()
+    w.say("new")?
+    w.pass(60_000)
+    w.kill(0)
+    w.pass(10_000)
+    assert w.ran("new") == 1
+    assert w.ran("old") == 0
+}
+
+test "a message called unsaved does not come back from the disk beside its second try" {
+    let w = calm(106, 90)
+    w.pass(5_000)
+    w.vanish(0)
+    w.say("try1")?
+    w.write_but_report_failure()
+    assert w.devices[0].line.item("try1") is .None
+    w.lose_saves()
+    w.say("try2")?
+    w.pass(60_000)
+    w.kill(0)
+    w.pass(10_000)
+    assert w.ran("try1") + w.ran("try2") == 1
+}
+
+test "a message that may have run cannot be taken back as if it had not" {
+    let w = calm(107, 90)
+    w.pass(5_000)
+    w.server.crash_odds = 100
+    w.say("doubt")?
+    let by = w.now + 240_000
+    while !(w.state("doubt")? is .Held(_)) && w.next(by) {}
+    assert w.state("doubt")? == .Held(.KeptBreaking) && w.ran("doubt") == 1
+    w.server.crash_odds = 0
+    let item = w.devices[0].line.item("doubt") ?? fail std.NotFound {}
+    assert item.doubt
+    let out: Vec<Out> = []
+    w.poke(.Order(.Drop("doubt")), mut out)
+    assert !out.any({ o => o is .Note(.Dropped(_)) }) && out.any({ o => o is .Note(.Item { state: .Checking, .. }) })
+    w.handle(0, move out)
+    w.until_decided("doubt", 20_000)?
+    w.pass(20_000)
+    assert w.state("doubt")? is .Done && !w.devices[0].wrote[0].gone && w.ran("doubt") == 1
+}
+
+test "a message taken back while it is unknown whether it arrived is looked for, then gone or done" {
+    for arrives in [false, true] {
+        let w = calm(119, 90)
+        w.pass(5_000)
+        w.say("doubt")?
+        if arrives {
+            w.until_ran("doubt")
+        } else {
+            w.nets[0].hole = true
+            w.pass(1_000)
+        }
+        w.vanish(0)
+        w.nets[0].hole = false
+        w.feed(0, .Order(.Drop("doubt")))
+        w.pass(1_000)
+        assert w.state("doubt")? is .Checking && !w.devices[0].wrote[0].gone
+        w.connect(0, 0)
+        w.pass(5_000)
+        assert w.devices[0].wrote[0].gone != arrives && (w.state("doubt")? is .Done) == arrives
+        assert w.ran("doubt") == (if arrives { 1u64 } else { 0u64 }) && w.devices[0].line.item("doubt") is .None
+    }
+}
+
+test "a drop that comes too late to matter is answered with where the message is" {
+    let w = calm(120, 90)
+    w.pass(5_000)
+    w.say("fast")?
+    let by = w.now + 20_000
+    while !(w.devices[0].line.item("fast") is .Some(i) && i.pipe != 0) && w.next(by) {}
+    let out: Vec<Out> = []
+    w.poke(.Order(.Drop("fast")), mut out)
+    assert out.any({ o => o is .Note(.Item { state: .Checking, .. }) }) && !out.any({ o => o is .Note(.Dropped(_)) })
+    w.handle(0, move out)
+    w.pass(5_000)
+    assert w.state("fast")? is .Done && w.ran("fast") == 1
+}
+
+test "a refused launch goes again under a new id once its project is there, and takes what waited with it" {
+    let w = calm(121, 90)
+    w.pass(5_000)
+    w.vanish(0)
+    w.send_launch("start", "new1")?
+    w.say("next", "new1")?
+    w.pass(1_000)
+    let out: Vec<Out> = []
+    turned_down(mut w.devices[0].line, "start", line.talk.Fault { why: "Project not found.", settled: true }, mut out)
+    w.handle(0, move out)
+    w.connect(0, 0)
+    w.pass(5_000)
+    assert w.state("start")? is .Refused(_) && w.state("next")? is .Held(.Behind)
+    w.feed(0, .Order(.Confirm("start")))
+    w.pass(5_000)
+    assert w.state("start")? is .Done && w.state("next")? is .Done && w.ran("start") == 1 && w.ran("next") == 1
+    assert w.server.effects.get_cloned_str("start") is .None
+}
+
+test "a new version of a message that was found missing never answers to the spent id" {
+    let w = calm(122, 90)
+    w.pass(5_000)
+    w.say("taken")?
+    w.until_ran("taken")
+    w.vanish(0)
+    w.feed(0, .Order(.Drop("taken")))
+    let at = w.server.lanes.ensure("s1", line.mock.Lane {})
+    w.server.lanes.with_value_mut(at) { mut l =>
+        l.messages.retain { m => m != "mtaken" }
+        l.times.truncate(l.messages.len())
+    }
+    w.connect(0, 0)
+    w.pass(5_000)
+    assert w.devices[0].wrote[0].gone
+    w.say("taken")?
+    w.pass(5_000)
+    assert w.server.lanes.get_view_str("s1") is .Some(l) && l.messages.contains("mtaken")
+}
+
+test "a phone in the pocket lets go when nothing can be sent" {
+    let w = calm(109, 200)
+    w.pass(5_000)
+    w.vanish(0)
+    w.send_launch("start", "new1")?
+    w.say("next", "new1")?
+    w.pass(1_000)
+    let out: Vec<Out> = []
+    let no = line.talk.Fault { tag: "ThreadLaunchError", why: "Project not found.", settled: true }
+    turned_down(mut w.devices[0].line, "start", no, mut out)
+    w.handle(0, move out)
+    assert w.state("start")? is .Refused(_)
+    w.connect(0, 0)
+    w.feed(0, .Presence(.Away))
+    w.pass(60_000)
+    let before = w.steps
+    w.pass(3_600_000)
+    assert w.state("next")? is .Held(.Behind)
+    assert w.steps - before < 10
+    assert w.devices[0].plugs.len() == 0
+}
+
+test "taking back and writing again within one disk write does not stop the app" {
+    let w = calm(110, 90)
+    w.pass(5_000)
+    w.vanish(0)
+    w.say("undo")?
+    w.feed(0, .Order(.Drop("undo")))
+    w.say("undo")?
+    w.pass(1_000)
+    w.connect(0, 0)
+    w.pass(5_000)
+    assert w.ran("undo") == 1
+}
+
+test "a message is not on its way before its flight is on disk, not even after an undo" {
+    let w = calm(111, 90)
+    w.pass(5_000)
+    w.say("undo")?
+    w.feed(0, .Order(.Drop("undo")))
+    w.say("undo")?
+    let sent = false
+    while !sent && w.next(20_000) {
+        sent = w.devices[0].line.item("undo") is .Some(i) && i.pipe != 0
+        if sent {
+            let (disk, _) = line.outbox.Box.open(w.devices[0].outbox)
+            let at = disk.find("undo") ?? fail std.NotFound {}
+            assert disk.items[at].state is .Flying
+        }
+    }
+    assert sent
+}
+
+test "a second try with a refused id tells the user something" {
+    let w = calm(112, 90)
+    w.pass(5_000)
+    w.say("no", "nowhere")?
+    w.until_decided("no", 5_000)?
+    assert w.state("no")? is .Refused(_)
+    let again = line.outbox.Item.of(DISPATCH_TAG, "{\"type\":\"message.dispatch\",\"commandId\":\"no\",\"threadId\":\"nowhere\",\"messageId\":\"mno\",\"text\":\"again\"}")?
+    let out: Vec<Out> = []
+    w.poke(.Order(.Write(again)), mut out)
+    assert out.any({ o => o is .Note(_) })
+}
+
+test "what was written after a held message does not run before it" {
+    let w = calm(113, 90)
+    w.pass(5_000)
+    w.vanish(0)
+    w.say("one")?
+    w.pass(WAITS)
+    w.server.elsewhere("s1", w.server_wall())
+    w.pass(WAITS)
+    w.say("two")?
+    w.pass(1_000)
+    w.connect(0, 0)
+    w.until_decided("one", 5_000)?
+    assert w.state("one")? == .Held(.MovedOn)
+    w.pass(900)
+    assert w.ran("two") == 0
+}
+
+test "a restored server does not make my old message a stranger's shield" {
+    let w = calm(114, 200)
+    w.pass(5_000)
+    let kept = w.server.lanes.clone()
+    let seq = w.server.seq
+    w.withhold_list()
+    w.say("mine")?
+    w.until_decided("mine", 20_000)?
+    w.vanish(0)
+    w.server.lanes = kept
+    w.server.seq = seq
+    w.server.pruned = seq
+    w.server.log.clear()
+    w.server.receipts.clear()
+    w.connect(0, 0)
+    w.pass(5_000)
+    assert w.devices[0].line.list.cursor == seq
+    w.vanish(0)
+    w.say("late")?
+    w.pass(WAITS)
+    w.server.elsewhere("s1", w.server_wall())
+    w.server.elsewhere("s1", w.server_wall())
+    w.pass(WAITS)
+    w.connect(0, 0)
+    w.until_decided("late", 5_000)?
+    assert w.state("late")? == .Held(.MovedOn)
+}
+
+test "the user's word on a message that was taken out of the session sends it" {
+    let w = calm(115, 90)
+    w.pass(5_000)
+    w.say("taken")?
+    w.until_ran("taken")
+    w.vanish(0)
+    w.pass(1_000)
+    let at = w.server.lanes.ensure("s1", line.mock.Lane {})
+    w.server.lanes.with_value_mut(at) { mut l =>
+        l.messages.retain { m => m != "mtaken" }
+        l.times.truncate(l.messages.len())
+    }
+    w.pass(WAITS)
+    w.server.elsewhere("s1", w.server_wall())
+    w.connect(0, 0)
+    w.until_decided("taken", 10_000)?
+    assert w.state("taken")? == .Held(.MovedOn)
+    w.feed(0, .Order(.Confirm("taken")))
+    w.until_decided("taken", 10_000)?
+    let there = w.server.lanes.get_view_str("s1") is .Some(l) && l.messages.contains("mtaken")
+    assert there || !(w.state("taken")? is .Done)
+}
+
+test "a command that takes the server long does not cost a healthy socket" {
+    let w = calm(116, 90)
+    w.pass(5_000)
+    let main = w.devices[0].line.main
+    let item = line.outbox.Item.of(DISPATCH_TAG, "{\"type\":\"message.dispatch\",\"commandId\":\"long\",\"threadId\":\"s1\",\"messageId\":\"mlong\",\"text\":\"hello\"}")?
+    assert w.devices[0].line.box.write(item, w.server_wall(), 0)
+    w.devices[0].line.box.items[0].state = .Flying
+    send(mut w.devices[0].line, 0)
+    w.devices[0].line.pipes[0].talk.out.clear()
+    w.feed(0, .Tick)
+    w.pass(10_000)
+    assert w.devices[0].line.main == main
+}
+
+test "a session in a new project waits for the project" {
+    let b = line.outbox.Box.open([]).0
+    assert b.write(line.outbox.Item.of("projects.mutate", "{\"type\":\"project.create\",\"commandId\":\"p\",\"projectId\":\"p9\",\"title\":\"x\"}")?, 0, 0)
+    assert b.write(line.outbox.Item.of(LAUNCH_TAG, "{\"commandId\":\"l\",\"threadId\":\"new1\",\"projectId\":\"p9\"}")?, 0, 0)
+    assert b.plan(0) { _ => line.outbox.Facts {} }.len() == 1
+}
+
+priv fn note_to(id: str, lane: str) -> line.outbox.Item fails { line.outbox.Unfit } {
+    line.outbox.Item.of(DISPATCH_TAG, "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":\"$lane\",\"messageId\":\"m$id\",\"text\":\"hi\"}")?
+}
+
+test "one thing at a time per session, also right after the user's word" {
+    let b = line.outbox.Box.open([]).0
+    assert b.write(note_to("a", "s1")?, 0, 0) && b.write(note_to("b", "s1")?, 0, 0)
+    b.items[0].state = .Held(.MovedOn)
+    b.items[1].state = .Flying
+    b.items[1].doubt = true
+    b.items[1].doing = true
+    b.items[1].pipe = 3
+    assert b.confirm("a", "new", 0, 0)
+    assert b.plan(0) { _ => line.outbox.Facts {} }.is_empty()
+}
+
+test "going back to an old state asks first when the session moved on" {
+    let item = line.outbox.Item.of(DISPATCH_TAG, "{\"type\":\"checkpoint.rollback\",\"commandId\":\"r\",\"threadId\":\"s1\",\"scopeId\":\"a\",\"checkpointId\":\"b\"}")?
+    item.after = 50
+    assert item.verdict(line.outbox.Facts { user_at: 60 }, 3 * 86_400_000) == .Look
+    item.found = .Missing { others_at: 60 }
+    assert item.verdict(line.outbox.Facts { user_at: 60 }, 3 * 86_400_000) == .Hold(.MovedOn)
+}
+
+test "the app is told that a message is not on its way when the disk is full" {
+    let w = calm(117, 90)
+    w.pass(5_000)
+    w.say("full")?
+    let by = w.now + 20_000
+    while !(w.state("full")? is .Flying) && w.next(by) {}
+    let out: Vec<Out> = []
+    for p in w.devices[0].pending.clone() { w.poke(.Unkept(p.ticket), mut out) }
+    assert out.any({ o => o is .Note(.Disk { works: false }) })
+    w.handle(0, move out)
+    let item = w.devices[0].line.item("full") ?? fail std.NotFound {}
+    assert item.state is .Written && w.ran("full") == 0
+    assert w.state("full")? is .Written
+    w.pass(20_000)
+    assert w.state("full")? is .Done && w.ran("full") == 1
+}
+
+test "an upload that waits its turn is tried before it is given up" {
+    let w = calm(118, 90)
+    w.pass(5_000)
+    let out: Vec<Out> = []
+    let first = w.fetches("PUT", [1, 2, 3])
+    w.poke(.Order(.Fetch(Errand { ticket: 10, method: "PUT", path: "/second", body: [4] })), mut out)
+    for _ in 0..20u64 {
+        w.now += 4_000
+        w.poke(.Heard { pipe: w.devices[0].line.main, bytes: [0x8a, 0x00] }, mut out)
+        w.poke(.Sent(first), mut out)
+    }
+    w.poke(.Heard { pipe: first, bytes: b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok" }, mut out)
+    assert out.any({ o => o is .Note(.Fetched { ticket: 9, .. }) })
+    assert !out.any({ o => o is .Note(.Unanswered(10)) })
+}
+
+test "the user's word soon after the last try finds out that the id is spent, and sends the message once" {
+    for taken in [false, true] {
+        let w = calm(125, 90)
+        w.pass(5_000)
+        w.server.crash_odds = 100
+        w.say("doubt")?
+        let by = w.now + 240_000
+        while !(w.state("doubt")? is .Held(_)) && w.next(by) {}
+        w.server.crash_odds = 0
+        assert w.state("doubt")? == .Held(.KeptBreaking) && w.ran("doubt") == 1
+        if taken { w.server.cancel("s1", "mdoubt") }
+        w.pass(5_000)
+        w.feed(0, .Order(.Confirm("doubt")))
+        w.pass(5_000)
+        assert w.state("doubt")? is .Done && w.ran("doubt") == 1
+        assert w.server.lanes.get_view_str("s1") is .Some(l) && l.messages.contains("mdoubt")
+    }
+}

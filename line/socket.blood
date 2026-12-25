@@ -1,0 +1,165 @@
+namespace line.socket
+
+const MAGIC: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const LARGEST_CONTROL: u64 = 125
+
+pub struct Broken { pub why: str }
+
+@derive(Eq, Show)
+pub enum Heard { Text(str), Ping(Vec<u8>), Pong, Closed(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { More, Text, Binary, Close, Ping, Pong }
+
+@derive(Copy)
+priv struct Frame {
+    kind: Kind
+    last: bool
+    packed: bool
+    from: u64
+    to: u64
+}
+
+pub struct Socket {
+    priv held: std.bytes.Bytes
+    priv at: u64 = 0
+    priv terms: line.deflate.Terms
+    priv history: line.deflate.History
+    priv most: u64
+    priv parts: Vec<u8> = []
+    priv packed: bool = false
+    priv partway: bool = false
+}
+
+pub fn key(nonce: [u8; 16]) -> str { std.enc.base64_str(nonce, .Standard) }
+
+priv fn answer_to(nonce: [u8; 16]) -> str { std.enc.base64_str(std.crypto.sha1("${key(nonce)}$MAGIC"), .Standard) }
+
+pub fn wants(nonce: [u8; 16]) -> Vec<(str, str)> {
+    [
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Version", "13"),
+        ("Sec-WebSocket-Key", key(nonce)),
+        ("Sec-WebSocket-Extensions", line.deflate.OFFER),
+    ]
+}
+
+pub fn Socket.open(r: line.http.Reply, nonce: [u8; 16], most: u64) -> Socket fails { Broken } {
+    if r.header("sec-websocket-accept") != Option.Some(answer_to(nonce)) { fail Broken { why: "the other side did not agree to talk" } }
+    if r.header("sec-websocket-protocol") is .Some(_) { fail Broken { why: "a way of talking nobody asked for" } }
+    let terms = try { line.deflate.Terms.agree(r.joined("sec-websocket-extensions"))? } catch {
+        line.deflate.Refused { why } => fail Broken { why: why.clone() }
+    }
+    Socket { held: std.bytes.Bytes.new(), terms, history: line.deflate.History.new(terms), most }
+}
+
+pub fn Socket.packs(s: Socket) -> bool { s.terms.packed }
+
+priv fn Kind.read(code: u8) -> Kind fails { Broken } {
+    match code {
+        0 => .More
+        1 => .Text
+        2 => .Binary
+        8 => .Close
+        9 => .Ping
+        10 => .Pong
+        _ => fail Broken { why: "an unknown kind of frame" }
+    }
+}
+
+priv fn Kind.code(k: Kind) -> u8 {
+    match k {
+        .More => 0
+        .Text => 1
+        .Binary => 2
+        .Close => 8
+        .Ping => 9
+        .Pong => 10
+    }
+}
+
+priv fn Kind.controls(k: Kind) -> bool { k is .Close | .Ping | .Pong }
+
+pub fn frame(mut out: Vec<u8>, kind: Kind, payload: [u8], mask: [u8; 4]) {
+    let n = payload.len()
+    out.push_byte(0x80 | kind.code())
+    if n < 126 {
+        out.push_byte(0x80 | n.to_u8())
+    } else if n < 65_536 {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80 | 127)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(mask)
+    let at = out.len()
+    out.push_bytes(payload)
+    for i in 0..n { out[at + i] ^= mask[i & 3] }
+}
+
+priv fn Socket.next(s: Socket) -> Option<Frame> fails { Broken } {
+    let have = s.held.len() - s.at
+    if have < 2 { return .None }
+    let a = s.held.byte(s.at)
+    let b = s.held.byte(s.at + 1)
+    if b & 0x80 != 0 { fail Broken { why: "a masked frame" } }
+    let kind = Kind.read(a & 0x0f)?
+    let short = (b & 0x7f).to_u64()
+    let from: u64 = if short < 126 { 2 } else if short == 126 { 4 } else { 10 }
+    if have < from { return .None }
+    let size = if short < 126 {
+        short
+    } else if short == 126 {
+        std.bytes.load_u16_be(s.held, s.at + 2).to_u64()
+    } else {
+        std.bytes.load_u64_be(s.held, s.at + 2)
+    }
+    let f = Frame { kind, last: a & 0x80 != 0, packed: a & 0x40 != 0, from: s.at + from, to: 0 }
+    if a & 0x30 != 0 || (f.packed && (!s.terms.packed || !(kind is .Text | .Binary))) { fail Broken { why: "a frame with unknown marks" } }
+    if kind.controls() && (!f.last || size > LARGEST_CONTROL) { fail Broken { why: "a broken control frame" } }
+    if size > s.most { fail Broken { why: "a message that is too large" } }
+    if have - from < size { return .None }
+    f.to = f.from + size
+    .Some(f)
+}
+
+priv fn Socket.finish(mut s: Socket) -> str fails { Broken } {
+    let raw = std.mem.take(mut s.parts)
+    s.partway = false
+    let plain = if s.packed {
+        try { s.history.inflate(raw, s.most)? } catch {
+            line.deflate.Unreadable.Broken => fail Broken { why: "a message that cannot be unpacked" }
+            line.deflate.Unreadable.TooLarge => fail Broken { why: "a message that is too large" }
+        }
+    } else {
+        raw
+    }
+    std.Vec.into_str(move plain) ?? fail Broken { why: "a message that is not text" }
+}
+
+pub fn Socket.hear(mut s: Socket, bytes: [u8], mut said: Vec<Heard>) fails { Broken } {
+    s.held.consume(s.at)
+    s.at = 0
+    s.held.push_bytes(bytes)
+    while s.next()? is .Some(f) {
+        let payload = s.held.view_range(f.from, f.to)
+        if f.kind.controls() {
+            match f.kind {
+                .Ping => said.push(.Ping(payload.to_vec()))
+                .Close => said.push(.Closed(if payload.len() >= 2 { std.bytes.load_u16_be(payload, 0).to_u64() } else { 1005 }))
+                _ => said.push(.Pong)
+            }
+            s.at = f.to
+            continue
+        }
+        if (f.kind is .More) != s.partway { fail Broken { why: "message parts in the wrong order" } }
+        if payload.len() > s.most - s.parts.len() { fail Broken { why: "a message that is too large" } }
+        s.parts.push_bytes(payload)
+        s.at = f.to
+        if !(f.kind is .More) { s.packed = f.packed }
+        s.partway = true
+        if f.last { said.push(.Text(s.finish()?)) }
+    }
+}

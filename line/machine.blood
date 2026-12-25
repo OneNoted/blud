@@ -1,0 +1,621 @@
+namespace line
+
+const STEADY: i64 = 60_000
+const FREE_FLAPS: u64 = 2
+const MOST_FLAPS: u64 = 6
+const LOOK_FOR_BETTER_EVERY: i64 = 60_000
+const HEAD_START: i64 = 500
+const USUAL_ANSWER: i64 = 300
+const LONGEST_PAUSE: i64 = 60_000
+const LONGEST_PAUSE_IN_FRONT: i64 = 15_000
+const LONGEST_PAUSE_AWAY: i64 = 900_000
+const MANY_FAILS: u64 = 20
+const STAYS_ON_MOBILE: i64 = 600_000
+const CHECK_EVERY: i64 = 900_000
+const OVERSLEPT: i64 = 1_000
+const CLOCK_JUMP: i64 = 1_000
+const AWAY_TOO_LONG: i64 = 25_000
+const SAVE_CHANGES_AFTER: i64 = 30_000
+const SAVE_WHOLE_AFTER: i64 = 500
+const QUESTION_WAITS: i64 = 60_000
+const ANSWER_WITHIN: i64 = 300_000
+const MOST_RESTARTS: u64 = 2
+const MOST_ROUTES: u64 = 16
+const THINK_AGAIN: i64 = 60_000
+const QUIET_DIAL: i64 = 3_000
+const QUIET_BURST: i64 = 30_000
+
+priv struct Watched {
+    id: str
+    cursor: u64
+    strikes: u64 = 0
+    restarts: u64 = 0
+    again_at: i64 = 0
+}
+
+priv struct Hold {
+    id: u64
+    tag: str
+    payload: str
+    once: bool = false
+    pipe: u64 = 0
+    fresh: bool = true
+    strikes: u64 = 0
+    again_at: i64 = 0
+}
+
+priv struct Question {
+    ticket: u64
+    tag: str
+    payload: str
+    repeat: bool
+    until: i64
+    pipe: u64 = 0
+    tries: u64 = 0
+}
+
+priv struct Chore {
+    errand: Errand
+    until: i64
+    tries: u64 = 0
+}
+
+@derive(Copy)
+priv struct Saving {
+    ticket: u64
+    file: File
+    whole: bool
+}
+
+priv struct Leaving {
+    id: str
+    ticket: u64
+}
+
+priv struct Looked {
+    lane: str
+    others_at: i64
+    until: i64
+}
+
+pub struct Line {
+    pub computer: Computer
+    pub stamp: Stamp = Stamp {}
+    priv key: line.proof.Key
+    priv client: line.pass.Client
+    priv dice: line.dice.Dice
+    priv list: line.list.List
+    priv config: str = ""
+    priv digest: str = ""
+    priv box: line.outbox.Box
+    priv pipes: Vec<line.pipe.Pipe> = []
+    priv main: u64 = 0
+    priv network: Option<Network> = .None
+    priv presence: Presence = .Away
+    priv watched: Vec<Watched> = []
+    priv holds: Vec<Hold> = []
+    priv questions: Vec<Question> = []
+    priv errands: Vec<Chore> = []
+    priv link: Link = Link {}
+    priv saving: Vec<Saving> = []
+    priv leaving: Vec<Leaving> = []
+    priv looked: Vec<Looked> = []
+    priv spent: Set<str> = Set.new()
+    priv whole_ticket: u64 = 0
+    priv outbox_dirty: bool = false
+    priv disk_failed: bool = false
+    priv failed_saves: u64 = 0
+    priv saves_after: i64 = 0
+    priv last_pipe: u64 = 0
+    priv last_ticket: u64 = 0
+    priv last_signature: u64 = 0
+    priv fails: u64 = 0
+    priv flaps: u64 = 0
+    priv retry_at: i64 = 0
+    priv second_at: i64 = 0
+    priv better_at: i64 = 0
+    priv renew_after: i64 = 0
+    priv renew_fails: u64 = 0
+    priv used_at: i64 = 0
+    priv rests_until: i64 = 0
+    priv list_due: i64 = NEVER
+    priv computer_changed: bool = false
+    priv seen_kept: i64 = 0
+    priv rtt: i64 = USUAL_ANSWER
+    priv clock_refusals: u64 = 0
+    priv bad_signatures: u64 = 0
+    priv clock_set_at: i64 = 0
+    priv cause: Cause = .Silent
+    priv stuck: Option<Trouble> = .None
+    priv stuck_at: i64 = 0
+    priv pace: i64 = 0
+    priv told: Status = .Off
+    priv alarm: i64 = NEVER
+    priv now: Now = Now { mono: 0, wall: 0 }
+}
+
+priv fn load_list(mut l: Line, body: [u8]) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let list = line.list.List.load(c, l.dice.nonce())?
+    l.stamp = Stamp { server: c.str_or("server", "")?, migration: c.i64_or("migration", 0)? }
+    l.config = c.str_or("config", "")?
+    l.digest = if l.config.is_empty() { "" } else { line.digest.of_config(l.config)? }
+    l.list = list
+}
+
+pub fn Line.start(move s: Setup, mut out: Vec<Out>) -> Line {
+    let Setup { seed, key, client, computer, list, outbox } = move s
+    let (box, clean) = line.outbox.Box.open(outbox)
+    let dice = line.dice.Dice.new(seed)
+    let l = Line { computer, key, client, box, list: line.list.List.new(dice.nonce()), dice }
+    if line.disk.open(.List, list) is .Whole(body) && (try load_list(mut l, body)) is .Err(_) { l.list = line.list.List.new(l.dice.nonce()) }
+    if !l.list.is_empty() { out.push(.Note(.Rows { reset: true, rows: l.list.rows() })) }
+    if !l.config.is_empty() { out.push(.Note(.Config(l.config.clone()))) }
+    for i in l.box.items { out.push(.Note(.Item { id: i.id.clone(), lane: i.lane.clone(), state: i.state.clone() })) }
+    if !clean { let _ = rewrite_outbox(mut l, mut out) }
+    if l.computer.invite is .Some(invite) {
+        l.computer_changed = true
+        open_link(mut l, invite.clone(), mut out)
+    } else if l.computer.login is .Nothing {
+        l.stuck = .Some(.SignedOut)
+    }
+    l
+}
+
+priv fn save_list_within(mut l: Line, delay: i64) { l.list_due = std.num.min(l.list_due, l.now.mono + delay) }
+
+priv fn server_now(l: Line) -> i64 { l.now.wall + l.computer.ahead }
+
+priv fn index_of(l: Line, n: u64) -> Option<u64> { l.pipes.find_index({ p => p.n == n }) }
+
+priv fn live(l: Line) -> bool { index_of(l, l.main) is .Some(i) && l.pipes[i].synced }
+
+priv fn busy(l: Line) -> bool { (l.box.waiting() && !l.disk_failed) || !l.errands.is_empty() || !l.questions.is_empty() }
+
+priv fn wanted(l: Line) -> bool {
+    let can = l.stuck is .None && (l.computer.login is .Pass(_) || pairing(l))
+    can && (!(l.presence is .Away) || busy(l) || spends_code(l))
+}
+
+priv fn on_mobile(l: Line) -> bool { l.presence is .Behind && l.network is .Some(net) && net.kind is .Mobile }
+
+priv fn resting(l: Line) -> bool { on_mobile(l) && l.now.mono >= l.used_at + STAYS_ON_MOBILE && !busy(l) }
+
+priv fn doubtful(l: Line, p: line.pipe.Pipe) -> bool {
+    let elsewhere = l.network is .Some(net) && net.id != p.network
+    elsewhere || l.now.mono >= p.doubts_at(l.rtt)
+}
+
+priv fn pause(mut l: Line) -> i64 {
+    let longest = match l.presence {
+        .Front => if l.fails > MANY_FAILS { LONGEST_PAUSE } else { LONGEST_PAUSE_IN_FRONT }
+        .Behind => if resting(l) { CHECK_EVERY } else { LONGEST_PAUSE }
+        .Away => LONGEST_PAUSE_AWAY
+    }
+    let most: i64 = if l.fails == 0 { 200 } else { std.num.min(500 << std.num.min(l.fails, 11).to_i64(), longest) }
+    most / 2 + l.dice.below(most / 2 + 1)
+}
+
+priv fn patience(l: Line, p: line.pipe.Pipe) -> i64 {
+    let far_from_home = l.network is .Some(net) && net.kind is .Mobile && p.address.reach() is .Near
+    if far_from_home { return line.pipe.TRY_FOR }
+    let others = l.computer.routes.waiting(l.computer.plain_allowed()) || (pairing(l) && l.link.routes.waiting(l.link.plain))
+    if !others { return line.pipe.OPEN_WITHIN }
+    std.num.min(line.pipe.TRY_FOR << std.num.min(l.fails, 4).to_i64(), line.pipe.OPEN_WITHIN)
+}
+
+priv fn hurry(mut l: Line) {
+    l.fails = 0
+    l.flaps = 0
+    l.retry_at = l.now.mono
+    l.second_at = l.now.mono
+    l.link.routes.again()
+    l.computer.routes.again()
+}
+
+priv fn act(mut l: Line) {
+    l.used_at = l.now.mono
+    if l.pipes.is_empty() { l.retry_at = std.num.min(l.retry_at, l.now.mono) }
+}
+
+priv fn may_pass(l: Line) -> bool { l.stuck is .Some(.OtherVersion | .WrongClock | .WrongComputer) }
+
+priv fn believe_again(mut l: Line) {
+    if may_pass(l) { l.stuck = .None }
+    l.clock_refusals = 0
+}
+
+priv fn thinks_again_at(l: Line) -> i64 { if may_pass(l) && l.presence is .Front && l.network is .Some(_) { l.stuck_at + THINK_AGAIN } else { NEVER } }
+
+priv fn paced_at(l: Line) -> i64 { if l.presence is .Front { 0 } else { l.pace - QUIET_BURST } }
+
+priv fn read_nothing(mut l: Line, mut out: Vec<Out>) {
+    for q in l.questions { if q.repeat { out.push(.Note(.Unanswered(q.ticket))) } }
+    for p in mut l.pipes { for q in l.questions { if q.repeat { p.talk.stop(.Ask(q.ticket)) } } }
+    l.questions.retain { q => !q.repeat }
+    let flies = l.pipes.any({ p => p.goal is .Fetch })
+    let kept: Vec<Chore> = []
+    for c in move std.mem.take(mut l.errands) {
+        if c.errand.body.is_empty() && !(flies && kept.is_empty()) { out.push(.Note(.Unanswered(c.errand.ticket))) } else { kept.push(move c) }
+        flies = false
+    }
+    l.errands = move kept
+}
+
+priv fn meet(mut l: Line, net: Option<Network>, mut out: Vec<Out>) {
+    let same = net is .Some(a) && l.network is .Some(b) && a.id == b.id
+    l.network = net
+    if same { return }
+    let old = [p.n for p in l.pipes if p.n != l.main && p.talks() && !p.spends_code()]
+    for n in old { lose(mut l, n, true, false, mut out) }
+    if net is .Some(_) {
+        l.rtt = USUAL_ANSWER
+        l.link.routes.moved()
+        l.computer.routes.moved()
+        believe_again(mut l)
+        hurry(mut l)
+    }
+}
+
+priv fn show_up(mut l: Line, presence: Presence, mut out: Vec<Out>) {
+    let came = presence is .Front && !(l.presence is .Front)
+    let woke = l.presence is .Away && !(presence is .Away)
+    if l.presence is .Front || woke { l.used_at = l.now.mono }
+    l.presence = presence
+    if presence is .Away { read_nothing(mut l, mut out) }
+    if came || woke {
+        believe_again(mut l)
+        hurry(mut l)
+    }
+    if !(presence is .Front) && l.list_due != NEVER { l.list_due = l.now.mono }
+    if !(presence is .Front) && l.computer.seen > l.seen_kept { l.computer_changed = true }
+    if !came { return }
+    if l.stuck is .Some(.NoKey) {
+        l.stuck = .None
+        l.bad_signatures = 0
+    }
+    let .Some(i) = index_of(l, l.main) else { return }
+    if l.now.mono - l.pipes[i].heard > AWAY_TOO_LONG { l.pipes[i].suspect = true }
+    ping(mut l.pipes[i], l.now.mono)
+}
+
+priv fn obey(mut l: Line, move order: Order, mut out: Vec<Out>) {
+    if order is .Write(_) | .Confirm(_) | .Drop(_) | .Ask { .. } | .Fetch(_) { act(mut l) }
+    match move order {
+        .Write(item) => accept(mut l, move item, mut out)
+        .Confirm(id) => confirm(mut l, id, mut out)
+        .Drop(id) => drop_item(mut l, id, mut out)
+        .Watch { session, cursor, stamp } => watch(mut l, session, if stamp == l.stamp { cursor } else { 0 })
+        .Leave(session) => l.watched.retain { w => w.id != session }
+        .Ask { ticket, tag, payload, repeat } => ask(mut l, Question { ticket, tag, payload, repeat, until: l.now.mono + QUESTION_WAITS }, mut out)
+        .Hold { id, tag, payload, once } => {
+            l.holds.retain { h => h.id != id }
+            for p in mut l.pipes { p.talk.stop(.Hold(id)) }
+            l.holds.push(Hold { id, tag, payload, once })
+        }
+        .Release(id) => l.holds.retain { h => h.id != id }
+        .Tell { ticket, session, item, values } => tell(mut l, ticket, session, item, move values, mut out)
+        .Fetch(errand) => fetch(mut l, move errand, mut out)
+        .Pair(invite) => pair(mut l, invite, mut out)
+        .Learn(addresses) => learn(mut l, addresses)
+        .Agree(yes) => agree(mut l, yes, mut out)
+        .Retry => retry(mut l)
+    }
+}
+
+priv fn watch(mut l: Line, session: str, cursor: u64) {
+    let restarts = if l.watched.find_index({ w => w.id == session }) is .Some(i) { l.watched[i].restarts + 1 } else { 0 }
+    l.watched.retain { w => w.id != session }
+    for p in mut l.pipes { p.talk.stop(.Session(session.clone())) }
+    l.watched.push(Watched { id: session.clone(), cursor, restarts })
+}
+
+priv fn fetch(mut l: Line, move errand: Errand, mut out: Vec<Out>) {
+    let unseen = l.presence is .Away && errand.body.is_empty()
+    if unseen || !errand.fits() { return out.push(.Note(.Unanswered(errand.ticket))) }
+    l.errands.push(Chore { errand, until: l.now.mono + QUESTION_WAITS })
+}
+
+priv fn retry(mut l: Line) {
+    l.stuck = .None
+    l.clock_refusals = 0
+    l.bad_signatures = 0
+    hurry(mut l)
+    if index_of(l, l.main) is .Some(i) { ping(mut l.pipes[i], l.now.mono) }
+}
+
+priv fn learn(mut l: Line, addresses: Vec<line.route.Address>) {
+    for a in addresses {
+        if l.computer.routes.all.len() >= MOST_ROUTES || l.computer.routes.knows(a) { continue }
+        l.computer.routes.add(a)
+        l.computer_changed = true
+    }
+}
+
+pub fn Line.recap(l: Line, mut out: Vec<Note>) {
+    if !l.list.is_empty() { out.push(.Rows { reset: true, rows: l.list.rows() }) }
+    if !l.config.is_empty() { out.push(.Config(l.config.clone())) }
+    for i in l.box.items { out.push(.Item { id: i.id.clone(), lane: i.lane.clone(), state: i.state.clone() }) }
+    out.push(.Status(l.status()))
+}
+
+priv fn ask(mut l: Line, move q: Question, mut out: Vec<Out>) {
+    let heard = if q.repeat { !(l.presence is .Away) } else { live(l) }
+    if !heard { return out.push(.Note(.Unanswered(q.ticket))) }
+    l.questions.push(move q)
+}
+
+priv fn tell(mut l: Line, ticket: u64, session: str, item: str, move values: Vec<(str, line.secret.Secret)>, mut out: Vec<Out>) {
+    if index_of(l, l.main) is .Some(i) && l.pipes[i].synced {
+        if l.pipes[i].address.is_private() {
+            l.pipes[i].talk.ask(.Ask(ticket), "secrets.answerRequest", line.secret.answer(session, item, values))
+            l.questions.push(Question { ticket, tag: "", payload: "", repeat: false, until: l.now.mono + QUESTION_WAITS, pipe: l.main })
+        } else {
+            out.push(.Note(.Unsafe(ticket)))
+        }
+    } else {
+        out.push(.Note(.Unanswered(ticket)))
+    }
+    for v in mut values { v.1.wipe() }
+}
+
+priv fn ping(mut p: line.pipe.Pipe, now: i64) {
+    if !p.synced { return }
+    p.talk.ping()
+    p.pinged = now
+}
+
+priv fn keep_time(mut l: Line, mut out: Vec<Out>) {
+    let now = l.now.mono
+    for n in [p.n for p in l.pipes] {
+        let .Some(i) = index_of(l, n) else { continue }
+        if now >= l.pipes[i].unsigned_at() {
+            not_signed(mut l, n, mut out)
+        } else if now >= l.pipes[i].ends_at(patience(l, l.pipes[i]), l.fails) {
+            lose(mut l, n, true, true, mut out)
+        } else if now >= l.pipes[i].pings_at(l.presence) {
+            ping(mut l.pipes[i], now)
+        }
+    }
+    let late = [q.ticket for q in l.questions if now >= q.until]
+    for ticket in late {
+        for p in mut l.pipes { p.talk.stop(.Ask(ticket)) }
+        out.push(.Note(.Unanswered(ticket)))
+    }
+    l.questions.retain { q => now < q.until }
+    drop_late_errands(mut l, mut out)
+    chase_answers(mut l, mut out)
+    if now >= l.list_due { save_list(mut l, mut out) }
+    if now >= thinks_again_at(l) {
+        believe_again(mut l)
+        hurry(mut l)
+    }
+}
+
+priv fn stop_unwanted(mut l: Line, i: u64) {
+    let front = l.presence is .Front
+    for want in l.pipes[i].talk.open() {
+        let kept = match want {
+            .Session(id) => front && l.watched.any({ w => w.id == id })
+            .Hold(id) => l.holds.any({ h => h.id == id && (front || h.once) })
+            _ => true
+        }
+        if !kept { l.pipes[i].talk.stop(want) }
+    }
+}
+
+priv fn better_place(l: Line, want: line.talk.Want) -> Option<u64> {
+    let sound: Option<u64> = .None
+    let any: Option<u64> = .None
+    let placed = false
+    for i in 0..l.pipes.len() {
+        if l.pipes[i].socket is .None { continue }
+        let asked = l.pipes[i].talk.asked(want)
+        let first_choice = l.pipes[i].n == l.main
+        if any is .None || first_choice { any = .Some(i) }
+        if asked { placed = true }
+        if doubtful(l, l.pipes[i]) { continue }
+        if asked { return .None }
+        if sound is .None || first_choice { sound = .Some(i) }
+    }
+    if sound is .None && !placed { any } else { sound }
+}
+
+priv fn move_to(mut l: Line, i: u64, want: line.talk.Want, tag: str, payload: str) {
+    for p in mut l.pipes { p.talk.stop(want) }
+    l.pipes[i].talk.ask(want, tag, payload)
+}
+
+priv fn place_streams(mut l: Line) {
+    if !(l.presence is .Front) { return }
+    for w in l.watched.clone() {
+        let want: line.talk.Want = .Session(w.id.clone())
+        if l.now.mono < w.again_at { continue }
+        if better_place(l, want) is .Some(i) { move_to(mut l, i, want, "orchestration.subscribeThread", session_request(w)) }
+    }
+    for n in 0..l.holds.len() {
+        let want: line.talk.Want = .Hold(l.holds[n].id)
+        if l.holds[n].once { continue }
+        if l.now.mono < l.holds[n].again_at { continue }
+        let .Some(i) = better_place(l, want) else { continue }
+        l.holds[n].fresh = true
+        move_to(mut l, i, want, l.holds[n].tag, l.holds[n].payload)
+    }
+}
+
+priv fn ask_questions(mut l: Line) {
+    let .Some(i) = index_of(l, l.main) else { return }
+    if !l.pipes[i].synced { return }
+    for h in mut l.holds {
+        if !h.once || h.pipe != 0 { continue }
+        h.pipe = l.main
+        l.pipes[i].talk.ask(.Hold(h.id), h.tag, h.payload)
+    }
+    for q in mut l.questions {
+        if q.pipe != 0 { continue }
+        q.pipe = l.main
+        q.tries += 1
+        if !q.repeat { q.until = l.now.mono + ANSWER_WITHIN }
+        l.pipes[i].talk.ask(.Ask(q.ticket), q.tag, q.payload)
+    }
+}
+
+priv fn tune(mut l: Line) {
+    for i in 0..l.pipes.len() {
+        if l.pipes[i].socket is .None { continue }
+        stop_unwanted(mut l, i)
+        if !l.pipes[i].talk.asked(.List) { ask_list(mut l, i) }
+    }
+    place_streams(mut l)
+    ask_questions(mut l)
+}
+
+priv fn write_out(mut l: Line, mut out: Vec<Out>) {
+    for p in mut l.pipes {
+        if p.talk.expects && p.synced && p.pinged == NEVER { ping(mut p, l.now.mono) }
+        for text in std.mem.take(mut p.talk.out) { line.socket.frame(mut p.tx, .Text, text, l.dice.mask()) }
+        if p.talk.expects {
+            p.sends(l.now.mono)
+            p.talk.expects = false
+        }
+        if !p.tx.is_empty() { out.push(.Write { pipe: p.n, bytes: std.mem.take(mut p.tx) }) }
+    }
+}
+
+pub fn Line.status(l: Line) -> Status {
+    if l.stuck is .Some(t) { return .Stuck(t) }
+    if !wanted(l) { return .Off }
+    if l.network is .None { return .NoNetwork }
+    if index_of(l, l.main) is .Some(i) { return if doubtful(l, l.pipes[i]) { .Unsure } else { .Live } }
+    let slow = false
+    let open = false
+    for p in l.pipes {
+        if !p.talks() || p.socket is .None { continue }
+        open = true
+        slow = l.now.mono >= p.opened_at + line.pipe.SLOW_AFTER
+    }
+    if open { return .CatchingUp { slow } }
+    if l.fails == 0 { return if resting(l) && l.pipes.is_empty() { .Off } else { .Connecting } }
+    if l.pipes.is_empty() && l.now.mono < l.retry_at { .Pausing { until: l.retry_at, cause: l.cause } } else { .Trying(l.cause) }
+}
+
+pub fn Line.way(l: Line) -> Option<line.route.Address> {
+    let .Some(i) = index_of(l, l.main) else { return .None }
+    .Some(l.pipes[i].address.clone())
+}
+
+pub fn Line.item(l: Line, id: str) -> Option<line.outbox.Item> {
+    let .Some(n) = l.box.find(id) else { return .None }
+    .Some(l.box.items[n].clone())
+}
+
+pub fn Line.hold_key(mut l: Line, key: line.proof.Key) { l.key = key.clone() }
+
+pub fn Line.place(l: Line) -> u64 { l.list.cursor }
+
+pub fn Line.waiting(l: Line) -> u64 { [i.at for i in l.box.items if !i.at_rest()].len() }
+
+pub fn Line.from_newer(l: Line) -> u64 { l.box.from_newer() }
+
+@derive(Copy)
+priv struct Clock {
+    now: i64
+    at: i64 = NEVER
+}
+
+priv fn Clock.by(mut c: Clock, at: i64) { c.at = std.num.min(c.at, if at > c.now { at } else { c.now + OVERSLEPT }) }
+
+priv fn Clock.later(mut c: Clock, at: i64) { if at > c.now { c.at = std.num.min(c.at, at) } }
+
+priv fn soonest(l: Line) -> i64 {
+    let c = Clock { now: l.now.mono }
+    c.by(std.num.min(l.list_due, overdue_at(l)))
+    c.by(saves_again_at(l))
+    for p in l.pipes {
+        c.by(p.ends_at(patience(l, p), l.fails))
+        c.by(p.pings_at(l.presence))
+        c.by(p.unsigned_at())
+        c.later(p.doubts_at(l.rtt))
+        if p.is_open() && p.n != l.main { c.later(p.opened_at + line.pipe.SLOW_AFTER) }
+        if p.waits_for_name() { c.later(p.opened_at + line.pipe.NAMED_WITHIN) }
+    }
+    for q in l.questions { c.by(q.until) }
+    if !l.pipes.any({ p => p.goal is .Fetch }) { for e in l.errands { c.by(e.until) } }
+    for w in l.watched { c.later(w.again_at) }
+    for h in l.holds { c.later(h.again_at) }
+    c.by(thinks_again_at(l))
+    if !wanted(l) || l.network is .None { return c.at }
+    c.later(l.retry_at)
+    c.later(l.second_at)
+    c.later(paced_at(l))
+    if on_mobile(l) { c.later(l.used_at + STAYS_ON_MOBILE) }
+    if !live(l) { return c.at }
+    c.by(betters_at(l))
+    if l.box.waiting() { c.later(l.rests_until) }
+    c.by(renews_at(l))
+    c.at
+}
+
+priv fn rest_on_mobile(mut l: Line, mut out: Vec<Out>) {
+    if !resting(l) || !live(l) || spends_code(l) { return }
+    for n in [p.n for p in l.pipes] { lose(mut l, n, true, false, mut out) }
+    l.fails = 0
+    l.retry_at = l.now.mono + CHECK_EVERY
+}
+
+priv fn settle(mut l: Line, mut out: Vec<Out>) {
+    keep_time(mut l, mut out)
+    if !wanted(l) { for n in [p.n for p in l.pipes] { lose(mut l, n, true, false, mut out) } }
+    if l.presence is .Front || busy(l) { l.used_at = l.now.mono }
+    rest_on_mobile(mut l, mut out)
+    reach(mut l, mut out)
+    run_errands(mut l, mut out)
+    for n in [p.n for p in l.pipes] { advance(mut l, n, mut out) }
+    keep_order(mut l, mut out)
+    deliver(mut l, mut out)
+    tune(mut l)
+    write_out(mut l, mut out)
+    save_again(mut l, mut out)
+    let status = l.status()
+    if status != l.told {
+        l.told = status
+        out.push(.Note(.Status(status)))
+    }
+    let next = soonest(l)
+    if next != l.alarm {
+        l.alarm = next
+        out.push(.Alarm(next))
+    }
+}
+
+priv fn follow_clock(mut l: Line, now: Now) -> bool {
+    if l.now.wall == 0 { return false }
+    let jumped = (now.wall - l.now.wall) - (now.mono - l.now.mono)
+    if jumped <= CLOCK_JUMP && jumped >= -CLOCK_JUMP { return false }
+    l.computer.ahead -= jumped
+    l.computer_changed = true
+    true
+}
+
+pub fn Line.step(mut l: Line, now: Now, move e: In, mut out: Vec<Out>) {
+    let jumped = follow_clock(mut l, now)
+    l.now = Now { mono: std.num.max(l.now.mono, now.mono), wall: now.wall }
+    if jumped && l.stuck is .Some(.WrongClock) {
+        believe_again(mut l)
+        hurry(mut l)
+    }
+    match move e {
+        .Tick => l.alarm = 0
+        .Network(net) => meet(mut l, net, mut out)
+        .Presence(p) => show_up(mut l, p, mut out)
+        .Opened(n) => opened(mut l, n)
+        .Closed(n) => lose(mut l, n, false, true, mut out)
+        .Sent(n) => if index_of(l, n) is .Some(i) { l.pipes[i].sent = l.now.mono }
+        .Heard { pipe, bytes } => hear(mut l, pipe, bytes, mut out)
+        .Kept(ticket) => kept(mut l, ticket, mut out)
+        .Unkept(ticket) => unkept(mut l, ticket, mut out)
+        .Signed { id, der } => signed(mut l, id, der, mut out)
+        .Order(order) => obey(mut l, move order, mut out)
+    }
+    settle(mut l, mut out)
+}

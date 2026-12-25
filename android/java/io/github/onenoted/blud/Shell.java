@@ -1,0 +1,193 @@
+package io.github.onenoted.blud;
+
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.HapticFeedbackConstants;
+import android.view.WindowManager;
+
+import org.bloodlang.ui.BloodView;
+
+import java.nio.charset.StandardCharsets;
+
+final class Shell {
+    static final int THEME = 1, REPORT = 2, NEWS = 3, HERE = 4, PIXELS = 7, CHOSEN = 8,
+            READY = 9, SAVER = 10, FRONT = 11, WEB_SAYS = 12, LINKED = 13, PUT = 14, SAMPLE = 15, GIVEN = 16, KEPT = 17, FOLD = 18, PASTED = 19, STORED = 20, ROAD = 21, SHARED = 22, FELL = 23, AT = 24, RUNG = 25, FIGURE_LOST = 26, FIGURE_SAYS = 27, FIGURE_BYTES = 28;
+    private static final int COPY = 1, BUZZ = 2, WAKE = 3, SHARE = 4, LOG = 5, AGE = 6, SPAWN = 7, DIAL = 8, WAKE_UI = 9,
+            DYE = 10, GUARD = 11, BROWSE = 12, PICTURE = 14, CHOOSE = 15, READ = 16, UPLOAD = 17, FORGET = 18,
+            WRITE = 19, ZOOM = 20, WEB = 21, WEB_AT = 22, WEB_SHUT = 23, SHARE_PICTURE = 25, THRIFT = 27,
+            WEB_POST = 28, GIVE_PAGE = 29, KEEP = 30, WEB_PEEK = 31, PASTE = 32, COUNT = 33, JOT = 34, SHOWN = 35, TELL_ALL = 36, SPAWN_CORE = 50, NEAR = 51, TURN = 52, DROP_CORE = 53, PUT_FILE = 54, RING = 55, SWEEP = 56, FIGURE = 60, PLATE = 61, POSTER = 62, WEB_SNAP = 63, DENSE = 64;
+    static final int CORE_OWES = 39, CORE_DIAL = 40, CORE_WRITE = 41, CORE_CLOSE = 42, CORE_KEEP = 43, CORE_ADD = 44, CORE_SIGN = 45, CORE_DOOR = 46, CORE_WAY = 47, CORE_STIR = 48, CORE_BELL = 49;
+    private static final Handler main = new Handler(Looper.getMainLooper());
+    private static volatile BloodView view;
+    private static volatile MainActivity home;
+
+    private static native void wire(long far, byte[] home);
+
+    private static native byte[] chip();
+
+    static void show(MainActivity activity, BloodView shown) {
+        home = activity;
+        view = shown;
+    }
+
+    static void hide(MainActivity activity) {
+        if (home != activity) return;
+        home = null;
+        view = null;
+    }
+
+    static boolean send(int code, byte[] data) {
+        BloodView v = view;
+        return v != null && v.postEvent(code, data);
+    }
+
+    static boolean send(int code, String words) { return send(code, words.getBytes(StandardCharsets.UTF_8)); }
+
+    static boolean post(int code) { return send(code, (byte[])null); }
+
+    private static final Runnable frame = () -> { if (view != null) view.requestFrame(); };
+
+    private interface Job { void run(MainActivity on); }
+
+    private static void ui(Job job) {
+        main.post(() -> {
+            MainActivity on = home;
+            try {
+                if (on != null) job.run(on);
+            } catch (RuntimeException bad) { Report.fault("the window", bad); }
+        });
+    }
+
+    static long tell(int code, long n, byte[] data) {
+        if (code >= CORE_OWES && code <= CORE_BELL) return Core.tell(code, n, data) ? 1 : 0;
+        try { return does(code, n, data); } catch (RuntimeException | OutOfMemoryError bad) {
+            Report.fault("call " + code, bad);
+            return 0;
+        }
+    }
+
+    private static void shown(MainActivity on) {
+        on.shown();
+        Report.add("graphics " + new String(chip(), StandardCharsets.UTF_8));
+        Report.stands();
+    }
+
+    private static long does(int code, long n, byte[] data) {
+        switch (code) {
+            case SPAWN_CORE: Core.spawn(n, data); break;
+            case NEAR: return Core.near(text(data));
+            case TURN: Core.turn(text(data)); break;
+            case DROP_CORE: Core.drop(text(data)); break;
+            case COPY: ui(on -> { if (n == 1) both(on, text(data)); else copy(on, text(data)); }); break;
+            case BUZZ: ui(on -> buzz(on, n)); break;
+            case WAKE:
+                main.removeCallbacks(frame);
+                main.postDelayed(frame, n);
+                break;
+            case SHARE: ui(on -> { if (n == 1) Media.shareFile(on, text(data)); else share(on, text(data)); }); break;
+            case LOG: Log.i("blud", text(data)); break;
+            case SPAWN: new Thread(() -> wire(n, data), "glass").start(); break;
+            case DIAL: return Core.reach();
+            case WAKE_UI: return post(NEWS) ? 1 : 0;
+            case DENSE: return Math.round(android.content.res.Resources.getSystem().getDisplayMetrics().density * 1000);
+            case AGE: return SystemClock.uptimeMillis() - Process.getStartUptimeMillis();
+            case DYE: ui(on -> on.dye(n == 1)); break;
+            case GUARD: ui(on -> guard(on, n == 1)); break;
+            case BROWSE: ui(on -> browse(on, Uri.parse(text(data)))); break;
+            case PICTURE: Media.picture(home, (int)(n >>> 32), (int)n, text(data)); break;
+            case FIGURE: Figures.fetch(home, (int)(n >>> 32), (int)n, text(data)); break;
+            case PLATE: ui(on -> Plates.draw(on, (int)(n >>> 32), (int)n, text(data))); break;
+            case POSTER: Figures.poster(home, (int)n, text(data)); break;
+            case WEB_SNAP: ui(Web::copy); break;
+            case CHOOSE: ui(on -> Media.choose(on, (int)n)); break;
+            case READ: Media.read(home, n, text(data)); break;
+            case UPLOAD: Media.upload(home, n, text(data)); break;
+            case FORGET: Media.forget(home, n); break;
+            case WRITE: Media.write(data); break;
+            case RING: ui(on -> on.rings((int)n)); break;
+            case SWEEP: Core.sweep(text(data)); break;
+            case PUT_FILE: return Core.put(data) ? 1 : 0;
+            case ZOOM: ui(on -> on.resize((int)n)); break;
+            case WEB: ui(on -> Web.open(on, text(data), 0, 0)); break;
+            case WEB_PEEK: ui(on -> Web.open(on, text(data), (int)(n >>> 32), (int)n)); break;
+            case WEB_AT: ui(on -> Web.place(text(data))); break;
+            case WEB_SHUT: ui(Web::shut); break;
+            case SHARE_PICTURE: ui(Media::share); break;
+            case THRIFT: Media.thrift = n == 1; break;
+            case WEB_POST: ui(on -> Web.post(text(data))); break;
+            case GIVE_PAGE: ui(on -> Media.give(on, (int)n, text(data))); break;
+            case KEEP: Media.keep(home, text(data)); break;
+            case PASTE: ui(on -> paste(on)); break;
+            case COUNT: Media.count(home, n == 1); break;
+            case JOT: Report.add(text(data)); break;
+            case SHOWN: ui(Shell::shown); break;
+            case TELL_ALL: ui(Plain::report); break;
+        }
+        return 0;
+    }
+
+    private static String text(byte[] data) { return new String(data, StandardCharsets.UTF_8); }
+
+    private static void copy(MainActivity on, String words) {
+        on.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("blud", words));
+    }
+
+    private static void both(MainActivity on, String asked) {
+        int cut = asked.indexOf('\n'), end = cut + 1 + Integer.parseInt(asked.substring(0, cut));
+        on.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newHtmlText("blud", asked.substring(cut + 1, end), asked.substring(end)));
+    }
+
+    private static void paste(MainActivity on) {
+        ClipData held = on.getSystemService(ClipboardManager.class).getPrimaryClip();
+        CharSequence words = held == null || held.getItemCount() == 0 ? null : held.getItemAt(0).coerceToText(on);
+        send(PASTED, words == null ? "" : words.toString());
+    }
+
+    private static void share(MainActivity on, String words) {
+        offer(on, new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, words));
+    }
+
+    static void offer(MainActivity on, Intent what) {
+        on.startActivity(Intent.createChooser(what, null).putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new android.content.ComponentName[] { on.getComponentName() }));
+    }
+
+    private static boolean bare;
+
+    static void unguard(MainActivity on) {
+        bare = true;
+        guard(on, false);
+    }
+
+    private static void guard(MainActivity on, boolean secret) {
+        if (secret && !bare) on.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        else on.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    }
+
+    static void browse(MainActivity on, Uri to) {
+        String scheme = String.valueOf(to.getScheme());
+        if (!scheme.equals("https") && !scheme.equals("http")) return;
+        Bundle tab = new Bundle();
+        tab.putBinder("android.support.customtabs.extra.SESSION", null);
+        try {
+            on.startActivity(new Intent(Intent.ACTION_VIEW, to).putExtras(tab));
+        } catch (android.content.ActivityNotFoundException none) {
+            copy(on, to.toString());
+        }
+    }
+
+    private static void buzz(MainActivity on, long kind) {
+        int how = HapticFeedbackConstants.LONG_PRESS;
+        if (kind == 1) how = HapticFeedbackConstants.CLOCK_TICK;
+        if (kind == 2) how = Build.VERSION.SDK_INT >= 30 ? HapticFeedbackConstants.CONFIRM : HapticFeedbackConstants.VIRTUAL_KEY;
+        on.view.performHapticFeedback(how);
+    }
+}

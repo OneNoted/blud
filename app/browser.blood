@@ -15,6 +15,8 @@ pub struct Aim {
     pub w: u32
     pub h: u32
     pub drive: bool = false
+    pub ticket: str = ""
+    pub host: str = ""
     pub path: str = ""
     pub lens: str = ""
 }
@@ -75,6 +77,23 @@ pub fn address(a: Aim) -> str {
     field(mut out, "maxHeight", "${a.h}")
     field(mut out, "quality", "90")
     if !a.drive { field(mut out, "interactive", "false") }
+    if a.ticket != "" { field(mut out, "wsTicket", a.ticket) }
+    out
+}
+
+pub fn upload_path(thread: str, tab: str, chooser: str) -> str {
+    let out = "/api/preview-stream/upload"
+    field(mut out, "threadId", thread)
+    field(mut out, "tabId", tab)
+    field(mut out, "chooser", chooser)
+    out
+}
+
+pub fn download_path(thread: str, tab: str, id: str) -> str {
+    let out = "/api/preview-stream/download"
+    field(mut out, "threadId", thread)
+    field(mut out, "tabId", tab)
+    field(mut out, "id", id)
     out
 }
 
@@ -102,12 +121,13 @@ priv fn door(places: blud.auth.Places) -> Door needs { std.sys.Fs } fails { Brok
 }
 
 priv fn dial(places: blud.auth.Places, a: Aim, id: u64, mut p: std.sys.Poller) -> Wire
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Broken } {
-    let d = door(places)?
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, blud.road.Road } fails { Broken } {
+    let d = if a.ticket == "" { door(places)? } else { Door { port: 0, token: "" } }
     let limits = http.WsClientConfig { max_frame_bytes: BIGGEST, max_message_bytes: BIGGEST }
     let key = nonce()?
-    let client = http.WsClient.connect("127.0.0.1:${d.port}", address(a), key, [("Authorization", "Bearer ${d.token}")], .None, limits) ?? fail Broken {}
-    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(d.port), .Some(std.os.Timespec { sec: 3, nsec: 0 })) ?? fail Broken { why: "t3 code is not running" }
+    let headers: Vec<(str, str)> = if a.ticket == "" { [("Authorization", "Bearer ${d.token}")] } else { [] }
+    let client = http.WsClient.connect(if a.host == "" { places.at(d.port) } else { a.host.clone() }, address(a), key, headers, .None, limits) ?? fail Broken {}
+    let fd = try { blud.road.Road.open(d.port)? } catch { std.sys.IoError { path, .. } => fail Broken { why: if path == "" { "t3 code is not running" } else { path.clone() } } }
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true) ?? fail Broken {}
     std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: FIRST + id }, std.sys.Interest.of(.Readable).with(.Writable)) ?? fail Broken {}
@@ -251,10 +271,7 @@ priv fn upload(places: blud.auth.Places, thread: str, tab: str, chooser: str, pa
         files.push((leaf(p), std.sys.Fs.read(p) ?? fail Broken { why: "${leaf(p)} could not be read" }))
     }
     let edge = "blud${std.enc.hex_str(random(12)?)}"
-    let to = "/api/preview-stream/upload"
-    field(mut to, "threadId", thread)
-    field(mut to, "tabId", tab)
-    field(mut to, "chooser", chooser)
+    let to = upload_path(thread, tab, chooser)
     let options = http.RequestOptions { bearer: .Some(d.token), headers: [("Content-Type", "multipart/form-data; boundary=$edge")] }
     let r = try { http.Client.post("http://127.0.0.1:${d.port}$to", .Bytes(parcel(files, edge)), options)? } catch { _ => fail Broken { why: "the file could not be sent" } }
     if r.status == 409 { fail Broken { why: "the page is no longer asking for a file" } }
@@ -291,10 +308,7 @@ priv fn spot(dir: str, name: str) -> str needs { std.sys.Fs } {
 
 priv fn save(places: blud.auth.Places, home: str, thread: str, tab: str, id: str, name: str) -> str needs { std.sys.Fs, http.Client } fails { Broken } {
     let d = door(places)?
-    let from = "/api/preview-stream/download"
-    field(mut from, "threadId", thread)
-    field(mut from, "tabId", tab)
-    field(mut from, "id", id)
+    let from = download_path(thread, tab, id)
     let options = http.RequestOptions { bearer: .Some(d.token), max_response_bytes: .Some(1_073_741_824) }
     let r = try { http.Client.get("http://127.0.0.1:${d.port}$from", options)? } catch { _ => fail Broken { why: "$name could not be fetched" } }
     if r.status != 200 { fail Broken { why: "$name is no longer there" } }
@@ -345,7 +359,7 @@ pub fn choose(link: blud.link.Link, picks: std.sync.Channel<Pick>, bus: str)
 pub fn serve(link: blud.link.Link, line: blud.live.Line<Order>, pages: blud.live.Line<blud.cdp.Order>, places: blud.auth.Places, home: str)
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
-        blud.link.UiWake
+        blud.link.UiWake, blud.road.Road
     } {
     let .Some(p) = line.poller() else { return }
     defer { let _ = try std.sys.Poll.close(mut p) }
@@ -358,7 +372,7 @@ priv fn cut(mut wires: Vec<Wire>, mut p: std.sys.Poller, i: u64) needs { std.sys
 }
 
 priv fn work(link: blud.link.Link, line: blud.live.Line<Order>, pages: blud.live.Line<blud.cdp.Order>, places: blud.auth.Places, home: str, mut p: std.sys.Poller)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, blud.link.UiWake } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, blud.link.UiWake, blud.road.Road } {
     let wires: Vec<Wire> = []
     let ready: Vec<std.sys.PollEvent> = []
     let buf = std.bytes.Bytes.with_capacity(CHUNK)

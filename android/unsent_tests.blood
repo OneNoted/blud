@@ -1,0 +1,142 @@
+namespace droid
+
+const TOLD: i64 = 1_798_113_600_000
+
+priv fn stand_by(state: line.Status) -> Phone {
+    let p = Phone.new()
+    p.still = true
+    blud.demo.fill(mut p.s)
+    p.s.net = .Open
+    p.s.now = TOLD
+    p.places = Places { on: "a", all: [Place { id: "a", name: "acacia", host: "box", port: 80 }] }
+    p.stance = droid.core.Standing { name: "acacia", state }
+    p.w = 360.0
+    p.h = 780.0
+    p.clock = 1_000_000_000
+    p.s.desk.spaces = []
+    p.s.desk.at = 0
+    p.s.tiles = []
+    p.s.refresh()
+    p.after()
+    p.enter(p.s.sessions[0].id.clone(), .None)
+    p
+}
+
+priv fn write(mut p: Phone, words: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.NotFound } {
+    p.reply.set(words.clone(), words.len(), words.len())
+    p.typed()
+    p.act(.Send)
+    let sent = std.mem.take(mut p.s.out)
+    for e in sent {
+        if !(e is .Send { .. }) { continue }
+        let ticket = blud.calls.ticket(mut p.s, e)
+        let made = blud.calls.call(p.s, e)?
+        let .Some(c) = made else { continue }
+        let .Some(item) = p.put_out(ticket, c) else { continue }
+        return item.id
+    }
+    fail std.NotFound {}
+}
+
+test "a message written away from the network stands in its session and says what it waits for" {
+    let p = stand_by(.NoNetwork)
+    let id = provide { std.sys.Host } { write(mut p, "hello there")? }
+    assert p.reply.value == "" && p.unsent.len() == 1
+    let rows = p.unsent_rows(p.on)
+    assert rows.len() == 1 && rows[0].lines == ["hello there"] && rows[0].state == "waits for acacia" && rows[0].does == [(Fate.Back, "take back")]
+    let .Some(i) = p.tile() else { return }
+    assert p.unsent_h(i) > 40.0 && p.foot(i) > p.unsent_h(i)
+    p.heard_item(id, .Flying, .None)
+    assert p.unsent_rows(p.on)[0].state == "checking whether it arrived" && p.unsent_rows(p.on)[0].does.is_empty()
+    p.act(.Fate { id: id.clone(), what: .Back })
+    assert p.unsent.len() == 1 && p.reply.value == ""
+    p.stance.state = .Live
+    p.heard_item(id, .Done, .None)
+    p.s.now += 10_000
+    p.sweep_unsent()
+    assert p.unsent.is_empty()
+}
+
+test "a message that has not left can be taken back into the reply box" {
+    let p = stand_by(.NoNetwork)
+    let id = provide { std.sys.Host } { write(mut p, "half a thought")? }
+    p.act(.Fate { id: id.clone(), what: .Back })
+    assert p.unsent.is_empty() && p.reply.value == "half a thought" && p.orders.len() == 1 && p.orders[0] is .Drop(d) && d == id
+}
+
+test "a held message has a button that sends it, and one that was refused says why" {
+    let p = stand_by(.Live)
+    let id = provide { std.sys.Host } { write(mut p, "go on")? }
+    p.heard_item(id, .Held(.MovedOn), .None)
+    let row = p.unsent_rows(p.on)[0]
+    assert row.state == "not sent. the session moved on" && row.does == [(Fate.Send, "send"), (Fate.Back, "edit"), (Fate.Drop, "drop")]
+    p.act(.Fate { id: id.clone(), what: .Send })
+    assert p.orders.len() == 1 && p.orders[0] is .Confirm(_)
+    p.heard_item(id, .Refused("no such thread"), .None)
+    assert p.unsent_rows(p.on)[0].state == "acacia refused it: no such thread"
+}
+
+test "what was unsent when the app was closed is there again, and can still be taken back" {
+    let p = stand_by(.Connecting)
+    let item = line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"c9\",\"threadId\":\"${p.on}\",\"messageId\":\"m9\",\"text\":\"from before\"}")?
+    p.heard_item("c9", .Written, .Some(item))
+    assert p.unsent_rows(p.on)[0].lines == ["from before"] && p.unsent_count() == 1
+    p.act(.Fate { id: "c9", what: .Back })
+    assert p.reply.value == "from before" && p.unsent.is_empty()
+}
+
+test "a new session written away from the network stays in the list after a restart" {
+    let p = stand_by(.Connecting)
+    let item = line.outbox.Item.of("orchestration.launchThread", "{\"commandId\":\"c8\",\"threadId\":\"new1\",\"projectId\":\"${p.s.projects[0].id}\",\"title\":\"build it\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt\"},\"runtimeMode\":\"full-access\",\"initialMessage\":{\"messageId\":\"m8\",\"text\":\"build it\"}}")?
+    p.heard_item("c8", .Written, .Some(item))
+    assert p.s.session("new1") is .Some(_) && p.s.starting("new1") is .Some(_)
+    p.enter("new1", .None)
+    assert p.unsent_rows("new1")[0].state == "waits for acacia" && p.unsent_rows("new1")[0].lines.is_empty()
+}
+
+test "an answer given away from the network can not be given twice" {
+    let p = stand_by(.NoNetwork)
+    let item = line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"runtime-request.respond\",\"commandId\":\"c7\",\"threadId\":\"${p.on}\",\"requestId\":\"r1\",\"decision\":\"accept\"}")?
+    p.heard_item("c7", .Written, .Some(item.clone()))
+    assert p.answer_waits("r1") && !p.answer_waits("r2") && p.unsent_rows(p.on)[0].lines == ["approve"]
+    p.heard_item("c7", .Refused("Runtime request r1 is resolved"), .None)
+    assert !p.answer_waits("r1") && p.s.menu.sorry is .Some(o) && o.words == "your approval came too late. it was already answered"
+    let .Some(i) = p.tile() else { fail std.NotFound {} }
+    assert p.s.tiles[i].thread.overruled == ["r1"]
+    p.leave()
+    p.after()
+    p.enter(p.s.sessions[0].id.clone(), .None)
+    p.after()
+    assert p.tile() is .Some(k) && p.s.tiles[k].thread.overruled == ["r1"]
+    p.s.menu.sorry = .None
+    p.s.active = false
+    p.heard_item("c7", .Refused("Runtime request r1 is expired"), .Some(item))
+    assert p.s.menu.sorry is .None
+    p.s.active = true
+    p.looked_at()
+    assert p.s.menu.sorry is .Some(o) && o.words == "your approval came too late. this question is no longer open" && p.missed == ""
+}
+
+test "words the outbox keeps are not written into the reply box a second time" {
+    let p = stand_by(.NoNetwork)
+    p.s.spare = "mine"
+    let id = provide { std.sys.Host } { write(mut p, "only once")? }
+    let early = stand_by(.NoNetwork)
+    early.leave()
+    early.after()
+    early.s.recall(blud.memory.Memory.from_json(p.s.remember())?)
+    early.enter(p.on, .None)
+    assert early.reply.value == "only once" && early.s.doubts.len() == 1
+    let item = line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":\"${p.on}\",\"messageId\":\"${early.s.doubts[0].id}\",\"text\":\"only once\"}")?
+    early.heard_item(id, .Written, .Some(item))
+    early.fit()
+    assert early.reply.value == "" && early.s.doubts.is_empty() && early.unsent_rows(p.on)[0].lines == ["only once"] && early.s.drafts.is_empty()
+    p.acts.clear()
+    p.heard_item(id, .Written, .None)
+    assert p.acts.any({ a => a is .Save })
+    let kept = p.s.remember()
+    assert !kept.contains("only once")
+    let q = stand_by(.NoNetwork)
+    q.s.recall(blud.memory.Memory.from_json(kept)?)
+    assert q.s.doubts.is_empty()
+}

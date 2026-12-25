@@ -60,6 +60,20 @@ dist/blud
 
 </details>
 
+<details>
+<summary>Try the Android app</summary>
+
+The [Android app](android) has the same inbox, approvals, agents, changes and pictures in one hand, or in two columns on an unfolded phone. It needs Android 9 and an arm64 phone, and it is new enough that you build it yourself. On top of the tools above you need a JDK, the Android SDK and NDK r30:
+
+```sh
+ANDROID_NDK_HOME=/path/to/android-ndk-r30 sh android/build.sh
+adb install dist/android/blud.apk
+```
+
+Make a pairing link in T3 Code, at home, over Tailscale or with T3 Connect, and open or paste it on the phone.
+
+</details>
+
 ## Keys
 
 `Ctrl K` finds every session, project and action, so these are the only ones to learn:
@@ -112,8 +126,8 @@ Swipe sideways to slide along the strip. A narrow window shows one session at a 
 
 ## Not there yet
 
-Linux only for now, and an Android app is being built. Files are dropped on the window under Wayland only, and iOS simulators open in T3 Code. Pairing lasts 30 days, then you run `blud pair` again. It gives blud the rights of T3 Code's own window on this machine, such as changing settings and committing, but not the ones for remote access.
+The desktop app is Linux only. The Android app is still being tested and has no download yet. Files are dropped on the window under Wayland only, and iOS simulators open in T3 Code. Pairing lasts 30 days, then you run `blud pair` again. It gives blud the rights of T3 Code's own window on this machine, such as changing settings and committing, but not the ones for remote access.
 
 ## Reading the code
 
-blud is written in [Blood](https://blood-lang.org). Start with [world.blood](app/world.blood), the one engine under strip and canvas, with its layouts as plain functions, then [ink.blood](app/ink.blood), which draws the stamps and comets, and [net.blood](app/net.blood), which talks to T3 Code. `blood test app` runs the tests.
+blud is written in [Blood](https://blood-lang.org). Start with [world.blood](app/world.blood), the one engine under strip and canvas, with its layouts as plain functions, then [ink.blood](app/ink.blood), which draws the stamps and comets, and [net.blood](app/net.blood), which talks to T3 Code. The phone app is in [android](android), and [line](line) is how it stays connected, or finds its way back. `blood test app line android` runs the tests.

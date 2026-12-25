@@ -1,0 +1,186 @@
+namespace line.route
+
+pub struct Odd { pub why: str }
+
+@derive(Eq, Show)
+pub struct Address {
+    pub host: str
+    pub port: u16
+    pub tls: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reach { Near, Mesh, Far }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Local, Mobile }
+
+@derive(Eq, Show)
+pub struct Route {
+    pub address: Address
+    pub silent: bool = false
+    pub tried: bool = false
+    pub sure_until: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Routes {
+    pub all: Vec<Route> = []
+    pub good: str = ""
+}
+
+const LONGEST: u64 = 300
+const SURE_FOR: i64 = 30_000
+const NAME_SURE_FOR: i64 = 3_600_000
+
+priv fn plain_host(host: str) -> bool {
+    if host.starts_with("[") { return host.ends_with("]") }
+    if host.is_empty() || host.len() > 253 { return false }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') { return false }
+        }
+    }
+    true
+}
+
+pub fn Address.read(text: str) -> Address fails { Odd } {
+    let said = text.trim()
+    if said.len() > LONGEST { fail Odd { why: "The address is too long." } }
+    let low = std.text.ascii_lower_str(said)
+    if !low.starts_with("http://") && !low.starts_with("https://") { fail Odd { why: "The address does not start with http:// or https://." } }
+    let u = std.url.parse(said) ?? fail Odd { why: "The address cannot be read." }
+    let tls = u.scheme == "https"
+    let usual: u16 = if tls { 443 } else { 80 }
+    let port = u.port ?? usual
+    let a = Address { host: u.host, port, tls }
+    let from: u64 = if tls { 8 } else { 7 }
+    let end = low.find_from("/", from) ?? low.len()
+    let written = low[from..end]
+    let bare = written == a.host || written == "${a.host}:$port"
+    if !bare || port == 0 || !plain_host(a.host) || end + 1 < low.len() { fail Odd { why: "The address holds more than a computer and a port." } }
+    a
+}
+
+pub fn Address.authority(a: Address) -> str {
+    let usual: u16 = if a.tls { 443 } else { 80 }
+    if a.port == usual { a.host.clone() } else { "${a.host}:${a.port}" }
+}
+
+pub fn Address.origin(a: Address) -> str { if a.tls { "https://${a.authority()}" } else { "http://${a.authority()}" } }
+
+priv fn reach_of_v4(bits: u32) -> Reach {
+    let first = bits >> 24
+    let second = bits >> 16
+    if first == 100 && (bits >> 22) & 3 == 1 { return .Mesh }
+    let near = first == 10 || first == 127 || second == 0xc0a8 || second == 0xa9fe || bits >> 20 == 0xac1
+    if near { .Near } else { .Far }
+}
+
+priv fn reach_of_v6(ip: std.sys.Ipv6Addr) -> Reach {
+    if ip.hi >> 16 == 0xfd7a_115c_a1e0 { return .Mesh }
+    let near = ip == std.sys.Ipv6Addr.LOCALHOST || ip.hi >> 57 == 0x7e || ip.hi >> 54 == 0x3fa
+    if near { .Near } else { .Far }
+}
+
+pub fn Address.reach(a: Address) -> Reach {
+    let bare = a.host.replace("[", "").replace("]", "")
+    if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) {
+        return match ip {
+            .V4(v) => reach_of_v4(v.bits())
+            .V6(v) => reach_of_v6(v)
+        }
+    }
+    if a.host.ends_with(".ts.net") { return .Mesh }
+    if a.host.ends_with(".local") || !a.host.contains(".") { .Near } else { .Far }
+}
+
+pub fn Address.is_private(a: Address) -> bool { a.tls || a.host == "127.0.0.1" || a.host == "[::1]" || a.host == "localhost" }
+
+pub fn Address.allowed(a: Address, plain: bool) -> bool { plain || a.is_private() }
+
+pub fn Routes.of(addresses: Vec<Address>) -> Routes {
+    let r = Routes {}
+    for a in addresses { r.add(a) }
+    r
+}
+
+pub fn Routes.add(mut r: Routes, address: Address) { if !r.knows(address) { r.all.push(Route { address: address.clone() }) } }
+
+pub fn Routes.place(r: Routes, a: Address) -> Option<u64> { r.all.find_index({ x => x.address == a }) }
+
+pub fn Routes.knows(r: Routes, a: Address) -> bool { r.place(a) is .Some(_) }
+
+priv fn rank(reach: Reach, kind: Kind) -> u64 {
+    match reach {
+        .Near => if kind is .Local { 0 } else { 3 }
+        .Mesh => 1
+        .Far => 2
+    }
+}
+
+pub fn Routes.order(r: Routes, kind: Kind) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..r.all.len()]
+    out.sort_by { a, b =>
+        let x = rank(r.all[a].address.reach(), kind) + (if r.all[a].silent { 10u64 } else { 0u64 })
+        let y = rank(r.all[b].address.reach(), kind) + (if r.all[b].silent { 10u64 } else { 0u64 })
+        if x == y { a.cmp(b) } else { x.cmp(y) }
+    }
+    let .Some(at) = out.find_index({ i => r.all[i].address.origin() == r.good && !r.all[i].silent }) else { return out }
+    let keeps_head_start = kind is .Local && r.all[out[at]].address.reach() is .Far
+    let to: u64 = if keeps_head_start { 1 } else { 0 }
+    while at > to {
+        let i = out[at]
+        out[at] = out[at - 1]
+        out[at - 1] = i
+        at -= 1
+    }
+    out
+}
+
+pub fn Routes.next(mut r: Routes, kind: Kind, plain: bool) -> Option<Address> {
+    for i in r.order(kind) {
+        if r.all[i].tried || !r.all[i].address.allowed(plain) { continue }
+        r.all[i].tried = true
+        return .Some(r.all[i].address.clone())
+    }
+    .None
+}
+
+pub fn Routes.nearer(r: Routes, plain: bool) -> Option<Address> {
+    for i in r.order(.Local) { if !(r.all[i].address.reach() is .Far) && r.all[i].address.allowed(plain) { return .Some(r.all[i].address.clone()) } }
+    .None
+}
+
+pub fn Routes.usable(r: Routes, plain: bool) -> u64 { [x.tried for x in r.all if x.address.allowed(plain)].len() }
+
+pub fn Routes.waiting(r: Routes, plain: bool) -> bool { r.all.any({ x => !x.tried && x.address.allowed(plain) }) }
+
+pub fn Routes.again(mut r: Routes) { for x in mut r.all { x.tried = false } }
+
+pub fn Routes.moved(mut r: Routes) {
+    for x in mut r.all {
+        x.tried = false
+        x.silent = false
+        if !x.address.tls { x.sure_until = 0 }
+    }
+}
+
+pub fn Routes.hush(mut r: Routes, a: Address) { if r.place(a) is .Some(i) { r.all[i].silent = true } }
+
+pub fn Routes.worked(mut r: Routes, a: Address) {
+    if r.place(a) is .Some(i) { r.all[i].silent = false }
+    r.good = a.origin()
+}
+
+pub fn Routes.checked(mut r: Routes, a: Address, now: i64) {
+    if r.place(a) is .Some(i) { r.all[i].sure_until = now + (if a.tls { NAME_SURE_FOR } else { SURE_FOR }) }
+}
+
+pub fn Routes.doubt(mut r: Routes, a: Address) { if r.place(a) is .Some(i) { r.all[i].sure_until = 0 } }
+
+pub fn Routes.sure(r: Routes, a: Address, now: i64) -> bool { r.place(a) is .Some(i) && now < r.all[i].sure_until }
+
+pub fn Address.is_relayed(a: Address) -> bool { a.tls && a.reach() is .Far }

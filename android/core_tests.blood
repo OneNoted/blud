@@ -1,0 +1,484 @@
+namespace droid.core
+
+const HOME: str = "{\"environmentId\":\"e1\",\"label\":\"acacia\",\"serverVersion\":\"1.0.0\",\"orchestrationProtocolVersion\":2,\"databaseMigration\":7,\"capabilities\":{\"wsAckWindow\":4}}"
+const ROW: str = "{\"id\":\"s1\",\"projectId\":\"p1\",\"title\":\"a session\"}"
+const NOON: i64 = 1_798_113_600_000
+
+pub struct Fake {
+    h: Host
+    mono: i64 = 1_000
+    heard: str = ""
+    up: bool = false
+    up_pipe: u64 = 0
+    asked: Vec<(str, str, str)> = []
+    news: Vec<News> = []
+    files: Map<str, Vec<u8>> = Map.new()
+    dials: Vec<str> = []
+    doors: Vec<(str, str)> = []
+    signs: u64 = 0
+    pings: u64 = 0
+    answers: bool = true
+    endpoints: str = "[]"
+    rung: Vec<str> = []
+    owes: Vec<u64> = []
+    refuses: str = ""
+    shut: bool = false
+    barred: bool = false
+    pageless: bool = false
+    curious: bool = false
+    wonders: bool = false
+    rows: str = ROW
+    projection: str = "{}"
+}
+
+priv fn start(move c: line.Computer, files: Map<str, Vec<u8>>) -> Fake {
+    let setup = line.Setup {
+        seed: [3; 32]
+        key: line.proof.Key { x: Vec.filled(32, 1u8), y: Vec.filled(32, 2u8) }
+        client: client()
+        computer: c
+        list: files.get_cloned_str("list") ?? []
+        outbox: files.get_cloned_str("outbox") ?? []
+    }
+    Fake { h: Host.start(move setup, [4; 32]), files: files.clone() }
+}
+
+priv fn old_files() -> (str, str) { ("{\"host\":\"192.168.1.4\",\"port\":3773,\"tls\":false}", "first-build-token\n") }
+
+pub fn Fake.event(mut f: Fake, kind: u8, n: u64, data: Vec<u8>) {
+    f.mono += 1
+    f.h.event(Event { kind, n, now: line.Now { mono: f.mono, wall: NOON + f.mono }, data: data.clone() })
+    f.carry()
+}
+
+pub fn Fake.say(mut f: Fake, move o: Order) {
+    f.h.order(move o)
+    f.carry()
+}
+
+pub fn Fake.wait(mut f: Fake, ms: i64) {
+    let until = f.mono + ms
+    while f.mono < until {
+        f.mono = std.num.min(until, std.num.max(f.h.due(), f.mono + 1))
+        f.event(TICK, 0, [])
+        if std.mem.take(mut f.wonders) { f.say(.Rights) }
+    }
+}
+
+pub fn Fake.carry(mut f: Fake) {
+    while !f.h.out.is_empty() {
+        for d in move std.mem.take(mut f.h.out) {
+            match move d {
+                .Dial { pipe, address, .. } => {
+                    f.dials.push(address.origin())
+                    if f.shut { f.h.event(Event { kind: CLOSED, n: pipe, now: line.Now { mono: f.mono, wall: NOON + f.mono } }) } else if f.answers { f.h.event(Event { kind: OPENED, n: pipe, now: line.Now { mono: f.mono, wall: NOON + f.mono } }) }
+                }
+                .Write { pipe, bytes } => f.serve(pipe, bytes)
+                .Close(_) => {}
+                .Keep { ticket, name, bytes } => {
+                    f.files.insert(name, bytes)
+                    if ticket != 0 { f.h.event(Event { kind: KEPT, n: ticket, now: line.Now { mono: f.mono, wall: NOON + f.mono } }) }
+                }
+                .Add { ticket, name, bytes } => {
+                    let all = f.files.get_cloned_str(name) ?? []
+                    all.push_bytes(bytes)
+                    f.files.insert(name, all)
+                    f.h.event(Event { kind: KEPT, n: ticket, now: line.Now { mono: f.mono, wall: NOON + f.mono } })
+                }
+                .Sign { id, .. } => {
+                    f.signs += 1
+                    let der: Vec<u8> = [0x30, 0x06, 0x02, 0x01, 0x11, 0x02, 0x01, 0x12]
+                    f.h.event(Event { kind: SIGNED, n: id, now: line.Now { mono: f.mono, wall: NOON + f.mono }, data: der })
+                }
+                .Tell(n) => {
+                    if f.curious && n is .Note(.Opened) { f.wonders = true }
+                    f.news.push(move n)
+                }
+                .View(_) | .Way(_) => {}
+                .Bell(words) => f.rung.push(words)
+                .Owes(n) => f.owes.push(n)
+                .Door { token, text, .. } => f.doors.push((token, text))
+                .Load(id) => f.h.loaded(id, f.files.get_cloned_str(shelf_name(id)) ?? [])
+            }
+        }
+    }
+}
+
+pub fn Fake.reply(mut f: Fake, pipe: u64, bytes: [u8]) { f.h.event(Event { kind: HEARD, n: pipe, now: line.Now { mono: f.mono, wall: NOON + f.mono }, data: bytes.to_vec() }) }
+
+priv fn page(status: str, body: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body") }
+
+pub fn Fake.send(mut f: Fake, text: str) {
+    let out: Vec<u8> = [0x81]
+    if text.len() < 126 { out.push_byte(text.len().to_u8()) } else {
+        out.push_byte(126)
+        out.push_u16_be(text.len().to_u16())
+    }
+    out.push_str(text)
+    f.reply(f.up_pipe, out)
+}
+
+pub fn Fake.chunk(mut f: Fake, id: str, value: str) { f.send("{\"_tag\":\"Chunk\",\"requestId\":\"$id\",\"values\":[$value]}") }
+
+pub fn Fake.done(mut f: Fake, id: str, value: str) { f.send("{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":$value}}") }
+
+priv fn unmask(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at + 6 <= bytes.len() {
+        let kind = bytes[at] & 15
+        let size = (bytes[at + 1] & 127).to_u64()
+        let from = at + 2
+        if size == 126 {
+            size = std.bytes.load_u16_be(bytes, from).to_u64()
+            from += 2
+        }
+        let mask = bytes[from..from + 4].to_vec()
+        let text = bytes[from + 4..from + 4 + size].to_vec()
+        for i in 0..size { text[i] ^= mask[i & 3] }
+        if kind == 1 { out.push(std.bytes.to_str(text) ?? "") }
+        at = from + 4 + size
+    }
+    out
+}
+
+pub fn Fake.serve(mut f: Fake, pipe: u64, bytes: [u8]) {
+    if f.up && pipe == f.up_pipe {
+        for text in unmask(bytes) { f.request(text) }
+        return
+    }
+    let said = std.text.from_utf8_lossy(bytes)
+    f.heard.push(said)
+    if f.barred && !said.starts_with("GET /.well-known") { return f.reply(pipe, page("401 Unauthorized", "{\"code\":\"auth_invalid\",\"credentialFailureReason\":\"session_revoked\"}")) }
+    if f.pageless && said.contains("/bounded ") { return f.reply(pipe, page("502 Bad Gateway", "")) }
+    if said.starts_with("GET /.well-known") { return f.reply(pipe, page("200 OK", HOME)) }
+    if said.starts_with("POST /oauth/token") { return f.reply(pipe, page("200 OK", "{\"access_token\":\"bound-token\",\"token_type\":\"DPoP\",\"expires_in\":3600}")) }
+    if said.starts_with("GET /ws") {
+        let from = (said.find("Sec-WebSocket-Key: ") ?? 0) + 19
+        let key = said[from..said.find_from("\r\n", from) ?? from].clone()
+        let accept = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+        f.up = true
+        f.up_pipe = pipe
+        return f.reply(pipe, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"))
+    }
+    if said.starts_with("GET /api/orchestration/shell?") { return f.reply(pipe, page("200 OK", "{\"schemaVersion\":1,\"snapshotSequence\":5,\"projects\":[],\"threads\":[${f.rows}],\"archivedThreads\":[]}")) }
+    if said.starts_with("GET /api/orchestration/threads/s1/bounded ") { return f.reply(pipe, page("200 OK", "{\"snapshotSequence\":5,\"projection\":${if f.projection == "{}" { "{\"thread\":{\"id\":\"s1\"},\"visibleTurnItems\":[]}" } else { f.projection }},\"hasMoreHistory\":false}")) }
+    if said.starts_with("GET /api/connect/link-state") { return f.reply(pipe, page("200 OK", "{\"linked\":true,\"tunnelHostname\":\"k3.example.com\"}")) }
+    f.reply(pipe, page("404 Not Found", "{}"))
+}
+
+priv fn inner(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_lossy(c.field("payload")?.raw()?) }
+
+pub fn Fake.request(mut f: Fake, text: str) {
+    let c = std.json.Cursor.new(text)
+    let id = c.str_or("id", "") ?? ""
+    if (c.str_or("_tag", "") ?? "") == "Ping" {
+        f.pings += 1
+        return f.send("{\"_tag\":\"Pong\"}")
+    }
+    if id == "" { return }
+    let tag = c.str_or("tag", "") ?? ""
+    let payload = inner(c) ?? "{}"
+    f.asked.push((id.clone(), tag.clone(), payload))
+    match tag {
+        "subscribeServerConfig" => f.chunk(id, "{\"type\":\"snapshot\",\"config\":{\"environment\":$HOME,\"directEndpoints\":${f.endpoints},\"providers\":[]}}")
+        "orchestration.subscribeShell" => f.chunk(id, "{\"kind\":\"snapshot\",\"snapshot\":{\"snapshotSequence\":5,\"projects\":[{\"id\":\"p1\",\"title\":\"harbour\"}],\"threads\":[${f.rows}]}},{\"kind\":\"synchronized\",\"throughSequence\":5}")
+        "orchestration.subscribeThread" => f.chunk(id, "{\"kind\":\"snapshot\",\"snapshotSequence\":5,\"projection\":{\"thread\":{\"id\":\"s1\"},\"visibleTurnItems\":[]}},{\"kind\":\"synchronized\"}")
+        "orchestration.dispatchCommand" => if f.refuses == "" { f.done(id, "{\"sequence\":6}") } else { f.send("{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"OrchestrationDispatchCommandError\",\"message\":${blud.live.quote(f.refuses)}}}]}}") }
+        "orchestration.getThreadProjection" => f.done(id, f.projection)
+        _ => {}
+    }
+}
+
+pub fn Fake.begin(mut f: Fake) {
+    f.say(.Show(true))
+    f.event(NETWORK, 9, [0])
+    f.event(PRESENCE, 0, [])
+}
+
+pub fn Fake.state(f: Fake) -> line.Status {
+    let last: line.Status = .Off
+    for n in f.news { if n is .Standing(s) { last = s.state } }
+    last
+}
+
+pub fn Fake.last(f: Fake) -> str { if f.rung.is_empty() { "" } else { f.rung[f.rung.len() - 1].clone() } }
+
+pub fn Fake.asks(f: Fake, tag: str) -> Vec<str> { [a.2.clone() for a in f.asked if a.1 == tag] }
+
+priv fn message(id: str) -> line.outbox.Item fails { line.outbox.Unfit } {
+    line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":\"s1\",\"messageId\":\"m$id\",\"text\":\"hello\"}")?
+}
+
+test "the plain sign-in of the first build goes on working without pairing again" {
+    let (at, token) = old_files()
+    let .Some(c) = first(at, token) else { fail std.NotFound {} }
+    let f = start(move c, Map.new())
+    f.begin()
+    assert f.state() is .Live && f.dials[0] == "http://192.168.1.4:3773"
+    assert f.heard.contains("Authorization: Bearer first-build-token\r\n") && !f.heard.contains("DPoP") && !f.heard.contains("/oauth/token") && f.signs == 0
+    f.wait(2_000)
+    let .Some(kept) = f.files.get_cloned_str("computer") else { fail std.NotFound {} }
+    let .Whole(body) = line.disk.open(.Computer, kept) else { fail std.NotFound {} }
+    let back = line.Computer.load(body)?
+    assert back.id == "e1" && back.name == "acacia" && back.login is .Pass(p) && !p.bound && p.plain && p.token == "first-build-token"
+    f.h.door(4, "POST http://192.168.1.4:3773/api/x?a=b")
+    f.carry()
+    assert f.doors == [("Bearer first-build-token", "")]
+}
+
+test "a sign-in of the first build over https is never used without it" {
+    let .Some(c) = first("{\"host\":\"box.example.com\",\"port\":443,\"tls\":true}", "t") else { fail std.NotFound {} }
+    assert c.login is .Pass(p) && !p.plain && !p.bound && c.routes.all[0].address.origin() == "https://box.example.com"
+    assert first("{\"host\":\"a\"}", "t") is .None && first("", "") is .None && first("{\"host\":\"a\",\"port\":1}", " ") is .None
+}
+
+test "a new pairing makes a sign-in tied to the key, and every request is signed" {
+    let c = line.Computer.invited(line.pairing.read("http://192.168.1.4:3773/pair#token=ABCD")?)
+    let f = start(move c, Map.new())
+    f.begin()
+    assert f.state() is .Live && f.signs >= 2
+    assert f.heard.contains("POST /oauth/token") && f.heard.contains("relay%3Aread") && f.heard.contains("Authorization: DPoP bound-token\r\n")
+    f.h.door(4, "GET http://192.168.1.4:3773/api/preview-stream/download?id=1")
+    f.carry()
+    let parts = f.doors[0].1.split(".")
+    assert f.doors[0].0 == "DPoP bound-token" && parts.len() == 2
+    let claim = std.text.from_utf8_lossy(std.enc.base64_decode_vec(parts[1], .UrlNoPad)?)
+    assert claim.contains("/api/preview-stream/download\"") && claim.contains("\"htm\":\"GET\"") && claim.contains("\"ath\"") && !claim.contains("id=1")
+}
+
+test "after pairing the phone learns the other addresses of the computer" {
+    let f = start(line.Computer.invited(line.pairing.read("https://acacia.local:3773/pair#token=ABCD")?), Map.new())
+    f.endpoints = "[{\"kind\":\"tailscale\",\"httpBaseUrl\":\"https://box.tail1.ts.net\"},{\"kind\":\"lan\",\"httpBaseUrl\":\"http://127.0.0.1:3773\"}]"
+    f.begin()
+    let all = [r.address.origin() for r in f.h.line.computer.routes.all]
+    assert all.contains("https://box.tail1.ts.net") && all.contains("https://k3.example.com") && all.len() == 3
+    let plain = start(line.Computer.invited(line.pairing.read("http://192.168.1.4:3773/pair#token=ABCD")?), Map.new())
+    plain.endpoints = f.endpoints.clone()
+    plain.begin()
+    assert plain.state() is .Live && plain.h.line.computer.routes.all.len() == 1
+    assert read_tunnel("{\"linked\":true,\"linkRevoked\":true,\"tunnelHostname\":\"a.b\"}") is .None && read_tunnel("{\"linked\":false}") is .None && read_tunnel("no") is .None
+}
+
+test "the stored list and the last session are drawn before any network, and unsent things survive" {
+    let f = start(line.Computer.invited(line.pairing.read("http://192.168.1.4:3773/pair#token=ABCD")?), Map.new())
+    f.begin()
+    f.say(.Link(.Watch("s1")))
+    f.event(NETWORK, 0, [])
+    f.say(.Write(message("c1")?))
+    f.event(PRESENCE, 2, [])
+    f.wait(60_000)
+    assert f.files.contains(shelf_name("s1")) && f.files.contains("list") && f.files.contains("outbox") && f.asks("orchestration.dispatchCommand").is_empty()
+    let .Whole(body) = line.disk.open(.Computer, f.files.get_cloned_str("computer") ?? []) else { fail std.NotFound {} }
+    let g = start(line.Computer.load(body)?, f.files)
+    g.answers = false
+    g.say(.Show(true))
+    g.say(.Link(.Watch("s1")))
+    assert g.dials.is_empty() && g.news.any({ n => n is .Note(.Sessions { reset, sessions, .. }) && reset && sessions.len() == 1 && sessions[0].title == "a session" })
+    assert g.news.any({ n => n is .Note(.Thread { id, items }) && id == "s1" && items.len() == 1 })
+    assert g.news.any({ n => n is .Item { id, state, item, .. } && id == "c1" && state is .Written && item is .Some(_) })
+    g.answers = true
+    g.news.clear()
+    g.event(NETWORK, 9, [0])
+    g.event(PRESENCE, 0, [])
+    assert g.state() is .Live && g.asks("orchestration.dispatchCommand").len() == 1
+    assert g.news.any({ n => n is .Item { id, state, .. } && id == "c1" && state is .Done })
+    assert g.asks("orchestration.subscribeShell")[0].contains("\"afterSequence\":5") && g.asks("orchestration.subscribeThread")[0].contains("\"afterSequence\":5")
+}
+
+test "a secret leaves over a safe way or comes back at once, and what only reads is asked again" {
+    let f = start(line.Computer.invited(line.pairing.read("http://192.168.1.4:3773/pair#token=ABCD")?), Map.new())
+    f.begin()
+    let secret = "{\"threadId\":\"s1\",\"turnItemId\":\"i1\",\"answer\":{\"type\":\"save\",\"secret\":\"sample\"}}"
+    f.say(.Link(.Call { ticket: 7, tag: "secrets.answerRequest", payload: secret }))
+    assert f.asks("secrets.answerRequest").is_empty() && f.news.any({ n => n is .Note(.Failure { ticket, tag, .. }) && ticket == 7 && tag == "unsafe" })
+    f.say(.Link(.Call { ticket: 8, tag: "secrets.answerRequest", payload: "{\"threadId\":\"s1\",\"turnItemId\":\"i1\",\"answer\":{\"type\":\"decline\"}}" }))
+    assert f.asks("secrets.answerRequest").len() == 1
+    assert repeats("orchestration.getTurnItem") && repeats("vcs.listRefs") && repeats("peerLinks.names") && repeats("assets.createUrl")
+    assert !repeats("threadHandoff.start") && !repeats("peerLinks.answerRequest") && !repeats("provider.mcpSignIn.start") && !repeats("orchestration.stopWorkflow")
+}
+
+test "an event from java is read as it was written" {
+    let raw: Vec<u8> = [HEARD]
+    raw.push_u64_le(12)
+    raw.push_u64_le(5_000)
+    raw.push_u64_le(NOON.to_u64())
+    raw.push_str("hej")
+    let e = Event.read(raw)
+    assert e.kind == HEARD && e.n == 12 && e.now == line.Now { mono: 5_000, wall: NOON } && std.bytes.to_str(e.data)? == "hej"
+    assert Event.read([1, 2]).kind == STOP
+}
+
+test "a session that grew very long is kept without its place, and read anew" {
+    let f = start(line.Computer.invited(line.pairing.read("http://192.168.1.4:3773/pair#token=ABCD")?), Map.new())
+    f.begin()
+    f.say(.Link(.Watch("s1")))
+    let i = f.h.rooms.find_index({ r => r.id == "s1" }) ?? 0
+    f.h.rooms[i].size = f.h.rooms[i].base * 3 + HEAVY + 1
+    f.h.rooms[i].dirty_at = 1
+    f.h.rest()
+    f.carry()
+    let w = line.shelf.Window.load(f.files.get_cloned_str(shelf_name("s1")) ?? [])
+    assert w.cursor == 0 && split(w.body).len() == 1
+}
+
+const WAITING: str = "{\"id\":\"s1\",\"projectId\":\"p1\",\"title\":\"a session\",\"status\":\"waiting\",\"activityRunStatus\":\"waiting\",\"pendingRuntimeRequest\":{\"id\":\"q1\",\"kind\":\"command\",\"createdAt\":\"2026-12-24T09:00:00.000Z\"}}"
+
+priv fn approval(command: str, reason: str) -> str {
+    "{\"thread\":{\"id\":\"s1\"},\"visibleTurnItems\":[{\"visibility\":\"local\",\"item\":{\"id\":\"i1\",\"runId\":\"r1\",\"ordinal\":1,\"status\":\"waiting\",\"title\":null,\"startedAt\":null,\"completedAt\":null,\"type\":\"approval_request\",\"requestId\":\"q1\",\"requestKind\":\"command\",\"prompt\":${blud.live.quote(command)},\"reason\":${blud.live.quote(reason)}}}],\"runtimeRequests\":[{\"id\":\"q1\",\"kind\":\"command\",\"status\":\"pending\",\"responseCapability\":{\"type\":\"live\"},\"createdAt\":\"2026-12-24T09:00:00.000Z\"}]}"
+}
+
+priv fn rings(command: str, reason: str = "") -> Fake fails { line.pairing.Odd } {
+    let f = start(line.Computer.invited(line.pairing.read("http://192.168.1.4:3773/pair#token=ABCD")?), Map.new())
+    f.projection = approval(command, reason)
+    f.event(RINGS, 1, [])
+    f.begin()
+    f
+}
+
+pub fn Fake.leaves_then_asked(mut f: Fake) {
+    f.event(PRESENCE, 1, [])
+    f.changed(6, WAITING)
+}
+
+pub fn Fake.changed(mut f: Fake, sequence: u64, row: str) {
+    let list = f.asked[f.asked.find_index({ a => a.1 == "orchestration.subscribeShell" }) ?? 0].0.clone()
+    f.chunk(list, "{\"kind\":\"thread.updated\",\"sequence\":$sequence,\"thread\":$row}")
+    f.event(STIR, 0, [])
+}
+
+test "a request rings only when nobody looks, with buttons only when the whole command can be read" {
+    let f = rings("npm test")?
+    assert f.asks("orchestration.getThreadProjection").is_empty()
+    f.leaves_then_asked()
+    let last = f.rung[f.rung.len() - 1].clone()
+    assert f.asks("orchestration.getThreadProjection").len() == 1 && last.contains("\"words\":\"npm test\"") && last.contains("\"buttons\":true") && last.contains("\"looks\":0") && last.contains("needs approval")
+    for odd in ["npm test\nrm -rf build", "x".repeat(60), "echo \u{202e}hi"] {
+        let g = rings(odd)?
+        g.leaves_then_asked()
+        assert g.rung[g.rung.len() - 1].contains("\"buttons\":false") && !g.rung[g.rung.len() - 1].contains("\"words\":\"\"")
+    }
+    let h = rings("npm test", "it also publishes")?
+    h.leaves_then_asked()
+    assert h.rung[h.rung.len() - 1].contains("\"buttons\":true") && h.rung[h.rung.len() - 1].contains("npm test\\nit also publishes")
+}
+
+test "nothing is looked up for a phone that never agreed to be told" {
+    let f = rings("npm test")?
+    f.event(RINGS, 0, [])
+    f.leaves_then_asked()
+    assert f.asks("orchestration.getThreadProjection").is_empty()
+}
+
+test "what was on the screen when the app was left is counted, not rung" {
+    let f = start(line.Computer.invited(line.pairing.read("http://192.168.1.4:3773/pair#token=ABCD")?), Map.new())
+    f.rows = WAITING.clone()
+    f.event(RINGS, 1, [])
+    f.begin()
+    f.event(PRESENCE, 1, [])
+    assert f.rung[f.rung.len() - 1].contains("\"known\":true") && f.asks("orchestration.getThreadProjection").is_empty()
+}
+
+test "a request that came in the last seconds before leaving still rings" {
+    let f = start(line.Computer.invited(line.pairing.read("http://192.168.1.4:3773/pair#token=ABCD")?), Map.new())
+    f.projection = "{}"
+    f.rows = WAITING.replace("2026-12-24T09:00:00.000Z", "2026-12-24T11:59:58.000Z")
+    f.event(RINGS, 1, [])
+    f.begin()
+    f.event(PRESENCE, 1, [])
+    assert f.rung[f.rung.len() - 1].contains("\"known\":false")
+}
+
+test "an answer from a notification goes through the outbox and the request leaves" {
+    let f = rings("npm test")?
+    f.leaves_then_asked()
+    f.answers = false
+    f.event(NETWORK, 0, [])
+    f.say(.Write(line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"runtime-request.respond\",\"commandId\":\"c1\",\"threadId\":\"s1\",\"requestId\":\"q1\",\"decision\":\"accept\"}")?))
+    f.event(STIR, 0, [])
+    assert f.last().contains("your approval waits for acacia") && f.last().contains("\"sending\":true") && f.last().contains("\"unsent\":1") && f.owes == [1]
+    f.answers = true
+    f.event(NETWORK, 9, [0])
+    f.wait(20_000)
+    assert f.asks("orchestration.dispatchCommand").len() == 1 && f.rung[f.rung.len() - 1].contains("\"needs\":[]") && f.rung[f.rung.len() - 1].contains("\"unsent\":0") && f.owes == [1, 0]
+}
+
+test "the clock goes on after everything the phone asks by itself" {
+    let f = start(line.Computer.invited(line.pairing.read("https://acacia.local:3773/pair#token=ABCD")?), Map.new())
+    f.endpoints = "[{\"kind\":\"tailscale\",\"httpBaseUrl\":\"https://box.tail1.ts.net\"}]"
+    f.begin()
+    f.say(.Link(.Watch("s1")))
+    let before = f.pings
+    f.wait(60_000)
+    assert f.state() is .Live && f.pings >= before + 9 && f.h.due() < line.NEVER
+    let .Whole(body) = line.disk.open(.Computer, f.files.get_cloned_str("computer") ?? []) else { fail std.NotFound {} }
+    let kept = line.Computer.load(body)?
+    assert kept.routes.all.len() == 3 && kept.login is .Pass(p) && p.bound
+}
+
+priv fn row(state: str, more: str = "") -> str { "{\"id\":\"s1\",\"projectId\":\"p1\",\"title\":\"a session\",\"status\":\"$state\",\"activityRunStatus\":\"$state\",\"latestRunCompletedAt\":\"2026-12-24T09:00:00.000Z\"$more}" }
+
+test "finished work is told once, and forgotten when it was read on the computer" {
+    let f = start(line.Computer.invited(line.pairing.read("http://192.168.1.4:3773/pair#token=ABCD")?), Map.new())
+    f.rows = row("running")
+    f.event(RINGS, 1, [])
+    f.begin()
+    f.event(PRESENCE, 1, [])
+    assert f.rung[f.rung.len() - 1].contains("\"working\":1")
+    let list = f.asked[f.asked.find_index({ a => a.1 == "orchestration.subscribeShell" }) ?? 0].0.clone()
+    f.chunk(list, "{\"kind\":\"thread.updated\",\"sequence\":6,\"thread\":${row("completed")}}")
+    f.event(STIR, 0, [])
+    assert f.rung[f.rung.len() - 1].contains("\"working\":0") && f.rung[f.rung.len() - 1].contains("\"says\":\"finished\"")
+    f.chunk(list, "{\"kind\":\"thread.updated\",\"sequence\":7,\"thread\":${row("completed", ",\"lastVisitedAt\":\"2026-12-24T09:05:00.000Z\"")}}")
+    f.event(STIR, 0, [])
+    assert f.rung[f.rung.len() - 1].contains("\"done\":[]")
+}
+
+test "over a relayed way big pictures come packed by page, and the socket only carries what changed" {
+    let f = start(line.Computer.invited(line.pairing.read("https://k3.example.com/pair#token=ABCD")?), Map.new())
+    f.begin()
+    assert f.state() is .Live && f.heard.contains("GET /api/orchestration/shell?") && f.asks("orchestration.subscribeShell")[0].contains("\"afterSequence\":5")
+    f.say(.Link(.Watch("s1")))
+    assert f.heard.contains("GET /api/orchestration/threads/s1/bounded ") && f.asks("orchestration.subscribeThread").len() == 1 && f.asks("orchestration.subscribeThread")[0].contains("\"afterSequence\":5")
+    assert f.news.any({ n => n is .Note(.Thread { id, .. }) && id == "s1" })
+    f.event(PRESENCE, 1, [])
+    let asked = f.asks("orchestration.subscribeThread").len()
+    f.event(PRESENCE, 0, [])
+    assert f.asks("orchestration.subscribeThread").len() == asked + 1 && f.asks("orchestration.subscribeThread")[asked].contains("\"afterSequence\":5")
+}
+
+test "a sign-in that cannot be read says so, keeps what is stored, and takes a new link" {
+    let f = start(line.Computer { routes: line.route.Routes {} }, Map.new())
+    f.begin()
+    assert f.news.any({ n => n is .Standing(x) && x.state is .Stuck(.NoKey) }) && f.dials.is_empty()
+    f.say(.Pair(line.pairing.read("http://192.168.1.4:3773/pair#token=ABCD")?))
+    f.wait(5_000)
+    assert f.state() is .Live && f.h.line.computer.login is .Pass(_)
+}
+
+priv fn glances(host: str) -> Fake fails { line.pairing.Odd } {
+    let f = start(line.Computer.invited(line.pairing.read("$host/pair#token=ABCD")?), Map.new())
+    f.rows = WAITING.replace("\"status\":\"waiting\"", "\"status\":\"waiting\",\"updatedAt\":\"2026-12-24T09:00:00.000Z\"")
+    f.begin()
+    f.wait(3_000)
+    f
+}
+
+pub fn Fake.glances(mut f: Fake, id: u64) { f.say(.Link(.Hold { id, tag: "orchestration.subscribeThread", payload: "{\"threadId\":\"s1\"}", once: false })) }
+
+pub fn Fake.seen(f: Fake, hold: u64) -> u64 { [n is .Note(_) for n in f.news if n is .Note(.Held { id, fresh, items }) && id == hold && fresh && items.len() == 1 && items[0].contains("snapshot")].len() }
+
+test "what waits is read once as a packed page, then from this phone until it changes" {
+    let f = glances("https://prod-1.example.com")?
+    f.glances(70)
+    f.wait(2_000)
+    assert f.seen(70) == 1 && f.heard.split("threads/s1/bounded ").len() == 2 && f.asks("orchestration.subscribeThread").is_empty()
+    f.say(.Link(.Drop(70)))
+    f.glances(71)
+    f.wait(2_000)
+    assert f.seen(71) == 1 && f.heard.split("threads/s1/bounded ").len() == 2
+    f.event(NETWORK, 0, [])
+    f.glances(72)
+    f.wait(1_000)
+    assert f.seen(72) == 1
+}

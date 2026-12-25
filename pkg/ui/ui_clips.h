@@ -402,4 +402,20 @@ static inline bool strokes_direct(
     return true;
 }
 
+// Indexed, banded text uses lane 2 for presentation scale. A zero lane is identity.
+static inline float ui_run_scale(const TextRun *tr) {
+    if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return 1.0f;
+    float scale;
+    memcpy(&scale, (const uint8_t *)&tr->clip + 2 * sizeof(float), sizeof(scale));
+    return isfinite(scale) && scale > 0.0f ? scale : 1.0f;
+}
+
+// Indexed, banded text uses lane 3 for total vertical presentation scale; zero inherits scale_x.
+static inline float ui_run_scale_y(const TextRun *tr, float scale_x) {
+    if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return scale_x;
+    float scale_y;
+    memcpy(&scale_y, (const uint8_t *)&tr->clip + 3 * sizeof(float), sizeof(scale_y));
+    return isfinite(scale_y) && scale_y > 0.0f ? scale_y : scale_x;
+}
+
 #endif

@@ -1,0 +1,182 @@
+namespace line.http
+
+const LONGEST_HEAD: u64 = 32_768
+const LONGEST_SIZE: u64 = 1_024
+const FREE_FRAMING: u64 = 65_536
+
+pub struct Garbled { pub why: str }
+
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u64 = 0
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+@derive(Copy)
+priv enum Body { Sized(u64), Chunked, Upgraded }
+
+@derive(Copy)
+priv enum Step { Head, Body(u64), Size, Part(u64), Trailers(u64) }
+
+pub struct Reader {
+    priv held: std.bytes.Bytes
+    priv at: u64 = 0
+    priv most: u64
+    priv step: Step = .Head
+    priv reply: Reply = Reply {}
+    priv framing: u64 = 0
+}
+
+pub fn Reply.header(r: Reply, name: str) -> Option<str> {
+    for h in r.headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+pub fn Reply.joined(r: Reply, name: str) -> Option<str> {
+    let all = [h.1.clone() for h in r.headers if std.text.eq_ignore_ascii_case(h.0, name)]
+    if all.is_empty() { .None } else { .Some(std.text.join(all, ",")) }
+}
+
+pub fn Reply.goes_on(r: Reply) -> bool { !std.text.ascii_lower_str(r.joined("connection") ?? "").contains("close") }
+
+pub fn Reply.text(r: Reply) -> str { std.text.from_utf8_lossy(r.body) }
+
+pub fn on_one_line(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < ' ' || text.byte(i) > '~' { return false } }
+    true
+}
+
+pub fn request(method: str, host: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> Vec<u8> fails { Garbled } {
+    if !on_one_line(method) || !on_one_line(host) || !on_one_line(path) { fail Garbled { why: "a request that breaks its own line" } }
+    for h in headers { if !on_one_line(h.0) || !on_one_line(h.1) { fail Garbled { why: "a header that breaks its own line" } } }
+    let out: Vec<u8> = Vec.with_capacity(256 + body.len())
+    out.push_str("$method $path HTTP/1.1\r\nHost: $host\r\n")
+    for h in headers { out.push_str("${h.0}: ${h.1}\r\n") }
+    if method != "GET" { out.push_str("Content-Length: ${body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out
+}
+
+pub fn Reader.new(most: u64) -> Reader { Reader { held: std.bytes.Bytes.new(), most } }
+
+pub fn Reader.limit(mut r: Reader, most: u64) { r.most = most }
+
+priv fn Reader.settle(mut r: Reader) {
+    r.held.consume(r.at)
+    r.at = 0
+}
+
+pub fn Reader.take(mut r: Reader, bytes: [u8]) {
+    r.settle()
+    r.held.push_bytes(bytes)
+}
+
+pub fn Reader.rest(mut r: Reader) -> Vec<u8> {
+    r.settle()
+    std.bytes.Bytes.into_vec(std.mem.replace(mut r.held, std.bytes.Bytes.new()))
+}
+
+priv fn read_head(head: [u8]) -> Reply fails { Garbled } {
+    let text = std.bytes.to_str_ascii(head) ?? fail Garbled { why: "the answer is not HTTP" }
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() < 2 || !first[0].starts_with("HTTP/1.") { fail Garbled { why: "the answer is not HTTP" } }
+    let reply = Reply { status: std.num.parse_u64(first[1]) ?? 0 }
+    if reply.status < 100 || reply.status > 599 { fail Garbled { why: "the answer has no status" } }
+    for line in lines[1..] {
+        let cut = line.find(":") ?? fail Garbled { why: "the answer has a broken header" }
+        reply.headers.push((line[..cut].trim(), line[cut + 1..].trim()))
+    }
+    reply
+}
+
+priv fn read_shape(r: Reply) -> Body fails { Garbled } {
+    if r.status == 101 { return .Upgraded }
+    if r.status == 204 || r.status == 304 { return .Sized(0) }
+    if r.header("transfer-encoding") is .Some(how) {
+        if std.text.eq_ignore_ascii_case(how, "chunked") { return .Chunked }
+        fail Garbled { why: "the answer is packed in an unknown way" }
+    }
+    let .Some(said) = r.header("content-length") else { fail Garbled { why: "the answer has no length" } }
+    .Sized(std.num.parse_u64(said) ?? fail Garbled { why: "the answer has a broken length" })
+}
+
+priv fn Reader.left(r: Reader) -> u64 { r.held.len() - r.at }
+
+priv fn Reader.head(mut r: Reader) -> Option<Reply> fails { Garbled } {
+    loop {
+        let end = std.bytes.find(r.held, r.at, r.held.len(), "\r\n\r\n")
+        if end - r.at > LONGEST_HEAD { fail Garbled { why: "the answer has too many headers" } }
+        if end == r.held.len() { return .None }
+        let reply = read_head(r.held.view_range(r.at, end))?
+        r.at = end + 4
+        if reply.status >= 200 || reply.status == 101 { return .Some(reply) }
+    }
+}
+
+priv fn read_size(line: [u8]) -> u64 fails { Garbled } {
+    let text = std.bytes.to_str_ascii(line) ?? ""
+    let cut = text.find(";") ?? text.len()
+    std.num.parse_u64_radix(text[..cut].trim(), 16) ?? fail Garbled { why: "the answer has a broken part" }
+}
+
+priv fn Reader.line(mut r: Reader, most: u64) -> Option<(u64, u64)> fails { Garbled } {
+    let end = std.bytes.find(r.held, r.at, r.held.len(), "\r\n")
+    if end - r.at > most { fail Garbled { why: "the answer has a line without an end" } }
+    if end == r.held.len() { return .None }
+    let from = r.at
+    r.at = end + 2
+    r.framing += r.at - from
+    if r.framing > FREE_FRAMING + r.reply.body.len() { fail Garbled { why: "the answer is mostly wrapping" } }
+    .Some((from, end))
+}
+
+priv fn Reader.fill(mut r: Reader, size: u64, tail: u64) -> bool {
+    if r.left() < size + tail { return false }
+    r.reply.body.push_bytes(r.held.view_range(r.at, r.at + size))
+    r.at += size + tail
+    true
+}
+
+priv fn Reader.done(mut r: Reader) -> Option<Reply> {
+    r.step = .Head
+    r.framing = 0
+    .Some(std.mem.replace(mut r.reply, Reply {}))
+}
+
+pub fn Reader.next(mut r: Reader) -> Option<Reply> fails { Garbled } {
+    loop {
+        match r.step {
+            .Head => {
+                let .Some(reply) = r.head()? else { return .None }
+                let shape = read_shape(reply)?
+                r.reply = reply
+                match shape {
+                    .Upgraded => return r.done()
+                    .Sized(n) if n > r.most => fail Garbled { why: "the answer is too large" }
+                    .Sized(n) => r.step = .Body(n)
+                    .Chunked => r.step = .Size
+                }
+            }
+            .Body(n) => return if r.fill(n, 0) { r.done() } else { .None }
+            .Size => {
+                let .Some(place) = r.line(LONGEST_SIZE)? else { return .None }
+                let size = read_size(r.held.view_range(place.0, place.1))?
+                if size > r.most - r.reply.body.len() { fail Garbled { why: "the answer is too large" } }
+                r.step = if size == 0 { .Trailers(LONGEST_HEAD) } else { .Part(size) }
+            }
+            .Part(n) => {
+                if !r.fill(n, 2) { return .None }
+                r.step = .Size
+            }
+            .Trailers(left) => {
+                let .Some(place) = r.line(left)? else { return .None }
+                let size = place.1 - place.0
+                if size == 0 { return r.done() }
+                r.step = .Trailers(left - std.num.min(left, size + 2))
+            }
+        }
+    }
+}

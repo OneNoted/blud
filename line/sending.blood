@@ -1,0 +1,394 @@
+namespace line
+
+const REST: i64 = 5_000
+const LONGEST_REST: i64 = 900_000
+const LOOK_STAYS_TRUE: i64 = 10_000
+
+priv fn keep(mut l: Line, file: File, move bytes: Vec<u8>, whole: bool, mut out: Vec<Out>) -> u64 {
+    l.last_ticket += 1
+    l.saving.push(Saving { ticket: l.last_ticket, file, whole })
+    out.push(if whole { .Keep { ticket: l.last_ticket, file, bytes } } else { .Append { ticket: l.last_ticket, file, bytes } })
+    l.last_ticket
+}
+
+priv fn save_computer(mut l: Line, mut out: Vec<Out>) {
+    l.computer_changed = false
+    l.seen_kept = l.computer.seen
+    let bytes = l.computer.save()
+    let _ = keep(mut l, .Computer, move bytes, true, mut out)
+}
+
+priv fn picture(l: Line) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.with_capacity(65_536)
+    w.object { mut w =>
+        w.field_str("server", l.stamp.server)
+        w.field_i64("migration", l.stamp.migration)
+        w.field_str("config", l.config)
+        l.list.save(mut w)?
+    }
+    w.finish()
+}
+
+priv fn save_list(mut l: Line, mut out: Vec<Out>) {
+    l.list_due = NEVER
+    let .Ok(body) = try picture(l) else { return }
+    let _ = keep(mut l, .List, line.disk.seal(.List, body), true, mut out)
+}
+
+priv fn rewrite_outbox(mut l: Line, mut out: Vec<Out>) -> u64 {
+    let bytes = l.box.whole()
+    l.whole_ticket = keep(mut l, .Outbox, move bytes, true, mut out)
+    l.whole_ticket
+}
+
+priv fn save_outbox(mut l: Line, move bytes: Vec<u8>, mut out: Vec<Out>) -> u64 {
+    if l.outbox_dirty {
+        let ticket = rewrite_outbox(mut l, mut out)
+        for i in mut l.box.items { if i.waits_for != 0 { i.waits_for = ticket } }
+        return ticket
+    }
+    l.box.note_written(bytes.len())
+    let ticket = keep(mut l, .Outbox, move bytes, false, mut out)
+    if l.box.should_rewrite() { let _ = rewrite_outbox(mut l, mut out) }
+    ticket
+}
+
+priv fn save_item(mut l: Line, id: str, mut out: Vec<Out>) {
+    let .Some(n) = l.box.find(id) else { return }
+    let ticket = save_outbox(mut l, l.box.items[n].record(), mut out)
+    l.box.items[n].waits_for = ticket
+}
+
+priv fn tell_item(l: Line, n: u64, mut out: Vec<Out>) {
+    let i = l.box.items[n]
+    if i.stored { out.push(.Note(.Item { id: i.id.clone(), lane: i.lane.clone(), state: i.state.clone() })) }
+}
+
+priv fn change_item(mut l: Line, n: u64, state: line.outbox.State, mut out: Vec<Out>) {
+    l.box.items[n].state = state.clone()
+    save_item(mut l, l.box.items[n].id.clone(), mut out)
+    tell_item(l, n, mut out)
+}
+
+priv fn take_saving(mut l: Line, ticket: u64) -> Option<Saving> {
+    let at = l.saving.find_index({ s => s.ticket == ticket }) ?? return .None
+    .Some(l.saving.remove(at) ?? return .None)
+}
+
+priv fn kept(mut l: Line, ticket: u64, mut out: Vec<Out>) {
+    let .Some(s) = take_saving(mut l, ticket) else { return }
+    let covers = s.file is .Outbox && s.whole
+    if covers && ticket == l.whole_ticket { l.outbox_dirty = false }
+    if l.disk_failed && !l.outbox_dirty {
+        l.disk_failed = false
+        l.failed_saves = 0
+        l.saves_after = 0
+        out.push(.Note(.Disk { works: true }))
+    }
+    if !(s.file is .Outbox) { return }
+    for x in l.leaving { if x.ticket == ticket || (covers && x.ticket < ticket) { out.push(.Note(.Dropped(x.id.clone()))) } }
+    l.leaving.retain { x => x.ticket != ticket && !(covers && x.ticket < ticket) }
+    for n in 0..l.box.items.len() {
+        if l.box.items[n].waits_for != ticket { continue }
+        l.box.items[n].waits_for = 0
+        if l.box.items[n].stored { continue }
+        l.box.items[n].stored = true
+        tell_item(l, n, mut out)
+    }
+}
+
+priv fn unkept(mut l: Line, ticket: u64, mut out: Vec<Out>) {
+    let .Some(s) = take_saving(mut l, ticket) else { return }
+    l.failed_saves += 1
+    l.saves_after = l.now.mono + std.num.min(REST << std.num.min(l.failed_saves - 1, 8).to_i64(), LONGEST_REST)
+    if !l.disk_failed {
+        l.disk_failed = true
+        out.push(.Note(.Disk { works: false }))
+    }
+    match s.file {
+        .Computer => l.computer_changed = true
+        .List => l.list_due = std.num.min(l.list_due, l.saves_after)
+        .Outbox => {
+            l.outbox_dirty = true
+            for id in [i.id.clone() for i in l.box.items if i.waits_for == ticket] { not_on_disk(mut l, id, mut out) }
+        }
+    }
+}
+
+priv fn not_on_disk(mut l: Line, id: str, mut out: Vec<Out>) {
+    let .Some(n) = l.box.find(id) else { return }
+    l.box.items[n].waits_for = 0
+    if !l.box.items[n].stored {
+        out.push(.Note(.Unsaved(id.clone())))
+        for orphan in l.box.remove(id) { if l.box.find(orphan) is .Some(at) { tell_item(l, at, mut out) } }
+        return
+    }
+    if !(l.box.items[n].state is .Flying) || l.box.items[n].doubt { return }
+    l.box.items[n].state = .Written
+    tell_item(l, n, mut out)
+}
+
+priv fn save_again(mut l: Line, mut out: Vec<Out>) {
+    if l.now.mono < l.saves_after { return }
+    if l.outbox_dirty && !rewriting(l) { let _ = rewrite_outbox(mut l, mut out) }
+    if l.computer_changed && (!l.disk_failed || saves_computer(l)) { save_computer(mut l, mut out) }
+}
+
+priv fn saves_computer(l: Line) -> bool { wanted(l) && l.network is .Some(_) }
+
+priv fn rewriting(l: Line) -> bool { l.saving.any({ s => s.ticket == l.whole_ticket }) }
+
+priv fn saves_again_at(l: Line) -> i64 { if (l.outbox_dirty && !rewriting(l)) || (l.computer_changed && saves_computer(l)) { l.saves_after } else { NEVER } }
+
+priv fn fresh_command(mut l: Line) -> str {
+    let n = l.dice.name()
+    "${n[..8]}-${n[8..12]}-${n[12..16]}-${n[16..20]}-${n[20..]}"
+}
+
+priv fn accept(mut l: Line, move item: line.outbox.Item, mut out: Vec<Out>) {
+    if l.box.find(item.id) is .Some(n) { return tell_item(l, n, mut out) }
+    let id = item.id.clone()
+    if l.spent.contains(id) { item.renew(fresh_command(mut l)) }
+    let seen = l.list.user_at(item.lane)
+    if l.box.write(move item, server_now(l), seen, l.now.mono) { save_item(mut l, id, mut out) }
+}
+
+priv fn confirm(mut l: Line, id: str, mut out: Vec<Out>) {
+    let .Some(n) = l.box.find(id) else { return }
+    let others: i64 = if l.box.items[n].found is .Missing { others_at } { others_at } else { 0 }
+    let seen = std.num.max(l.list.user_at(l.box.items[n].lane), others)
+    if l.pipes.any({ p => p.talk.asked(.Do(id.clone())) }) { l.box.items[n].found = .Unknown }
+    let command = fresh_command(mut l)
+    if l.box.confirm(id, command, server_now(l), seen, l.now.mono) { save_item(mut l, id, mut out) }
+    tell_item(l, n, mut out)
+}
+
+priv fn drop_item(mut l: Line, id: str, mut out: Vec<Out>) {
+    let .Some(n) = l.box.find(id) else { return }
+    let known = l.box.items[n].state is .Refused(_) || l.box.items[n].found is .Missing { .. } | .Unclear || !l.box.items[n].can_be_found()
+    if l.box.items[n].pipe == 0 && (!l.box.items[n].doubt || known) { return take_out(mut l, n, mut out) }
+    l.box.items[n].unwanted = true
+    if l.box.items[n].pipe == 0 {
+        l.box.items[n].drops = 0
+        l.box.items[n].misses = 0
+        l.box.items[n].found = .Unknown
+    }
+    change_item(mut l, n, .Checking, mut out)
+}
+
+priv fn take_out(mut l: Line, n: u64, mut out: Vec<Out>) {
+    let id = l.box.items[n].id.clone()
+    if l.box.items[n].doubt { let _ = l.spent.insert(id.clone()) }
+    for p in mut l.pipes { p.talk.stop(.Do(id.clone())) }
+    let ticket = forget_item(mut l, id, mut out)
+    l.leaving.push(Leaving { id, ticket })
+}
+
+priv fn finish(mut l: Line, n: u64, mut out: Vec<Out>) {
+    l.box.items[n].state = .Done
+    tell_item(l, n, mut out)
+    let _ = forget_item(mut l, l.box.items[n].id.clone(), mut out)
+}
+
+priv fn forget_item(mut l: Line, id: str, mut out: Vec<Out>) -> u64 {
+    let word = if l.box.find(id) is .Some(n) { l.box.items[n].word.clone() } else { "" }
+    let orphans = l.box.remove(id)
+    let ticket = save_outbox(mut l, line.outbox.farewell(id, word), mut out)
+    for orphan in orphans {
+        save_item(mut l, orphan, mut out)
+        if l.box.find(orphan) is .Some(at) { tell_item(l, at, mut out) }
+    }
+    ticket
+}
+
+priv fn keep_order(mut l: Line, mut out: Vec<Out>) {
+    if !l.box.items.any({ i => i.at_rest() }) { return }
+    for n in 0..l.box.items.len() {
+        let behind = l.box.is_behind(n)
+        let held = l.box.items[n].state is .Held(.Behind)
+        if held && !behind { change_item(mut l, n, if l.box.items[n].doubt { .Flying } else { .Written }, mut out) }
+        if behind && !l.box.items[n].at_rest() && l.box.items[n].pipe == 0 { change_item(mut l, n, .Held(.Behind), mut out) }
+    }
+}
+
+priv fn facts(l: Line, lane: str) -> line.outbox.Facts {
+    let others_at: Option<i64> = .None
+    for x in l.looked { if x.lane == lane && l.now.mono < x.until { others_at = .Some(x.others_at) } }
+    line.outbox.Facts { user_at: l.list.user_at(lane), request: l.list.request(lane), others_at, mono: l.now.mono }
+}
+
+priv fn deliver(mut l: Line, mut out: Vec<Out>) {
+    let again = live(l) && l.network is .Some(_) && l.now.mono >= l.rests_until && !l.outbox_dirty
+    while again {
+        again = false
+        let plan = l.box.plan(server_now(l)) { lane => facts(l, lane) }
+        for step in plan {
+            if !carry_out(mut l, step.0, step.1, mut out) { continue }
+            again = true
+            break
+        }
+    }
+}
+
+priv fn carry_out(mut l: Line, n: u64, v: line.outbox.Verdict, mut out: Vec<Out>) -> bool {
+    match v {
+        .Fly => {
+            if l.box.items[n].flown_at == 0 { l.box.items[n].flown_at = server_now(l) }
+            change_item(mut l, n, .Flying, mut out)
+            return false
+        }
+        .Send => {
+            send(mut l, n)
+            return false
+        }
+        .Look => {
+            look(mut l, n)
+            return false
+        }
+        .Renew => {
+            let command = fresh_command(mut l)
+            l.box.items[n].renew(command)
+            change_item(mut l, n, .Written, mut out)
+        }
+        .Drop => take_out(mut l, n, mut out)
+        .Hold(why) => {
+            l.box.items[n].wanted = false
+            l.box.items[n].unwanted = false
+            change_item(mut l, n, .Held(why), mut out)
+            keep_order(mut l, mut out)
+        }
+        .Refuse(why) => change_item(mut l, n, .Refused(why.clone()), mut out)
+    }
+    true
+}
+
+priv fn send(mut l: Line, n: u64) {
+    let .Some(m) = index_of(l, l.main) else { return }
+    l.pipes[m].talk.ask(.Do(l.box.items[n].id.clone()), l.box.items[n].tag, l.box.items[n].payload)
+    l.box.items[n].pipe = l.main
+    l.box.items[n].doing = true
+    l.box.items[n].doubt = true
+    l.box.items[n].answered = false
+    l.box.items[n].found = .Unknown
+    l.box.items[n].sent_at = l.now.mono
+    l.box.items[n].tried_at = server_now(l)
+}
+
+priv fn look(mut l: Line, n: u64) {
+    let .Some(m) = index_of(l, l.main) else { return }
+    let lane = text(l.box.items[n].lane)
+    let (tag, payload) = match l.box.items[n].kind {
+        .Launch => ("orchestration.getThreadTitles", "{\"threadIds\":[$lane]}")
+        .Answer(_) => ("orchestration.getThreadProjection", "{\"threadId\":$lane,\"fields\":[\"runtimeRequests\"]}")
+        _ => ("orchestration.getThreadProjection", "{\"threadId\":$lane,\"fields\":[\"messages\"]}")
+    }
+    let id = l.box.items[n].id.clone()
+    if l.box.items[n].wanted || l.box.items[n].unwanted { l.pipes[m].talk.stop(.Do(id.clone())) }
+    l.pipes[m].talk.stop(.Look(id.clone()))
+    l.pipes[m].talk.ask(.Look(id), tag, payload)
+    l.box.items[n].pipe = l.main
+    l.box.items[n].sent_at = l.now.mono
+}
+
+priv fn slice(c: std.json.Cursor, name: str) -> std.json.Cursor fails { std.json.Bad } {
+    let whole = if c.opt_field("projection")? is .Some(p) { p } else { c }
+    whole.field(name)?
+}
+
+priv fn find_message(c: std.json.Cursor, i: line.outbox.Item, own: str -> bool) -> line.outbox.Found fails { std.json.Bad } {
+    let since = if i.doubt { i.flown_at } else { i.after }
+    let each = slice(c, "messages")?
+    let cut_short = false
+    let reaches_back = false
+    let spoken = false
+    let others_at: i64 = 0
+    while each.next_elem()? is .Some(one) {
+        let at = line.list.millis(one.str_or("createdAt", "")?)
+        let id = one.str_or("id", "")?
+        if !i.word.is_empty() && id == i.word { return .There }
+        if at <= since { reaches_back = true } else { cut_short = true }
+        if one.str_or("createdBy", "")? != "user" { continue }
+        spoken = true
+        if !own(id) { others_at = std.num.max(others_at, at) }
+    }
+    if reaches_back || !cut_short || (spoken && !i.doubt) { .Missing { others_at } } else { .Unclear }
+}
+
+priv fn find_request(c: std.json.Cursor, id: str) -> line.outbox.Found fails { std.json.Bad } {
+    let each = slice(c, "runtimeRequests")?
+    while each.next_elem()? is .Some(one) { if one.str_or("id", "")? == id && one.str_or("status", "")? == "pending" { return .There } }
+    .Missing { others_at: 0 }
+}
+
+priv fn find(i: line.outbox.Item, value: str, own: str -> bool) -> line.outbox.Found fails { std.json.Bad } {
+    let c = std.json.Cursor.new(value)
+    match i.kind {
+        .Launch => if c.opt_field(i.lane)? is .Some(_) { .There } else { .Missing { others_at: 0 } }
+        .Answer(request) => find_request(c, request)?
+        _ => find_message(c, i, own)?
+    }
+}
+
+priv fn found(mut l: Line, id: str, value: str, mut out: Vec<Out>) {
+    let .Some(n) = l.box.find(id) else { return }
+    l.box.items[n].pipe = 0
+    let .Ok(what) = try find(l.box.items[n], value, { word => l.box.is_own(word) }) else { return look_failed(mut l, n) }
+    l.box.items[n].found = what
+    if what is .Unclear && l.box.items[n].answered { return finish(mut l, n, mut out) }
+    if what is .There && !(l.box.items[n].kind is .Answer(_)) { return finish(mut l, n, mut out) }
+    let .Missing { others_at } = what else { return }
+    if l.box.items[n].kind is .Launch | .Answer(_) { return }
+    let lane = l.box.items[n].lane.clone()
+    l.looked.retain { x => x.lane != lane }
+    l.looked.push(Looked { lane, others_at, until: l.now.mono + LOOK_STAYS_TRUE })
+}
+
+priv fn look_failed(mut l: Line, n: u64) {
+    l.box.items[n].goes_unanswered(l.now.mono)
+    l.rests_until = l.now.mono + REST
+}
+
+priv fn not_found(mut l: Line, id: str, fault: line.talk.Fault) {
+    let .Some(n) = l.box.find(id) else { return }
+    l.box.items[n].pipe = 0
+    if fault.settled && fault.gone { l.box.items[n].found = .Missing { others_at: 0 } } else { look_failed(mut l, n) }
+}
+
+priv fn landed(mut l: Line, id: str, mut out: Vec<Out>) {
+    let .Some(n) = l.box.find(id) else { return }
+    if !l.box.items[n].wanted || !(l.box.items[n].kind is .Message(_)) { return finish(mut l, n, mut out) }
+    l.box.items[n].answered = true
+    l.box.items[n].found = .Unknown
+    l.box.items[n].pipe = 0
+    l.box.items[n].doing = false
+}
+
+priv fn turned_down(mut l: Line, id: str, fault: line.talk.Fault, mut out: Vec<Out>) {
+    let .Some(n) = l.box.find(id) else { return }
+    let counts = l.box.items[n].breaks(l.now.mono)
+    if fault.settled {
+        let unwanted = l.box.items[n].unwanted
+        change_item(mut l, n, .Refused(fault.why.clone()), mut out)
+        if unwanted { take_out(mut l, n, mut out) }
+        return
+    }
+    l.rests_until = l.now.mono + REST
+    if counts { save_item(mut l, id, mut out) }
+}
+
+priv fn overdue_at(l: Line) -> i64 {
+    let at = NEVER
+    for i in l.box.items { if i.pipe != 0 { at = std.num.min(at, i.sent_at + (if i.doing { ANSWER_WITHIN - i.waited } else { QUESTION_WAITS })) } }
+    at
+}
+
+priv fn chase_answers(mut l: Line, mut out: Vec<Out>) {
+    let now = l.now.mono
+    if now < overdue_at(l) { return }
+    for n in 0..l.box.items.len() {
+        let i = l.box.items[n]
+        if i.pipe == 0 || now < i.sent_at + (if i.doing { ANSWER_WITHIN - i.waited } else { QUESTION_WAITS }) { continue }
+        l.box.items[n].goes_unanswered(now)
+        save_item(mut l, l.box.items[n].id.clone(), mut out)
+    }
+}

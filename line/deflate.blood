@@ -1,0 +1,94 @@
+namespace line.deflate
+
+pub const OFFER: str = "permessage-deflate; client_no_context_takeover"
+
+const REACH: u64 = 32_768
+const FLUSH: [u8; 9] = [0x00, 0x00, 0xff, 0xff, 0x01, 0x00, 0x00, 0xff, 0xff]
+const STREAMS: u64 = 8
+
+pub struct Refused { pub why: str }
+
+@derive(Copy, Eq, Show)
+pub enum Unreadable { Broken, TooLarge }
+
+@derive(Copy, Eq, Show)
+pub struct Terms {
+    pub packed: bool = false
+    pub forgets: bool = false
+}
+
+pub struct History {
+    priv terms: Terms
+    priv last: Vec<u8> = []
+}
+
+priv fn small_window(value: str) -> bool {
+    let bits = std.num.parse_u64(value) ?? 0
+    bits >= 8 && bits <= 15
+}
+
+pub fn Terms.agree(answer: Option<str>) -> Terms fails { Refused } {
+    let .Some(said) = answer else { return Terms {} }
+    let words = [w.trim() for w in said.split(";")]
+    if words[0] != "permessage-deflate" { fail Refused { why: "an extension nobody asked for" } }
+    let seen: Vec<str> = []
+    let terms = Terms { packed: true }
+    for word in words[1..] {
+        let cut = word.find("=") ?? word.len()
+        let name = word[..cut].trim()
+        let value = if cut < word.len() { word[cut + 1..].trim().replace("\"", "") } else { "" }
+        if seen.contains(name) { fail Refused { why: "the same compression term twice" } }
+        match name {
+            "server_no_context_takeover" if value.is_empty() => terms.forgets = true
+            "client_no_context_takeover" if value.is_empty() => ()
+            "server_max_window_bits" if small_window(value) => ()
+            _ => fail Refused { why: "a compression term nobody asked for" }
+        }
+        seen.push(name)
+    }
+    terms
+}
+
+pub fn History.new(terms: Terms) -> History { History { terms } }
+
+priv fn History.behind(h: History, message: [u8]) -> Vec<u8> {
+    let n = h.last.len()
+    let whole: Vec<u8> = Vec.with_capacity(5 + n + message.len() + FLUSH.len())
+    whole.push_byte(0)
+    whole.push_u16_le(n.to_u16())
+    whole.push_u16_le(~n.to_u16())
+    whole.push_bytes(h.last)
+    whole.push_bytes(message)
+    whole.push_bytes(FLUSH)
+    whole
+}
+
+priv fn History.remember(mut h: History, said: [u8]) {
+    let keep = std.num.min(said.len(), REACH)
+    let last: Vec<u8> = Vec.with_capacity(keep)
+    last.push_bytes(said[said.len() - keep..])
+    h.last = last
+}
+
+pub fn History.inflate(mut h: History, message: [u8], most: u64) -> Vec<u8> fails { Unreadable } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for _ in 0..STREAMS {
+        let whole = h.behind(message[at..])
+        let said: Vec<u8> = []
+        let room = std.compress.deflate.Options { max_out: h.last.len() + most - out.len(), max_blocks: std.u64.MAX }
+        let end = try { std.compress.deflate.inflate_consumed_into(whole, room, REACH, mut said)? } catch {
+            std.compress.deflate.Error.OutputTooLarge => fail .TooLarge
+            _ => fail .Broken
+        }
+        out.push_bytes(said.view_of()[h.last.len()..])
+        let used = end.consumed - 5 - h.last.len()
+        h.remember(said)
+        if used >= message.len() - at {
+            if h.terms.forgets { h.last.clear() }
+            return out
+        }
+        at += used
+    }
+    fail .Broken
+}

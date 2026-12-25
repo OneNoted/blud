@@ -1,0 +1,366 @@
+namespace line
+
+const SHELL: str = "orchestration.subscribeShell"
+const CONFIG: str = "subscribeServerConfig"
+const MOST_STRIKES: u64 = 2
+const SLOWEST_ANSWER: i64 = 3_000
+const FIRST_REST: i64 = 1_000
+const LARGEST_CONFIG: u64 = 4_194_304
+const SEEN_EVERY: i64 = 120_000
+
+priv fn text(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn ask_config(mut l: Line, i: u64) {
+    let known = if l.digest.is_empty() { "" } else { ",\"knownConfigDigest\":${text(l.digest)}" }
+    l.pipes[i].talk.ask(.Config, CONFIG, "{\"omitKeybindings\":true,\"workspaceSnapshotsOnDemand\":true$known}")
+}
+
+pub fn Line.folds(l: Line) -> bool { if index_of(l, l.main) is .Some(i) && l.pipes[i].socket is .Some(s) { s.packs() } else { false } }
+
+priv fn by_page(l: Line, i: u64) -> bool { l.pipes[i].address.is_relayed() && l.pipes[i].socket is .Some(s) && !s.packs() }
+
+priv fn ask_list(mut l: Line, i: u64) {
+    let far = if by_page(l, i) { ",\"httpSnapshotFallback\":true" } else { "" }
+    let from = if l.list.cursor > 0 { ",\"afterSequence\":${l.list.cursor}$far" } else { "" }
+    l.pipes[i].list_from = l.list.cursor
+    l.pipes[i].talk.ask(.List, SHELL, "{\"requestCompletionMarker\":true,\"omitIdleSubagents\":true,\"omitOlderSettled\":true,\"acceptShellDeltas\":true$from}")
+}
+
+priv fn session_request(w: Watched) -> str {
+    let from = if w.cursor > 0 { ",\"afterSequence\":${w.cursor}" } else { "" }
+    let pieces = if w.restarts < MOST_RESTARTS { ",\"acceptTextDeltas\":true" } else { "" }
+    "{\"threadId\":${text(w.id)},\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true$pieces$from}"
+}
+
+priv fn notice(mut l: Line) {
+    l.computer.seen = l.now.wall
+    if l.now.wall - l.seen_kept >= SEEN_EVERY { l.computer_changed = true }
+}
+
+priv fn hear(mut l: Line, n: u64, bytes: [u8], mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    l.pipes[i].hears(l.now.mono)
+    l.pipes[i].moved += bytes.len()
+    if l.pipes[i].synced { notice(mut l) }
+    if l.pipes[i].socket is .Some(_) { return hear_messages(mut l, n, bytes, mut out) }
+    l.pipes[i].reader.take(bytes)
+    loop {
+        let .Some(at) = index_of(l, n) else { return }
+        if l.pipes[at].socket is .Some(_) { return hear_messages(mut l, n, l.pipes[at].reader.rest(), mut out) }
+        match move try l.pipes[at].reader.next() {
+            .Ok(.Some(reply)) => answer(mut l, n, reply, mut out)
+            .Ok(.None) => return
+            .Err(_) => return shut_out(mut l, n, .Refused, mut out)
+        }
+    }
+}
+
+priv fn hear_messages(mut l: Line, n: u64, bytes: [u8], mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    let .Some(socket) = std.mem.replace(mut l.pipes[i].socket, .None) else { return }
+    let said: Vec<line.socket.Heard> = []
+    let fine = (try socket.hear(bytes, mut said)) is .Ok(_)
+    l.pipes[i].socket = .Some(socket)
+    for one in said {
+        let .Some(at) = index_of(l, n) else { return }
+        match one {
+            .Text(message) => hear_text(mut l, n, message, mut out)
+            .Ping(payload) => line.socket.frame(mut l.pipes[at].tx, .Pong, payload, l.dice.mask())
+            .Pong => ()
+            .Closed(_) => return lose(mut l, n, true, true, mut out)
+        }
+    }
+    if !fine { lose(mut l, n, true, true, mut out) }
+}
+
+priv fn hear_text(mut l: Line, n: u64, message: str, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    let .Ok(all) = try l.pipes[i].talk.hear(message) else { return lose(mut l, n, true, true, mut out) }
+    for said in all {
+        let .Some(at) = index_of(l, n) else { return }
+        match said {
+            .Pong => hear_pong(mut l, at)
+            .Chunk { want, request, values } => {
+                if !(want is .Config) && !l.pipes[at].known {
+                    if !l.pipes[at].holds(want, request, values) { return lose(mut l, n, true, true, mut out) }
+                } else {
+                    apply(mut l, n, want, request, values, mut out)
+                }
+            }
+            .Done { want, value } => hear_done(mut l, n, want, value, mut out)
+            .Failed { want, fault, exit } => hear_failure(mut l, n, want, fault, exit, mut out)
+        }
+        apply_early(mut l, n, mut out)
+    }
+}
+
+priv fn apply(mut l: Line, n: u64, want: line.talk.Want, request: u64, values: str, mut out: Vec<Out>) {
+    hear_chunk(mut l, n, want, values, mut out)
+    if index_of(l, n) is .Some(still) { l.pipes[still].talk.applied(request) }
+}
+
+priv fn apply_early(mut l: Line, n: u64, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    if !l.pipes[i].known || l.pipes[i].early.is_empty() { return }
+    for e in std.mem.take(mut l.pipes[i].early) { if index_of(l, n) is .Some(at) && l.pipes[at].talk.goes_on(e.request) { apply(mut l, n, e.want, e.request, e.values, mut out) } }
+}
+
+priv fn hear_pong(mut l: Line, i: u64) {
+    if l.pipes[i].pinged == NEVER { return }
+    l.rtt = (l.rtt * 4 + std.num.min(l.now.mono - l.pipes[i].pinged, SLOWEST_ANSWER)) / 5
+    l.pipes[i].pinged = NEVER
+}
+
+priv fn hear_chunk(mut l: Line, n: u64, want: line.talk.Want, values: str, mut out: Vec<Out>) {
+    let read: Option<()> = match want {
+        .Config => try hear_config(mut l, n, values, mut out)
+        .List => try hear_list(mut l, n, values, mut out)
+        .Session(id) => try hear_session(mut l, id, values, mut out)
+        .Hold(id) => .Some(hear_hold(mut l, id, values, mut out))
+        _ => .Some(give_back(mut l, n, want, mut out))
+    }
+    if read is .None { lose(mut l, n, true, true, mut out) }
+}
+
+priv fn hear_hold(mut l: Line, id: u64, values: str, mut out: Vec<Out>) {
+    for h in mut l.holds {
+        if h.id != id { continue }
+        out.push(.Note(.Held { id, fresh: h.fresh, items: values.clone() }))
+        h.fresh = false
+        h.strikes = 0
+    }
+}
+
+priv fn give_back(mut l: Line, n: u64, want: line.talk.Want, mut out: Vec<Out>) {
+    if index_of(l, n) is .Some(i) { l.pipes[i].talk.stop(want) }
+    let .Ask(ticket) = want else { return }
+    l.questions.retain { q => q.ticket != ticket }
+    out.push(.Note(.Unanswered(ticket)))
+}
+
+priv fn fold_config(mut l: Line, item: std.json.Cursor) fails { std.json.Bad } {
+    let kind = item.str_or("type", "")?
+    let part = if kind == "providerStatuses" { "providers" } else if kind == "settingsUpdated" { "settings" } else { "" }
+    if l.config.is_empty() || (part.is_empty() && kind != "discoveryUpdated") { return }
+    let payload = item.field("payload")?
+    let patch = if part.is_empty() { std.text.from_utf8_lossy(payload.raw()?) } else { "{${text(part)}:${std.text.from_utf8_lossy(payload.field(part)?.raw()?)}}" }
+    let config = line.list.merge(l.config, patch)?
+    l.digest = line.digest.of_config(config)?
+    l.config = config
+    save_list_within(mut l, SAVE_CHANGES_AFTER)
+}
+
+priv fn hear_config(mut l: Line, n: u64, values: str, mut out: Vec<Out>) fails { std.json.Bad } {
+    let each = std.json.Cursor.new(values)
+    while each.next_elem()? is .Some(item) {
+        match item.str_or("type", "")? {
+            "snapshot" => {
+                let config = item.field("config")?
+                if !meet_config(mut l, n, config, mut out)? { return }
+                set_clock(mut l, n, config, mut out)?
+            }
+            "snapshotUnchanged" => {
+                set_clock(mut l, n, item, mut out)?
+                if index_of(l, n) is .Some(i) {
+                    l.pipes[i].known = true
+                    l.computer.routes.checked(l.pipes[i].address, l.now.mono)
+                    l.pipes[i].talk.window = window_of(std.json.Cursor.new(l.config)) ?? 1
+                }
+            }
+            _ => {
+                let _ = try fold_config(mut l, item)
+                out.push(.Note(.ConfigEvent(std.text.from_utf8_lossy(item.raw()?))))
+            }
+        }
+    }
+    promote(mut l, n, mut out)
+}
+
+priv fn set_clock(mut l: Line, n: u64, c: std.json.Cursor, mut out: Vec<Out>) fails { std.json.Bad } {
+    let at = line.list.millis(c.str_or("serverTime", "")?)
+    if at > 0 && index_of(l, n) is .Some(i) { keep_clock(mut l, at, l.pipes[i].address.is_private(), mut out) }
+}
+
+priv fn window_of(config: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let said = config.field("environment")?.field("capabilities")?.u64_or("wsAckWindow", 1)?
+    std.num.clamp(said, 1, 4)
+}
+
+priv fn meet_config(mut l: Line, n: u64, config: std.json.Cursor, mut out: Vec<Out>) -> bool fails { std.json.Bad } {
+    let environment = config.field("environment")?
+    if config.raw()?.len() > LARGEST_CONFIG {
+        shut_out(mut l, n, .Refused, mut out)
+        return false
+    }
+    if !recognise(mut l, n, read_descriptor(environment)?, mut out) { return false }
+    let stamp = Stamp { server: line.pairing.tidy(environment.str_or("serverVersion", "")?), migration: environment.i64_or("databaseMigration", 0)? }
+    l.config = std.text.from_utf8_lossy(config.raw()?)
+    l.digest = line.digest.of_config(l.config)?
+    save_list_within(mut l, SAVE_WHOLE_AFTER)
+    out.push(.Note(.Config(l.config.clone())))
+    let .Some(i) = index_of(l, n) else { return false }
+    l.pipes[i].talk.window = window_of(config) ?? 1
+    let changed = l.stamp != stamp
+    l.stamp = stamp
+    if changed {
+        for w in mut l.watched { w.cursor = 0 }
+        for p in mut l.pipes { for want in p.talk.open() { if want is .Session(_) { p.talk.stop(want) } } }
+        if l.pipes[i].list_from > 0 && !l.pipes[i].paged { read_again(mut l, n, mut out) }
+    }
+    true
+}
+
+priv fn alone(mut l: Line, n: u64, mut out: Vec<Out>) {
+    let others = [p.n for p in l.pipes if p.n != n && p.talks()]
+    for other in others { lose(mut l, other, true, false, mut out) }
+}
+
+priv fn read_again(mut l: Line, n: u64, mut out: Vec<Out>) {
+    alone(mut l, n, mut out)
+    let .Some(i) = index_of(l, n) else { return }
+    l.list.forget_place()
+    if by_page(l, i) { return lose(mut l, n, true, true, mut out) }
+    l.pipes[i].synced = false
+    l.pipes[i].talk.stop(.List)
+}
+
+priv fn hear_list(mut l: Line, n: u64, values: str, mut out: Vec<Out>) fails { std.json.Bad } {
+    let .Some(i) = index_of(l, n) else { return }
+    let news = l.list.hear(values, l.pipes[i].list_from)?
+    if news.beyond { return read_again(mut l, n, mut out) }
+    if news.reset || !news.rows.is_empty() {
+        save_list_within(mut l, if news.reset { SAVE_WHOLE_AFTER } else { SAVE_CHANGES_AFTER })
+        out.push(.Note(.Rows { reset: news.reset, rows: news.rows.clone() }))
+    }
+    if news.rewound { alone(mut l, n, mut out) }
+    if news.torn {
+        l.pipes[i].strikes += 1
+        if l.pipes[i].strikes > MOST_STRIKES { return lose(mut l, n, true, true, mut out) }
+        return read_again(mut l, n, mut out)
+    }
+    if news.synced {
+        if index_of(l, n) is .Some(at) { l.pipes[at].synced = true }
+        notice(mut l)
+        promote(mut l, n, mut out)
+    }
+}
+
+priv fn promote(mut l: Line, n: u64, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    if !l.pipes[i].known || !l.pipes[i].synced || l.main == n { return }
+    let works = index_of(l, l.main) is .Some(m) && l.pipes[m].talk.waits() && !doubtful(l, l.pipes[m])
+    if works { return lose(mut l, n, true, false, mut out) }
+    let network = l.pipes[i].network
+    alone(mut l, n, mut out)
+    for old in [p.n for p in l.pipes if p.network != network] { lose(mut l, old, true, true, mut out) }
+    let .Some(at) = index_of(l, n) else { return }
+    l.main = n
+    l.cause = .Silent
+    l.looked.clear()
+    l.box.forget_looks()
+    l.pipes[at].stage = .Live
+    l.pipes[at].live_at = l.now.mono
+    l.better_at = l.now.mono + LOOK_FOR_BETTER_EVERY
+    let good = l.computer.routes.good.clone()
+    l.computer.routes.worked(l.pipes[at].address)
+    if l.computer.routes.good != good { l.computer_changed = true }
+    l.computer.routes.again()
+}
+
+priv fn hear_session(mut l: Line, id: str, values: str, mut out: Vec<Out>) fails { std.json.Bad } {
+    let .Some(w) = l.watched.find_index({ w => w.id == id }) else { return }
+    let items: Vec<str> = []
+    let each = std.json.Cursor.new(values)
+    while each.next_elem()? is .Some(item) {
+        let kind = item.str_or("kind", "")?
+        if kind == "snapshot" {
+            l.watched[w].cursor = item.u64_or("snapshotSequence", 0)?
+        } else if kind != "synchronized" {
+            let at = item.u64_or("sequence", 0)?
+            if at <= l.watched[w].cursor { continue }
+            l.watched[w].cursor = at
+            l.watched[w].strikes = 0
+        }
+        items.push(std.text.from_utf8_lossy(item.raw()?))
+    }
+    if !items.is_empty() { out.push(.Note(.Session { id: id.clone(), items, cursor: l.watched[w].cursor, stamp: l.stamp.clone() })) }
+}
+
+priv fn hear_done(mut l: Line, n: u64, want: line.talk.Want, value: str, mut out: Vec<Out>) {
+    match want {
+        .Do(id) => landed(mut l, id, mut out)
+        .Look(id) => found(mut l, id, value, mut out)
+        .Ask(ticket) => {
+            l.questions.retain { q => q.ticket != ticket }
+            out.push(.Note(.Answer { ticket, value: value.clone() }))
+        }
+        _ => ended(mut l, n, want, true, "", mut out)
+    }
+}
+
+priv fn hear_failure(mut l: Line, n: u64, want: line.talk.Want, fault: line.talk.Fault, exit: str, mut out: Vec<Out>) {
+    match want {
+        .Do(id) => turned_down(mut l, id, fault, mut out)
+        .Look(id) => not_found(mut l, id, fault)
+        .Ask(ticket) => {
+            l.questions.retain { q => q.ticket != ticket }
+            out.push(.Note(.Refusal { ticket, exit: exit.clone() }))
+        }
+        .List if fault.tag == "EnvironmentAuthorizationError" && index_of(l, n) is .Some(i) && l.pipes[i].known => halt(mut l, .SignedOut, mut out)
+        _ => ended(mut l, n, want, fault.settled, exit, mut out)
+    }
+}
+
+priv fn rest(settled: bool, strikes: u64, now: i64) -> i64 { if settled { 0 } else { now + (FIRST_REST << std.num.min(strikes, 4).to_i64()) } }
+
+priv fn ended(mut l: Line, n: u64, want: line.talk.Want, settled: bool, exit: str, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    match want {
+        .Config => if l.pipes[i].known || l.computer.routes.sure(l.pipes[i].address, l.now.mono) {
+            l.pipes[i].known = true
+            promote(mut l, n, mut out)
+        }
+        .List => {
+            l.pipes[i].strikes += 1
+            if l.pipes[i].strikes > MOST_STRIKES { return lose(mut l, n, true, true, mut out) }
+            read_again(mut l, n, mut out)
+        }
+        .Session(id) => {
+            let .Some(w) = l.watched.find_index({ w => w.id == id }) else { return }
+            l.watched[w].again_at = rest(settled, l.watched[w].strikes, l.now.mono)
+            l.watched[w].strikes += 1
+            l.watched[w].cursor = 0
+            if l.watched[w].strikes <= (if settled { 1 } else { MOST_STRIKES }) { return }
+            l.watched.retain { w => w.id != id }
+            out.push(.Note(.SessionLost { id: id.clone(), why: exit.clone() }))
+        }
+        .Hold(id) => {
+            let .Some(h) = l.holds.find_index({ h => h.id == id }) else { return }
+            if l.holds[h].once {
+                l.holds.retain { h => h.id != id }
+                return out.push(.Note(.Over { id, exit: exit.clone() }))
+            }
+            l.holds[h].again_at = rest(settled, l.holds[h].strikes, l.now.mono)
+            l.holds[h].strikes += 1
+            if !settled && l.holds[h].strikes <= MOST_STRIKES { return }
+            l.holds.retain { h => h.id != id }
+            out.push(.Note(.Over { id, exit: exit.clone() }))
+        }
+        _ => ()
+    }
+}
+
+priv fn forget_questions(mut l: Line, n: u64, mut out: Vec<Out>) {
+    for h in l.holds { if h.once && h.pipe == n { out.push(.Note(.Over { id: h.id, exit: "" })) } }
+    l.holds.retain { h => !(h.once && h.pipe == n) }
+    for q in mut l.questions {
+        if q.pipe != n { continue }
+        if q.repeat && q.tries < 3 { q.pipe = 0 } else { q.until = 0 }
+    }
+    for q in l.questions { if q.until == 0 { out.push(.Note(.Unanswered(q.ticket))) } }
+    l.questions.retain { q => q.until != 0 }
+}

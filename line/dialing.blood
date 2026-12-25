@@ -1,0 +1,510 @@
+namespace line
+
+const PROTOCOL: str = "2"
+const SOCKET_PATH: str = "/ws"
+const SOCKET_QUERY: str = "?orchestrationProtocol=2&frameParts=1&ackWindow=4"
+const CHECK_PATH: str = "/.well-known/t3/environment"
+const LIST_PATH: str = "/api/orchestration/shell"
+const LIST_QUERY: str = "?omitIdleSubagents=1&omitOlderSettled=1"
+const PROTOCOL_HEADER: str = "x-t3-orchestration-protocol"
+const OTHER_PROTOCOL: str = "orchestration_protocol_incompatible"
+const NO_ENTRY: [str; 3] = ["auth_invalid", "invalid_request", "insufficient_scope"]
+const MOST_REFUSALS: u64 = 3
+const MOST_FETCHES: u64 = 3
+const RENEW_AGAIN_AFTER: i64 = 60_000
+const CLOCK_SLACK: i64 = 2_000
+const PLAIN_CLOCK_REACH: i64 = 50_400_000
+
+@derive(Eq, Show)
+priv struct Request {
+    stage: line.pipe.Stage
+    method: str
+    path: str
+    query: str = ""
+}
+
+@derive(Eq, Show)
+priv struct Way {
+    address: line.route.Address
+    pairs: bool = false
+}
+
+priv fn dial(mut l: Line, network: Network, way: Way, goal: line.pipe.Goal, mut out: Vec<Out>) {
+    l.last_pipe += 1
+    let now = l.now.mono
+    l.pace = std.num.max(l.pace, now) + QUIET_DIAL
+    l.pipes.push(line.pipe.Pipe { n: l.last_pipe, network: network.id, address: way.address.clone(), pairs: way.pairs, goal, born: now, heard: now })
+    out.push(.Dial { pipe: l.last_pipe, network: network.id, address: way.address.clone() })
+}
+
+priv fn betters_at(l: Line) -> i64 {
+    let .Some(i) = index_of(l, l.main) else { return NEVER }
+    let home = l.presence is .Front && l.network is .Some(net) && net.kind is .Local
+    let rests = l.now.mono < l.retry_at || l.pipes.len() != 1 || pairing(l) || doubtful(l, l.pipes[i]) || l.pipes[i].talk.waits()
+    if !home || rests || !(l.pipes[i].address.reach() is .Far) { return NEVER }
+    if l.computer.routes.nearer(l.computer.plain_allowed()) is .Some(_) { l.better_at } else { NEVER }
+}
+
+priv fn look_for_better(mut l: Line, net: Network, mut out: Vec<Out>) {
+    if l.now.mono < betters_at(l) { return }
+    l.better_at = l.now.mono + LOOK_FOR_BETTER_EVERY
+    if l.computer.routes.nearer(l.computer.plain_allowed()) is .Some(address) { dial(mut l, net, Way { address }, .Talk, mut out) }
+}
+
+priv fn next_way(mut l: Line, kind: line.route.Kind, only_pairs: bool) -> Option<Way> {
+    if pairing(l) && l.link.routes.next(kind, l.link.plain) is .Some(address) { return .Some(Way { address, pairs: true }) }
+    if only_pairs || l.computer.login is .Nothing { return .None }
+    let .Some(address) = l.computer.routes.next(kind, l.computer.plain_allowed()) else { return .None }
+    .Some(Way { address })
+}
+
+priv fn promising(l: Line, p: line.pipe.Pipe) -> bool { p.is_open() && !doubtful(l, p) && !(p.waits_for_name() && l.now.mono >= p.opened_at + line.pipe.NAMED_WITHIN) }
+
+priv fn reach(mut l: Line, mut out: Vec<Out>) {
+    let .Some(net) = l.network else { return }
+    if !wanted(l) || l.now.mono < l.retry_at || l.now.mono < paced_at(l) { return }
+    let main = index_of(l, l.main)
+    let sound = main is .Some(i) && !doubtful(l, l.pipes[i])
+    if sound && !pairing(l) { return look_for_better(mut l, net, mut out) }
+    let others = [promising(l, p) for p in l.pipes if p.talks() && p.n != l.main]
+    let most: u64 = if main is .Some(_) { 1 } else { 2 }
+    if others.len() >= most { return }
+    if others.len() == 1 && (others[0] || l.now.mono < l.second_at) { return }
+    if next_way(mut l, net.kind, sound) is .Some(way) {
+        l.second_at = l.now.mono + HEAD_START
+        return dial(mut l, net, way, .Talk, mut out)
+    }
+    l.link.routes.again()
+    l.computer.routes.again()
+    l.fails += 1
+    l.retry_at = l.now.mono + pause(mut l)
+    if pairing(l) { end_round(mut l, sound, mut out) }
+}
+
+priv fn opened(mut l: Line, n: u64) {
+    let .Some(i) = index_of(l, n) else { return }
+    l.pipes[i].opened_at = l.now.mono
+    l.pipes[i].heard = l.now.mono
+}
+
+priv fn hush(mut l: Line, p: line.pipe.Pipe) { if p.pairs { l.link.routes.hush(p.address) } else { l.computer.routes.hush(p.address) } }
+
+priv fn lose(mut l: Line, n: u64, close: bool, broke: bool, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    let p = l.pipes.remove(i) ?? return
+    if close { out.push(.Close(n)) }
+    for id in l.box.dropped(n, broke, l.now.mono) { save_item(mut l, id, mut out) }
+    forget_questions(mut l, n, mut out)
+    if !p.talks() { return lose_errand(mut l, p, mut out) }
+    if n != l.main {
+        if broke && !p.answered {
+            hush(mut l, p)
+            l.cause = .Silent
+        }
+        return
+    }
+    l.main = 0
+    l.computer_changed = true
+    if !broke { return }
+    for errand in [e.n for e in l.pipes if !e.talks()] { lose(mut l, errand, true, true, mut out) }
+    l.cause = .Silent
+    l.flaps = if l.now.mono - p.live_at >= STEADY { 0 } else { l.flaps + 1 }
+    l.fails = if l.flaps > FREE_FLAPS { std.num.min(l.flaps - FREE_FLAPS, MOST_FLAPS) } else { 0 }
+    l.computer.routes.again()
+    l.second_at = 0
+    l.retry_at = l.now.mono + pause(mut l)
+}
+
+priv fn halt(mut l: Line, trouble: Trouble, mut out: Vec<Out>) {
+    let has_link = trouble is .SignedOut && l.computer.invite is .Some(_)
+    if has_link { l.computer.login = .Nothing } else {
+        l.stuck = .Some(trouble)
+        l.stuck_at = l.now.mono
+    }
+    for n in [p.n for p in l.pipes if !(has_link && p.pairs)] { lose(mut l, n, true, false, mut out) }
+}
+
+priv fn needs_sign_in(l: Line, p: line.pipe.Pipe) -> bool {
+    if p.pairs { return true }
+    if p.renewed { return false }
+    l.computer.login is .Pass(pass) && (p.goal is .Renew || pass.expired(server_now(l)))
+}
+
+priv fn next_request(l: Line, p: line.pipe.Pipe) -> Option<Request> {
+    if needs_sign_in(l, p) { return .Some(Request { stage: .SigningIn, method: "POST", path: line.pass.PATH }) }
+    match p.goal {
+        .Talk => if l.list.cursor == 0 && !p.listed && p.address.is_relayed() {
+            .Some(Request { stage: .Listing, method: "GET", path: LIST_PATH, query: LIST_QUERY })
+        } else {
+            .Some(Request { stage: .Upgrading, method: "GET", path: SOCKET_PATH, query: SOCKET_QUERY })
+        }
+        .Renew => .None
+        .Fetch => {
+            if l.errands.is_empty() { return .None }
+            let whole = l.errands[0].errand.path.clone()
+            let cut = whole.find("?") ?? whole.len()
+            let path: str = whole[..cut].clone()
+            let query: str = whole[cut..].clone()
+            .Some(Request { stage: .Fetching, method: l.errands[0].errand.method.clone(), path, query })
+        }
+    }
+}
+
+priv fn claim_for(l: Line, p: line.pipe.Pipe, r: Request) -> Option<line.proof.Claim> {
+    let claim = line.proof.Claim { method: r.method.clone(), url: "${p.address.origin()}${r.path}" }
+    if p.pairs { return .Some(claim) }
+    let .Pass(pass) = l.computer.login else { return .None }
+    if !pass.bound { return .None }
+    .Some(if r.stage is .SigningIn { claim } else { claim.carrying(pass.token) })
+}
+
+priv fn signed(mut l: Line, id: u64, der: [u8], mut out: Vec<Out>) {
+    let .Some(i) = l.pipes.find_index({ p => p.signature is .Some(s) && s.id == id }) else { return }
+    let .Some(s) = std.mem.replace(mut l.pipes[i].signature, .None) else { return }
+    let .Ok(proof) = try line.proof.Proof.seal(s.text, der) else { return not_signed(mut l, l.pipes[i].n, mut out) }
+    s.proof = .Some(proof)
+    l.pipes[i].signature = .Some(s)
+    l.bad_signatures = 0
+}
+
+priv fn not_signed(mut l: Line, n: u64, mut out: Vec<Out>) {
+    l.bad_signatures += 1
+    if l.bad_signatures >= MOST_REFUSALS { halt(mut l, .NoKey, mut out) } else { lose(mut l, n, true, true, mut out) }
+}
+
+priv fn take_proof(mut l: Line, i: u64, claim: line.proof.Claim, mut out: Vec<Out>) -> Option<str> {
+    if !l.pipes[i].fresh_signature(claim, l.now.mono) {
+        l.last_signature += 1
+        let text = claim.text(l.key, l.dice.name(), server_now(l))
+        out.push(.Sign { id: l.last_signature, text: text.clone() })
+        l.pipes[i].signature = .Some(line.pipe.Signature { id: l.last_signature, claim: claim.clone(), text, at: l.now.mono })
+        return .None
+    }
+    let ready = l.pipes[i].is_open() && l.pipes[i].signature is .Some(s) && s.proof is .Some(_)
+    if !ready { return .None }
+    let .Some(s) = std.mem.replace(mut l.pipes[i].signature, .None) else { return .None }
+    let .Some(proof) = s.proof else { return .None }
+    l.pipes[i].signed_at = s.at
+    .Some(proof.spend())
+}
+
+priv fn credentials(l: Line, proof: str) -> Vec<(str, str)> {
+    let .Pass(pass) = l.computer.login else { return [] }
+    if pass.bound { [("Authorization", "DPoP ${pass.token}"), ("DPoP", proof.clone())] } else { [("Authorization", "Bearer ${pass.token}")] }
+}
+
+priv fn sign_in_form(l: Line, p: line.pipe.Pipe) -> str {
+    if p.pairs { return if l.computer.invite is .Some(i) { line.pass.pairing(i.code, l.client) } else { "" } }
+    if l.computer.login is .Pass(pass) { line.pass.renewal(pass) } else { "" }
+}
+
+priv fn send_request(mut l: Line, i: u64, r: Request, proof: str, mut out: Vec<Out>) {
+    let headers: Vec<(str, str)> = [(PROTOCOL_HEADER, PROTOCOL)]
+    let body: Vec<u8> = []
+    match r.stage {
+        .SigningIn => {
+            headers.push(("DPoP", proof.clone()))
+            headers.push(("Content-Type", line.pass.FORM))
+            body.push_str(sign_in_form(l, l.pipes[i]))
+        }
+        .Upgrading => {
+            l.pipes[i].nonce = l.dice.nonce()
+            headers.append_move(credentials(l, proof))
+            headers.append_move(line.socket.wants(l.pipes[i].nonce))
+        }
+        .Listing => {
+            headers.append_move(credentials(l, proof))
+            headers.push(("Accept-Encoding", "gzip"))
+        }
+        .Fetching => {
+            headers.append_move(credentials(l, proof))
+            headers.push(("Accept-Encoding", "gzip"))
+            if !l.errands[0].errand.kind.is_empty() { headers.push(("Content-Type", l.errands[0].errand.kind.clone())) }
+            body.push_bytes(l.errands[0].errand.body)
+            l.pipes[i].answers_within = if body.is_empty() { line.pipe.DEAD_AFTER } else { line.pipe.UPLOAD_ANSWER }
+        }
+        _ => ()
+    }
+    let .Ok(raw) = try line.http.request(r.method, l.pipes[i].address.authority(), "${r.path}${r.query}", headers, body) else { return lose(mut l, l.pipes[i].n, true, true, mut out) }
+    l.pipes[i].tx.push_bytes(raw)
+    l.pipes[i].reader.limit(if r.stage is .Fetching | .Listing { line.pipe.LARGEST_BODY } else { line.pipe.LARGEST_WORD })
+    l.pipes[i].stage = r.stage
+    l.pipes[i].began = l.now.mono
+    l.pipes[i].moved = body.len()
+    l.pipes[i].sends(l.now.mono)
+}
+
+priv fn may_use(l: Line, p: line.pipe.Pipe) -> bool {
+    if p.pairs { return l.computer.invite is .Some(i) && p.address.allowed(i.plain_allowed()) }
+    l.computer.login is .Pass(_) && p.address.allowed(l.computer.plain_allowed())
+}
+
+priv fn knows_whom(l: Line, p: line.pipe.Pipe) -> bool { p.known || (!p.pairs && !l.computer.id.is_empty() && l.computer.routes.sure(p.address, l.now.mono)) }
+
+priv fn advance(mut l: Line, n: u64, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    if !(l.pipes[i].stage is .Ready) { return }
+    if !may_use(l, l.pipes[i]) { return lose(mut l, n, true, false, mut out) }
+    if !knows_whom(l, l.pipes[i]) {
+        if l.pipes[i].is_open() { send_request(mut l, i, Request { stage: .Checking, method: "GET", path: CHECK_PATH }, "", mut out) }
+        return
+    }
+    let .Some(r) = next_request(l, l.pipes[i]) else { return lose(mut l, n, true, false, mut out) }
+    let pairs = l.pipes[i].pairs
+    let elsewhere = l.pipes.any({ p => p.n != n && p.pairs == pairs && p.stage is .SigningIn })
+    if r.stage is .SigningIn && elsewhere { return }
+    let claim = claim_for(l, l.pipes[i], r)
+    if claim is .Some(c) {
+        if take_proof(mut l, i, c, mut out) is .Some(proof) { send_request(mut l, i, r, proof, mut out) }
+    } else if l.pipes[i].is_open() {
+        send_request(mut l, i, r, "", mut out)
+    }
+}
+
+priv fn keep_clock(mut l: Line, server: i64, private: bool, mut out: Vec<Out>) {
+    let ahead = server - l.now.wall
+    if !private && (ahead > PLAIN_CLOCK_REACH || ahead < -PLAIN_CLOCK_REACH) { return }
+    if ahead - l.computer.ahead <= CLOCK_SLACK && l.computer.ahead - ahead <= CLOCK_SLACK { return }
+    l.computer.ahead = ahead
+    l.clock_set_at = l.now.mono
+    l.computer_changed = true
+    for p in mut l.pipes { if p.stage is .Ready { p.signature = .None } }
+    if l.box.reclock(server_now(l), l.now.mono) { let _ = rewrite_outbox(mut l, mut out) }
+}
+
+priv fn read_clock(mut l: Line, i: u64, reply: line.http.Reply, mut out: Vec<Out>) {
+    if !l.pipes[i].known { return }
+    if reply.header("date") is .Some(said) && line.proof.read_date(said) is .Some(at) { keep_clock(mut l, at + 500, l.pipes[i].address.is_private(), mut out) }
+}
+
+priv fn shut_out(mut l: Line, n: u64, cause: Cause, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    let talks = l.pipes[i].talks()
+    if talks { hush(mut l, l.pipes[i]) }
+    lose(mut l, n, true, true, mut out)
+    if talks { l.cause = cause }
+}
+
+priv fn stranger(mut l: Line, n: u64, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    l.computer.routes.doubt(l.pipes[i].address)
+    let alone = if l.pipes[i].pairs { l.link.strange.is_empty() && l.link.routes.usable(l.link.plain) == 1 } else { !pairing(l) && l.computer.routes.usable(l.computer.plain_allowed()) == 1 }
+    if !alone { return shut_out(mut l, n, .Refused, mut out) }
+    if l.pipes[i].pairs { unpair(mut l, .WrongComputer, mut out) } else { halt(mut l, .WrongComputer, mut out) }
+}
+
+priv struct Descriptor {
+    id: str
+    name: str
+    protocol: u64
+}
+
+priv fn read_descriptor(c: std.json.Cursor) -> Descriptor fails { std.json.Bad } {
+    Descriptor { id: c.field("environmentId")?.as_str()?, name: line.pairing.tidy(c.str_or("label", "")?), protocol: c.u64_or("orchestrationProtocolVersion", 1)? }
+}
+
+priv fn expected(l: Line, p: line.pipe.Pipe) -> str {
+    if !l.computer.id.is_empty() { return l.computer.id.clone() }
+    if p.pairs && l.computer.invite is .Some(i) { i.environment.clone() } else { "" }
+}
+
+priv fn take_name(mut l: Line, id: str, name: str) {
+    if l.computer.id == id && (name.is_empty() || l.computer.name == name) { return }
+    l.computer.id = id.clone()
+    if !name.is_empty() { l.computer.name = name.clone() }
+    l.computer_changed = true
+}
+
+priv fn recognise(mut l: Line, n: u64, d: Descriptor, mut out: Vec<Out>) -> bool {
+    let .Some(i) = index_of(l, n) else { return false }
+    let whom = expected(l, l.pipes[i])
+    if d.id.is_empty() || (!whom.is_empty() && whom != d.id) {
+        stranger(mut l, n, mut out)
+        return false
+    }
+    if d.protocol != 2 {
+        if l.pipes[i].pairs { unpair(mut l, .OtherVersion, mut out) } else { halt(mut l, .OtherVersion, mut out) }
+        return false
+    }
+    if l.pipes[i].pairs { l.pipes[i].peer = .Some(line.pipe.Peer { id: d.id.clone(), name: d.name.clone() }) } else { take_name(mut l, d.id, d.name) }
+    let here = l.network is .Some(net) && net.id == l.pipes[i].network
+    if here || l.pipes[i].address.tls { l.computer.routes.checked(l.pipes[i].address, l.now.mono) }
+    l.pipes[i].known = true
+    true
+}
+
+priv fn sign_in(mut l: Line, i: u64, body: str, mut out: Vec<Out>) -> bool {
+    let plain = if !l.pipes[i].pairs && l.computer.login is .Pass(old) { old.plain } else { !l.pipes[i].address.is_private() }
+    let .Ok(pass) = try line.pass.Pass.read(body, plain, server_now(l)) else { return false }
+    let n = l.pipes[i].n
+    if l.pipes[i].pairs { paired(mut l, i, mut out) }
+    l.computer.login = .Pass(pass)
+    l.computer_changed = true
+    l.renew_fails = 0
+    l.pipes[i].renewed = true
+    l.pipes[i].stage = .Ready
+    for other in [p.n for p in l.pipes if p.n != n && (p.pairs || p.goal is .Renew)] { lose(mut l, other, true, false, mut out) }
+    true
+}
+
+priv struct Refusal {
+    code: str = ""
+    proof: str = ""
+    session: str = ""
+}
+
+priv fn read_refusal(c: std.json.Cursor) -> Refusal fails { std.json.Bad } {
+    Refusal { code: c.str_or("code", "")?, proof: c.str_or("dpopFailureReason", "")?, session: c.str_or("credentialFailureReason", "")? }
+}
+
+priv fn said_no(reply: line.http.Reply) -> Refusal { if reply.status >= 400 && reply.status < 500 { read_refusal(std.json.Cursor.new(reply.text())) ?? Refusal {} } else { Refusal {} } }
+
+priv fn among(words: [str], one: str) -> bool {
+    for w in words { if w == one { return true } }
+    false
+}
+
+priv fn refused(mut l: Line, n: u64, why: Refusal, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    let signing_in = l.pipes[i].stage is .SigningIn
+    l.pipes[i].refusals += 1
+    l.pipes[i].stage = .Ready
+    l.pipes[i].signature = .None
+    if l.pipes[i].known && why.proof == "time_window" && l.pipes[i].signed_at >= l.clock_set_at { l.clock_refusals += 1 }
+    if l.clock_refusals >= MOST_REFUSALS { return halt(mut l, .WrongClock, mut out) }
+    if l.pipes[i].refusals >= MOST_REFUSALS || why.proof == "request_mismatch" { return shut_out(mut l, n, .Refused, mut out) }
+    if !l.pipes[i].known { return l.computer.routes.doubt(l.pipes[i].address) }
+    if why.proof == "time_window" || why.proof == "replay" { return }
+    if why.code == OTHER_PROTOCOL { return halt(mut l, .OtherVersion, mut out) }
+    if signing_in && l.pipes[i].pairs { return unpair(mut l, .CodeSpent, mut out) }
+    if signing_in && !l.pipes[i].talks() { return lose(mut l, n, true, false, mut out) }
+    let old = l.computer.login is .Pass(pass) && pass.bound && !l.pipes[i].renewed && !signing_in
+    if !old || why.session == "session_revoked" || !why.proof.is_empty() { return halt(mut l, .SignedOut, mut out) }
+    if l.computer.login is .Pass(pass) {
+        let spent = pass.clone()
+        spent.until = 0
+        l.computer.login = .Pass(spent)
+    }
+}
+
+priv fn upgraded(mut l: Line, n: u64, reply: line.http.Reply, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    let .Ok(socket) = try line.socket.Socket.open(reply, l.pipes[i].nonce, line.pipe.LARGEST_MESSAGE) else { return shut_out(mut l, n, .Refused, mut out) }
+    l.pipes[i].socket = .Some(socket)
+    l.pipes[i].stage = .Syncing
+    l.clock_refusals = 0
+    ask_config(mut l, i)
+    ask_list(mut l, i)
+    tune(mut l)
+    l.pipes[i].talk.ping()
+    l.pipes[i].pinged = l.now.mono
+}
+
+priv fn trouble_at(l: Line, i: u64, status: u64) -> Cause { if status >= 502 && l.pipes[i].address.tls && l.pipes[i].address.reach() is .Far { .Tunnel } else { .Refused } }
+
+priv fn checked(mut l: Line, n: u64, reply: line.http.Reply, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    if reply.status != 200 { return shut_out(mut l, n, trouble_at(l, i, reply.status), mut out) }
+    let .Ok(d) = try read_descriptor(std.json.Cursor.new(reply.text())) else { return shut_out(mut l, n, .Refused, mut out) }
+    if !recognise(mut l, n, d, mut out) { return }
+    let .Some(at) = index_of(l, n) else { return }
+    l.pipes[at].stage = .Ready
+    read_clock(mut l, at, reply, mut out)
+}
+
+priv fn unfolded(reply: line.http.Reply) -> Option<Vec<u8>> {
+    if reply.header("content-encoding") != Option.Some("gzip") { return .Some(reply.body.clone()) }
+    .Some(std.compress.gzip.decompress(reply.body, line.pipe.LARGEST_MESSAGE) ?? return .None)
+}
+
+priv fn read_page(mut l: Line, body: [u8]) -> line.list.News fails { std.json.Bad } {
+    let page = std.text.from_utf8_lossy(body)
+    if std.json.Cursor.new(page).u64_or("snapshotSequence", 0)? == 0 { return line.list.News {} }
+    l.list.hear("[{\"kind\":\"snapshot\",\"snapshot\":$page}]", 0)?
+}
+
+priv fn listed(mut l: Line, i: u64, reply: line.http.Reply, mut out: Vec<Out>) {
+    l.pipes[i].listed = true
+    l.pipes[i].stage = .Ready
+    if reply.status != 200 || l.list.cursor > 0 { return }
+    let .Some(body) = unfolded(reply) else { return }
+    let .Ok(news) = try read_page(mut l, body) else { return l.list.forget_place() }
+    if !news.reset { return }
+    l.pipes[i].paged = true
+    save_list_within(mut l, SAVE_WHOLE_AFTER)
+    out.push(.Note(.Rows { reset: true, rows: news.rows.clone() }))
+}
+
+priv fn answer(mut l: Line, n: u64, reply: line.http.Reply, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    l.pipes[i].answered = true
+    let stage = l.pipes[i].stage
+    if stage is .Checking { return checked(mut l, n, reply, mut out) }
+    read_clock(mut l, i, reply, mut out)
+    let why = said_no(reply)
+    if stage is .Fetching && !(reply.status == 401 && why.code == "auth_invalid") { return fetched(mut l, n, reply, mut out) }
+    let shut = among(NO_ENTRY, why.code) || (reply.status == 426 && why.code == OTHER_PROTOCOL)
+    if stage is .Listing && !shut { return listed(mut l, i, reply, mut out) }
+    if stage is .Upgrading && reply.status == 101 { return upgraded(mut l, n, reply, mut out) }
+    if stage is .SigningIn && reply.status == 200 && sign_in(mut l, i, reply.text(), mut out) { return }
+    if shut { return refused(mut l, n, why, mut out) }
+    shut_out(mut l, n, trouble_at(l, i, reply.status), mut out)
+}
+
+priv fn renews_at(l: Line) -> i64 {
+    let .Pass(pass) = l.computer.login else { return NEVER }
+    if !pass.bound || l.pipes.any({ p => p.goal is .Renew }) { return NEVER }
+    std.num.max(l.renew_after, l.now.mono + pass.renew_at - server_now(l))
+}
+
+priv fn run_errands(mut l: Line, mut out: Vec<Out>) {
+    if !live(l) { return }
+    let .Some(net) = l.network else { return }
+    let .Some(i) = index_of(l, l.main) else { return }
+    let way = Way { address: l.pipes[i].address.clone() }
+    if l.now.mono >= renews_at(l) { dial(mut l, net, way, .Renew, mut out) }
+    if l.errands.is_empty() || l.pipes.any({ p => p.goal is .Fetch }) { return }
+    starts_now(mut l)
+    dial(mut l, net, way, .Fetch, mut out)
+}
+
+priv fn starts_now(mut l: Line) { if l.errands[0].tries == 0 { l.errands[0].until = l.now.mono + QUESTION_WAITS } }
+
+priv fn wait_anew(mut l: Line) { for c in mut l.errands { if c.tries == 0 { c.until = l.now.mono + QUESTION_WAITS } } }
+
+priv fn lose_errand(mut l: Line, p: line.pipe.Pipe, mut out: Vec<Out>) {
+    if p.renewed && p.goal is .Renew { return }
+    if p.goal is .Renew {
+        l.renew_after = l.now.mono + (RENEW_AGAIN_AFTER << std.num.min(l.renew_fails, 6).to_i64())
+        l.renew_fails += 1
+        return
+    }
+    let c = l.errands.remove(0) ?? return
+    c.tries += 1
+    let again = c.errand.method == "GET" && c.tries < MOST_FETCHES && l.now.mono < c.until
+    wait_anew(mut l)
+    if again { l.errands.insert(0, move c) ?? () } else { out.push(.Note(.Unanswered(c.errand.ticket))) }
+}
+
+priv fn drop_late_errands(mut l: Line, mut out: Vec<Out>) {
+    if l.pipes.any({ p => p.goal is .Fetch }) { return }
+    for c in l.errands { if l.now.mono >= c.until { out.push(.Note(.Unanswered(c.errand.ticket))) } }
+    l.errands.retain { c => l.now.mono < c.until }
+}
+
+priv fn fetched(mut l: Line, n: u64, reply: line.http.Reply, mut out: Vec<Out>) {
+    let ticket = (l.errands.remove(0) ?? return).errand.ticket
+    wait_anew(mut l)
+    let next_page = !l.errands.is_empty() && l.errands[0].errand.method == "GET"
+    if index_of(l, n) is .Some(i) && next_page && reply.goes_on() {
+        starts_now(mut l)
+        l.pipes[i].stage = .Ready
+        l.pipes[i].opened_at = l.now.mono
+        l.pipes[i].refusals = 0
+    } else {
+        l.pipes.retain { p => p.n != n }
+        out.push(.Close(n))
+    }
+    let .Some(body) = unfolded(reply) else { return out.push(.Note(.Unanswered(ticket))) }
+    out.push(.Note(.Fetched { ticket, status: reply.status, kind: reply.header("content-type") ?? "", body }))
+}

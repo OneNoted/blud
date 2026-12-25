@@ -1,0 +1,90 @@
+namespace line.socket
+
+const NONCE: [u8; 16] = b"the sample nonce"
+
+priv fn opened(extension: str) -> Socket fails { Broken } {
+    let headers: Vec<(str, str)> = [("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")]
+    if !extension.is_empty() { headers.push(("sec-websocket-extensions", extension.clone())) }
+    Socket.open(line.http.Reply { status: 101, headers }, NONCE, 100_000)?
+}
+
+priv fn sent(first: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [first]
+    if payload.len() < 126 {
+        out.push_byte(payload.len().to_u8())
+    } else if payload.len() < 65_536 {
+        out.push_byte(126)
+        out.push_u16_be(payload.len().to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(payload.len())
+    }
+    out.push_bytes(payload)
+    out
+}
+
+priv fn heard(mut s: Socket, bytes: [u8], step: u64 = 1_000_000) -> Vec<Heard> fails { Broken } {
+    let out: Vec<Heard> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + step, bytes.len())
+        s.hear(bytes[at..end], mut out)?
+        at = end
+    }
+    out
+}
+
+test "the key and its answer are the ones of the standard" {
+    assert key(NONCE) == "dGhlIHNhbXBsZSBub25jZQ=="
+    assert opened("")?.terms == line.deflate.Terms {}
+    assert (try Socket.open(line.http.Reply { status: 101 }, NONCE, 10)) is .Err(_)
+}
+
+test "messages, parts and pings come out in order however they arrive" {
+    let raw = sent(0x81, "one")
+    raw.push_bytes(sent(0x01, "tw"))
+    raw.push_bytes(sent(0x89, "beat"))
+    raw.push_bytes(sent(0x80, "o"))
+    raw.push_bytes(sent(0x81, "y".repeat(70_000)))
+    raw.push_bytes(sent(0x88, b"\x03\xe8bye"))
+    for step in [1u64, 3, 1_000_000] {
+        let s = opened("")?
+        assert heard(mut s, raw, step)? == [.Text("one"), .Ping(b"beat"), .Text("two"), .Text("y".repeat(70_000)), .Closed(1000)]
+    }
+}
+
+test "packed messages unpack, also across parts and with plain ones between" {
+    let s = opened("permessage-deflate")?
+    let body = std.enc.base64_decode_vec("S81LSU1RyEgtSgUAAA==", .Standard)?
+    let raw = sent(0x41, body.view_of()[..5])
+    raw.push_bytes(sent(0x80, body.view_of()[5..]))
+    raw.push_bytes(sent(0x81, "plain"))
+    assert heard(mut s, raw)? == [.Text("ended here"), .Text("plain")]
+}
+
+test "what no server may send breaks the connection" {
+    let bad: Vec<Vec<u8>> = [
+        sent(0xc1, "packed without asking"), sent(0x91, "unknown mark"), sent(0x83, "unknown kind"), sent(0x80, "nothing to go on with"),
+        sent(0x09, "a ping in parts"), sent(0x89, "z".repeat(126)), sent(0x81, b"\xff\xfe"), sent(0x81, "z".repeat(100_001)), b"\x81\x80",
+        b"\x81\x7f\xff\xff\xff\xff\xff\xff\xff\xff",
+    ]
+    for raw in bad {
+        let s = opened("")?
+        assert (try heard(mut s, raw)) is .Err(_)
+    }
+    let s = opened("")?
+    let twice = sent(0x01, "a")
+    twice.push_bytes(sent(0x01, "b"))
+    assert (try heard(mut s, twice)) is .Err(_)
+}
+
+test "what the client writes is masked and says its length" {
+    for n in [0u64, 5, 125, 126, 65_535, 65_536] {
+        let text = "m".repeat(n)
+        let out: Vec<u8> = []
+        frame(mut out, .Text, text, [1, 2, 3, 4])
+        let head: u64 = if n < 126 { 6 } else if n < 65_536 { 8 } else { 14 }
+        assert out[0] == 0x81 && out[1] & 0x80 != 0 && out.len() == head + n
+        for i in 0..n { if out[head + i] ^ (i % 4 + 1).to_u8() != 'm' { assert false } }
+    }
+}

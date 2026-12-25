@@ -1,0 +1,101 @@
+namespace line.deflate
+
+const FIRST: [str; 4] = [
+    "hNTRTsMwDAXQX6nyzMOS2GPsbwYNI1K1ojRMQhP/jjQIq+2w+2xXaY5u7sXl0e03D67mOiW3d8+p1Lfh432aD6P7ulzH/jae0nhMZbhutXG4jZ",
+    "e0LHk+Da95qqm0hWi+L6mWzzYmfXo+nef8ktqczee/x7SFrf2Bn8W28GgvcBiPfwfs7l//6f71/Qbd31tAAeADEPBWUBF4QgbeMgoEvwUh6CAK",
+    "hh1ksJCCIZgYKoZgHRVD6GRRMgRLKRiCSaNkCB1G8Rg6YZQMwUJKBhNHzWAdFUPsRFIyxM6bXjNEE0nJEDuMa4bYyaMqBQspGKLJo2KI1lEzdC",
+    "KpGDpve81AoBkJVCPBbiRUjqgdCdYjwX4kUJAEGpJARTKsSAYVyagiGVYkw4pkUJEMKpJBRTKsSP63Ir8B",
+]
+const SECOND: [str; 2] = [
+    "7NdBDQBBEAJBV4B/ZavgUv/LiKDS3LBv2Dfs3w47ap+wfcL2CdonaJ+gfcL2Cdonap+wfUoiCyILIgsiSyILIisiSyJLIgsiByIHIkciByInIk",
+    "ciRyKncwgi90nkAw==",
+]
+const THIRD: [str; 1] = [
+    "AA==",
+]
+const FOURTH: [str; 1] = [
+    "7MExAQAAAMKg2sZfCU9gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAnAQ==",
+]
+const FIFTH: [str; 3] = [
+    "hN2hAcAADMOwm9K0/782MLzpBBNTvZ4q1FmgszRnpXJLo6bCTHYX3Ox/Pjzu0OMOPO7I4w497tDjDjzuwOMOPO7Q4w487pHHPfS4hx73wOMeeN",
+    "wDj3vocQ887pHHPfS4S4+78LgLj7vwuEuPu/C4K4+79LhLj7vwuBdnXKxx+cbVHHXH5R6Xf1wMcnHIxSKPizws8rTI4yKPizws8rDIwyKPi7zP",
+    "RT4A",
+]
+const SIXTH: [str; 1] = [
+    "OrwUBAEA",
+]
+const WORDS: [str; 8] = ["berth", "ledger", "retry", "upload", "session", "filter", "badge", "invoice"]
+
+priv fn rows(from: u64, to: u64) -> str {
+    let s = ""
+    for i in from..to { s.push("{\"id\":${i % 97},\"title\":\"${WORDS[i * i % 8]} ${WORDS[(i * 5 + 3) % 8]}\"}") }
+    s
+}
+
+priv fn unpack(parts: [str]) -> Vec<u8> {
+    let s = ""
+    for p in parts { s.push(p) }
+    std.enc.base64_decode_vec(s, .Standard) ?? []
+}
+
+priv fn read(mut h: History, parts: [str], most: u64 = 100_000) -> str fails { Unreadable } {
+    std.text.from_utf8_lossy(h.inflate(unpack(parts), most)?)
+}
+
+test "messages of one zlib stream unpack one after the other, reaching back into earlier ones" {
+    let h = History.new(Terms { packed: true })
+    assert read(mut h, FIRST)? == rows(0, 60)
+    assert read(mut h, SECOND)? == rows(30, 90)
+    assert read(mut h, THIRD)? == ""
+    assert read(mut h, FOURTH)? == "x".repeat(30_000)
+    assert read(mut h, FIFTH)? == rows(0, 60)
+    assert read(mut h, SIXTH)? == "ååå"
+}
+
+test "a message that needs a missing earlier one is refused instead of guessed" {
+    let h = History.new(Terms { packed: true })
+    let _ = read(mut h, FIRST)?
+    let without = History.new(Terms { packed: true })
+    let forgetful = History.new(Terms { packed: true, forgets: true })
+    let _ = read(mut forgetful, FIRST)?
+    assert (try read(mut without, SECOND)) is .Err(.Broken)
+    assert (try read(mut forgetful, SECOND)) is .Err(.Broken)
+    assert read(mut h, SECOND)? == rows(30, 90)
+}
+
+test "the size limit holds before the memory is spent" {
+    let h = History.new(Terms { packed: true })
+    let packed = std.compress.deflate.deflate(std.Vec.zeroed_u8(5_000_000))
+    assert packed.len() < 6_000
+    assert (try h.inflate(packed, 1_000)) is .Err(.TooLarge)
+    let fits = History.new(Terms { packed: true })
+    assert fits.inflate(packed, 5_000_000)?.len() == 5_000_000
+}
+
+test "a sender may end its stream inside a message" {
+    let h = History.new(Terms { packed: true })
+    let ended = std.enc.base64_decode_vec("S81LSU1RyEgtSgUAAA==", .Standard)?
+    assert std.text.from_utf8_lossy(h.inflate(ended, 100)?) == "ended here"
+    let many: Vec<u8> = []
+    for _ in 0..100u64 { many.push_bytes(b"\x03\x00") }
+    assert (try h.inflate(many, 100)) is .Err(.Broken)
+}
+
+test "damaged bytes never get through as text" (seed: u64) {
+    let h = History.new(Terms { packed: true })
+    let raw = unpack(FIRST)
+    let at = seed * 37 % raw.len()
+    raw[at] ^= 0x55
+    let got = try h.inflate(raw, 100_000)
+    assert !(got is .Ok(text) && (text.len() > 100_000 || std.text.from_utf8_lossy(text) == rows(0, 60)))
+}
+
+test "compression terms are taken only as they were offered" {
+    assert Terms.agree(.None)? == Terms {}
+    assert Terms.agree(.Some("permessage-deflate"))? == Terms { packed: true }
+    assert Terms.agree(.Some("permessage-deflate; client_no_context_takeover; server_no_context_takeover"))? == Terms { packed: true, forgets: true }
+    assert Terms.agree(.Some("permessage-deflate; server_max_window_bits=\"12\""))? == Terms { packed: true }
+    for bad in ["x-webkit-deflate-frame", "permessage-deflate; client_max_window_bits=9", "permessage-deflate; server_max_window_bits=16", "permessage-deflate; server_no_context_takeover; server_no_context_takeover", "permessage-deflate, permessage-deflate"] {
+        assert (try Terms.agree(.Some(bad.clone()))) is .Err(_)
+    }
+}

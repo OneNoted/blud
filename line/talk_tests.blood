@@ -1,0 +1,66 @@
+namespace line.talk
+
+priv fn asked() -> Talk {
+    let t = Talk.new()
+    t.ask(.List, "a.b", "{\"x\":1}")
+    t.ask(.Do("c1"), "do", "{}")
+    t
+}
+
+test "requests are numbered and answered by number" {
+    let t = asked()
+    assert t.out == ["{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"a.b\",\"payload\":{\"x\":1},\"headers\":[]}", "{\"_tag\":\"Request\",\"id\":\"2\",\"tag\":\"do\",\"payload\":{},\"headers\":[]}"]
+    assert t.hear("{\"_tag\":\"Exit\",\"requestId\":\"2\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"sequence\":4}}}")? == [.Done { want: .Do("c1"), value: "{\"sequence\":4}" }]
+    assert t.hear("{\"_tag\":\"Exit\",\"requestId\":\"2\",\"exit\":{\"_tag\":\"Success\"}}")? == []
+    assert t.hear("[{\"_tag\":\"Pong\"},{\"_tag\":\"Chunk\",\"requestId\":1,\"values\":[1,2]}]")? == [.Pong, .Chunk { want: .List, request: 1, values: "[1,2]" }]
+}
+
+test "a message in parts is read when its last part is there" {
+    let t = asked()
+    assert t.hear("\u{1e}[{\"_tag\":\"Po")? == [] && t.hear("\u{1e}ng\"}")? == []
+    assert t.hear("]")? == [.Pong]
+}
+
+test "a decided refusal is told apart from a crash" {
+    let t = asked()
+    let no = t.hear("{\"_tag\":\"Exit\",\"requestId\":\"2\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"Odd\",\"message\":\"no\"}}]}}")?
+    assert no[0] is .Failed { fault, .. } && fault == Fault { tag: "Odd", why: "no", settled: true }
+    let died = t.hear("{\"_tag\":\"Exit\",\"requestId\":\"1\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Die\",\"defect\":\"x\"}]}}")?
+    assert died[0] is .Failed { fault, .. } && !fault.settled
+    assert !read_fault(std.json.Cursor.new("{}")).settled
+    t.ask(.Look("c1"), "look", "{}")
+    let nobody = t.hear("{\"_tag\":\"Exit\",\"requestId\":\"3\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"Odd\",\"message\":\"a\\n${"b".repeat(9_000)}\",\"cause\":{\"name\":\"ThreadNotFoundError\"}}}]}}")?
+    assert nobody[0] is .Failed { fault, .. } && fault.settled && fault.gone && fault.why == "a${"b".repeat(499)}"
+}
+
+test "every chunk is acknowledged until the server says it counts in fours" {
+    let t = asked()
+    t.out.clear()
+    t.applied(1)
+    assert t.out.len() == 1
+    t.window = 4
+    for _ in 0..6u64 { t.applied(1) }
+    assert t.out.len() == 2
+    t.applied(9)
+    assert t.out.len() == 2
+    t.ask(.Hold(7), "stream", "{}")
+    for _ in 0..3u64 { t.applied(3) }
+    assert t.out.len() == 6
+}
+
+test "what is stopped is not heard again" {
+    let t = asked()
+    t.out.clear()
+    t.stop(.List)
+    assert t.out == ["{\"_tag\":\"Interrupt\",\"requestId\":\"1\"}"] && !t.asked(.List) && t.asked(.Do("c1"))
+    t.ask(.List, "a.b", "{}")
+    assert t.asked(.List) && !t.goes_on(1) && t.goes_on(3)
+    assert t.hear("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[]}")? == []
+}
+
+test "nonsense breaks the connection instead of being guessed at" {
+    for bad in ["{", "nope", "{\"_tag\":\"Defect\",\"defect\":\"x\"}", "{}"] {
+        let t = asked()
+        assert (try t.hear(bad)) is .Err(_)
+    }
+}
