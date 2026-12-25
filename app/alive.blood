@@ -1,0 +1,574 @@
+namespace blud.alive
+
+pub const FOLDS_NS: u64 = 420_000_000
+pub const DONE_NS: u64 = 760_000_000
+const GAP_MS: i64 = 160
+const LAUNCH: f32 = 1.0
+const SWIFT: ui.motion.Spring = ui.motion.Spring { duration: 0.2, bounce: 0.0 }
+const LEAD: ui.motion.Spring = ui.motion.Spring { duration: 0.15, bounce: 0.0 }
+const GLIDE: ui.motion.Spring = ui.motion.Spring { duration: 0.28, bounce: 0.0 }
+const ROLL_NS: u64 = 260_000_000
+const SEEN: u64 = 3
+const FADES: f32 = 7.0
+const SPARE: f32 = 200.0
+
+@derive(Copy, Eq)
+pub struct Sizes {
+    pub line: f32 = 22.0
+    pub text: f32 = 14.0
+    pub cell: f32 = 8.4
+    pub side: f32 = 13.0
+    pub narrow: f32 = 7.306
+    pub sup: f32 = 19.0
+    pub slot: f32 = 24.0
+    pub unit: f32 = 1.0
+    pub icon: f32 = 16.0
+    pub track: f32 = 18.0
+    pub button: f32 = 26.0
+    pub after: f32 = 10.0
+    pub target: f32 = 28.0
+    pub indent: f32 = 24.0
+}
+
+pub const DESK: Sizes = Sizes {}
+pub const HAND: Sizes = Sizes { line: 24.0, text: 16.0, cell: 9.6, side: 14.0, narrow: 7.868, sup: 20.0, slot: 28.0, unit: 1.2, icon: 20.0, track: 20.0, button: 48.0, after: 10.0, target: 48.0, indent: 28.0 }
+
+pub enum Shape { Words(str), Box(f32), Sign(blud.signs.Sign, f32) }
+
+pub struct Item {
+    pub shape: Shape
+    pub at: ui.Rect
+    pub ink: ui.Color
+    pub alpha: f32 = 1.0
+    pub face: u8 = 16
+    pub size: f32 = 14.0
+    pub cut: Option<ui.Rect> = .None
+}
+
+@derive(Copy)
+pub struct Hot { pub at: ui.Rect, pub does: blud.turn.Does }
+
+struct Roll { now: Vec<(str, u8)> = [], was: Vec<(str, u8)> = [], at: u64 = 0 }
+
+priv fn Roll.set(mut r: Roll, move next: Vec<(str, u8)>, ns: u64, calm: bool) {
+    if r.now == next { return }
+    r.was = if calm { [] } else { std.mem.take(mut r.now) }
+    r.now = move next
+    r.at = if calm { 0 } else { ns }
+}
+
+@derive(Eq, Show)
+pub struct Pen {
+    pub key: str = ""
+    pub at: f32 = 0.0
+    pub all: f32 = 0.0
+    last: u64 = 0
+}
+
+pub fn Pen.step(mut p: Pen, ns: u64, slow: f32) {
+    let dt = std.num.min((ns - std.num.min(p.last, ns)).to_f32() / 1_000_000_000.0, 0.1)
+    p.last = ns
+    if p.at >= p.all { return }
+    p.at = std.num.min(p.at + dt * 12.0 + (p.all - p.at) * (1.0 - (0.0 - dt / slow).exp()), p.all)
+    if p.all - p.at < 0.6 { p.at = p.all }
+}
+
+pub fn Pen.writes(p: Pen) -> bool { p.key != "" && p.at < p.all }
+
+pub struct Live {
+    pub tile: u64
+    pub session: str = ""
+    pub now: Option<blud.turn.Now> = .None
+    pub lamp: blud.light.Lamp
+    pub pen: Pen = Pen {}
+    pub done: u64 = 0
+    pub ends: str = ""
+    pub out: ui.motion.Track = ui.motion.Track.rest(1.0)
+    pub calm: bool = false
+    pub tall: f32 = 0.0
+    pub short: ui.motion.Track = ui.motion.Track.rest(0.0)
+    pub spare: ui.motion.Track = ui.motion.Track.rest(0.0)
+    pub floor: Option<(f32, u64, u64)> = .None
+    row: Roll = Roll {}
+    why: Roll = Roll {}
+    clock: str = ""
+    mind: Pen = Pen {}
+    thought: Vec<str> = []
+    slide: ui.motion.Track = ui.motion.Track.rest(0.0)
+    parts: Vec<ui.motion.Track> = []
+    tail: Vec<str> = []
+    signed: u64 = 0
+    phase: str = ""
+    phase_at: u64 = 0
+    live: bool = false
+    pub known: bool = false
+    pub wrote: str = ""
+    pub heard: Option<blud.turn.Now> = .None
+    pub rev: u64 = 0
+    pub beat: i64 = 0
+    pub lines: u64 = 0
+    pub columns: u64 = 0
+    pub waited: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub asks: bool = false
+    pub wide: bool = false
+    pub left: bool = false
+    secs: f32 = 0.0
+}
+
+pub fn Live.new(tile: u64, session: str) -> Live { Live { tile, session: session.clone(), lamp: blud.light.Lamp.new(session, tile), parts: [ui.motion.Track.rest(0.0) for _ in 0..6] } }
+
+const WHY: u64 = 0
+const ROW: u64 = 1
+const MIND: u64 = 2
+const TAIL: u64 = 3
+const LINE: u64 = 4
+const FOOT: u64 = 5
+
+priv fn Live.size(mut l: Live, k: u64, to: f32, ns: u64, by: ui.motion.Spring = GLIDE) {
+    if l.parts[k].target() == to { return }
+    if l.calm || !l.known { l.parts[k].snap(to) } else { l.parts[k].retarget(to, .Spring(by), ns, 0.2) }
+}
+
+pub fn words_of(n: blud.turn.Now) -> Vec<(str, u8)> {
+    let tone: u8 = match n.mark {
+        .Again | .Failed | .Limited => 2
+        .Waiting | .Paused | .Stopped => 1
+        .Queued => 3
+        .Done => 4
+        _ => 0
+    }
+    if n.frozen { tone = 1 }
+    if n.verb == "" { return if n.thing == "" { [] } else { [(n.thing.clone(), 6)] } }
+    if n.thing == "" { return [(n.verb.clone(), tone)] }
+    if tone != 0 { return [("${n.verb}${if n.mark is .Paused { "," } else { "" }} ${n.thing}", tone)] }
+    if n.mark is .Compacting { return [("${n.verb}, ${n.thing}", tone)] }
+    [(n.verb.clone(), tone), (n.thing.clone(), match n.sort {
+        .Command => 5
+        .Path => 7
+        .Plain => 6
+    })]
+}
+
+priv fn ink_of(look: blud.look.Look, k: u8) -> ui.Color {
+    match k {
+        0 => look.amber
+        1 => look.quiet
+        2 => look.red
+        3 => look.faint
+        4 => look.plus
+        5 => look.literal
+        7 => look.text
+        _ => look.body
+    }
+}
+
+pub struct Tick {
+    pub ns: u64
+    pub ms: i64
+    pub wide: f32
+    pub size: Sizes
+    pub calm: bool
+    pub cells: f32
+    pub key: str
+    pub streams: bool
+    pub fresh: bool
+}
+
+const SETTLED: u64 = 450_000_000
+
+priv fn Live.steady(mut l: Live, move next: Option<blud.turn.Now>, ns: u64) -> Option<blud.turn.Now> {
+    let .Some(n) = move next else {
+        l.phase = ""
+        l.phase_at = 0
+        return .None
+    }
+    let was = if l.now is .Some(o) && o.mark is .Starting && !o.frozen { o.verb.clone() } else { "" }
+    let brief = n.mark is .Starting || (n.mark is .Thinking && n.why == "" && n.thought == "")
+    if was == "" || !brief || n.frozen || n.verb == was {
+        l.phase = ""
+        l.phase_at = 0
+        return .Some(n)
+    }
+    if l.phase != n.verb {
+        l.phase = n.verb.clone()
+        l.phase_at = ns
+    }
+    if ns >= l.phase_at + SETTLED || l.calm { return .Some(n) }
+    .Some(blud.turn.Now { mark: .Starting, verb: was, part: if n.mark is .Starting { n.part } else { 1.0 }, since: n.since })
+}
+
+pub fn Live.tend(mut l: Live, move next: Option<blud.turn.Now>, t: Tick) {
+    l.calm = t.calm
+    l.lamp.calm = t.calm
+    l.write(t)
+    let n = l.steady(move next, t.ns)
+    let over = n is .Some(k) && k.over
+    if n is .Some(k) && k.mark is .Done {
+        if l.pen.writes() { return l.show(.Some(blud.turn.Now { mark: .Writing, verb: "writing" }), t) }
+        if l.live {
+            l.live = false
+            l.done = if l.left { 0 } else { t.ns }
+            l.out.snap(if l.left { 1.0 } else { 0.0 })
+        }
+        if l.done == 0 { return l.show(.None, t) }
+        let age = t.ns - std.num.min(l.done, t.ns)
+        if age < DONE_NS { return l.show(.Some(blud.turn.Now { mark: .Done, verb: "done" }), t) }
+        if l.out.target() < 1.0 {
+            if t.calm { l.out.snap(1.0) } else { l.out.retarget(1.0, .Spring(GLIDE), t.ns, 0.002) }
+            l.lamp.turn(blud.light.Want {}, t.ns)
+        }
+        if age > DONE_NS + 600_000_000 { l.done = 0 }
+        return l.show(.None, t)
+    }
+    l.live = n is .Some(_) && !over
+    l.left = n is .Some(k) && k.left
+    l.done = 0
+    l.out.snap(1.0)
+    l.show(move n, t)
+}
+
+priv fn Live.write(mut l: Live, t: Tick) {
+    if t.key == "" {
+        if !l.pen.writes() { l.pen.key = "" }
+    } else if l.pen.key != t.key {
+        l.pen = Pen { key: t.key.clone(), at: if t.fresh && !t.calm { 0.0 } else { t.cells }, all: t.cells, last: t.ns }
+    }
+    if l.pen.key == t.key && t.key != "" {
+        l.pen.all = std.num.max(t.cells, 0.0)
+        l.pen.at = std.num.min(l.pen.at, l.pen.all)
+        if t.calm { l.pen.at = l.pen.all }
+    }
+    l.pen.step(t.ns, 0.24)
+    if l.pen.at >= l.pen.all && !t.streams { l.pen.key = "" }
+}
+
+priv fn Live.show(mut l: Live, move next: Option<blud.turn.Now>, t: Tick) {
+    let s = t.size
+    let n = (move next) ?? {
+        l.row.set([], t.ns, t.calm)
+        l.why.set([], t.ns, t.calm)
+        for k in 0..FOOT + 1 { l.size(k, 0.0, t.ns) }
+        if l.done == 0 && !(l.lamp.want.mark is .Off) { l.lamp.turn(blud.light.Want {}, t.ns) }
+        l.lamp.go(false, 0.0, t.ns)
+        l.now = .None
+        l.known = true
+        return
+    }
+    l.secs = if n.since > 0 { std.num.max((t.ms - n.since).to_f64() / 1000.0, 0.0).to_f32() } else { 0.0 }
+    let away = n.mark is .Running && l.secs >= LAUNCH && !n.frozen
+    let mark = if away { blud.light.Mark.Ball } else if n.mark is .Asking { blud.light.Mark.Off } else { n.mark }
+    l.lamp.turn(blud.light.Want { mark, part: n.part, head: l.pen.at / 9.0, minute: n.part }, t.ns)
+    l.lamp.go(away, l.secs, t.ns)
+    let words = words_of(n)
+    let quiet = words.is_empty()
+    let rolls = l.row.now.is_empty() || quiet || !(l.now is .Some(o) && o.mark is .Again && n.mark is .Again)
+    if rolls { l.row.set(words, t.ns, t.calm) } else { l.row.now = words }
+    l.why.set(if n.why == "" { [] } else { [(n.why.clone(), 1)] }, t.ns, t.calm)
+    l.clock = if n.over || n.mark is .Starting | .Again { "" } else { blud.clock.ticking((l.secs * 1000.0).to_i64()) }
+    let cols = std.num.max((t.wide - s.indent) / s.narrow, 12.0).floor().to_u64()
+    l.think(n.thought, cols, t)
+    if l.now is .Some(o) && o.row != n.row { l.wide = false }
+    let shown = n.tail.len().saturating_sub(if l.wide { blud.turn.MORE } else { 2 })
+    l.tail = [ui.tokens.fit(n.tail[k], std.num.max((t.wide - s.indent) / s.narrow, 8.0).floor().to_u64(), .Right) for k in shown..n.tail.len()]
+    l.size(WHY, if n.why == "" { 0.0 } else { s.line }, t.ns)
+    l.size(ROW, if quiet || n.mark is .Done { 0.0 } else if !n.asks() { s.line } else { s.button + 4.0 }, t.ns)
+    l.size(TAIL, l.tail.len().to_f32() * s.sup, t.ns)
+    l.size(LINE, if away { s.track } else { 0.0 }, t.ns)
+    l.size(FOOT, if n.mark is .Done || (quiet && n.why == "") { 0.0 } else { s.line * 0.5 }, t.ns)
+    if l.signed == 0 && away { l.signed = t.ns } else if !away { l.signed = 0 }
+    l.now = .Some(n)
+    l.known = true
+}
+
+priv fn Live.think(mut l: Live, thought: str, cols: u64, t: Tick) {
+    if thought == "" {
+        l.size(MIND, 0.0, t.ns)
+        if l.parts[MIND].sample(t.ns).x < 0.5 {
+            l.thought = []
+            l.mind = Pen {}
+            l.slide.snap(0.0)
+        }
+        return
+    }
+    let words = blud.peek.flat(thought)
+    let lines = [words[o.from..o.to].trim_end() for o in blud.composer.wrap(words, cols)]
+    let all: f32 = 0.0
+    for o in lines { all += o.str_width().to_f32() }
+    if l.mind.key == "" { l.mind = Pen { key: "mind", at: if l.known && !t.calm { 0.0 } else { all }, last: t.ns } }
+    l.mind.all = all
+    if t.calm { l.mind.at = all }
+    l.mind.step(t.ns, 0.3)
+    let left = l.mind.at
+    let shown: u64 = 0
+    for o in lines {
+        shown += 1
+        left -= o.str_width().to_f32()
+        if left <= 0.0 { break }
+    }
+    l.thought = lines
+    l.size(MIND, std.num.min(shown, SEEN).to_f32() * t.size.sup, t.ns)
+    let to = shown.saturating_sub(SEEN).to_f32()
+    if l.slide.target() != to { if t.calm || !l.known || to < l.slide.target() { l.slide.snap(to) } else { l.slide.retarget(to, .Spring(GLIDE), t.ns, 0.01) } }
+}
+
+pub fn Live.stood(l: Live) -> bool { l.live || l.done > 0 || l.now is .None || l.now is .Some(n) && n.over }
+
+pub fn Live.height(l: Live, ns: u64) -> f32 {
+    let h: f32 = 0.0
+    for p in l.parts { h += std.num.max(p.sample(ns).x, 0.0) }
+    h
+}
+
+pub fn Live.give_place(mut l: Live) { for p in mut l.parts { p.snap(0.0) } }
+
+pub fn Live.rest_on(mut l: Live, lines: u64, columns: u64, line: f32, room: f32, ns: u64) {
+    let base = lines.to_f32() * line + l.height(ns) - l.short.sample(ns).x - room
+    if !l.live {
+        l.floor = .None
+        if l.spare.target() == 0.0 { return }
+        if l.calm { l.spare.snap(0.0) } else { l.spare.retarget(0.0, .Spring(GLIDE), ns, 0.2) }
+        return
+    }
+    let low = if l.floor is .Some(f) && f.2 == columns { if lines < f.1 { f.0 - (f.1 - lines).to_f32() * line } else { f.0 } } else { base }
+    let spare = if l.calm { 0.0 } else { std.num.clamp(low - base, 0.0, SPARE) }
+    l.spare.snap(spare)
+    l.floor = .Some((base + spare, lines, columns))
+}
+
+pub fn Live.until(l: Live) -> u64 {
+    let end = std.num.max(std.num.max(l.lamp.until(), l.spare.end_ns()), std.num.max(l.out.end_ns(), std.num.max(l.slide.end_ns(), l.short.end_ns())))
+    for p in l.parts { end = std.num.max(end, p.end_ns()) }
+    for r in [l.row.at, l.why.at] { if r > 0 { end = std.num.max(end, r + ROLL_NS) } }
+    if l.done > 0 { end = std.num.max(end, l.done + DONE_NS + 700_000_000) }
+    if l.phase_at > 0 { end = std.num.max(end, l.phase_at + SETTLED + 20_000_000) }
+    end
+}
+
+pub fn Live.stirs(l: Live) -> bool { l.pen.writes() || l.mind.key != "" && l.mind.writes() }
+
+pub fn Live.moves(l: Live) -> bool { l.lamp.moves() || (!l.calm && l.lamp.on_line()) }
+
+pub struct Laid {
+    pub items: Vec<Item> = []
+    pub hots: Vec<Hot> = []
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub line: Option<blud.light.Line> = .None
+    pub tall: f32 = 0.0
+}
+
+priv fn wide_of(all: Vec<(str, u8)>, cell: f32) -> f32 {
+    let n: u64 = 0
+    for a in all { n += a.0.str_width() }
+    (n + all.len().saturating_sub(1)).to_f32() * cell
+}
+
+priv fn Roll.came(r: Roll, ns: u64) -> f32 { if r.at == 0 { 1.0 } else { ui.clamp01(ui.motion.sample(SWIFT, 0.0, 0.0, 1.0, (ns - std.num.min(r.at, ns)).to_f32() / 1_000_000_000.0).x) } }
+
+priv fn rolled(mut out: Laid, r: Roll, look: blud.look.Look, s: Sizes, x: f32, y: f32, wide: f32, cut: ui.Rect, ns: u64, dim: f32) {
+    let age = if r.at == 0 { 10.0 } else { (ns - std.num.min(r.at, ns)).to_f32() / 1_000_000_000.0 }
+    let came = r.came(ns)
+    let gone = ui.clamp01(ui.motion.sample(LEAD, 0.0, 0.0, 1.0, age).x)
+    for side in [(r.was.view_of(), 1.0 - gone, 0.0 - 0.6 * s.line * came), (r.now.view_of(), came, 0.6 * s.line * (1.0 - came))] {
+        if side.1 < 0.01 { continue }
+        let left = std.num.max(wide / s.cell, 6.0).floor().to_u64()
+        let at = x
+        for w in side.0 {
+            if left < 2 { break }
+            let said = ui.tokens.fit(w.0, left, .Right)
+            let long = said.str_width()
+            out.items.push(Item { shape: .Words(said), at: ui.Rect { x: at, y: y + side.2, w: long.to_f32() * s.cell, h: s.line }, ink: ink_of(look, w.1), alpha: side.1 * dim, size: s.text, cut: .Some(cut) })
+            at += (long + 1).to_f32() * s.cell
+            left = left.saturating_sub(long + 1)
+        }
+    }
+}
+
+pub fn Live.lay(l: Live, look: blud.look.Look, s: Sizes, x: f32, top: f32, wide: f32, ns: u64) -> Laid {
+    let out = Laid {}
+    let h = [std.num.max(p.sample(ns).x, 0.0) for p in l.parts]
+    let y = top
+    if h[WHY] > 0.5 {
+        let cut = ui.Rect { x, y, w: wide, h: h[WHY] }
+        rolled(mut out, l.why, look, s, x, y + h[WHY] - s.line, wide, cut, ns, ui.clamp01(h[WHY] / s.line))
+        y += h[WHY]
+    }
+    out.x = x + 8.0 * s.unit
+    out.y = y + s.line * 0.5 + (if h[ROW] > s.line { (h[ROW] - s.line) * 0.5 } else { 0.0 })
+    if h[ROW] > 0.5 {
+        let cut = ui.Rect { x, y: y - 1.0, w: wide, h: h[ROW] + 1.0 }
+        let mid = y + std.num.max((h[ROW] - s.line) * 0.5, 0.0)
+        let clock = l.clock.str_width().to_f32() * s.narrow
+        let does: f32 = if l.now is .Some(n) && n.asks() { 20.0 } else { 0.0 }
+        if l.now is .Some(n) { for d in n.does { if !(d.0 is .Resume | .More) { does += d.1.str_width().to_f32() * s.narrow + 32.0 } } }
+        let room = std.num.max(wide - s.slot - (if clock > 0.0 { clock + s.after } else { 0.0 }) - does, s.cell * 8.0)
+        rolled(mut out, l.row, look, s, x + s.slot, mid, room, cut, ns, 1.0)
+        let end = std.num.min(wide_of(l.row.now, s.cell), room)
+        let came = l.row.came(ns)
+        if clock > 0.0 { out.items.push(Item { shape: .Words(l.clock.clone()), at: ui.Rect { x: x + s.slot + end + s.after, y: mid + 0.6 * s.line * (1.0 - came), w: clock, h: s.line }, ink: look.faint, alpha: came, face: blud.look.SIDE, size: s.side, cut: .Some(cut) }) }
+        if l.now is .Some(n) && n.tail.len() > 2 { out.hots.push(Hot { at: ui.Rect { x, y, w: s.slot + end + s.after + clock, h: h[ROW] }, does: .More }) }
+        if l.now is .Some(n) {
+            if n.sign is .Some(g) {
+                let k = l.lamp.gone_out(ns)
+                if k > 0.02 { out.items.push(Item { shape: .Sign(g, 1.0), at: ui.Rect { x, y: mid + (s.line - s.icon) * 0.5, w: s.icon, h: s.icon }, ink: if n.frozen { look.quiet } else { look.amber }, alpha: k, cut: .Some(cut) }) }
+            }
+            let at = x + s.slot + end + (if clock > 0.0 { s.after + clock } else { 0.0 }) + 20.0
+            for d in n.does {
+                if d.0 is .Resume | .More { continue }
+                let long = d.1.str_width().to_f32() * s.narrow + 24.0
+                if at + long > x + wide + 6.0 && at > x + s.slot { break }
+                let box = ui.Rect { x: at, y: y + (h[ROW] - s.button) * 0.5, w: long, h: s.button }
+                out.hots.push(Hot { at: box, does: d.0 })
+                out.items.push(Item { shape: .Box(blud.look.RADIUS), at: box, ink: look.panel, cut: .Some(cut) })
+                out.items.push(Item { shape: .Words(d.1.clone()), at: ui.Rect { x: at + 12.0, y: box.y + (s.button - s.line) * 0.5, w: long - 24.0, h: s.line }, ink: look.text, face: blud.look.SIDE, size: s.side, cut: .Some(cut) })
+                at += long + 8.0
+            }
+        }
+        y += h[ROW]
+    }
+    if h[MIND] > 0.5 {
+        let cut = ui.Rect { x: x + s.indent, y, w: wide - s.indent, h: h[MIND] }
+        let slid = l.slide.sample(ns).x
+        let first = std.num.max(slid.floor(), 0.0).to_u64()
+        let left = l.mind.at
+        for i in 0..std.num.min(first, l.thought.len()) { left -= l.thought[i].str_width().to_f32() }
+        let up = ui.clamp01((h[ROW] / s.line - 0.75) * 4.0)
+        for i in first..std.num.min(first + SEEN + 1, l.thought.len()) {
+            if left <= 0.0 { break }
+            let place = i.to_f32() - slid
+            let long = l.thought[i].str_width().to_f32()
+            let at = ui.Rect { x: x + s.indent, y: y + place * s.sup, w: long * s.narrow, h: s.sup }
+            let dim = if l.thought.len() <= 1 { 1.0 } else { ui.clamp01(0.12 + 0.88 * (place + 0.5 + (if l.thought.len() < SEEN { (SEEN - l.thought.len()).to_f32() } else { 0.0 })) / 2.5) }
+            out.items.push(Item { shape: .Words(l.thought[i].clone()), at, ink: look.quiet, alpha: dim * up, face: blud.look.SIDE, size: s.side, cut: .Some(cut) })
+            if left < long { veil(mut out.items, look.desk, at.x + left * s.narrow, at.y, s.narrow, at.x + wide, s.sup, 5.0, cut) }
+            left -= long
+        }
+        y += h[MIND]
+    }
+    if h[TAIL] > 0.5 {
+        let cut = ui.Rect { x: x + s.indent, y, w: wide - s.indent, h: h[TAIL] }
+        let up = ui.clamp01((h[ROW] / s.line - 0.75) * 4.0)
+        for i in 0..l.tail.len() { out.items.push(Item { alpha: up, shape: .Words(l.tail[i].clone()), at: ui.Rect { x: x + s.indent, y: y + h[TAIL] - (l.tail.len() - i).to_f32() * s.sup, w: l.tail[i].str_width().to_f32() * s.narrow, h: s.sup }, ink: look.faint, face: blud.look.SIDE, size: s.side, cut: .Some(cut) }) }
+        y += h[TAIL]
+    }
+    if l.lamp.gone_out(ns) > 0.003 { out.line = .Some(blud.light.Line { x: x + s.indent, y: y + s.track * 0.5, w: std.num.min(wide - s.indent - 12.0, 640.0), tall: s.track }) }
+    out.tall = l.height(ns)
+    out
+}
+
+pub fn Live.dock(l: Live, look: blud.look.Look, s: Sizes, x: f32, y: f32, wide: f32, ns: u64) -> Laid {
+    let out = Laid { x: x + 8.0 * s.unit, y: y + s.line * 0.5 }
+    let cut = ui.Rect { x: 0.0, y: y - 30.0, w: x + wide + 60.0, h: 80.0 }
+    for k in 0..5u64 { out.items.push(Item { shape: .Box(0.0), at: ui.Rect { x: 0.0, y: y - 24.0 + k.to_f32() * 4.0, w: x + wide + 14.0, h: 4.0 }, ink: look.desk, alpha: (k.to_f32() + 1.0) / 6.0 }) }
+    out.items.push(Item { shape: .Box(0.0), at: ui.Rect { x: 0.0, y: y - 4.0, w: x + wide + 14.0, h: 60.0 }, ink: look.desk })
+    let last = "latest"
+    let end = last.str_width().to_f32() * s.narrow
+    rolled(mut out, l.row, look, s, x + s.slot, y, wide - s.slot - end - 20.0 - l.clock.str_width().to_f32() * s.narrow - s.after, cut, ns, 1.0)
+    let at = x + s.slot + std.num.min(wide_of(l.row.now, s.cell), wide - s.slot - end - 20.0 - l.clock.str_width().to_f32() * s.narrow - s.after) + s.after
+    let came = l.row.came(ns)
+    if l.clock != "" { out.items.push(Item { shape: .Words(l.clock.clone()), at: ui.Rect { x: at, y: y + 0.6 * s.line * (1.0 - came), w: l.clock.str_width().to_f32() * s.narrow, h: s.line }, ink: look.faint, alpha: came, face: blud.look.SIDE, size: s.side }) }
+    out.items.push(Item { shape: .Words(last), at: ui.Rect { x: x + wide - end, y, w: end, h: s.line }, ink: look.quiet, face: blud.look.SIDE, size: s.side })
+    out
+}
+
+pub fn veil(mut out: Vec<Item>, ground: ui.Color, x: f32, y: f32, cell: f32, right: f32, tall: f32, soft: f32, cut: ui.Rect) {
+    for k in 0..soft.to_u64() {
+        let a = (k.to_f32() + 1.0) / (soft + 1.0)
+        out.push(Item { shape: .Box(0.0), at: ui.Rect { x: x + (k.to_f32() - soft) * cell, y, w: cell, h: tall }, ink: ground, alpha: a, cut: .Some(cut) })
+    }
+    out.push(Item { shape: .Box(0.0), at: ui.Rect { x, y, w: std.num.max(right - x, 0.0), h: tall }, ink: ground, cut: .Some(cut) })
+}
+
+priv fn tick(ns: u64, ms: i64) -> Tick { Tick { ns, ms, wide: 600.0, size: DESK, calm: false, cells: 0.0, key: "", streams: false, fresh: false } }
+
+test "a finished turn shows done, gives its place to the actions and is gone" {
+    let l = Live.new(1, "s")
+    let t: u64 = 1_000_000_000
+    l.tend(.Some(blud.turn.Now { verb: "thinking", since: 1 }), tick(t, 4_001))
+    assert l.live && l.now is .Some(n) && n.mark is .Thinking && l.clock == "4 s"
+    let done = blud.turn.Now { mark: .Done, verb: "done", over: true }
+    l.tend(.Some(done.clone()), tick(t + 1_000_000, 5_000))
+    assert l.now is .Some(n) && n.mark is .Done && l.out.target() == 0.0
+    l.tend(.Some(done.clone()), tick(t + DONE_NS + 2_000_000, 5_800))
+    assert l.now is .None && l.out.target() == 1.0
+    l.tend(.Some(done.clone()), tick(t + DONE_NS * 3, 7_000))
+    assert l.done == 0 && l.height(t + DONE_NS * 4) < 0.5
+}
+
+test "opening a session whose turn is over plays nothing" {
+    let l = Live.new(1, "s")
+    l.tend(.Some(blud.turn.Now { mark: .Done, over: true }), tick(5, 5))
+    assert l.now is .None && l.done == 0 && l.out.target() == 1.0
+}
+
+test "a step goes out on its line after a second and short ones never do" {
+    let l = Live.new(1, "s")
+    let step = blud.turn.Now { mark: .Running, verb: "running", thing: "bun test", sort: .Command, since: 10_000, sign: .Some(.Terminal) }
+    l.tend(.Some(step.clone()), tick(1_000_000_000, 10_400))
+    assert !l.lamp.on_line() && l.lamp.want.mark is .Running
+    l.tend(.Some(step.clone()), tick(1_700_000_000, 11_100))
+    assert l.lamp.on_line() && l.lamp.want.mark is .Ball
+    let laid = l.lay(blud.look.Look.of(.Dark), DESK, 14.0, 0.0, 600.0, 2_600_000_000)
+    assert laid.line is .Some(n) && n.w > 500.0 && laid.items.any({ i => i.shape is .Sign(_, _) })
+    l.tend(.Some(blud.turn.Now { verb: "thinking", since: 11_200 }), tick(2_700_000_000, 11_300))
+    assert !l.lamp.on_line()
+}
+
+test "an agent asked to stop packs its light at once and leaves its line" {
+    let l = Live.new(1, "s")
+    let step = blud.turn.Now { mark: .Running, verb: "running", thing: "bun test", sort: .Command, since: 10_000 }
+    l.tend(.Some(step.clone()), tick(1_000_000_000, 14_000))
+    assert l.lamp.on_line()
+    step.halt(true)
+    l.tend(.Some(step.clone()), tick(1_100_000_000, 14_100))
+    assert l.lamp.want.mark is .Paused && !l.lamp.on_line() && l.now is .Some(n) && n.verb == "stopping"
+}
+
+test "a phase nobody could read is left out" {
+    let l = Live.new(1, "s")
+    let first = blud.turn.Now { mark: .Starting, verb: "starting codex" }
+    let next = blud.turn.Now { mark: .Starting, verb: "starting MCP servers" }
+    l.tend(.Some(first), tick(1_000_000_000, 1_000))
+    l.tend(.Some(next), tick(1_050_000_000, 1_050))
+    assert l.now is .Some(n) && n.verb == "starting codex"
+    l.tend(.Some(blud.turn.Now { verb: "thinking" }), tick(1_150_000_000, 1_150))
+    assert l.now is .Some(n) && n.verb == "starting codex"
+    l.tend(.Some(blud.turn.Now { verb: "thinking" }), tick(1_700_000_000, 1_700))
+    assert l.now is .Some(n) && n.verb == "thinking"
+    l.tend(.Some(blud.turn.Now { mark: .Running, verb: "running", thing: "ls" }), tick(1_710_000_000, 1_710))
+    assert l.now is .Some(n) && n.verb == "running"
+}
+
+test "work left running ends without a tick" {
+    let l = Live.new(1, "s")
+    l.tend(.Some(blud.turn.Now { mark: .Running, verb: "still running", thing: "bun dev", left: true, since: 1 }), tick(1_000_000_000, 4_000))
+    l.tend(.Some(blud.turn.Now { mark: .Done, over: true }), tick(1_100_000_000, 4_100))
+    assert l.now is .None && l.done == 0 && l.out.target() == 1.0
+}
+
+test "text is written at a steady hand and never waits for the end" {
+    let p = Pen { key: "a", all: 400.0, last: 1 }
+    let t: u64 = 1
+    let last: f32 = 0.0
+    let frames: u64 = 0
+    while p.writes() && frames < 400 {
+        t += 16_000_000
+        p.step(t, 0.24)
+        assert p.at > last
+        last = p.at
+        frames += 1
+    }
+    assert frames > 30 && frames < 160
+}
+
+test "only the last three lines of a thought are shown" {
+    let l = Live.new(1, "s")
+    let words = "The client sends the file once and throws on any answer that is not ok. So a single 503 ends the upload and the file is gone from the queue. I should check who calls it and whether one of them already tries again, because two loops around each other would multiply the waits. Nothing retries."
+    l.tend(.Some(blud.turn.Now { verb: "thinking", thought: words, since: 1 }), Tick { calm: true, ..tick(1, 9_000) })
+    let laid = l.lay(blud.look.Look.of(.Dark), DESK, 14.0, 0.0, 420.0, 2)
+    let n: u64 = 0
+    for i in laid.items { if i.face == blud.look.SIDE && i.shape is .Words(w) && w.len() > 12 { n += 1 } }
+    assert n == 3 && l.height(2) == DESK.line * 1.5 + DESK.sup * 3.0
+}

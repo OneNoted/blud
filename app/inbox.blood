@@ -14,6 +14,8 @@ const BUTTON: f32 = 26.0
 const CELL: f32 = 7.306
 const WIDE_CELL: f32 = 8.4
 const NOTE_CELL: f32 = 7.025
+pub const SLOT: f32 = 20.0
+const UNIT: f32 = 0.84
 const HOLD: u64 = 11
 const DONE: u64 = 16
 const BEAT: i64 = 60
@@ -31,7 +33,7 @@ const WIPE: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { durati
 pub enum Tab { All, Needs, New, Working }
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Needs, New, Working, Earlier, Head, Left }
+pub enum Kind { Needs, New, Paused, Working, Earlier, Head, Left }
 
 @derive(Eq, Show)
 pub struct Button {
@@ -61,7 +63,8 @@ pub struct Item {
     pub said: Vec<str> = []
     pub code: Vec<str> = []
     pub buttons: Vec<Button> = []
-    pub comet: f32 = 0.0
+    pub mark: blud.light.Mark = .Off
+    pub since: i64 = 0
     pub y: f32 = 0.0
     pub tall: f32 = 0.0
 }
@@ -107,7 +110,11 @@ pub struct Inbox {
     pub sight: str = ""
     priv moved_at: u64 = 0
     pub called: str = ""
+    pub glides: u64 = 0
 }
+
+const REFLOWS: u64 = 520_000_000
+const ROLLS: u64 = 300_000_000
 
 pub fn Inbox.new() -> Inbox { Inbox {} }
 
@@ -206,7 +213,7 @@ priv fn standing(s: blud.State, i: u64) -> Option<(Kind, i64)> {
         .Failed | .Limited | .Fresh => .Some((Kind.New, x.finished))
         .Working | .Held => .Some((Kind.Working, x.live_since))
         .Seen => .Some((Kind.Earlier, x.finished))
-        .Quiet => if x.pinned_at > 0 || x.finished > 0 || (x.run is .Interrupted | .Cancelled && x.started > 0) { .Some((Kind.Earlier, std.num.max(x.finished, x.started))) } else { .None }
+        .Quiet => if x.finished > s.now - blud.clock.DAY && blud.mark.paused(s, x) { .Some((Kind.Paused, x.finished)) } else if x.pinned_at > 0 || x.finished > 0 || (x.run is .Interrupted | .Cancelled && x.started > 0) { .Some((Kind.Earlier, std.num.max(x.finished, x.started))) } else if x.kin is .Fork && x.created > 0 && !x.side { .Some((Kind.Earlier, x.created)) } else { .None }
     }
 }
 
@@ -272,30 +279,25 @@ priv fn ask_item(s: blud.State, i: u64, mut t: Item, wide: f32) {
 priv fn fresh_item(s: blud.State, i: u64, mut t: Item, wide: f32) {
     let x = s.sessions[i]
     let words = if t.state is .Fresh { blud.peek.result(s, x) } else { blud.peek.first_sentence(blud.plain.fault(x.error)) }
-    t.said = wrap(words, cells(wide, CELL), cells(wide, CELL), 2)
+    t.mark = blud.glance.of(s, x).mark
+    if t.mark is .Limited { t.since = x.resets_at }
+    if t.mark is .Limited { words = if x.goes_on { "goes on by itself then" } else { "opens again then, press to choose what happens" } }
+    t.said = wrap(words, cells(wide - SLOT, CELL), cells(wide - SLOT, CELL), 2)
+    if t.said.is_empty() { t.mark = .Off }
     t.tall = TITLE + (if t.said.is_empty() { 0.0 } else { 3.0 + LINE * t.said.len().to_f32() })
 }
 
 priv fn busy_item(s: blud.State, i: u64, mut t: Item, wide: f32) {
     let x = s.sessions[i]
-    let g = blud.peek.gist(s, x.id) ?? blud.thread.Gist {}
+    let g = blud.glance.of(s, x)
     let crew = blud.lanes.tally(s, i)
-    let room = cells(wide, CELL)
-    t.tall = TITLE
-    if crew.busy() > 0 {
-        t.said = [cut(blud.crew.crowd(crew), room)]
-    } else if t.state is .Held {
-        t.said = ["waits for something it started"]
-    } else if g.speaks && g.last != "" {
-        t.said = [cut(blud.peek.last_sentence(g.last), room)]
-    } else if g.step != "" {
-        if g.ran { t.code = [cut(g.step, room)] } else { t.said = [cut(g.step, room)] }
-    }
-    if !t.said.is_empty() || !t.code.is_empty() { t.tall += 3.0 + LINE }
-    if crew.busy() == 0 && t.state is .Working {
-        t.comet = t.tall + 6.0
-        t.tall = t.comet + blud.art.LOW
-    }
+    let room = cells(wide - SLOT, CELL)
+    t.mark = g.mark
+    t.since = g.since
+    let words = if crew.busy() > 0 && !(g.mark is .Running | .Writing) { blud.crew.crowd(crew) } else { g.words.clone() }
+    if crew.busy() > 0 && g.mark is .Thinking { t.mark = .Waiting }
+    t.said = [cut(if words == "" { "working" } else { words }, room)]
+    t.tall = TITLE + 3.0 + LINE
 }
 
 priv fn item(s: blud.State, i: u64, kind: Kind, at: i64, wide: f32) -> Item {
@@ -305,19 +307,21 @@ priv fn item(s: blud.State, i: u64, kind: Kind, at: i64, wide: f32) -> Item {
     let says = blud.mark.words_as(s, x, x.mine())
     t.side = match kind {
         .Needs => if at > 0 { blud.clock.lasting(s.now - at) } else { "" }
-        .Working => blud.mark.joined(if t.state is .Held { "on hold" } else { "working" }, if x.live_since > 0 { blud.clock.lasting(s.now - x.live_since) } else { "" })
+        .Working => blud.mark.joined(if t.state is .Held { "waiting" } else { "working" }, if x.live_since > 0 { blud.clock.ticking(blud.mark.worked(s, x)) } else { "" })
         .New => if t.state is .Fresh && !says.time.contains(":") { blud.mark.joined("", says.time).trim() } else { says.line() }
-        _ => says.time.clone()
+        _ => if x.run is .Failed | .Interrupted | .Cancelled { says.line() } else if x.finished == 0 && x.created > 0 { "forked ${blud.clock.finished(x.created, s.now, s.offset)}" } else { says.time.clone() }
     }
     let tail = ""
     if !(x.kin is .Own | .Fork) && owner(s, i) is .Some(o) { tail = s.sessions[o].title.clone() }
     let room = wide - t.side.str_width().to_f32() * NOTE_CELL - 10.0
     let most = cells(room, WIDE_CELL)
     if kind is .Earlier {
-        let word = if x.run is .Failed { " failed" } else if x.run is .Interrupted | .Cancelled { " stopped" } else { "" }
         let pin = if x.pinned_at > 0 { " pinned" } else { "" }
-        t.title = cut(x.title, most - std.num.min(word.len() + pin.len(), most - 1))
-        t.tail = "$word$pin"
+        if x.run is .Failed { t.state = .Failed }
+        t.mark = if x.run is .Failed { .Failed } else if x.run is .Interrupted | .Cancelled { if blud.mark.paused(s, x) { .Paused } else { .Stopped } } else { .Off }
+        let taken = pin.len() + (if t.mark is .Off { 0 } else { 2 })
+        t.title = cut(x.title, most - std.num.min(taken, most - 1))
+        t.tail = pin
         t.tall = TITLE
         return t
     }
@@ -331,6 +335,12 @@ priv fn item(s: blud.State, i: u64, kind: Kind, at: i64, wide: f32) -> Item {
     match kind {
         .Needs => ask_item(s, i, mut t, wide)
         .New => fresh_item(s, i, mut t, wide)
+        .Paused => {
+            let words = blud.glance.of(s, x).words
+            t.mark = .Paused
+            t.said = [cut(if words == "paused" { "nothing runs until you go on" } else { words }, cells(wide - SLOT, CELL))]
+            t.tall = TITLE + 3.0 + LINE
+        }
         _ => busy_item(s, i, mut t, wide)
     }
     t
@@ -358,8 +368,9 @@ priv fn rank(k: Kind) -> u64 {
     match k {
         .Needs => 0
         .New => 1
-        .Working => 2
-        _ => 3
+        .Paused => 2
+        .Working => 3
+        _ => 4
     }
 }
 
@@ -372,7 +383,7 @@ priv fn squeeze(mut t: Item, tall: f32) {
     if t.said.len() > fits { t.said.truncate(fits) }
     if base + (t.said.len() + t.code.len()).to_f32() * LINE + (if t.stamp is .Some(_) { 5.0 } else { 0.0 }) > tall + 0.5 { t.code = [] }
     if t.stamp is .Some(_) && fits == 0 { t.stamp = .None }
-    if t.comet + blud.art.LOW > tall + 0.5 { t.comet = 0.0 }
+    if t.said.is_empty() { t.mark = .Off }
 }
 
 priv fn pinned(s: blud.State, move all: Vec<Item>) -> Vec<Item> {
@@ -524,6 +535,7 @@ pub fn blud.State.recount(mut s: blud.State) {
         }
     }
     s.inbox.sight = move sight
+    if items.any({ t => was.any({ o => o.key == t.key && o.place == t.place && (o.y - t.y).abs() > 0.5 }) }) { s.inbox.glides = s.scene.now + REFLOWS }
     s.inbox.items = move items
     s.inbox.tall = tall
     s.inbox.counts = counts
@@ -599,21 +611,15 @@ priv fn follow(mut s: blud.State, was: Vec<Item>) {
             if was.find_index({ t => t.request == k.0 }) is .Some(i) { s.inbox.done.push(Done { item: was[i].clone(), word: 2 }) }
         }
         for t in was {
-            if !(t.kind is .Working) || t.comet == 0.0 { continue }
+            if !(t.kind is .Working) || t.mark is .Off { continue }
             let .Some(i) = s.session(t.key) else { continue }
             if !(s.sessions[i].state() is .Fresh | .Seen | .Failed) { continue }
             s.inbox.came.retain { c => c.key != t.key }
             s.inbox.came.push(Came { key: t.key.clone() })
             if !s.ink.still { s.inbox.landing.push(Landing { key: t.key.clone(), at: t.at }) }
-            let r = run(s, t, t.y - s.inbox.offset, 0.0)
-            if r.at.y > r.view.y && r.at.bottom() < r.view.bottom() && s.ink.now > 0 {
-                let x = r.at.x + (if s.ink.still { r.at.w * 0.78 } else { blud.ink.head(r.at.w, r.salt, s.ink.now).0 })
-                s.ink.lands.push(blud.ink.Land { x, y: r.at.y + r.at.h * 0.5, view: r.view, hue: if s.sessions[i].run is .Failed { .Blood } else { .Green }, since: s.ink.now })
-            }
         }
     }
     s.inbox.known = move now
-    s.ink.lands.retain { l => s.ink.now < l.since + 600 }
 }
 
 pub fn busy(s: blud.State) -> bool { !s.inbox.landing.is_empty() || !s.inbox.done.is_empty() || !s.inbox.came.is_empty() }
@@ -624,14 +630,28 @@ pub fn beat_ms() -> i64 { BEAT }
 
 pub fn rest_ms() -> i64 { REST }
 
-priv fn run(s: blud.State, t: Item, y: f32, dx: f32) -> blud.ink.Run {
+pub fn lamp_key(key: str) -> str { "inbox $key" }
+
+priv fn run(s: blud.State, t: Item, y: f32, dx: f32) -> Option<blud.glance.Run> {
     let v = view(s)
-    blud.ink.Run {
-        at: ui.Rect { x: blud.sidebar.LEFT + dx, y: v.y + y + t.comet, w: std.num.min(s.panel() - 14.0, 420.0), h: blud.art.LOW }
-        view: ui.Rect { x: 0.0, y: v.y, w: std.num.max(v.w + dx, 0.0), h: v.h }
-        salt: blud.ink.salt(t.key)
+    let lamp = s.lamps.at(lamp_key(t.key))?
+    if t.kind is .Earlier { return .Some(blud.glance.Run { x: blud.sidebar.LEFT + dx + s.panel() - t.side.str_width().to_f32() * NOTE_CELL - 12.0, y: v.y + y + TITLE * 0.5 + 0.5, w: 0.0, down: 0.0, view: ui.Rect { x: 0.0, y: v.y, w: std.num.max(v.w + dx, 0.0), h: v.h }, lamp }) }
+    let down = v.y + y + t.under() + 3.0 + LINE * 0.5
+    .Some(blud.glance.Run { x: blud.sidebar.LEFT + dx + 7.0, y: down, w: std.num.min(s.panel() - SLOT - 14.0, 420.0), down: LINE * 0.5 + 8.0, view: ui.Rect { x: 0.0, y: v.y, w: std.num.max(v.w + dx, 0.0), h: v.h }, lamp })
+}
+
+pub fn light(mut s: blud.State, calm: bool, now: u64) {
+    if s.inbox_shut() { return }
+    let all = [(t.key.clone(), t.mark, t.since, if t.said.is_empty() { "" } else { t.said[0].clone() }) for t in s.inbox.items if !(t.mark is .Off | .Asking)]
+    for t in all {
+        let key = lamp_key(t.0)
+        let since = if t.1 is .Running { s.lamps.since(key, t.3, t.2, s.now) } else { t.2 }
+        let secs: Option<f32> = if t.1 is .Running { .Some((s.now - since).to_f32() / 1000.0) } else { .None }
+        s.lamps.hold(key, blud.glance.want(s, blud.glance.Glance { mark: t.1, since }), secs, calm, now)
     }
 }
+
+pub fn unit() -> f32 { UNIT }
 
 pub struct Glide { pub ys: Vec<f32>, pub find: f32 }
 
@@ -651,22 +671,22 @@ pub fn glide(mut v: ui.View<blud.Msg>, s: blud.State) -> Glide {
     out
 }
 
-pub fn runs(s: blud.State, g: Glide, dx: f32) -> Vec<blud.ink.Run> {
-    let out: Vec<blud.ink.Run> = []
+pub fn runs(s: blud.State, g: Glide, dx: f32) -> Vec<blud.glance.Run> {
+    let out: Vec<blud.glance.Run> = []
     if s.inbox_shut() && dx <= 0.0 - view(s).w { return out }
     let h = view(s).h
     let drop = (g.find - (if s.finding() { 1.0 } else { 0.0 })) * FIND
     for i in 0..s.inbox.items.len() {
         let t = s.inbox.items[i]
-        if t.comet == 0.0 || i >= g.ys.len() { continue }
+        if t.mark is .Off | .Asking || i >= g.ys.len() { continue }
         let y = g.ys[i] + drop
-        if y + t.comet > h || y + t.tall < 0.0 { continue }
-        out.push(run(s, t, y, dx))
+        if y + TITLE > h || y + t.tall + 16.0 < 0.0 { continue }
+        if run(s, t, y, dx) is .Some(r) { out.push(r) }
     }
     out
 }
 
-pub fn still_runs(s: blud.State) -> Vec<blud.ink.Run> {
+pub fn still_runs(s: blud.State) -> Vec<blud.glance.Run> {
     if s.inbox_shut() { return [] }
     runs(s, Glide { ys: [t.y - s.inbox.offset for t in s.inbox.items], find: if s.finding() { 1.0 } else { 0.0 } }, 0.0)
 }
@@ -683,6 +703,7 @@ priv fn show_chosen(mut s: blud.State) {
     if t.y - 40.0 < s.inbox.offset { s.inbox.offset = t.y - 40.0 }
     if t.y + t.tall + 28.0 > s.inbox.offset + h { s.inbox.offset = std.num.min(t.y + t.tall + 28.0 - h, t.y - 8.0) }
     s.inbox.offset = std.num.clamp(s.inbox.offset, 0.0, most(s))
+    s.inbox.glides = std.num.max(s.inbox.glides, s.scene.now + ROLLS)
 }
 
 priv fn step(mut s: blud.State, by: i64) {
@@ -887,6 +908,7 @@ pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
         .Wheel { dy, smooth } => {
             s.inbox.quick = smooth
             s.inbox.offset = std.num.clamp(s.inbox.offset + dy, 0.0, most(s))
+            if !s.inbox.quick { s.inbox.glides = std.num.max(s.inbox.glides, s.scene.now + ROLLS) }
         }
     }
 }
@@ -916,8 +938,9 @@ priv fn put(mut v: ui.View<blud.Msg>, words: str, font: ui.Font, color: ui.Color
 pub fn side_ink(look: blud.look.Look, t: Item) -> ui.Color {
     match t.kind {
         .Needs => look.red
-        .Working => look.amber
+        .Working => if t.state is .Held { look.quiet } else { look.amber }
         .New => if t.state is .Fresh { look.plus } else { look.red }
+        .Earlier => if t.state is .Failed { look.red } else { look.faint }
         _ => look.faint
     }
 }
@@ -995,11 +1018,9 @@ priv fn entry(mut v: ui.View<blud.Msg>, s: blud.State, t: Item, wide: f32) {
     let side_wide = t.side.str_width().to_f32() * NOTE_CELL
     let named = blud.menu.names(s, t.key, .Row)
     if named {} else if t.kind is .Earlier {
-        let bad = t.tail.starts_with(" failed")
-        let color = ui.Color.mix_srgb(if bad { l.red } else { l.quiet }, l.text, hot).with_alpha(here)
-        put(mut v, if bad { "${t.title} failed" } else { t.title }, ink(blud.look.TEXT, 14.0), color, 0.0, 0.0, wide, TITLE)
-        let rest = if bad { t.tail[7..].clone() } else { t.tail.clone() }
-        put(mut v, rest, ink(blud.look.TEXT, 14.0), l.faint, (t.title.str_width() + (if bad { 7 } else { 0 })).to_f32() * WIDE_CELL, 0.0, wide, TITLE)
+        let color = ui.Color.mix_srgb(l.quiet, l.text, hot).with_alpha(here)
+        put(mut v, t.title, ink(blud.look.TEXT, 14.0), color, 0.0, 0.0, wide, TITLE)
+        put(mut v, t.tail, ink(blud.look.TEXT, 14.0), l.faint, t.title.str_width().to_f32() * WIDE_CELL, 0.0, wide, TITLE)
     } else {
         put(mut v, t.title, ink(blud.look.STRONG, 14.0), l.text.with_alpha(here), 0.0, 0.0, wide, TITLE)
         put(mut v, t.tail, ink(blud.look.TEXT, 14.0), l.faint.with_alpha(here), t.title.str_width().to_f32() * WIDE_CELL, 0.0, wide, TITLE)
@@ -1009,7 +1030,7 @@ priv fn entry(mut v: ui.View<blud.Msg>, s: blud.State, t: Item, wide: f32) {
     let y = t.under() + (if t.stamp is .Some(_) { 7.0 } else { 3.0 })
     let beside = if done is .Some(d) { std.num.max(blud.art.width_of(blud.art.DONE[d.0]), blud.art.stamp_width(t.stamp ?? 0)) } else if t.stamp is .Some(m) { blud.art.stamp_width(m) } else { 0.0 }
     for n in 0..t.said.len() {
-        let x = if n == 0 && beside > 0.0 { beside + 9.0 } else { 0.0 }
+        let x = if n == 0 && beside > 0.0 { beside + 9.0 } else if t.mark is .Off | .Asking { 0.0 } else { SLOT }
         put(mut v, t.said[n], ink(blud.look.SIDE, 13.0), quiet, x, y + n.to_f32() * LINE, wide - x + 8.0, LINE)
     }
     let under = y + (if t.stamp is .Some(_) { std.num.max(t.said.len(), 1) } else { t.said.len() }).to_f32() * LINE + (if t.stamp is .Some(_) { 5.0 } else { 0.0 })

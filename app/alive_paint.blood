@@ -1,0 +1,498 @@
+namespace blud.scene
+
+struct Slip { key: str, print: Print, seen: u64 = 0 }
+
+const KEPT: u64 = 400_000_000
+
+@derive(Copy)
+struct Piece { from: f32, to: f32, dy: f32 }
+
+@derive(Copy)
+struct Bend { id: u64, y: f32, by: f32, up: bool, at: ui.motion.Track }
+
+@derive(Copy)
+struct Rise { id: u64, from: f32, to: f32, at: ui.motion.Track }
+
+const FAR_BEND: f32 = 900.0
+
+fn slip_key(words: str, face: u8, size: f32, ink: ui.Color, tall: f32) -> str { "$face|${(size * 10.0).to_u64()}|${ui.linear_to_srgb_u8(ink.r)}|${ui.linear_to_srgb_u8(ink.g)}|${ui.linear_to_srgb_u8(ink.b)}|${tall.to_u64()}|$words" }
+
+fn slip_print(mut w: ui.Window, words: str, face: u8, size: f32, ink: ui.Color, tall: f32, wide: f32, under: ui.Color) -> Print needs { ui.WindowHost } {
+    let p = ui.Picture.new()
+    p.under = under
+    let _ = p.paint_text(words, ui.PaintText { at: ui.Rect { x: 0.0, y: 0.0, w: wide + 8.0, h: tall }, color: ui.Color { a: 1.0, ..ink }, font: ui.Font.sized(size, face) })
+    Print { id: w.keep_picture(ui.ImageId.none(), p), from: wide + 4.0, tall }
+}
+
+fn blud.State.alive_at(s: blud.State, tile: u64) -> Option<u64> { s.alive.find_index { l => l.tile == tile } }
+
+pub fn blud.State.pieces(s: blud.State, id: u64, now: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for r in s.scene.rises {
+        if r.id != id || !r.at.is_active(now) { continue }
+        let dy = r.at.sample(now).x
+        out.push(Piece { from: -1.0e6, to: r.from, dy: 0.0 })
+        out.push(Piece { from: r.from, to: r.to, dy })
+        out.push(Piece { from: r.to, to: 1.0e6, dy: 0.0 })
+        return out
+    }
+    for b in s.scene.bends {
+        if b.id != id || !b.at.is_active(now) { continue }
+        let p = ui.clamp01(b.at.sample(now).x)
+        let h = b.by.abs()
+        let left = h * (1.0 - p)
+        if b.by > 0.0 && !b.up {
+            out.push(Piece { from: -1.0e6, to: b.y + h * p, dy: 0.0 })
+            out.push(Piece { from: b.y + h, to: 1.0e6, dy: 0.0 - left })
+        } else if b.by > 0.0 {
+            out.push(Piece { from: -1.0e6, to: b.y, dy: left })
+            out.push(Piece { from: b.y + left, to: 1.0e6, dy: 0.0 })
+        } else if b.up {
+            out.push(Piece { from: -1.0e6, to: b.y, dy: 0.0 - left })
+            out.push(Piece { from: b.y, to: 1.0e6, dy: 0.0 })
+        } else {
+            out.push(Piece { from: -1.0e6, to: b.y, dy: 0.0 })
+            out.push(Piece { from: b.y, to: 1.0e6, dy: left })
+        }
+        return out
+    }
+    out.push(Piece { from: -1.0e6, to: 1.0e6, dy: 0.0 })
+    out
+}
+
+const PATIENT: i64 = 6000
+
+fn bent(all: Vec<Piece>, y: f32) -> f32 {
+    for p in all { if y >= p.from && y < p.to { return p.dy } }
+    0.0
+}
+
+fn opened(all: Vec<Piece>, at: f32, y: f32, z: f32, body: ui.Rect) -> ui.Rect {
+    if all.is_empty() { return body }
+    for p in all { if at >= p.from && at < p.to { return ui.Rect { h: std.num.min(body.h, y + (p.to + p.dy) * z - body.y), ..body } } }
+    ui.Rect { h: 0.0, ..body }
+}
+
+fn covered(all: Vec<Piece>, y: f32) -> bool {
+    for p in all { if y >= p.from && y < p.to { return false } }
+    true
+}
+
+fn Marks.sliced(mut m: Marks, p: Print, all: Vec<Piece>, x: f32, top: f32, from: f32, wide: f32, z: f32, alpha: f32, body: ui.Rect) {
+    for k in all {
+        let y0 = std.num.max(top + (k.from + k.dy - from) * z, body.y)
+        let y1 = std.num.min(top + (k.to + k.dy - from) * z, body.y + body.h)
+        if y1 <= y0 { continue }
+        m.show(p, x, top + (p.from + k.dy - from) * z, wide, z, alpha, ui.Rect { x: body.x, y: y0, w: body.w, h: y1 - y0 })
+    }
+}
+
+priv fn blud.State.flow_wide(s: blud.State, i: u64) -> f32 { std.num.max(s.tiles[i].w - s.tiles[i].beside - blud.look.PAD * 2.0, 60.0) }
+
+pub fn blud.State.laid_out(s: blud.State, i: u64, now: u64) -> Option<blud.alive.Laid> {
+    let k = s.alive_at(s.tiles[i].id)?
+    let l = s.alive[k]
+    let f = s.tiles[i].flow
+    if l.now is .Some(n) && n.mark is .Done && s.last_reply(i) is .Some(b) && f.blocks[b].acts {
+        let y = f.acts_at(b)
+        let at = ui.Rect { x: blud.look.PAD + blud.alive.DESK.slot, y, w: 4.0 * blud.alive.DESK.cell, h: LINE }
+        return .Some(s.with_bend(i, y, blud.alive.Laid { x: blud.look.PAD + 8.0, y: y + LINE * 0.5, items: [blud.alive.Item { shape: .Words("done"), at, ink: s.look.plus }] }, now))
+    }
+    if s.tiles[i].flow.docked {
+        let room = s.tiles[i].room()
+        return .Some(l.dock(s.look, blud.alive.DESK, blud.look.PAD, s.shown_at(i) + room - blud.transcript.DOCK + 5.0, s.flow_wide(i), now))
+    }
+    let top = f.lines.to_f32() * LINE
+    .Some(s.with_bend(i, top, l.lay(s.look, blud.alive.DESK, blud.look.PAD, top - l.short.sample(now).x, s.flow_wide(i), now), now))
+}
+
+priv fn blud.State.with_bend(s: blud.State, i: u64, at: f32, move l: blud.alive.Laid, now: u64) -> blud.alive.Laid {
+    let dy = bent(s.pieces(s.tiles[i].id, now), at)
+    if dy == 0.0 { return l }
+    l.y += dy
+    if l.line is .Some(n) { l.line = .Some(blud.light.Line { y: n.y + dy, ..n }) }
+    for o in mut l.items {
+        o.at.y += dy
+        if o.cut is .Some(c) { o.cut = .Some(ui.Rect { y: c.y + dy, ..c }) }
+    }
+    for h in mut l.hots { h.at.y += dy }
+    l
+}
+
+priv fn cells_of(p: blud.prose.Page) -> f32 {
+    let n: f32 = 0.0
+    for l in p.lines { n += l.cols.to_f32() }
+    n
+}
+
+priv fn reached(p: blud.prose.Page, at: f32) -> (u64, f32) {
+    let left = at
+    for k in 0..p.lines.len() {
+        let c = p.lines[k].cols.to_f32()
+        if left <= c && c > 0.0 { return (k, left) }
+        left -= c
+    }
+    (p.lines.len().saturating_sub(1), 1.0e6)
+}
+
+priv fn blud.State.last_reply(s: blud.State, i: u64) -> Option<u64> {
+    let f = s.tiles[i].flow
+    let k = f.blocks.len()
+    while k > 0 {
+        k -= 1
+        if f.blocks[k].lines == 0 || f.blocks[k].body is .Hidden { continue }
+        return if f.blocks[k].body is .Reply(_) { .Some(k) } else { .None }
+    }
+    .None
+}
+
+pub fn blud.State.tend_alive(mut s: blud.State) {
+    let now = s.scene.now
+    blud.figures.away(mut s)
+    blud.pages.part_with(mut s)
+    let live: Vec<u64> = []
+    for i in 0..s.tiles.len() {
+        let id = s.tiles[i].id
+        if !(s.scene.world.want(id) is .Some(a) && a.kind is .Full) || !s.tiles[i].thread.loaded { continue }
+        live.push(id)
+        let at = s.alive_at(id) ?? {
+            s.alive.push(blud.alive.Live.new(id, s.tiles[i].session))
+            s.alive.len() - 1
+        }
+        if s.alive[at].session != s.tiles[i].session { s.alive[at] = blud.alive.Live.new(id, s.tiles[i].session) }
+        s.tend_live(i, at, now)
+    }
+    s.lamps.begin()
+    blud.inbox.light(mut s, s.scene.world.calm, now)
+    blud.overview.light(mut s, s.scene.world.calm, now)
+    s.light_cards(now)
+    s.light_lanes(now)
+    s.lamps.end()
+    if s.alive.len() != live.len() { s.alive.retain { l => live.contains(l.tile) } }
+    s.scene.bends.retain { b => b.at.is_active(now) }
+    s.scene.rises.retain { b => b.at.is_active(now) }
+}
+
+priv fn blud.State.tend_live(mut s: blud.State, i: u64, k: u64, now: u64) {
+    let rev = s.tiles[i].thread.rev
+    let beat = s.now / 100
+    if s.alive[k].rev != rev || s.alive[k].beat != beat || !s.alive[k].known {
+        let own = s.tiles[i].session.clone()
+        let none = blud.session.Session {}
+        let n = s.session(own)
+        s.alive[k].heard = if n is .Some(q) { blud.turn.of(s.tiles[i].thread, s.sessions[q], s.now, s.offset) } else { blud.turn.of(s.tiles[i].thread, none, s.now, s.offset) }
+        if n is .Some(q) && s.tiles[i].thread.host.known { s.pauses.insert(s.sessions[q].instance.clone(), s.tiles[i].thread.host.resumes) }
+        if s.halted.get_cloned_str(own) is .Some(at) {
+            if s.now < at + PATIENT && s.alive[k].heard is .Some(q) && !q.over {
+                if !q.frozen {
+                    let held = q.clone()
+                    held.halt(s.tiles[i].thread.host.resumes)
+                    s.alive[k].heard = .Some(held)
+                }
+            } else { let _ = s.halted.remove(own) }
+        }
+        s.alive[k].rev = rev
+        s.alive[k].beat = beat
+    }
+    let paused = s.alive[k].heard is .Some(n) && n.does.any({ d => d.0 is .Resume })
+    if s.tiles[i].paused != paused {
+        s.tiles[i].paused = paused
+        s.scene.moved = true
+    }
+    let stops = s.tiles[i].thread.live() is .Some(_) && s.starting(s.tiles[i].session) is .None && !s.tiles[i].mute && !(s.alive[k].heard is .Some(n) && n.frozen)
+    let escs = stops && s.tiles[i].asking.front.key == "" && !s.scene.solo && !(s.free() && s.scene.out is .Some(_))
+    if s.tiles[i].stops != stops || s.tiles[i].escs != escs {
+        s.tiles[i].stops = stops
+        s.tiles[i].escs = escs
+        s.scene.moved = true
+    }
+    let (key, cells, streams) = s.writing(i)
+    let l = std.mem.replace(mut s.alive[k], blud.alive.Live.new(0, ""))
+    let before = l.height(now)
+    let watched = l.known && l.stood()
+    let fresh = key != "" && key != l.wrote && watched
+    let next = l.heard.clone()
+    if s.scene.answered.any({ a => a.id == s.tiles[i].id && now < a.at + HOLD_NS + WIPE_NS }) && next is .Some(n) && !n.over { next = .Some(blud.turn.Now { mark: .Asking, why: n.why.clone(), row: n.row.clone() }) }
+    let was = l.now is .Some(_)
+    l.tend(next, blud.alive.Tick { ns: now, ms: s.now, wide: s.flow_wide(i), size: blud.alive.DESK, calm: s.scene.world.calm, cells, key: key.clone(), streams, fresh })
+    if !was && l.now is .Some(n) && !n.over && watched && s.last_said(i) is .Some(b) {
+        let laid = l.lay(s.look, blud.alive.DESK, blud.look.PAD, s.tiles[i].flow.lines.to_f32() * LINE, s.flow_wide(i), now)
+        let y = b.0 - laid.y
+        if y > -400.0 { l.lamp.come_from(blud.look.PAD + 1.5 - laid.x, y, b.1, now) }
+    }
+    let goes = was && (l.live || l.now is .Some(n) && !(n.mark is .Done))
+    s.hold_back(i, mut l, key, goes, now)
+    if key != "" { l.wrote = key.clone() }
+    let live = s.tiles[i].thread.live()
+    let run = if live is .Some(r) { r.id.clone() } else { "" }
+    let over = run == ""
+    if run != "" { l.waited = run.clone() } else if l.waited != "" && l.done > 0 && now < l.done + blud.alive.FOLDS_NS { run = l.waited.clone() } else if l.pen.writes() { run = l.waited.clone() }
+    let ends = over && !l.pen.writes()
+    let mutes = if s.tiles[i].asking.leaves > now && s.tiles[i].asking.front.kind is .Approval { s.tiles[i].asking.front.id.clone() } else { "" }
+    let leads = if l.now is .Some(n) && !n.over { n.row.clone() } else { "" }
+    let folds = s.tiles[i].flow.waits != run || s.tiles[i].flow.ends != ends || s.tiles[i].flow.leads != leads || s.tiles[i].flow.mutes != mutes
+    if run == "" { l.waited = "" }
+    s.alive[k] = move l
+    if folds {
+        s.tiles[i].flow.waits = run
+        s.tiles[i].flow.ends = ends
+        s.tiles[i].flow.leads = leads
+        s.tiles[i].flow.mutes = mutes
+        s.tiles[i].flow.stir()
+        s.follow(i)
+        let held = std.mem.replace(mut s.alive[k], blud.alive.Live.new(0, ""))
+        s.hold_back(i, mut held, key, goes, now)
+        s.alive[k] = move held
+    }
+    if s.alive[k].done == now && s.last_reply(i) is .Some(b) && s.tiles[i].flow.blocks[b].acts { s.alive[k].give_place() }
+    let room = s.tiles[i].room()
+    s.alive[k].rest_on(s.tiles[i].flow.lines, s.tiles[i].flow.columns, LINE, room, now)
+    let tail = s.alive[k].height(now) - s.alive[k].short.sample(now).x + s.alive[k].spare.sample(now).x
+    let stirred = (tail - s.tiles[i].flow.tail).abs() > 0.01 || s.alive[k].stirs() || before != s.alive[k].height(now)
+    s.tiles[i].flow.tail = tail
+    s.tiles[i].flow.settle(room)
+    s.take_aim(i)
+    let was_docked = s.tiles[i].flow.docked
+    s.tiles[i].flow.docked = s.alive[k].now is .Some(n) && !n.over && !(n.mark is .Asking | .Done) && s.tiles[i].flow.away(room)
+    if s.tiles[i].flow.docked != was_docked { stirred = true }
+    s.hop_lamp(i, k, now)
+    if stirred { s.scene.moved = true }
+}
+
+fn blud.State.stamp_seat(s: blud.State, i: u64) -> Option<(f32, f32)> {
+    let t = s.tiles[i]
+    if t.asking.sheet.key == "" { return .None }
+    .Some((blud.look.PAD + blud.art.stamp_width(t.asking.sheet.stamp) * 0.5, t.room() + blud.look.GAP + blud.sheet.stamp_y(t) + blud.art.BIG * 0.5))
+}
+
+priv fn blud.State.hop_lamp(mut s: blud.State, i: u64, k: u64, now: u64) {
+    let asks = s.alive[k].now is .Some(n) && n.mark is .Asking
+    let from = s.shown_at(i)
+    let (x, y) = if asks && s.stamp_seat(i) is .Some(q) { q } else if s.laid_out(i, now) is .Some(laid) { (laid.x, laid.y - from) } else { (blud.look.PAD + 8.0, s.alive[k].y) }
+    let (ox, oy) = (s.alive[k].x, s.alive[k].y)
+    let jumped = (!asks && s.alive[k].asks) || (ox != 0.0 && (oy - y).abs() > 60.0 && s.tiles[i].flow.docked)
+    if jumped && ox != 0.0 && (oy - y).abs() < 900.0 { s.alive[k].lamp.hop(ox - x, oy - y, blud.light.CARRY.enter, now) }
+    s.alive[k].asks = asks
+    s.alive[k].x = x
+    s.alive[k].y = y
+}
+
+priv fn blud.State.last_said(s: blud.State, i: u64) -> Option<(f32, f32)> {
+    let f = s.tiles[i].flow
+    let k = f.blocks.len()
+    while k > 0 {
+        k -= 1
+        if f.blocks[k].body is .You(p) { return .Some(((f.blocks[k].face().to_f32() + p.lines.len().to_f32() * 0.5) * LINE, p.lines.len().to_f32() * LINE - 6.0)) }
+        if f.blocks[k].lines > 0 { return .None }
+    }
+    .None
+}
+
+priv fn blud.State.writing(s: blud.State, i: u64) -> (str, f32, bool) {
+    let k = s.last_reply(i) ?? return ("", 0.0, false)
+    let b = s.tiles[i].flow.blocks[k]
+    let .Reply(page) = b.body else { return ("", 0.0, false) }
+    let .Some(r) = s.tiles[i].thread.find(b.key) else { return ("", 0.0, false) }
+    if !(r.what is .Reply(_) | .Plan) { return ("", 0.0, false) }
+    (b.key.clone(), cells_of(page), r.live)
+}
+
+priv fn blud.State.hold_back(s: blud.State, i: u64, mut l: blud.alive.Live, key: str, live: bool, now: u64) {
+    let f = s.tiles[i].flow
+    let hidden: f32 = 0.0
+    if key != "" && l.pen.key == key && l.pen.writes() && s.last_reply(i) is .Some(k) && f.blocks[k].body is .Reply(page) { hidden = (page.lines.len() - reached(page, l.pen.at).0 - 1).to_f32() * LINE }
+    let grew = if live && l.columns == f.columns { std.num.clamp((f.lines.to_f32() - l.lines.to_f32()) * LINE, 0.0 - FAR_BEND, FAR_BEND) } else { 0.0 }
+    l.lines = f.lines
+    l.columns = f.columns
+    if s.scene.world.calm { return l.short.snap(0.0) }
+    if grew == 0.0 && l.short.target() == hidden { return }
+    let at = l.short.sample(now)
+    l.short.start_from(ui.motion.Pose { x: at.x + grew, v: at.v }, hidden, .Spring(if (at.x + grew - hidden).abs() > 120.0 { ui.motion.GLIDE.enter } else { ui.motion.SWIFT.enter }), now, 0.05)
+}
+
+pub fn blud.State.alive_until(s: blud.State) -> u64 {
+    let end: u64 = 0
+    for l in s.alive { end = std.num.max(end, if l.stirs() { s.scene.now + 100_000_000 } else { l.until() }) }
+    for l in s.lamps.all { end = std.num.max(end, l.until()) }
+    for b in s.scene.bends { end = std.num.max(end, b.at.end_ns()) }
+    for b in s.scene.rises { end = std.num.max(end, b.at.end_ns()) }
+    end
+}
+
+pub fn blud.State.alive_moves(s: blud.State) -> bool { s.alive.any { l => l.moves() } }
+
+pub fn blud.State.alive_beat(s: blud.State) -> i64 {
+    let wait: i64 = 60_000
+    for l in s.alive {
+        let .Some(n) = l.now else { continue }
+        if n.mark is .Again { wait = std.num.min(wait, 200) } else if n.since > 0 && !n.over { wait = std.num.min(wait, blud.turns(s.now, n.since)) } else if n.mark is .Limited { wait = std.num.min(wait, 1000) }
+    }
+    wait
+}
+
+pub fn blud.State.alive_words(s: blud.State, now: u64, mut want: Vec<(str, str, u8, f32, ui.Color, f32, f32)>) {
+    for i in 0..s.tiles.len() {
+        let .Some(laid) = s.laid_out(i, now) else { continue }
+        for o in move s.bar_items(i, now) { laid.items.push(move o) }
+        for c in blud.pages.laid(s, s.tiles[i], s.shown_at(i), s.tiles[i].room()).chips { if c.sign is .None { laid.items.push(s.chip_item(c)) } }
+        for o in laid.items { if o.shape is .Words(words) && words != "" { want.push((slip_key(words, o.face, o.size, o.ink, o.at.h), words.clone(), o.face, o.size, o.ink, o.at.h, o.at.w)) } }
+    }
+}
+
+pub fn blud.State.bake_slips(mut s: blud.State, mut w: ui.Window) -> bool needs { ui.WindowHost } {
+    let want: Vec<(str, str, u8, f32, ui.Color, f32, f32)> = []
+    let now = s.scene.now
+    s.alive_words(now, mut want)
+    if want.is_empty() && s.scene.inks.slips.is_empty() { return false }
+    let fresh = false
+    for o in want {
+        if s.scene.inks.slips.find_index({ p => p.key == o.0 }) is .Some(k) {
+            s.scene.inks.slips[k].seen = now
+            continue
+        }
+        s.scene.inks.slips.push(Slip { key: o.0.clone(), print: slip_print(mut w, o.1, o.2, o.3, o.4, o.5, o.6, s.look.desk), seen: now })
+        fresh = true
+    }
+    for o in s.scene.inks.slips { if now > o.seen + KEPT { w.release_image(o.print.id) } }
+    s.scene.inks.slips.retain { o => now <= o.seen + KEPT }
+    fresh
+}
+
+fn blud.State.item(s: blud.State, mut m: Marks, o: blud.alive.Item, x: f32, y: f32, z: f32, alpha: f32, body: ui.Rect) {
+    let cut = body
+    if o.cut is .Some(c) {
+        let r = ui.Rect { x: x + c.x * z, y: y + c.y * z, w: c.w * z, h: c.h * z }
+        let (x0, y0) = (std.num.max(r.x, body.x), std.num.max(r.y, body.y))
+        cut = ui.Rect { x: x0, y: y0, w: std.num.min(r.x + r.w, body.x + body.w) - x0, h: std.num.min(r.y + r.h, body.y + body.h) - y0 }
+    }
+    if cut.w <= 0.0 || cut.h <= 0.0 { return }
+    let a = alpha * o.alpha
+    match o.shape {
+        .Words(words) => {
+            let key = slip_key(words, o.face, o.size, o.ink, o.at.h)
+            let .Some(k) = s.scene.inks.slips.find_index({ p => p.key == key }) else { return }
+            let p = s.scene.inks.slips[k].print
+            m.show(p, x + o.at.x * z, y + o.at.y * z, p.from, z, a, cut)
+        }
+        .Box(radius) => m.fill(ui.Rect { x: x + o.at.x * z, y: y + o.at.y * z, w: o.at.w * z, h: o.at.h * z }, o.ink.with_alpha(o.ink.a * a), radius * z, .Some(cut))
+        .Sign(sign, part) => {
+            let image = s.scene.inks.signs
+            if image.is_none() || a < 0.01 { return }
+            let ink = o.ink.with_alpha(a)
+            let (sx, sy) = (x + o.at.x * z, y + o.at.y * z)
+            let r = if part < 1.0 { blud.signs.grown(sign, part, image, sx, sy, blud.signs.GRID, s.scene.inks.scale, ink) } else { blud.signs.mark(sign, image, sx, sy, blud.signs.GRID, s.scene.inks.scale, ink) }
+            m.put(ui.PaintRect { at: ui.Rect { x: r.at.x, y: r.at.y, w: o.at.w * z, h: o.at.h * z }, ..r }, .Some(cut))
+        }
+    }
+}
+
+priv fn blud.State.cleared(s: blud.State, id: u64, now: u64) -> f32 {
+    for r in s.scene.rises { if r.id == id && r.at.is_active(now) { return 1.0 - ui.clamp01((r.at.sample(now).x - 4.0) / LINE) } }
+    1.0
+}
+
+pub fn blud.State.show_live(s: blud.State, mut m: Marks, i: u64, x: f32, top: f32, from: f32, z: f32, alpha: f32, body: ui.Rect, now: u64) {
+    let .Some(k) = s.alive_at(s.tiles[i].id) else { return }
+    let l = s.alive[k]
+    if l.pen.writes() || l.short.is_active(now) { s.veil_reply(mut m, i, l, x, top, from, z, alpha, body, now) }
+    let y = top - from * z
+    let under = l.short.sample(now).x
+    let end = s.tiles[i].flow.lines.to_f32() * LINE
+    if under > 0.5 && !s.tiles[i].flow.docked { m.fill(ui.Rect { x, y: y + (end + bent(s.pieces(s.tiles[i].id, now), end) - under) * z, w: body.w, h: under * z }, s.look.desk.with_alpha(alpha), 0.0, .Some(body)) }
+    let .Some(laid) = s.laid_out(i, now) else { return }
+    let alpha = alpha * s.cleared(s.tiles[i].id, now)
+    if alpha < 0.01 { return }
+    for o in laid.items { s.item(mut m, o, x, y, z, alpha, body) }
+    if l.now is .Some(n) && n.mark is .Asking && s.stamp_seat(i) is .Some(q) { return s.lamp_at(mut m, l.lamp, x + q.0 * z, top + q.1 * z, z, alpha, .None, x, y, ui.Rect { h: body.h + 400.0, ..body }, blud.alive.DESK.unit, 1.0, now) }
+    s.lamp_at(mut m, l.lamp, x + laid.x * z, y + laid.y * z, z, alpha, laid.line, x, y, if l.lamp.hops(now) { ui.Rect { h: body.h + 400.0, ..body } } else { body }, blud.alive.DESK.unit, 1.0, now)
+}
+
+pub fn blud.State.lamp_at(s: blud.State, mut m: Marks, l: blud.light.Lamp, x: f32, y: f32, z: f32, alpha: f32, line: Option<blud.light.Line>, ox: f32, oy: f32, body: ui.Rect, unit: f32, dim: f32, now: u64) {
+    let run: Option<blud.light.Line> = if line is .Some(n) { .Some(blud.light.Line { x: ox + n.x * z, y: oy + n.y * z, w: n.w * z, tall: n.tall * z, head: if n.head is .Some(h) { .Some(ox + h * z) } else { .None }, ..n }) } else { .None }
+    let brush = blud.light.Brush { x, y, unit: unit * z, scale: s.scene.inks.scale, alpha, dim, pale: s.look.theme is .Light, strip: if line is .Some(n) && n.tall < 16.0 { s.scene.inks.low } else { s.scene.inks.high }, line: run }
+    l.paint(brush, now) { r, cut =>
+        let room = body
+        if cut is .Some(c) {
+            let (x0, y0) = (std.num.max(c.x, body.x), std.num.max(c.y, body.y))
+            room = ui.Rect { x: x0, y: y0, w: std.num.min(c.x + c.w, body.x + body.w) - x0, h: std.num.min(c.y + c.h, body.y + body.h) - y0 }
+        }
+        if room.w > 0.0 && room.h > 0.0 { m.put(r, .Some(room)) }
+    }
+}
+
+priv fn blud.State.veil_reply(s: blud.State, mut m: Marks, i: u64, l: blud.alive.Live, x: f32, top: f32, from: f32, z: f32, alpha: f32, body: ui.Rect, now: u64) {
+    let .Some(k) = s.last_reply(i) else { return }
+    let b = s.tiles[i].flow.blocks[k]
+    let .Reply(page) = b.body else { return }
+    if page.lines.is_empty() || (l.pen.key != b.key && !l.short.is_active(now)) { return }
+    let (row, col) = if l.pen.writes() { reached(page, l.pen.at) } else { (page.lines.len() - 1, 1.0e6f32) }
+    let y = (b.face() + row).to_f32() * LINE
+    let kind = page.lines[row].kind
+    let ground = if kind is .Code { s.look.code } else { s.look.desk }
+    let left = blud.look.PAD + (if kind is .Code { blud.select.CODE } else { 0.0 })
+    let right = s.tiles[i].w - s.tiles[i].beside - (if kind is .Code { blud.look.PAD - 6.0 } else { 0.0 })
+    let cut = ui.Rect { x: left - 1.0, y, w: right - left + 1.0, h: LINE }
+    let items: Vec<blud.alive.Item> = []
+    if col < 1.0e5 { blud.alive.veil(mut items, ground, left + col * blud.select.CELL * page.scale(row), y, blud.select.CELL * page.scale(row), right, LINE, 7.0, cut) }
+    let end = (b.top + b.lines).to_f32() * LINE
+    let below = y + LINE + (if kind is .Code { 10.0 } else { 0.0 })
+    if end > below { items.push(blud.alive.Item { shape: .Box(0.0), at: ui.Rect { x: 0.0, y: below, w: s.tiles[i].w - s.tiles[i].beside, h: end - below }, ink: s.look.desk }) }
+    let dy = bent(s.pieces(s.tiles[i].id, now), y)
+    for o in items { s.item(mut m, o, x, top + (dy - from) * z, z, alpha, body) }
+}
+
+priv fn blud.State.light_cards(mut s: blud.State, now: u64) {
+    let calm = s.scene.world.calm
+    for i in 0..s.tiles.len() {
+        let id = s.tiles[i].id
+        if !(s.scene.world.want(id) is .Some(a) && !(a.kind is .Full | .Slim)) { continue }
+        let .Some(n) = s.session(s.tiles[i].session) else { continue }
+        if !(s.sessions[n].state() is .Working | .Held) { continue }
+        let g = blud.glance.of(s, s.sessions[n])
+        let key = card_key(id)
+        let since = s.lamps.since(key, g.words, g.since, s.now)
+        let secs: Option<f32> = if g.mark is .Running { .Some((s.now - since).to_f32() / 1000.0) } else { .None }
+        s.lamps.hold(key, blud.glance.want(s, g), secs, calm, now)
+    }
+}
+
+fn lane_key(sheet: u64, key: str) -> str { "lane $sheet $key" }
+
+priv fn lane_mark(s: blud.State, c: blud.lanes.Crew, l: blud.lanes.Lane) -> blud.light.Mark {
+    match l.state {
+        .Queued => .Queued
+        .Waiting => .Waiting
+        .Asking => .Asking
+        .Done => .Done
+        .Failed => .Failed
+        .Stopped => .Stopped
+        .Running => {
+            let thread = if l.node < c.nodes.len() { c.nodes[l.node].thread.clone() } else { "" }
+            let .Some(n) = s.session(thread) else { return .Ball }
+            let g = blud.glance.of(s, s.sessions[n])
+            if g.mark is .Running | .Done | .Off { .Ball } else { g.mark }
+        }
+    }
+}
+
+priv fn blud.State.light_lanes(mut s: blud.State, now: u64) {
+    let calm = s.scene.world.calm
+    let want: Vec<(str, blud.light.Mark)> = []
+    for c in s.crews {
+        if !c.open || !(s.scene.world.want(c.sheet) is .Some(_)) { continue }
+        for l in c.lanes { if !l.group && !l.gone { want.push((lane_key(c.sheet, l.key), lane_mark(s, c, l))) } }
+    }
+    for w in want { s.lamps.hold(w.0, blud.light.Want { mark: w.1 }, .None, calm, now) }
+}
+
+pub fn blud.State.row_lights(s: blud.State, runs: Vec<blud.glance.Run>, now: u64, mut out: Vec<ui.PaintRect>) {
+    if runs.is_empty() || s.scene.inks.scale == 0.0 { return }
+    let m = Marks { ox: 0.0, oy: 0.0, w: s.w, h: s.h }
+    for r in runs {
+        if r.lamp >= s.lamps.all.len() || r.view.w <= 0.0 { continue }
+        let line = blud.light.Line { x: r.x + 13.0, y: r.y + r.down, w: r.w, tall: blud.art.LOW }
+        s.lamp_at(mut m, s.lamps.all[r.lamp], r.x, r.y, 1.0, 1.0, .Some(line), 0.0, 0.0, r.view, blud.inbox.unit(), 0.92, now)
+    }
+    let Marks { all, .. } = move m
+    for r in all { out.push(r) }
+}

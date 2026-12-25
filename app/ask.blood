@@ -1,7 +1,7 @@
 namespace blud.ask
 
 const BEATS: u64 = 5
-const LINGER: u64 = 860_000_000
+const LINGER: u64 = 660_000_000
 const IDLE: u64 = 1_500_000_000
 
 @derive(Copy, Eq, Show)
@@ -71,7 +71,7 @@ pub enum Job {
     Report { thread: str, row: str, yes: bool, whole: bool }
     SignIn { thread: str, provider: str, server: str }
     SignedIn(u64)
-    Queue { thread: str, run: str, what: blud.queue.Do, other: str = "", text: str = "" }
+    Queue { thread: str, run: str, what: blud.queue.Do, other: str = "", text: str = "", files: Vec<blud.commands.File> = [], notes: Vec<blud.context.Record> = [] }
 }
 
 @derive(Eq, Show)
@@ -390,10 +390,13 @@ priv fn own(mut s: blud.State, i: u64, sent: Vec<str> = []) {
         if !kept.trim_view().is_empty() { s.tiles[i].draft = blud.composer.Draft { rev: s.tiles[i].draft.rev + 1, ..blud.composer.Draft.of(joined(kept, text)) } }
         return
     }
-    if was == "" { s.tiles[i].asking.kept = text } else { s.tiles[i].asking.texts.push((was, text)) }
+    if was == "" { s.tiles[i].asking.kept = text } else { s.tiles[i].asking.texts.push((was.clone(), text)) }
     let words = if want == "" { std.mem.take(mut s.tiles[i].asking.kept) } else { take(mut s.tiles[i].asking.texts, want) ?? seed(s, i, want) }
     s.tiles[i].draft = blud.composer.Draft { rev: s.tiles[i].draft.rev + 1, ..blud.composer.Draft.of(words) }
-    s.tiles[i].asking.owner = want
+    if was.starts_with("edit ") && was != "edit ${s.tiles[i].asking.edit}" { blud.attach.empty(mut s, "${s.tiles[i].session} $was", true) }
+    s.tiles[i].asking.owner = want.clone()
+    let desk = "${s.tiles[i].session} $want"
+    if want.starts_with("edit ") && blud.attach.shelf_of(s, desk) is .None { for q in s.tiles[i].thread.queue.clone() { if "edit ${q.run}" == want { blud.attach.lend(mut s, desk, q.files, q.notes, q.text) } } }
     s.tiles[i].asking.digit = 0
     s.tiles[i].asking.stray = false
 }
@@ -666,7 +669,7 @@ priv fn next(mut s: blud.State, i: u64) {
     }
     let home = s.tiles[i].session.clone()
     if blud.attach.blocked(mut s, home) { return }
-    if blud.attach.busy(s, home) { return gripe(mut s, i, "a picture is still being uploaded, try again in a moment") }
+    if blud.attach.busy(s, home) { return gripe(mut s, i, "a file is still being uploaded, try again in a moment") }
     let f = s.tiles[i].asking.front.clone()
     let on = question(s, i) is .Some(q) && q.custom
     let files = if on && blud.attach.shelf_of(s, home) is .Some(h) { blud.attach.files(h.shots) } else { [] }
@@ -697,6 +700,8 @@ const RUNS_ON: u64 = 900_000_000
 
 pub fn key(mut s: blud.State, i: u64, e: ui.InputEvent) -> bool {
     if s.tiles[i].asking.edit != "" && s.tiles[i].asking.owner.starts_with("edit ") && e.kind is .Key { key, .. } && key is .Escape {
+        let desk = blud.attach.desk_of(s.tiles[i])
+        blud.attach.empty(mut s, desk, false)
         s.tiles[i].asking.edit = ""
         own(mut s, i)
         let _ = s.tiles[i].asking.texts.pop() ?? ("", "")
@@ -740,6 +745,8 @@ priv fn toggle_off(mut s: blud.State, i: u64, n: u64) -> bool {
     true
 }
 
+pub fn takes_files(s: blud.State, i: u64) -> bool { if s.tiles[i].asking.owner == "" || s.tiles[i].asking.owner.starts_with("edit ") { true } else if question(s, i) is .Some(q) { q.custom } else { true } }
+
 pub fn typed(mut s: blud.State, i: u64) {
     s.tiles[i].asking.typed_at = std.num.max(s.scene.now, 1)
     if s.tiles[i].draft.is_blank() { s.tiles[i].asking.stray = false }
@@ -775,8 +782,9 @@ priv fn go_on(mut s: blud.State, i: u64) {
     let text = s.tiles[i].draft.take()
     let shots = blud.attach.lift(mut s, home)
     let files = blud.attach.files(shots)
+    let notes = blud.context.gather(s.notes, text)
     let ticket = s.expect(.Send(blud.attach.Parcel { home, text: text.clone(), shots }))
-    s.out.push(.Send { thread: c.to.clone(), text, steer: c.steer, ticket, files })
+    s.out.push(.Send { thread: c.to.clone(), text, steer: c.steer, ticket, files, notes })
     s.keep_draft(i)
 }
 
@@ -808,7 +816,18 @@ pub fn post(mut s: blud.State, i: u64, steer: bool) -> bool {
     if s.tiles[i].asking.owner.starts_with("edit ") {
         if s.tiles[i].asking.ticket != 0 { return true }
         let run = s.tiles[i].asking.edit.clone()
-        fire(mut s, i, .Queue { thread: s.tiles[i].session.clone(), run: run.clone(), what: .Edit, text: s.tiles[i].draft.full() }, .Edit(run))
+        let desk = blud.attach.desk_of(s.tiles[i])
+        if blud.attach.blocked(mut s, desk) { return true }
+        if blud.attach.busy(s, desk) {
+            blud.attach.wait(mut s, desk, steer)
+            return true
+        }
+        let text = s.tiles[i].draft.full()
+        let known = s.notes.clone()
+        for q in s.tiles[i].thread.queue { if q.run == run { known.append_cloned(q.notes) } }
+        let files = blud.attach.files(blud.attach.live(s, desk))
+        if s.tiles[i].draft.is_blank() && files.is_empty() { return true }
+        fire(mut s, i, .Queue { thread: s.tiles[i].session.clone(), run: run.clone(), what: .Edit, text: text.clone(), files, notes: blud.context.gather(known, text) }, .Edit(run))
         return true
     }
     let text = s.tiles[i].draft.full()
@@ -1254,7 +1273,7 @@ pub fn call(s: blud.State, job: Job) -> blud.commands.Call needs { std.sys.Rando
             }
             blud.commands.signed_in(f.thread, provider, server, address)
         }
-        .Queue { thread, run, what, other, text } => blud.queue.call(thread, run, what, other, text)?
+        .Queue { thread, run, what, other, text, files, notes } => blud.queue.call(thread, run, what, other, text, files, notes, blud.menu.next_model(s, thread))?
     }
 }
 

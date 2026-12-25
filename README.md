@@ -10,13 +10,16 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 
 - **You know who needs you.** The inbox on the left puts every request on top with a red stamp, and you can approve or answer it right there. Below are results you haven't read, with their first sentence, and what is being worked on right now. `Ctrl I` takes the keyboard there.
 - **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first.
+- **You can follow the work.** A light shows what the agent does right now, in words: thinking, running a command, paused, waiting for a limit to end. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
 - **You arrange it by hand.** Drag tiles, stack them, pull their edges. Slide along full-height columns, as in [niri](https://github.com/niri-wm/niri), or press `Alt V` for a free canvas. `Alt F` gives one session the whole window.
 - **You read what changed beside the session.** `Alt E` shows this session's changes, the last turn's or everything uncommitted. Click a line and what you say about it goes into your reply with its file and line. Commit, push, pull and open a pull request from the same place. A commit takes only what this session changed, unless you tick more, and says what it will do first.
 - **You see the whole crew.** `Alt G` opens a session's sub-agents inside it, one lane each over time. The one you pick is right below, to read, to answer and to talk to.
-- **Agents can show you things.** Pictures, films, diagrams and maths sit in the message that brings them. A page an agent publishes is live inside its session, and so is the browser it shares with you, which you can take over and give back.
+- **Agents can show you things.** Pictures, films, diagrams and maths sit in the message that brings them. A page an agent publishes is live inside its session, and so are the browser and the Android device it shares with you, which you can take over and give back.
 - **It's a real desktop app.** One small program, drawn on your GPU. A browser runs only while a page is on screen, shut off from your files, cookies and home network.
 
 <img src="docs/projects.webp" alt="Every project on one page, with what needs you, what is done and what is being worked on">
+
+<img src="docs/turn.webp" alt="A session while its agent runs the tests, with the newest output under the command">
 
 T3 Code still runs the agents, so you can close blud whenever you like and nothing stops. A message you send while the connection is down waits above the reply box and goes when it is back, also after a restart.
 
@@ -99,7 +102,9 @@ dist/blud
 | `Ctrl S` | Put what you wrote aside, or bring it back |
 | `Ctrl Shift E` | Open the project in your editor |
 | `Ctrl B` | Hide or show the inbox. In a narrow window, go between it and the session |
-| `Ctrl V` | Paste text or a picture |
+| `Ctrl V` | Paste text, a picture or files. A very long text becomes a file, `Ctrl Shift V` keeps it as text |
+| `Ctrl Shift U`, or drop them | Attach files |
+| `Ctrl R` | Reply to what you selected, or to the last answer |
 
 Swipe sideways to slide along the strip. A narrow window shows one session at a time, and swiping past the first one leads to the inbox. On the canvas, pinch or `Ctrl` and scroll to zoom. A click comes close to a session and `Escape` goes back out.
 
@@ -107,7 +112,7 @@ Swipe sideways to slide along the strip. A narrow window shows one session at a 
 
 ## Not there yet
 
-Linux only for now, and an Android app is being built. You can attach pictures but not other files. Pairing lasts 30 days, then you run `blud pair` again. It gives blud the rights of T3 Code's own window on this machine, such as changing settings and committing, but not the ones for remote access.
+Linux only for now, and an Android app is being built. Files are dropped on the window under Wayland only, and iOS simulators open in T3 Code. Pairing lasts 30 days, then you run `blud pair` again. It gives blud the rights of T3 Code's own window on this machine, such as changing settings and committing, but not the ones for remote access.
 
 ## Reading the code
 

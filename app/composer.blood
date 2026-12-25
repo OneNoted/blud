@@ -22,7 +22,7 @@ pub enum Unit { Cell, Word, Line }
 pub enum Run { None, Type, Rub, Cut }
 
 @derive(Eq, Show)
-pub enum Act { Nothing, Changed, Enter, Leave, Send, SendOther, Copy(str), Paste }
+pub enum Act { Nothing, Changed, Enter, Leave, Send, SendOther, Copy(str), Paste, PasteWords }
 
 @derive(Eq, Show)
 pub enum Verb {
@@ -40,6 +40,7 @@ pub enum Verb {
     Copy
     Cut
     Paste
+    PasteWords
     Press { clicks: u32, keep: bool }
     Drag
     Drop
@@ -56,7 +57,10 @@ pub struct Frame {
     pub hint: str = ""
     pub listing: bool = false
     pub tabs: bool = false
+    pub shut: bool = false
 }
+
+const SHUT: f32 = 30.0
 
 @derive(Copy, Eq, Show)
 pub struct Line {
@@ -307,12 +311,40 @@ pub fn Draft.name(mut d: Draft, path: str, link: str) -> str {
     }
 }
 
+priv fn unbroken(words: str) -> str { words.replace(" ", "\u{a0}").replace("[", "(").replace("]", ")") }
+
+pub fn Draft.token(mut d: Draft, words: str, link: str) -> str {
+    for r in d.refs { if r.link == link { return r.says.clone() } }
+    let says = "[${unbroken(words)}]"
+    let n: u64 = 2
+    while d.refs.any({ r => r.says == says }) {
+        says = "[${unbroken("$words $n")}]"
+        n += 1
+    }
+    d.refs.push(Ref { says: says.clone(), link: link.clone() })
+    says
+}
+
+priv fn chip(text: str, at: u64) -> Option<(str, u64)> {
+    if blud.context.chip_at(text, at) is .Some(c) { return .Some((blud.context.says(c.kind, c.label), c.to)) }
+    if blud.context.quote_at(text, at) is .Some(q) { return .Some((blud.context.says("quote", q.0), q.1)) }
+    .None
+}
+
 priv fn Draft.short(mut d: Draft, text: str) -> str {
     if !text.contains("](") { return text.clone() }
     let out = ""
     let from: u64 = 0
     let at: u64 = 0
     while at < text.len() {
+        if (text.byte(at) == '[' || text.byte(at) == '!') && chip(text, at) is .Some(c) {
+            out.push(text[from..at])
+            let link = text[at..c.1].clone()
+            out.push(d.token(c.0, link))
+            at = c.1
+            from = at
+            continue
+        }
         if text.byte(at) == '[' && blud.mention.path_at(text, at) is .Some(p) {
             out.push(text[from..at])
             let link = text[at..p.1].clone()
@@ -332,7 +364,8 @@ pub fn Draft.named(d: Draft) -> Vec<(u64, u64, u64)> {
     if d.refs.is_empty() { return out }
     let at: u64 = 0
     while at < d.text.len() {
-        if d.text.byte(at) != '@' || (at > 0 && class(d.text, std.text.prev_grapheme(d.text, at)) == 1) {
+        let sign = d.text.byte(at)
+        if sign != '[' && (sign != '@' || (at > 0 && class(d.text, std.text.prev_grapheme(d.text, at)) == 1)) {
             at += 1
             continue
         }
@@ -341,7 +374,7 @@ pub fn Draft.named(d: Draft) -> Vec<(u64, u64, u64)> {
             let r = d.refs[i]
             let end = at + r.says.len()
             if end > d.text.len() || !d.text.is_char_boundary(end) || d.text[at..end] != r.says { continue }
-            if end < d.text.len() && (class(d.text, end) == 1 || d.text.byte(end) == '/') { continue }
+            if sign == '@' && end < d.text.len() && (class(d.text, end) == 1 || d.text.byte(end) == '/') { continue }
             if best is .Some(b) && d.refs[b].says.len() >= r.says.len() { continue }
             best = .Some(i)
         }
@@ -367,6 +400,52 @@ pub fn Draft.full(d: Draft) -> str {
     }
     out.push(d.text[from..])
     out
+}
+
+pub fn Draft.chip_under(d: Draft, e: ui.InputEvent, f: Frame) -> Option<str> {
+    if d.refs.is_empty() || !f.focused { return .None }
+    let p = plan(d, f)
+    let row = ((e.y - ENDS + p.top) / LINE).floor()
+    if row < 0.0 || row >= p.lines.len().to_f32() { return .None }
+    let line = p.lines[row.to_u64()]
+    let x = (e.x - SIDES) / CELL
+    if x < 0.0 || x >= line.cells.to_f32() { return .None }
+    let at = under(p.text, line, x)
+    for n in d.named() { if d.text.byte(n.0) == '[' && at >= n.0 && at < n.1 { return .Some(d.refs[n.2].link.clone()) } }
+    .None
+}
+
+pub fn Draft.has(d: Draft, id: str) -> bool {
+    let mark = "/$id)"
+    for r in d.refs { if r.link.contains(mark) && d.text.contains(r.says) { return true } }
+    false
+}
+
+priv fn joint(text: str, at: u64) -> str {
+    if at == 0 { return "" }
+    let line = text[std.text.rskip_bytes(text, at) { b => b != '\n' }..at].trim()
+    if line.starts_with("```") && line.replace("`", "") == "" { return "\n" }
+    if class(text, std.text.prev_grapheme(text, at)) == 0 { "" } else { " " }
+}
+
+pub fn Draft.weave(mut d: Draft, words: str, link: str) {
+    let (from, to) = d.range()
+    d.preedit = ""
+    d.preedit_caret = 0
+    let says = "${joint(d.text, from)}${d.token(words, link)} "
+    d.replace(from, if to < d.text.len() && d.text.byte(to) == ' ' { to + 1 } else { to }, says, .None, 0)
+}
+
+pub fn Draft.unweave(mut d: Draft, id: str) {
+    let mark = "/$id)"
+    loop {
+        let .Some(n) = d.named().find_index({ n => d.refs[n.2].link.contains(mark) }) else { return }
+        let one = d.named()[n]
+        let from = one.0
+        let to = one.1
+        if to < d.text.len() && d.text.byte(to) == ' ' { to += 1 } else if from > 0 && d.text.byte(from - 1) == ' ' { from -= 1 }
+        d.replace(from, to, "", .None, 0)
+    }
 }
 
 pub fn Draft.is_blank(d: Draft) -> bool { d.text.trim_view().is_empty() }
@@ -430,7 +509,7 @@ priv fn caret_x(p: Plan, f: Frame) -> f32 {
     std.num.min(cells_to(p.text, p.lines[p.row], p.caret), cols(f)).to_f32() * CELL
 }
 
-pub fn Draft.height(d: Draft, f: Frame) -> f32 { if f.focused { plan(d, f).height(f) } else { LINE + ENDS * 2.0 } }
+pub fn Draft.height(d: Draft, f: Frame) -> f32 { if f.shut { SHUT } else if f.focused { plan(d, f).height(f) } else { LINE + ENDS * 2.0 } }
 
 pub fn Draft.caret_box(d: Draft, f: Frame) -> ui.Rect {
     let p = plan(d, f)
@@ -501,6 +580,12 @@ pub fn Draft.write(mut d: Draft, text: str) {
     d.replace(from, to, clean(text), .None, 0)
 }
 
+pub fn Draft.pour(mut d: Draft, text: str) {
+    let (from, to) = d.range()
+    let next = d.short(clean(text))
+    d.exchange(from, to, next)
+}
+
 pub fn Draft.exchange(mut d: Draft, from: u64, to: u64, text: str) {
     d.preedit = ""
     d.preedit_caret = 0
@@ -533,6 +618,8 @@ pub fn Draft.redo(mut d: Draft) {
 
 priv fn Draft.toward(d: Draft, way: Way) -> u64 {
     let at = d.caret
+    if way is .Left | .WordLeft { for n in d.named() { if n.1 == at { return n.0 } } }
+    if way is .Right | .WordRight { for n in d.named() { if n.0 == at { return n.1 } } }
     match way {
         .Left => if at == 0 { 0 } else { std.text.prev_grapheme(d.text, at) }
         .Right => if at == d.text.len() { at } else { std.text.next_grapheme(d.text, at) }
@@ -665,7 +752,8 @@ priv fn chord(key: ui.KeyIn, m: ui.Mods) -> Option<Verb> {
 
 priv fn letter(ch: u32, shift: bool) -> Option<Verb> {
     match ch {
-        'v' => .Some(.Paste)
+        'V' => .Some(.PasteWords)
+        'v' => .Some(if shift { .PasteWords } else { .Paste })
         'z' => .Some(if shift { .Redo } else { .Undo })
         'a' if !shift => .Some(.All)
         'c' if !shift => .Some(.Copy)
@@ -701,7 +789,7 @@ pub fn Draft.verb(d: Draft, e: ui.InputEvent, f: Frame) -> Option<Verb> {
         .Down { button, clicks } => if button is .Left && bare(e.mods) { .Some(.Press { clicks, keep: e.mods.shift }) } else { .None }
         .Move => if d.grab is .Some(_) { .Some(.Drag) } else { .None }
         .Up { .. } | .Cancel => if d.grab is .Some(_) { .Some(.Drop) } else { .None }
-        _ => if f.focused { d.typed(e, f) } else { .None }
+        _ => if f.shut { if e.kind is .Key { key, .. } && key is .Escape && bare(e.mods) { .Some(.Leave) } else { .None } } else if f.focused { d.typed(e, f) } else { .None }
     }
 }
 
@@ -712,6 +800,7 @@ priv fn Draft.perform(mut d: Draft, verb: Verb, e: ui.InputEvent, f: Frame) -> A
         .Send => return if d.is_blank() { .Nothing } else { .Send }
         .SendOther => return if d.is_blank() { .Nothing } else { .SendOther }
         .Paste => return .Paste
+        .PasteWords => return .PasteWords
         .Copy => return .Copy(d.selected())
         .Leave => {
             d.grab = .None
@@ -799,6 +888,11 @@ priv fn paint_note<E: ui.Easel>(mut v: E, look: blud.look.Look, f: Frame, y: f32
     })
 }
 
+priv fn paint_shut<E: ui.Easel>(mut v: E, look: blud.look.Look, f: Frame) {
+    let _ = v.paint_text(ui.tokens.fit(f.placeholder, std.num.max((f.beside() / NOTE_CELL).floor(), 1.0).to_u64(), .Right), ui.PaintText { at: ui.Rect { x: 6.0, y: 4.0, w: f.width, h: LINE }, color: look.quiet, font: ui.Font { size_pt: 13.0, face: blud.look.SIDE } })
+    let _ = v.paint_text(f.hint, ui.PaintText { at: ui.Rect { x: 0.0, y: 4.0, w: f.width - 6.0, h: LINE }, color: look.faint, font: ui.Font { size_pt: 13.0, face: blud.look.SIDE, align: .Right } })
+}
+
 priv fn paint_glance<E: ui.Easel>(mut v: E, d: Draft, look: blud.look.Look, f: Frame) {
     let empty = d.text == ""
     let noted = f.hint != "" && f.beside() >= LEAST
@@ -815,7 +909,13 @@ priv fn paint_rows<E: ui.Easel>(mut v: E, d: Draft, p: Plan, look: blud.look.Loo
     let end = std.num.min(first + p.rows + (if p.top % LINE == 0.0 { 0 } else { 1 }), p.lines.len())
     let tint = look.picked()
     let marks = blud.mention.marks(p.text)
-    if d.preedit == "" { for n in d.named() { marks.push((n.0, n.1)) } }
+    let tokens: Vec<(u64, u64)> = []
+    if d.preedit == "" {
+        for n in d.named() {
+            marks.push((n.0, n.1))
+            if d.text.byte(n.0) == '[' { tokens.push((n.0, n.1)) }
+        }
+    }
     marks.sort_by { a, b => a.0.cmp(b.0) }
     for i in first..end {
         let line = p.lines[i]
@@ -837,7 +937,14 @@ priv fn paint_rows<E: ui.Easel>(mut v: E, d: Draft, p: Plan, look: blud.look.Loo
             if m.1 <= at || m.0 >= line.to { continue }
             let (a, b) = (std.num.max(m.0, at), std.num.min(m.1, line.to))
             if a > at { paint_line(mut v, p.text, Line { from: at, to: a, ..line }, 2.0 + cells_to(p.text, line, at).to_f32() * CELL, y, look.text) }
-            paint_line(mut v, p.text, Line { from: a, to: b, ..line }, 2.0 + cells_to(p.text, line, a).to_f32() * CELL, y, look.literal)
+            let x = 2.0 + cells_to(p.text, line, a).to_f32() * CELL
+            if tokens.contains(m) {
+                let ends = 2.0 + cells_to(p.text, line, b).to_f32() * CELL
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + (if a == m.0 { 3.0 } else { 0.0 }), y: y + 1.0, w: ends - x - (if a == m.0 { 3.0 } else { 0.0 }) - (if b == m.1 { 3.0 } else { 0.0 }), h: LINE - 2.0 }, fill: look.selected, radius: blud.look.RADIUS })
+                let first = if a == m.0 { a + 1 } else { a }
+                let last = if b == m.1 { b - 1 } else { b }
+                if last > first { paint_line(mut v, p.text, Line { from: first, to: last, ..line }, 2.0 + cells_to(p.text, line, first).to_f32() * CELL, y, look.literal) }
+            } else { paint_line(mut v, p.text, Line { from: a, to: b, ..line }, x, y, look.literal) }
             at = b
         }
         if at < line.to || marks.is_empty() { paint_line(mut v, p.text, Line { from: at, ..line }, 2.0 + cells_to(p.text, line, at).to_f32() * CELL, y, look.text) }
@@ -858,6 +965,12 @@ priv fn paint_thumb<E: ui.Easel>(mut v: E, p: Plan, look: blud.look.Look, f: Fra
 }
 
 pub fn Draft.print(d: Draft, mut p: ui.Picture, look: blud.look.Look, f: Frame, x: f32, y: f32) {
+    if f.shut {
+        p.shift(x, y)
+        paint_shut(mut p, look, f)
+        p.shift(0.0 - x, 0.0 - y)
+        return
+    }
     let made = plan(d, f)
     p.shift(x, y)
     if f.hint != "" { paint_note(mut p, look, f, made.height(f) - ENDS - LINE) }
@@ -869,6 +982,12 @@ pub fn Draft.print(d: Draft, mut p: ui.Picture, look: blud.look.Look, f: Frame, 
 pub fn listens(e: ui.InputEvent) -> bool { e.kind is .Key { key, .. } && key is .Tab | .PageUp | .PageDown && !e.mods.shift }
 
 pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, d: Draft, look: blud.look.Look, f: Frame, send: (move ui.InputEvent) -> ui.Reply<Msg>) {
+    if f.shut {
+        v.stack(key, ui.Box { w: .Fixed(f.width), h: .Fixed(SHUT) }) { mut v => paint_shut(mut v, look, f) }
+        v.on_input() { move e => send(move e) }
+        v.tab_stop()
+        return
+    }
     let p = if f.focused { plan(d, f) } else { plan(Draft {}, f) }
     let tall = p.height(f)
     let style = v.style(ui.Style { bg: .Some(look.raised), radius: blud.look.RADIUS, clip_children: true, pad: ui.Insets { left: SIDES - 2.0, top: ENDS } })
@@ -884,6 +1003,7 @@ pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, d: Draft, look: blud.look.Look, 
             paint_glance(mut v, d, look, f)
         }
     }
-    v.on_input() { move e => if d.verb(e, f) is .Some(_) || e.kind is .Wheel { .. } | .Move | .Leave || (f.listing && listens(e)) || (f.tabs && e.kind is .Key { key, .. } && key is .Tab) { send(move e) } else { .Pass } }
+    v.on_input() { move e => if d.verb(e, f) is .Some(_) || e.kind is .Wheel { .. } | .Move | .Leave || (f.listing && listens(e)) || (e.kind is .Key { key, .. } && key is .Tab && (f.tabs || e.mods.shift)) { send(move e) } else { .Pass } }
+    v.tab_stop()
 }
 

@@ -21,20 +21,38 @@ pub enum Delivery { Auto, Queue, Steer }
 @derive(Copy, Eq, Show)
 pub enum Decision { Accept, AcceptForSession, AcceptAlways, Decline, Cancel }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub enum Value { Text(str), Flag(bool) }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Choice {
     pub id: str
     pub value: Value
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Selection {
     pub instance: str
     pub model: str
     pub options: Vec<Choice> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Taste {
+    pub last: Option<Selection> = .None
+    pub each: Vec<Selection> = []
+}
+
+pub fn Taste.note(mut t: Taste, s: Selection) {
+    t.last = .Some(s.clone())
+    t.each.retain { x => x.instance != s.instance || x.model != s.model }
+    t.each.push(s.clone())
+    if t.each.len() > 40 { let _ = t.each.try_remove(0) }
+}
+
+pub fn Taste.recall(t: Taste, instance: str, model: str) -> Selection {
+    for x in t.each { if x.instance == instance && x.model == model { return x.clone() } }
+    Selection { instance: instance.clone(), model: model.clone() }
 }
 
 @derive(Eq, Show)
@@ -50,6 +68,9 @@ pub struct File {
     pub name: str
     pub mime: str
     pub bytes: u64
+    pub paper: bool = false
+    pub pasted: bool = false
+    pub chip: str = ""
 }
 
 @derive(Eq, Show)
@@ -62,7 +83,9 @@ pub struct Launch {
     pub runtime: Runtime
     pub mode: Mode = .Build
     pub place: Place = .Root
+    pub branch: str = ""
     pub files: Vec<File> = []
+    pub notes: Vec<blud.context.Record> = []
 }
 
 @derive(Eq, Show)
@@ -75,6 +98,9 @@ pub struct Message {
     pub files: Vec<File> = []
     pub plan: str = ""
     pub fresh: bool = false
+    pub notes: Vec<blud.context.Record> = []
+    pub resume: str = ""
+    pub squeeze: bool = false
 }
 
 @derive(Eq, Show)
@@ -84,7 +110,9 @@ pub enum Act {
     Fork { from: str, to: str, run: str, title: str }
     Side { from: str, to: str }
     Unused(str)
+    Recover { thread: str, run: str, reset: str, goes: Option<bool> }
     Unwatch { thread: str, host: str, repository: str, number: u64 }
+    Squeeze { thread: str, model: Option<Selection> }
 }
 
 @derive(Eq, Show)
@@ -208,9 +236,18 @@ priv fn worded(text: str, files: Vec<File>) -> str {
     if clean.is_empty() && !files.is_empty() { BARE } else { clean }
 }
 
-priv fn seed(text: str, files: Vec<File>) -> str {
-    if !text.trim_view().is_empty() || files.is_empty() { return title(text) }
-    if files.len() == 1 { "Attached image" } else { "Attached images" }
+priv fn pictured(n: u64) -> str { if n == 1 { "Attached image" } else { "Attached images" } }
+
+pub fn seed(text: str, files: Vec<File>, notes: Vec<blud.context.Record> = []) -> str {
+    let plain = blud.context.plain(text)
+    if !plain.trim_view().is_empty() { return title(plain) }
+    let shown = blud.context.pictures(text)
+    if shown > 0 { return pictured(shown) }
+    let n: u64 = 0
+    for f in files { if !f.paper { n += 1 } }
+    if n > 0 { return pictured(n) }
+    if !files.is_empty() { return title("File: ${files[0].name}") }
+    if notes.is_empty() { title("") } else { title(notes[0].label) }
 }
 
 priv fn read(tag: str, body: (mut std.json.Writer) -> ()) -> Call {
@@ -255,10 +292,13 @@ priv fn put_model(mut w: std.json.Writer, s: Selection) {
     }
 }
 
-priv fn put_place(mut w: std.json.Writer, p: Place) {
+priv fn put_place(mut w: std.json.Writer, p: Place, on: str) {
     w.field_object("workspaceStrategy") { mut w =>
         match p {
-            .Root => w.field_str("type", "root")
+            .Root => {
+                w.field_str("type", "root")
+                if on != "" { w.field_str("branch", on) }
+            }
             .NewTree { base, fetch, branch } => {
                 w.field_str("type", "worktree")
                 if !branch.is_empty() { w.field_str("branch", branch) }
@@ -282,12 +322,36 @@ priv fn put_files_as(mut w: std.json.Writer, name: str, files: Vec<File>) {
     w.field_array(name) { mut w =>
         for f in files {
             w.object { mut w =>
-                w.field_str("type", "image")
+                w.field_str("type", if f.paper { "file" } else { "image" })
                 w.field_str("id", f.id)
                 w.field_str("name", f.name)
                 w.field_str("mimeType", f.mime)
                 w.field_u64("sizeBytes", f.bytes)
+                if f.pasted { w.field_object("source") { mut w => w.field_str("_tag", "pasted-text") } }
             }
+        }
+    }
+}
+
+priv fn put_attachment(mut w: std.json.Writer, f: File) {
+    let kind = if f.paper { "file" } else { "image" }
+    w.field_u64("version", 1)
+    w.field_str("contextId", if f.chip == "" { blud.context.id_for(kind, f.id) } else { f.chip })
+    w.field_str("label", blud.context.named(f.name, kind))
+    w.field_str("attachmentId", f.id)
+    w.field_str("name", f.name)
+    w.field_str("mimeType", f.mime)
+    w.field_u64("sizeBytes", f.bytes)
+    w.field_str("kind", kind)
+}
+
+priv fn put_context(mut w: std.json.Writer, notes: Vec<blud.context.Record>, files: Vec<File>, always: bool = false) {
+    if notes.is_empty() && files.is_empty() && !always { return }
+    w.field_object("context") { mut w =>
+        w.field_u64("version", 1)
+        w.field_array("records") { mut w =>
+            for n in notes { blud.context.put(mut w, n) }
+            for f in files { w.object { mut w => put_attachment(mut w, f) } }
         }
     }
 }
@@ -334,15 +398,16 @@ pub fn launch(l: Launch) -> Call needs { std.sys.Random } fails { std.os.Errno }
         w.field_str("creationSource", "web")
         w.field_str("threadId", l.thread)
         w.field_str("projectId", l.project)
-        w.field_str("title", seed(l.prompt, l.files))
+        w.field_str("title", seed(l.prompt, l.files, l.notes))
         w.field_bool("generateTitle", true)
         put_model(mut w, l.model)
         w.field_str("runtimeMode", l.runtime.wire())
         w.field_str("interactionMode", l.mode.wire())
-        put_place(mut w, l.place)
+        put_place(mut w, l.place, l.branch)
         w.field_object("initialMessage") { mut w =>
             w.field_str("messageId", l.message)
             w.field_str("text", text)
+            put_context(mut w, l.notes, l.files)
             put_files(mut w, l.files)
         }
     }
@@ -355,13 +420,30 @@ pub fn send(m: Message) -> Call needs { std.sys.Random } fails { std.os.Errno } 
         w.field_str("creationSource", "web")
         w.field_str("messageId", m.id)
         w.field_str("text", worded(m.text, m.files))
+        put_context(mut w, m.notes, m.files)
         put_files(mut w, m.files)
-        w.field_str("titleSeed", seed(m.text, m.files))
+        if m.resume != "" { w.field_str("manualContinuationOfRunId", m.resume) }
+        if m.squeeze { w.field_str("idleCompaction", "onReturn") }
+        if m.resume == "" && !m.squeeze { w.field_str("titleSeed", seed(m.text, m.files, m.notes)) }
         if m.model is .Some(s) { put_model(mut w, s) }
         if m.fresh { w.field_bool("freshContext", true) }
         if m.plan != "" { put_plan(mut w, m.thread, m.plan) }
-        put_start(mut w, m.delivery)
+        if m.resume == "" { put_start(mut w, m.delivery) } else { w.field_object("dispatchMode") { mut w => w.field_str("type", "start_immediately") } }
     }?
+}
+
+pub fn recover(thread: str, run: str, reset: str, goes: Option<bool>) -> Call needs { std.sys.Random } fails { std.os.Errno } {
+    command("thread.metadata.update", thread) { mut w =>
+        put_recovery(mut w, run, reset, goes)
+    }?
+}
+
+priv fn put_recovery(mut w: std.json.Writer, run: str, reset: str, goes: Option<bool>) {
+    w.field_object("limitRecovery") { mut w =>
+        w.field_str("runId", run)
+        w.field_str("resetAt", reset)
+        if goes is .Some(on) { w.field_bool("autoResume", on) } else { w.field_bool("snooze", true) }
+    }
 }
 
 pub fn stop(thread: str) -> Call needs { std.sys.Random } fails { std.os.Errno } { simple("thread.stop", thread)? }
@@ -498,7 +580,9 @@ pub fn Act.call(a: Act) -> Call needs { std.sys.Random } fails { std.os.Errno } 
         .Fork { from, to, run, title } => fork_run(from, to, run, title)?
         .Side { from, to } => fork_side(from, to)?
         .Unused(thread) => drop_unused(thread)?
+        .Recover { thread, run, reset, goes } => recover(thread, run, reset, goes)?
         .Unwatch { thread, host, repository, number } => unwatch(thread, host, repository, number)?
+        .Squeeze { thread, model } => send(Message { thread: thread.clone(), id: new_id()?, text: "/compact", model: model.clone(), squeeze: true })?
     }
 }
 
@@ -637,6 +721,8 @@ pub fn make_branch(folder: str, name: str) -> Call {
 
 pub fn cancel_setup(thread: str) -> Call { read("worktreeSetup.cancel") { mut w => w.field_str("threadId", thread) } }
 
+pub fn watch_guess(thread: str) -> Call { read("orchestration.subscribePromptSuggestion") { mut w => w.field_str("threadId", thread) } }
+
 pub fn watch_setup(thread: str) -> Call {
     read("subscribeWorktreeSetup") { mut w =>
         w.field_str("threadId", thread)
@@ -694,9 +780,9 @@ pub fn turn_item(thread: str, item: str) -> Call {
     }
 }
 
-pub fn upload(name: str, mime: str, bytes: u64) -> Call {
+pub fn upload(name: str, mime: str, bytes: u64, paper: bool = false) -> Call {
     read("attachments.createUploadUrl") { mut w =>
-        w.field_str("type", "image")
+        w.field_str("type", if paper { "file" } else { "image" })
         w.field_str("name", name)
         w.field_str("mimeType", mime)
         w.field_u64("sizeBytes", bytes)
@@ -766,6 +852,59 @@ pub struct Control {
     pub note: str = ""
     pub picks: Vec<Pick> = []
     pub value: Value = .Flag(false)
+    pub spoken: Vec<Pick> = []
+}
+
+pub const HARD: str = "ultrathink"
+const LEAD: str = "Ultrathink:"
+
+pub fn Model.speaks(m: Model) -> bool {
+    for c in m.controls { if c.value is .Text(_) { return c.spoken.any { p => p.id == HARD } } }
+    false
+}
+
+priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn lead(text: str) -> u64 {
+    if text.len() < LEAD.len() { return 0 }
+    for i in 0..LEAD.len() { if small(text.byte(i)) != small(LEAD.byte(i)) { return 0 } }
+    std.text.skip_bytes(text, LEAD.len()) { b => b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+}
+
+priv fn wordy(b: u8) -> bool { b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') }
+
+pub fn urges(text: str) -> bool {
+    let low = std.text.lower(text)
+    let from: u64 = 0
+    while low[from..].contains(HARD) {
+        let at = from + (low[from..].find(HARD) ?? 0)
+        let end = at + HARD.len()
+        if (at == 0 || !wordy(low.byte(at - 1))) && (end == low.len() || !wordy(low.byte(end))) { return true }
+        from = end
+    }
+    false
+}
+
+priv fn orders(text: str) -> bool {
+    if !text.starts_with("/") { return false }
+    let end = std.text.skip_bytes(text, 1) { b => b != ' ' && b != '\n' && b != '\t' && b != '\r' && b != '/' }
+    end > 1 && (end == text.len() || text.byte(end) != '/')
+}
+
+pub fn eased(text: str) -> str { text[lead(text)..].clone() }
+
+pub fn urged(text: str) -> str {
+    let all = text.trim()
+    if all == "" || all.starts_with(LEAD) || orders(all) { return text.clone() }
+    "$LEAD\n$text"
+}
+
+pub fn Model.wants(m: Model, s: Selection) -> bool {
+    for c in m.controls {
+        let at = s.option(c.id) ?? c.value.clone()
+        if at is .Text(id) && id == HARD && c.spoken.any({ p => p.id == id }) { return true }
+    }
+    false
 }
 
 @derive(Eq, Show)
@@ -888,7 +1027,10 @@ priv fn read_control(c: std.json.Cursor) -> Option<Control> fails { std.json.Bad
     let each = c.field("options")?
     while each.next_elem()? is .Some(o) {
         let p = Pick { id: o.str_or("id", "")?, label: o.str_or("label", "")?, note: o.str_or("description", "")? }
-        if typed.contains(p.id) { continue }
+        if typed.contains(p.id) {
+            out.spoken.push(p)
+            continue
+        }
         if now.is_empty() && o.bool_or("isDefault", false)? { now = p.id.clone() }
         out.picks.push(p)
     }

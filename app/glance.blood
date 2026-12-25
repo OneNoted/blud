@@ -1,0 +1,126 @@
+namespace blud.glance
+
+const LINGER: i64 = 600
+
+@derive(Eq, Show)
+pub struct Glance {
+    pub mark: blud.light.Mark = .Off
+    pub words: str = ""
+    pub since: i64 = 0
+}
+
+pub struct Lamps {
+    pub all: Vec<blud.light.Lamp> = []
+    begun: Map<str, (str, i64)> = Map.new()
+}
+
+pub fn Lamps.new() -> Lamps { Lamps {} }
+
+@derive(Copy)
+pub struct Run {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub down: f32
+    pub view: ui.Rect
+    pub lamp: u64
+}
+
+pub fn Lamps.at(l: Lamps, key: str) -> Option<u64> { l.all.find_index { a => a.key == key } }
+
+pub fn Lamps.since(mut l: Lamps, key: str, words: str, given: i64, now: i64) -> i64 {
+    if given > 0 { return given }
+    if l.begun.get_cloned_str(key) is .Some(b) && b.0 == words { return b.1 }
+    l.begun.insert(key.clone(), (words.clone(), now))
+    now
+}
+
+pub fn Lamps.hold(mut l: Lamps, key: str, w: blud.light.Want, secs: Option<f32>, calm: bool, now: u64) {
+    let i = l.at(key) ?? {
+        l.all.push(blud.light.Lamp.new(key, blud.ink.salt(key)))
+        l.all.len() - 1
+    }
+    l.all[i].used = true
+    l.all[i].calm = calm
+    let out = w.mark is .Running && secs is .Some(t) && t >= 1.0
+    let want = if out || (l.all[i].on_line() && w.mark is .Running) { blud.light.Want { mark: .Ball, ..w } } else { w }
+    l.all[i].turn(want, now)
+    l.all[i].go(out, secs ?? 0.0, now)
+}
+
+pub fn Lamps.begin(mut l: Lamps) { for a in mut l.all { a.used = false } }
+
+pub fn Lamps.end(mut l: Lamps) {
+    l.all.retain { a => a.used }
+    if l.begun.len() > 200 { l.begun = Map.new() }
+}
+
+pub fn of(s: blud.State, x: blud.session.Session) -> Glance {
+    let state = x.mine()
+    match state {
+        .Fresh | .Seen if !(x.run is .Failed) => return Glance { mark: .Done }
+        .Failed | .Seen => return Glance { mark: .Failed }
+        .Limited => return Glance { mark: .Limited, since: x.resets_at }
+        .Quiet => return if blud.mark.paused(s, x) { Glance { mark: .Paused, words: was_doing(s, x) } } else { Glance { mark: if x.run is .Interrupted | .Cancelled { .Stopped } else { .Off } } }
+        .Needs(_) if x.own() is .Some(_) => return Glance { mark: .Asking }
+        _ => {}
+    }
+    if blud.peek.open(s, x.id) is .Some(i) && blud.turn.of(s.tiles[i].thread, x, s.now, s.offset) is .Some(n) {
+        if n.over { return Glance { mark: n.mark, words: std.text.join([w.0.clone() for w in blud.alive.words_of(n)], " ") } }
+        let said = if n.mark is .Asking { "" } else { std.text.join([w.0.clone() for w in blud.alive.words_of(n)], " ") }
+        return Glance { mark: n.mark, words: if n.mark is .Writing { "writing" } else { said }, since: n.since }
+    }
+    let others = blud.turn.waits(blud.thread.Thread.new(x.id), x)
+    let agents = if x.agents == 1 { "1 agent" } else { "${x.agents} agents" }
+    if state is .Held { return Glance { mark: .Waiting, words: if others != "" { "waiting for $others" } else if x.agents > 0 { "waiting for $agents" } else { "waiting for something it started" } } }
+    let g = blud.peek.gist(s, x.id) ?? blud.thread.Gist {}
+    if g.speaks && g.last != "" { return Glance { mark: .Writing, words: blud.peek.last_sentence(g.last) } }
+    if g.sets { return Glance { mark: .Starting, words: g.step.clone() } }
+    if g.step != "" && !(g.over && s.now >= g.ended + LINGER) { return Glance { mark: .Running, words: if g.ran { "running ${g.step}" } else { g.step.clone() } } }
+    if x.live is .Some(r) && r is .Preparing | .Starting { return Glance { mark: .Starting, words: "starting ${blud.turn.who(x.instance)}" } }
+    Glance { mark: .Thinking, words: if g.known { "thinking" } else { "working" } }
+}
+
+priv fn was_doing(s: blud.State, x: blud.session.Session) -> str {
+    if blud.peek.open(s, x.id) is .Some(i) && blud.turn.of(s.tiles[i].thread, x, s.now, s.offset) is .Some(n) && n.mark is .Paused && n.thing != "" { return "paused, ${n.thing}" }
+    "paused"
+}
+
+pub fn want(s: blud.State, g: Glance) -> blud.light.Want {
+    let minute = if g.mark is .Limited && g.since > 0 { ((g.since + s.offset) % blud.clock.DAY / blud.clock.MINUTE).to_f32() } else { 0.0 }
+    blud.light.Want { mark: g.mark, part: if g.mark is .Starting { 0.25 } else { 1.0 }, minute }
+}
+
+test "a list says what an agent does now, not what it did first" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), now: 100_000 }
+    let x = blud.session.Session { id: "a", run: .Running, live: .Some(.Running), instance: "codex" }
+    assert of(s, x).words == "working"
+    blud.peek.put(mut s, "a", blud.thread.Gist { known: true, step: "getting its folder ready", sets: true })
+    assert of(s, x).mark is .Starting
+    blud.peek.put(mut s, "a", blud.thread.Gist { known: true, step: "ls src", ran: true, over: true, ended: 99_900 })
+    assert of(s, x) == Glance { mark: .Running, words: "running ls src" }
+    s.now += 2000
+    assert of(s, x) == Glance { mark: .Thinking, words: "thinking" }
+}
+
+test "a light belongs to its row and leaves with it" {
+    let l = Lamps.new()
+    l.begin()
+    l.hold("a", blud.light.Want { mark: .Running }, .Some(0.4), false, 1_000)
+    l.hold("b", blud.light.Want { mark: .Done }, .None, false, 1_000)
+    l.end()
+    assert l.all.len() == 2 && !l.all[0].on_line() && l.all[0].want.mark is .Running
+    l.begin()
+    l.hold("a", blud.light.Want { mark: .Running }, .Some(1.4), false, 2_000)
+    l.end()
+    assert l.all.len() == 1 && l.all[0].on_line() && l.all[0].want.mark is .Ball
+    l.begin()
+    l.hold("a", blud.light.Want { mark: .Done }, .None, false, 3_000)
+    assert !l.all[0].on_line() && l.all[0].want.mark is .Done
+}
+
+test "a step that was only heard of is timed from when it was first seen" {
+    let l = Lamps.new()
+    assert l.since("a", "bun test", 0, 500) == 500 && l.since("a", "bun test", 0, 900) == 500
+    assert l.since("a", "bun lint", 0, 900) == 900 && l.since("a", "bun lint", 40, 900) == 40
+}

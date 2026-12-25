@@ -1,0 +1,561 @@
+namespace blud.context
+
+pub const HEAD: str = "t3-context://v1/"
+const QUOTE: str = "[Assistant quote](t3-citation://v1/"
+const QUOTED: u64 = 8_000
+const AROUND: u64 = 32
+const OPENING: u64 = 300
+const NAMED: u64 = 200
+const PREVIEW: u64 = 64
+const SHOWN: u64 = 34
+const SHORT: u64 = 2_048
+const LINES: u64 = 64_000
+const REMARK: u64 = 16_000
+const DIFF: u64 = 32_000
+const COMMENT: u64 = 8_000
+const ELEMENT: u64 = 4_000
+const MANY: u64 = 200
+const CUT: str = "\n… truncated …"
+
+@derive(Eq, Show, std.Json)
+pub struct Record { pub kind: str, pub id: str, pub label: str, pub body: str = "{}" }
+
+@derive(Eq, Show)
+pub struct Chip { pub kind: str, pub id: str, pub label: str, pub from: u64, pub to: u64 }
+
+@derive(Eq, Show)
+pub struct Passage { pub text: str, pub start: u64, pub end: u64, pub prefix: str, pub suffix: str }
+
+@derive(Eq, Show)
+pub struct Place { pub machine: str, pub thread: str, pub message: str }
+
+@derive(Eq, Show)
+pub struct Helper { pub thread: str, pub title: str, pub machine: str = "" }
+
+@derive(Eq, Show)
+pub struct Remark {
+    pub section: str
+    pub title: str
+    pub path: str
+    pub from: u64
+    pub to: u64
+    pub range: str
+    pub text: str
+    pub diff: str
+    pub fence: str = "diff"
+}
+
+@derive(Eq, Show)
+pub struct Element {
+    pub id: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub tag: str = ""
+    pub selector: str = ""
+    pub html: str = ""
+    pub component: str = ""
+    pub from: str = ""
+    pub file: str = ""
+    pub line: Option<u64> = .None
+    pub column: Option<u64> = .None
+    pub styles: str = ""
+}
+
+pub fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+priv fn between(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    for c in s.chars() {
+        let next = at + (if c > 0xffff { 2 } else { 1 })
+        if at >= from && next <= to { out.push(std.text.from_scalar(c)) }
+        at = next
+        if at >= to { break }
+    }
+    out
+}
+
+priv fn squeeze(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let gap = false
+    for c in s.chars() {
+        if std.text.is_whitespace(c) {
+            if !gap { out.push(" ") }
+            gap = true
+            continue
+        }
+        gap = false
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+pub fn clamp(s: str, most: u64) -> str {
+    if units(s) <= most { return s.clone() }
+    "${between(s, 0, most - units(CUT))}$CUT"
+}
+
+pub fn shorten(s: str, most: u64) -> str { if units(s) <= most { s.clone() } else { "${between(s, 0, most - 1)}…" } }
+
+priv fn fits(id: str) -> bool {
+    if id == "" || id.len() > 128 { return false }
+    let b: [u8] = id
+    for c in b { if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false } }
+    true
+}
+
+priv fn hex(n: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(8)
+    let digits: str = "0123456789abcdef"
+    for i in 0..8u32 { out.push_byte(digits.byte(((n >> (28 - i * 4)) & 15).to_u64())) }
+    out.to_str() ?? ""
+}
+
+@overflow(wrap)
+priv fn mark(value: str) -> str {
+    let all: Vec<u32> = []
+    for c in value.chars() {
+        let n: u32 = c
+        if n > 0xffff {
+            all.push(0xd800 + ((n - 0x10000) >> 10))
+            all.push(0xdc00 + ((n - 0x10000) & 0x3ff))
+        } else { all.push(n) }
+    }
+    let ahead: u32 = 0x811c9dc5
+    let back: u32 = 0x9dc5811c
+    for i in 0..all.len() {
+        ahead = (ahead ^ all[i]) * 0x01000193
+        back = (back ^ all[all.len() - 1 - i]) * 0x01000193
+    }
+    "${hex(ahead)}${hex(back)}"
+}
+
+pub fn id_for(kind: str, of: str) -> str {
+    let whole = "${kind}_$of"
+    if fits(whole) { return whole }
+    let slug = ""
+    for c in whole.chars() {
+        let plain = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '-')
+        if plain { slug.push(std.text.from_scalar(c)) } else if !slug.ends_with("-") { slug.push("-") }
+    }
+    while slug.starts_with("-") { slug = slug[1..].clone() }
+    while slug.ends_with("-") { slug = slug[..slug.len() - 1].clone() }
+    if slug.len() > 48 { slug = slug[..48].clone() }
+    "${if slug == "" { "ctx" } else { slug }}-${mark(whole)}"
+}
+
+pub fn named(label: str, kind: str) -> str {
+    let flat = squeeze(label.replace("[", " ").replace("]", " ").replace("\\", " ")).trim()
+    let cut = if units(flat) <= NAMED { flat } else { between(flat, 0, NAMED).trim() }
+    if cut == "" { kind.clone() } else { cut }
+}
+
+pub fn link(kind: str, id: str, label: str) -> str { "${if kind == "image" { "!" } else { "" }}[${named(label, kind)}]($HEAD$kind/$id)" }
+
+pub fn Record.link(r: Record) -> str { link(r.kind, r.id, r.label) }
+
+pub fn chip_at(text: str, at: u64) -> Option<Chip> {
+    let from = at
+    if at >= text.len() { return .None }
+    if text.byte(at) == '!' { from += 1 }
+    if from >= text.len() || text.byte(from) != '[' { return .None }
+    let shut = std.text.skip_bytes(text, from + 1) { b => b != ']' && b != '[' && b != '\n' }
+    if shut >= text.len() || text.byte(shut) != ']' { return .None }
+    let head = shut + 2
+    if head + HEAD.len() > text.len() || text.byte(shut + 1) != '(' || !text.is_char_boundary(head + HEAD.len()) || text[head..head + HEAD.len()] != HEAD { return .None }
+    let end = std.text.skip_bytes(text, head) { b => b != ')' && b > ' ' }
+    if end >= text.len() || text.byte(end) != ')' { return .None }
+    let rest = text[head + HEAD.len()..end].clone()
+    let parts = rest.split("/")
+    if parts.len() != 2 || parts[0] == "" || !fits(parts[1]) { return .None }
+    .Some(Chip { kind: parts[0].clone(), id: parts[1].clone(), label: text[from + 1..shut].clone(), from: at, to: end + 1 })
+}
+
+pub fn quote_at(text: str, at: u64) -> Option<(str, u64)> {
+    if text.len() < at + QUOTE.len() || !text.is_char_boundary(at + QUOTE.len()) || text[at..at + QUOTE.len()] != QUOTE { return .None }
+    let end = std.text.skip_bytes(text, at) { b => b != ')' && b != '\n' }
+    if end >= text.len() || text.byte(end) != ')' { return .None }
+    let address = text[at + 18..end].clone()
+    let .Some(.Quote { text: said, note, .. }) = blud.refs.read(address) else { return .None }
+    .Some((if note.trim() == "" { said } else { note.trim() }, end + 1))
+}
+
+priv fn fences(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if !text.contains("```") && !text.contains("~~~") { return out }
+    let at: u64 = 0
+    let open: Option<(u64, u8, u64)> = .None
+    while at < text.len() {
+        let end = std.text.skip_bytes(text, at) { b => b != '\n' }
+        let from = std.text.skip_bytes(text, at) { b => b == ' ' || b == '\t' || b == '>' }
+        if from < end && (text.byte(from) == '`' || text.byte(from) == '~') {
+            let sign = text.byte(from)
+            let stop = std.text.skip_bytes(text, from) { b => b == sign }
+            let n = stop - from
+            if n >= 3 {
+                if open is .Some(o) {
+                    if o.1 == sign && n >= o.2 && text[stop..end].trim() == "" {
+                        out.push((o.0, end))
+                        open = .None
+                    }
+                } else { open = .Some((from, sign, n)) }
+            }
+        }
+        at = end + 1
+    }
+    out
+}
+
+pub fn chips(text: str) -> Vec<Chip> {
+    let out: Vec<Chip> = []
+    if !text.contains("]($HEAD") { return out }
+    let shut = fences(text)
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if (b == '[' || b == '!') && chip_at(text, at) is .Some(c) {
+            at = c.to
+            if !shut.any({ f => c.to > f.0 && c.from < f.1 }) { out.push(c) }
+            continue
+        }
+        at += 1
+    }
+    out
+}
+
+pub fn bare(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for c in chips(text) {
+        out.push(text[from..c.from])
+        from = c.to
+    }
+    out.push(text[from..])
+    out
+}
+
+pub fn plain(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for c in chips(text) {
+        out.push(text[from..c.from])
+        if c.kind != "image" { out.push(c.label) }
+        from = c.to
+    }
+    out.push(text[from..])
+    if !out.contains("](") { return out }
+    let flat = ""
+    let at: u64 = 0
+    from = 0
+    while at < out.len() {
+        if out.byte(at) == '[' {
+            if quote_at(out, at) is .Some(q) {
+                flat.push(out[from..at])
+                flat.push(q.0)
+                at = q.1
+                from = at
+                continue
+            }
+            if blud.mention.path_at(out, at) is .Some(p) {
+                flat.push(out[from..at])
+                flat.push(blud.slash.last_part(p.0))
+                at = p.1
+                from = at
+                continue
+            }
+        }
+        at += 1
+    }
+    flat.push(out[from..])
+    flat
+}
+
+pub fn pictures(text: str) -> u64 {
+    let seen: Vec<str> = []
+    for c in chips(text) { if c.kind == "image" && !seen.contains(c.id) { seen.push(c.id.clone()) } }
+    seen.len()
+}
+
+pub fn says(kind: str, label: str) -> str { ui.tokens.fit(if kind == "response" { "reply to $label" } else { label.clone() }, SHOWN, .Right) }
+
+priv fn body(write: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w => write(mut w) }
+    w.finish()
+}
+
+pub fn thread(machine: str, thread: str, title: str) -> Record {
+    let label = named(title, "thread")
+    Record { kind: "thread", id: id_for("thread", thread), label: label.clone(), body: body() { mut w =>
+        w.field_str("environmentId", machine)
+        w.field_str("threadId", thread)
+        w.field_str("title", label)
+    } }
+}
+
+pub fn machine(id: str, label: str) -> Record { Record { kind: "environment", id: id_for("environment", id), label: named(label, "environment"), body: body() { mut w => w.field_str("environmentId", id) } } }
+
+pub fn passage(text: str, from: u64, to: u64) -> Option<Passage> {
+    if from >= to || text[from..to].trim_view().is_empty() { return .None }
+    let all = squeeze(text).trim_end_view().to_owned()
+    let start = units(squeeze(text[..from].clone()))
+    if from > 0 && std.text.is_whitespace(std.text.decode_char(text, std.text.prev_grapheme(text, from)).c) && std.text.is_whitespace(std.text.decode_char(text, from).c) { start -= 1 }
+    let end = units(squeeze(text[..to].clone()))
+    .Some(Passage { text: text[from..to].clone(), start, end, prefix: between(all, if start > AROUND { start - AROUND } else { 0 }, start), suffix: between(all, end, end + AROUND) })
+}
+
+pub fn opening(text: str) -> Option<Passage> {
+    let from = std.text.skip_bytes(text, 0) { b => b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+    let end = std.text.rskip_bytes(text, text.len()) { b => b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+    if from >= end { return .None }
+    passage(text, from, from + between(text[from..end].clone(), 0, OPENING).len())
+}
+
+pub fn too_long(p: Passage) -> bool { units(p.text) > QUOTED }
+
+priv fn form(mut out: str, key: str, value: str) {
+    if !out.ends_with("?") { out.push("&") }
+    out.push("$key=")
+    let b: [u8] = value
+    let digits: str = "0123456789ABCDEF"
+    let w = std.bytes.Bytes.with_capacity(value.len())
+    for c in b {
+        if std.text.is_ascii_alnum(c) || c == '*' || c == '-' || c == '.' || c == '_' { w.push_byte(c) } else if c == ' ' { w.push_byte('+') } else {
+            w.push_byte('%')
+            w.push_byte(digits.byte((c / 16).to_u64()))
+            w.push_byte(digits.byte((c % 16).to_u64()))
+        }
+    }
+    out.push(w.to_str() ?? "")
+}
+
+pub fn quote(at: Place, p: Passage, comment: str = "") -> str {
+    let out = QUOTE.clone()
+    let way = ""
+    for part in [at.machine.clone(), at.thread.clone(), at.message.clone()] {
+        if way != "" { way.push("/") }
+        std.url.encode_component(mut way, part)
+    }
+    out.push(way.replace("!", "%21").replace("'", "%27").replace("(", "%28").replace(")", "%29").replace("*", "%2A"))
+    out.push("?")
+    form(mut out, "text", p.text)
+    form(mut out, "start", "${p.start}")
+    form(mut out, "end", "${p.end}")
+    form(mut out, "prefix", p.prefix)
+    form(mut out, "suffix", p.suffix)
+    if comment.trim() != "" { form(mut out, "comment", comment.trim()) }
+    "$out)"
+}
+
+priv fn put_quote(mut w: std.json.Writer, at: Place, p: Passage) {
+    w.field_u64("version", 1)
+    w.field_str("environmentId", at.machine)
+    w.field_str("threadId", at.thread)
+    w.field_str("messageId", at.message)
+    w.field_str("text", p.text)
+    w.field_u64("start", p.start)
+    w.field_u64("end", p.end)
+    w.field_str("prefix", p.prefix)
+    w.field_str("suffix", p.suffix)
+}
+
+priv fn put_helper(mut w: std.json.Writer, h: Helper) {
+    w.field_str("threadId", h.thread)
+    if h.machine != "" { w.field_str("environmentId", h.machine) }
+    w.field_str("title", named(h.title, "response"))
+}
+
+priv fn put_response(mut w: std.json.Writer, at: Place, item: str, p: Passage, crew: Vec<Helper>) {
+    w.field_object("citation") { mut w => put_quote(mut w, at, p) }
+    w.field_str("itemId", item)
+    if crew.is_empty() { return }
+    w.field_array("subagents") { mut w => for i in 0..std.num.min(crew.len(), 20) { w.object { mut w => put_helper(mut w, crew[i]) } } }
+}
+
+pub fn response(at: Place, item: str, p: Passage, crew: Vec<Helper>) -> Record {
+    Record { kind: "response", id: id_for("response", at.message), label: named(between(p.text, 0, PREVIEW), "response"), body: body() { mut w => put_response(mut w, at, item, p, crew) } }
+}
+
+pub fn terminal(of: str, terminal: str, name: str, from: u64, to: u64, text: str) -> Record {
+    let clean = text.replace("\r\n", "\n")
+    while clean.starts_with("\n") { clean = clean[1..].clone() }
+    while clean.ends_with("\n") { clean = clean[..clean.len() - 1].clone() }
+    let range = if from == to { "line $from" } else { "lines $from-$to" }
+    Record { kind: "terminal", id: id_for("terminal", of), label: named("$name $range", "terminal"), body: body() { mut w =>
+        w.field_str("terminalId", terminal)
+        w.field_str("terminalLabel", name)
+        w.field_u64("lineStart", from)
+        w.field_u64("lineEnd", to)
+        w.field_str("text", clamp(clean, LINES))
+    } }
+}
+
+priv fn numbers(range: str) -> str {
+    let sign = if range.starts_with("+") { "+" } else if range.starts_with("-") { "-" } else { "" }
+    let rest = range[sign.len()..].clone()
+    let ends = rest.split(" to ")
+    if ends.len() > 2 || !ends.all({ e => e != "" }) { return range.clone() }
+    let first = ends[0].clone()
+    let last = if ends.len() == 2 { if sign != "" && !ends[1].starts_with(sign) { return range.clone() } else { ends[1][sign.len()..].clone() } } else { "" }
+    for e in [first.clone(), if last == "" { first.clone() } else { last.clone() }] {
+        let b: [u8] = e
+        for c in b { if !std.text.is_ascii_digit(c) { return range.clone() } }
+    }
+    "L$first${if last == "" { "" } else { " to L$last" }}${if sign == "-" { " (before)" } else { "" }}"
+}
+
+pub fn review(of: str, r: Remark) -> Record {
+    Record { kind: "review-comment", id: id_for("review-comment", of), label: named("${blud.slash.last_part(r.path)} ${numbers(r.range)}", "review-comment"), body: body() { mut w =>
+        w.field_str("sectionId", between(r.section, 0, 255))
+        w.field_str("sectionTitle", between(r.title, 0, SHORT))
+        w.field_str("filePath", between(r.path, 0, SHORT))
+        w.field_u64("startIndex", r.from)
+        w.field_u64("endIndex", r.to)
+        w.field_str("rangeLabel", between(r.range, 0, SHORT))
+        w.field_str("text", clamp(r.text, REMARK))
+        w.field_str("diff", clamp(r.diff, DIFF))
+        w.field_str("fenceLanguage", between(r.fence, 0, 64))
+    } }
+}
+
+priv fn or_null(mut w: std.json.Writer, key: str, value: str) { if value.trim() == "" { w.field_null(key) } else { w.field_str(key, shorten(value.trim(), SHORT)) } }
+
+priv fn put_count(mut w: std.json.Writer, key: str, n: Option<u64>) { if n is .Some(v) { w.field_u64(key, v) } else { w.field_null(key) } }
+
+priv fn put_element(mut w: std.json.Writer, e: Element) {
+    w.field_str("pageUrl", shorten(e.url, SHORT))
+    or_null(mut w, "pageTitle", e.title)
+    w.field_str("tagName", between(std.text.lower(e.tag), 0, 255))
+    or_null(mut w, "selector", e.selector)
+    w.field_str("htmlPreview", shorten(e.html.trim(), ELEMENT))
+    or_null(mut w, "componentName", e.component)
+    if e.file == "" && e.from == "" { w.field_null("source") } else {
+        w.field_object("source") { mut w =>
+            or_null(mut w, "functionName", e.from)
+            or_null(mut w, "fileName", e.file)
+            put_count(mut w, "lineNumber", e.line)
+            put_count(mut w, "columnNumber", e.column)
+        }
+    }
+    w.field_str("styles", shorten(e.styles.trim(), ELEMENT))
+}
+
+priv fn put_annotation(mut w: std.json.Writer, of: str, comment: str, picked: Vec<Element>, shot: str) {
+    let url = if picked.is_empty() { "" } else { picked[0].url.clone() }
+    let title = if picked.is_empty() { "" } else { picked[0].title.clone() }
+    w.field_str("annotationId", of)
+    w.field_str("pageUrl", shorten(url, SHORT))
+    or_null(mut w, "pageTitle", title)
+    w.field_str("comment", clamp(comment.trim(), COMMENT))
+    w.field_str("targetSummary", if picked.len() == 1 { "1 selected element" } else { "${picked.len()} selected elements" })
+    w.field_array("styleChanges") { _ => () }
+    if !picked.is_empty() {
+        w.field_array("elements") { mut w => for e in picked { w.object { mut w => put_element(mut w, e) } } }
+        w.field_array("elementIds") { mut w => for e in picked { w.str(e.id) } }
+    }
+    w.field_array("styleChangeDetails") { _ => () }
+    if shot != "" { w.field_str("screenshotContextId", shot) }
+}
+
+pub fn annotation(of: str, comment: str, picked: Vec<Element>, shot: str = "") -> Record {
+    let title = if picked.is_empty() { "" } else { picked[0].title.trim() }
+    let said = squeeze(comment.trim())
+    let label = if said != "" { shorten(said, 48) } else if title != "" { title } else { "Preview annotation" }
+    Record { kind: "preview-annotation", id: id_for("preview-annotation", of), label: named(label, "preview-annotation"), body: body() { mut w => put_annotation(mut w, of, comment, picked, shot) } }
+}
+
+const ORDER: [str; 6] = ["terminal", "review-comment", "thread", "environment", "response", "preview-annotation"]
+
+pub fn gather(known: Vec<Record>, text: str) -> Vec<Record> {
+    let ids: Vec<str> = []
+    for c in chips(text) { if !ids.contains(c.id) { ids.push(c.id.clone()) } }
+    let out: Vec<Record> = []
+    for kind in ORDER { for id in ids { if known.find_index({ r => r.id == id && r.kind == kind }) is .Some(i) && out.len() < MANY { out.push(known[i].clone()) } } }
+    out
+}
+
+pub fn keep(mut known: Vec<Record>, move r: Record) {
+    known.retain { k => k.id != r.id }
+    known.push(move r)
+}
+
+pub fn put(mut w: std.json.Writer, r: Record) {
+    w.object { mut w =>
+        w.field_u64("version", 1)
+        w.field_str("contextId", r.id)
+        w.field_str("kind", r.kind)
+        w.field_str("label", r.label)
+        let each = std.json.Cursor.new(r.body)
+        while (each.next_field() ?? .None) is .Some(f) { let _ = try w.field_raw(f.key_str() ?? "x", std.bytes.to_str(f.value.raw() ?? []) ?? "null") }
+    }
+}
+
+pub fn read(c: std.json.Cursor) -> Vec<Record> fails { std.json.Bad } {
+    let out: Vec<Record> = []
+    let .Some(list) = c.opt_field("records")? else { return out }
+    let each = list
+    while each.next_elem()? is .Some(r) {
+        let made = Record { kind: r.str_or("kind", "")?, id: r.str_or("contextId", "")?, label: r.str_or("label", "")? }
+        if made.kind == "" || made.id == "" { continue }
+        let all = r
+        let w = std.json.Writer.new()
+        w.begin_object()
+        while all.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if key == "version" || key == "contextId" || key == "kind" || key == "label" { continue }
+            let _ = try w.field_raw(key, std.bytes.to_str(f.value.raw()?) ?? "null")
+        }
+        w.end_object()
+        made.body = w.finish()
+        out.push(made)
+    }
+    out
+}
+
+priv fn shown(title: str, of: std.json.Cursor, keys: Vec<str>) -> str {
+    let out = title.clone()
+    for k in keys {
+        let v = of.str_or(k, "") ?? ""
+        if v.trim() != "" { out = "$out\n$v" }
+    }
+    out
+}
+
+priv fn fenced(kind: str, text: str) -> str { if text.trim() == "" { "" } else { "~~~~~~$kind\n${text.trim_end()}\n~~~~~~" } }
+
+pub fn Record.page(r: Record) -> str {
+    let c = std.json.Cursor.new(r.body)
+    match r.kind {
+        "terminal" => fenced("", c.str_or("text", "") ?? "")
+        "review-comment" => "${c.str_or("text", "") ?? ""}\n\n${c.str_or("filePath", "") ?? ""}\n\n${fenced(c.str_or("fenceLanguage", "diff") ?? "diff", c.str_or("diff", "") ?? "")}"
+        "response" => if (try c.field("citation")) is .Ok(q) { "> ${(q.str_or("text", "") ?? "").replace("\n", "\n> ")}" } else { "" }
+        "preview-annotation" => {
+            let out = shown("", c, ["comment", "pageUrl"])
+            let .Ok(.Some(all)) = try c.opt_field("elements") else { return out }
+            let each = all
+            while (each.next_elem() ?? .None) is .Some(e) { out = "$out\n\n${e.str_or("selector", "") ?? ""}\n\n${fenced("html", e.str_or("htmlPreview", "") ?? "")}" }
+            out
+        }
+        _ => r.label.clone()
+    }
+}
+
+pub fn Record.thread(r: Record) -> str { if r.kind == "thread" { std.json.Cursor.new(r.body).str_or("threadId", "") ?? "" } else { "" } }
+
+pub fn Record.message(r: Record) -> str {
+    let read = try {
+        let of = std.json.Cursor.new(r.body).field("citation")?
+        of.field("messageId")?.as_str()?
+    }
+    read.ok() ?? ""
+}
+
+pub fn Record.file(r: Record) -> Option<blud.thread.Attached> {
+    if r.kind != "file" && r.kind != "image" { return .None }
+    let c = std.json.Cursor.new(r.body)
+    .Some(blud.thread.Attached { id: c.str_or("attachmentId", "") ?? "", name: c.str_or("name", "") ?? "", mime: c.str_or("mimeType", "") ?? "", bytes: c.u64_or("sizeBytes", 0) ?? 0 })
+}

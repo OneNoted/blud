@@ -1,0 +1,257 @@
+namespace blud.quote
+
+@derive(Eq)
+pub enum Act {
+    Here
+    Row { tile: u64, key: str }
+    Aside
+    Look { tile: u64, link: str }
+    Talk(str)
+}
+
+pub fn front(s: blud.State) -> Option<u64> { s.tile_at(s.desk.focused() ?? 0) }
+
+pub fn note(mut s: blud.State, home: str, r: blud.context.Record) -> bool {
+    blud.context.keep(mut s.notes, r.clone())
+    if !blud.attach.weave(mut s, home, blud.context.says(r.kind, r.label), r.link()) { return false }
+    s.due.touch(s.now)
+    true
+}
+
+priv fn tell(mut s: blud.State, i: u64, words: str) { s.read.tell(s.tiles[i].id, words) }
+
+priv fn crew(t: blud.thread.Thread, key: str) -> Vec<blud.context.Helper> {
+    let out: Vec<blud.context.Helper> = []
+    let k: u64 = 0
+    while k < t.len() && t.row(k).id != key { k += 1 }
+    while k > 0 && !(t.row(k - 1).what is .You(_)) && !(t.row(k - 1).what is .Notice(n) && n.topic is .Wake) { k -= 1 }
+    while k > 0 {
+        k -= 1
+        let from = ""
+        let tasks: Vec<str> = []
+        match t.row(k).what {
+            .You(sent) => from = sent.sender.clone()
+            .Notice(n) if n.topic is .Wake => {
+                from = n.thread.clone()
+                tasks = n.tasks.clone()
+            }
+            _ => break
+        }
+        for a in t.agents {
+            let mine = (from != "" && a.child == from) || tasks.contains(a.id)
+            if !mine || a.child == "" || out.any({ h => h.thread == a.child }) { continue }
+            out.push(blud.context.Helper { thread: a.child.clone(), title: if a.title.trim() == "" { "Agent" } else { a.title.clone() }, machine: a.machine.clone() })
+        }
+    }
+    out
+}
+
+priv fn place(s: blud.State, i: u64, r: blud.thread.Row) -> blud.context.Place {
+    blud.context.Place { machine: s.host.id.clone(), thread: if r.source == "" { s.tiles[i].session.clone() } else { r.source.clone() }, message: r.link.clone() }
+}
+
+pub fn answer(s: blud.State, i: u64, key: str) -> Option<blud.context.Record> {
+    let .Some(r) = s.tiles[i].thread.find(key) else { return .None }
+    if !(r.what is .Reply(_)) || r.link == "" { return .None }
+    let .Some(p) = blud.context.opening(r.text) else { return .None }
+    .Some(blud.context.response(place(s, i, r), r.id, p, crew(s.tiles[i].thread, key)))
+}
+
+pub fn last(s: blud.State, i: u64) -> str {
+    let t = s.tiles[i].thread
+    let k = t.len()
+    while k > 0 {
+        k -= 1
+        let r = t.row(k)
+        if r.what is .Reply(_) && !r.live && r.link != "" && r.text.trim() != "" { return r.id.clone() }
+    }
+    ""
+}
+
+pub fn reply(mut s: blud.State, i: u64, key: str) -> bool {
+    let .Some(r) = answer(s, i, key) else { return false }
+    let home = blud.attach.desk_of(s.tiles[i])
+    if !blud.attach.may_weave(s, i) { return false }
+    for c in blud.context.chips(s.tiles[i].draft.full()) { if c.kind == "response" { s.tiles[i].draft.unweave(c.id) } }
+    let caret = s.tiles[i].draft.caret
+    let was = s.tiles[i].draft.text.len()
+    s.tiles[i].draft.caret = 0
+    s.tiles[i].draft.mark = 0
+    let _ = note(mut s, home, r)
+    let to = caret + s.tiles[i].draft.text.len() - was
+    s.tiles[i].draft.caret = to
+    s.tiles[i].draft.mark = to
+    s.tiles[i].draft.rev += 1
+    true
+}
+
+@derive(Eq, Show)
+pub enum Found { Nothing, TooLong, Link(str), Lines(blud.context.Record) }
+
+priv fn numbered(all: str, some: str) -> Option<(u64, u64)> {
+    let want = some.trim()
+    let at = all.find(want) ?? return .None
+    if want == "" { return .None }
+    let from: u64 = 1
+    for i in 0..at { if all.byte(i) == '\n' { from += 1 } }
+    let more: u64 = 0
+    for i in 0..want.len() { if want.byte(i) == '\n' { more += 1 } }
+    .Some((from, from + more))
+}
+
+priv fn joins(b: u8) -> bool { b > 127 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+
+priv fn widened(all: str, from: u64, to: u64) -> (u64, u64) {
+    let (a, b) = (from, to)
+    while a > 0 && a < all.len() && joins(all.byte(a)) && joins(all.byte(a - 1)) { a -= 1 }
+    while b > 0 && b < all.len() && joins(all.byte(b)) && joins(all.byte(b - 1)) { b += 1 }
+    while a < b && all.byte(a) == ' ' { a += 1 }
+    while b > a && all.byte(b - 1) == ' ' { b -= 1 }
+    (a, b)
+}
+
+test "a quote takes the whole of the words it touches" {
+    let all = "The upload is sent, å så"
+    assert widened(all, 2, 8) == (0, 10) && widened(all, 4, 10) == (4, 10) && widened(all, 3, 11) == (4, 10) && widened(all, 14, 18) == (14, 18)
+    let end = all.len()
+    assert widened(all, end - 1, end).0 == end - 3
+}
+
+pub fn picked(s: blud.State, i: u64) -> Found {
+    let .Some(p) = s.read.pick else { return .Nothing }
+    if p.tile != s.tiles[i].id || p.is_empty() { return .Nothing }
+    let t = s.tiles[i]
+    for b in 0..t.flow.blocks.len() {
+        let .Some(part) = t.flow.part_of(p.reach, b) else { continue }
+        let sheet = t.flow.sheet(t.thread, b)
+        let to = std.num.min(part.1, sheet.text.len())
+        if part.0 >= to { continue }
+        let whole = widened(sheet.text, part.0, to)
+        let words = sheet.slice(whole.0, whole.1)
+        if words.trim() == "" { continue }
+        if t.flow.blocks[b].body is .Steps { from, to: end, .. } {
+            for k in from..end {
+                let r = t.thread.row(k)
+                let .Command(c) = r.what else { continue }
+                let .Some(n) = numbered(c.output.trim(), words) else { continue }
+                let name = ui.tokens.fit(blud.transcript.one_line(r.text), 60, .Right)
+                return .Lines(blud.context.terminal("${r.id}-${n.0}-${n.1}", r.id, name, n.0, n.1, words))
+            }
+            continue
+        }
+        let .Some(r) = t.thread.find(t.flow.blocks[b].key) else { continue }
+        if !(r.what is .Reply(_)) || r.link == "" { continue }
+        let from = sheet.text.find_from(words, if whole.0 > 2 { sheet.text.floor_char_boundary(whole.0 - 2) } else { 0 }) ?? whole.0
+        let .Some(q) = blud.context.passage(sheet.text, from, from + words.len()) else { continue }
+        if blud.context.too_long(q) { return .TooLong }
+        return .Link(blud.context.quote(place(s, i, r), q))
+    }
+    .Nothing
+}
+
+priv fn here(mut s: blud.State, i: u64) {
+    if !blud.attach.may_weave(s, i) { return tell(mut s, i, "answer the question first, then reply to this") }
+    let home = blud.attach.desk_of(s.tiles[i])
+    if s.read.picked() && s.read.pick is .Some(p) && p.tile == s.tiles[i].id {
+        match picked(s, i) {
+            .Link(link) => {
+                let words = if blud.context.quote_at(link, 0) is .Some(q) { q.0 } else { "" }
+                let _ = blud.attach.weave(mut s, home, blud.context.says("quote", words), link)
+            }
+            .Lines(r) => { let _ = note(mut s, home, r) }
+            .TooLong => return tell(mut s, i, "this passage is too long to reply to, select up to 8,000 characters")
+            .Nothing => return s.quote_plain(i)
+        }
+        s.read.pick = .None
+        return
+    }
+    let key = last(s, i)
+    if key == "" || !reply(mut s, i, key) { tell(mut s, i, "there is no answer to reply to yet") }
+}
+
+priv fn aside(mut s: blud.State, i: u64) {
+    let link = match picked(s, i) {
+        .Link(link) => link
+        .Lines(r) => {
+            blud.context.keep(mut s.notes, r.clone())
+            r.link()
+        }
+        .TooLong => return tell(mut s, i, "this passage is too long to take along, select up to 8,000 characters")
+        .Nothing => return tell(mut s, i, "select words of an answer, or lines of a command's output")
+    }
+    s.read.pick = .None
+    blud.slash.beside(mut s, i, link)
+}
+
+pub fn talk(mut s: blud.State, id: str) {
+    let .Some(i) = front(s) else { return }
+    let .Some(n) = s.session(id) else { return }
+    if s.tiles[i].session == id || !blud.attach.may_weave(s, i) { return }
+    let home = blud.attach.desk_of(s.tiles[i])
+    let _ = note(mut s, home, blud.context.thread(s.host.id, id, s.sessions[n].title))
+}
+
+priv fn known(s: blud.State, i: u64, id: str) -> Option<blud.context.Record> {
+    for n in s.notes { if n.id == id { return .Some(n.clone()) } }
+    let t = s.tiles[i].thread
+    for k in 0..t.len() { if t.row(k).what is .You(sent) { for n in sent.notes { if n.id == id { return .Some(n.clone()) } } } }
+    for q in t.queue { for n in q.notes { if n.id == id { return .Some(n.clone()) } } }
+    .None
+}
+
+pub fn look(mut s: blud.State, i: u64, link: str, mut cmds: ui.Cmds<blud.Msg>) {
+    if link.starts_with("t3-citation:") || link.starts_with("[Assistant quote](") {
+        let address = if link.starts_with("[") { link[18..link.len() - 1].clone() } else { link.clone() }
+        if blud.refs.read(address) is .Some(r) && r is .Quote { thread, text, .. } {
+            if thread == s.tiles[i].session || s.session(thread) is .Some(_) {
+                s.figures.quote = .Some((thread.clone(), text.clone()))
+                cmds.send(.Open(thread.clone()))
+            }
+        }
+        return
+    }
+    let whole = if link.starts_with(blud.context.HEAD) { "[x]($link)" } else { link.clone() }
+    let .Some(c) = blud.context.chip_at(whole, 0) else { return }
+    for f in s.pics.shelves { for x in f.shots { if x.chip == c.id && x.file != "" { return open_file(mut s, blud.thread.Attached { id: x.file.clone(), name: x.title(), mime: x.mime.clone(), bytes: x.bytes }, mut cmds) } } }
+    let .Some(r) = known(s, i, c.id) else { return tell(mut s, i, "what this points at is no longer here") }
+    if r.file() is .Some(a) { return open_file(mut s, a, mut cmds) }
+    if r.kind == "thread" { return cmds.send(.Open(r.thread())) }
+    if r.kind == "response" {
+        let message = r.message()
+        let t = s.tiles[i].thread
+        for k in 0..t.len() { if t.row(k).link == message && t.row(k).what is .Reply(_) { return s.bring_up(i, t.row(k).id.clone()) } }
+    }
+    blud.viewer.note(mut s, s.tiles[i].session, r.label, r.page())
+}
+
+priv fn open_file(mut s: blud.State, a: blud.thread.Attached, mut cmds: ui.Cmds<blud.Msg>) {
+    if blud.attach.picture(a) { return cmds.send(.Shot(.Open { key: a.id.clone(), name: a.name.clone() })) }
+    cmds.send(.Viewer(.Kept { id: a.id.clone(), name: a.name.clone(), mime: a.mime.clone(), bytes: a.bytes }))
+}
+
+pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match a {
+        .Here => {
+            let .Some(i) = front(s) else { return }
+            here(mut s, i)
+            s.settle_in(mut cmds)
+        }
+        .Row { tile, key } => {
+            let .Some(i) = s.tile_at(tile) else { return }
+            let _ = s.desk.focus_tile(tile)
+            if !blud.attach.may_weave(s, i) { return tell(mut s, i, "answer the question first, then reply to this") }
+            if !reply(mut s, i, key) { tell(mut s, i, "this answer can not be replied to yet") }
+            s.settle_in(mut cmds)
+        }
+        .Aside => { if front(s) is .Some(i) { aside(mut s, i) } }
+        .Look { tile, link } => { if s.tile_at(tile) is .Some(i) { look(mut s, i, link, mut cmds) } }
+        .Talk(id) => {
+            talk(mut s, id)
+            s.settle_in(mut cmds)
+        }
+    }
+}
+
+test "the lines of a command's output are counted from the top" {
+    assert numbered("a\nbb\nccc\ndd", "bb\nccc") == .Some((2, 3)) && numbered("a\nbb", "a") == .Some((1, 1)) && numbered("a", "x") is .None && numbered("a", " ") is .None
+}

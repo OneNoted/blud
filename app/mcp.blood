@@ -18,8 +18,23 @@ pub enum Act { Allow, Refuse, Elsewhere }
 @derive(Eq, Show)
 pub enum What {
     Item
+    Tool
     Info { id: u64, name: str, arguments: str }
     Answer(u64)
+    Part { id: u64, name: str }
+}
+
+@derive(Eq, Show)
+pub struct Part { pub name: str, pub data: str = "", pub coded: bool = false, pub from: str = "" }
+
+@derive(Eq, Show)
+pub struct Around {
+    pub w: u32
+    pub h: u32 = 0
+    pub tongue: str = ""
+    pub zone: str = ""
+    pub version: str = ""
+    pub tool: str = ""
 }
 
 @derive(Eq, Show)
@@ -31,6 +46,7 @@ pub struct Plea {
     pub say: str = ""
     pub name: str = ""
     pub arguments: str = ""
+    pub parts: Vec<Part> = []
 }
 
 pub struct Apps { pub pleas: Vec<Plea> = [] }
@@ -38,10 +54,15 @@ pub struct Apps { pub pleas: Vec<Plea> = [] }
 pub fn context(mut s: blud.State, key: str) {
     let .Some(i) = s.pages.at(key) else { return }
     let w = s.pages.leaves[i].width()
-    s.out.push(.Draw(.Post { key: key.clone(), body: "{\"context\":${surroundings(s.look, w)}}" }))
+    s.out.push(.Draw(.Post { key: key.clone(), body: "{\"context\":${surroundings(s.look, around(s, key, w))}}" }))
 }
 
-pub fn surroundings(l: blud.look.Look, w: u32) -> str {
+priv fn around(s: blud.State, key: str, w: u32) -> Around {
+    let tool = if s.pages.at(key) is .Some(i) { s.pages.leaves[i].about.clone() } else { "" }
+    Around { w, h: if s.pages.big == key { blud.pages.stretch(s).1.to_u32() } else { 0 }, tongue: s.host.tongue.clone(), zone: s.host.zone.clone(), version: s.host.version.clone(), tool }
+}
+
+pub fn surroundings(l: blud.look.Look, a: Around) -> str {
     let all = blud.paper.variables(l)
     let j = std.json.Writer.new()
     j.object { mut j =>
@@ -51,22 +72,34 @@ pub fn surroundings(l: blud.look.Look, w: u32) -> str {
                 for p in STYLES { for c in all { if c.0 == p.1 { j.field_str(p.0, c.1) } } }
             }
         }
-        j.field_str("displayMode", "inline")
-        j.field_array("availableDisplayModes") { mut j => j.str("inline") }
+        j.field_str("displayMode", if a.h > 0 { "fullscreen" } else { "inline" })
+        j.field_array("availableDisplayModes") { mut j =>
+            j.str("inline")
+            j.str("fullscreen")
+        }
         j.field_object("containerDimensions") { mut j =>
-            j.field_u64("width", w.to_u64())
-            j.field_u64("maxHeight", MOST.to_u64())
+            j.field_u64("width", a.w.to_u64())
+            if a.h > 0 { j.field_u64("height", a.h.to_u64()) } else { j.field_u64("maxHeight", MOST.to_u64()) }
         }
         j.field_str("platform", "desktop")
+        if a.tongue != "" { j.field_str("locale", a.tongue) }
+        if a.zone != "" { j.field_str("timeZone", a.zone) }
+        j.field_str("userAgent", "t3-code/${a.version}")
         j.field_object("deviceCapabilities") { mut j =>
             j.field_bool("touch", false)
             j.field_bool("hover", true)
         }
+        j.field_object("safeAreaInsets") { mut j => for side in ["top", "right", "bottom", "left"] { j.field_u64(side, 0) } }
+        if a.tool != "" { j.field_object("toolInfo") { mut j => raw(mut j, "tool", a.tool) } }
     }
     j.finish()
 }
 
-pub fn bridge(proof: str, around: str) -> str { "const PROOF=${blud.live.quote(proof)},CONTEXT=$around;${blud.scripts.APP}" }
+pub fn bridge(s: blud.State, key: str, w: u32) -> str {
+    let (proof, pen) = if s.pages.at(key) is .Some(i) { (s.pages.leaves[i].proof.clone(), s.pages.leaves[i].sheet.pen.clone()) } else { ("", "") }
+    let a = around(s, key, w)
+    "const PROOF=${blud.live.quote(proof)},HOST=${blud.live.quote(a.version)},PEN=${if pen == "" { "{}" } else { pen }},CONTEXT=${surroundings(s.look, a)};${blud.scripts.APP}"
+}
 
 priv fn from(s: blud.State, key: str) -> str { if s.pages.at(key) is .Some(i) { s.pages.leaves[i].sheet.server.clone() } else { "this app" } }
 
@@ -107,7 +140,9 @@ pub fn item(s: blud.State, key: str) -> Option<blud.commands.Call> {
 
 pub fn begun(mut s: blud.State, key: str) {
     let .Some(h) = home(s, key) else { return }
+    let tool = if s.pages.at(key) is .Some(i) { s.pages.leaves[i].sheet.tool.clone() } else { "" }
     send(mut s, key, .Item, blud.commands.turn_item(h.thread, h.item))
+    send(mut s, key, .Tool, request("mcpApps.toolInfo", h) { mut w => w.field_str("name", tool) })
 }
 
 priv fn part(c: std.json.Cursor, key: str) -> str {
@@ -115,14 +150,56 @@ priv fn part(c: std.json.Cursor, key: str) -> str {
     std.bytes.to_str(f.raw() ?? []) ?? ""
 }
 
+priv fn waits(s: blud.State, key: str) -> bool { s.tiles.any { t => t.asking.front.key != "" && t.thread.find(key) is .Some(_) } }
+
+priv fn full(s: blud.State, key: str) -> bool { s.pages.big == key }
+
+priv fn shrink(mut s: blud.State, key: str) { if full(s, key) { s.calls.push(.Page(.Shut)) } }
+
+priv fn turn(mut s: blud.State, key: str, id: u64, mode: str) {
+    let was = full(s, key)
+    if mode == "fullscreen" && !was {
+        if !blud.pages.near_touch(s, key) || waits(s, key) || s.pages.big != "" || s.shared.big != "" || s.viewer is .Some(_) || s.sheet.open || s.palette.open { return say(mut s, key, id, "{\"mode\":\"inline\"}") }
+        s.calls.push(.Page(.Big(key.clone())))
+    }
+    if mode == "inline" { shrink(mut s, key) }
+    say(mut s, key, id, "{\"mode\":${blud.live.quote(mode)}}")
+}
+
+priv fn plead(mut s: blud.State, move p: Plea) {
+    shrink(mut s, p.key)
+    s.pages.apps.pleas.push(move p)
+}
+
+priv fn read_parts(c: std.json.Cursor) -> Vec<Part> fails { std.json.Bad } {
+    let out: Vec<Part> = []
+    let each = c.field("files")?
+    while each.next_elem()? is .Some(f) {
+        let data = f.str_or("data", "")?
+        out.push(Part { name: f.str_or("name", "download")?, data: if data == "" { f.str_or("text", "")? } else { data }, coded: data != "", from: f.str_or("uri", "")? })
+    }
+    out
+}
+
 pub fn heard(mut s: blud.State, key: str, body: str) {
     let c = std.json.Cursor.new(body)
     let id = c.u64_or("id", 0) ?? 0
     let .Some(h) = home(s, key) else { return }
     match c.str_or("app", "") ?? "" {
-        "size" => blud.pages.measure(mut s, key, std.num.clamp((c.f64_or("height", 320.0) ?? 320.0).round(), LEAST.to_f64(), MOST.to_f64()).to_f32())
+        "size" => {
+            let tall = (c.f64_or("height", 320.0) ?? 320.0).round()
+            if tall == blud.pages.stretch(s).1.to_f64() { return }
+            blud.pages.measure(mut s, key, std.num.clamp(tall, LEAST.to_f64(), MOST.to_f64()).to_f32())
+        }
         "gone" => blud.pages.give_up(mut s, key, if (c.str_or("why", "") ?? "") == "left" { "this app left its page and was stopped" } else { "this app needs a newer t3 code" })
-        "close" => blud.pages.give_up(mut s, key, "this app was closed")
+        "close" => if full(s, key) { shrink(mut s, key) } else { blud.pages.give_up(mut s, key, "this app was closed") }
+        "mode" => turn(mut s, key, id, c.str_or("mode", "") ?? "")
+        "save" => {
+            let parts = read_parts(c) ?? []
+            if parts.is_empty() { return no(mut s, key, id, "There is nothing to save.") }
+            let names = std.text.join([p.name.clone() for p in parts], ", ")
+            plead(mut s, Plea { key: key.clone(), id, words: "save ${if parts.len() == 1 { "this file" } else { "these files" }} from ${from(s, key)}?", detail: names, parts })
+        }
         "link" => {
             let url = c.str_or("url", "") ?? ""
             if !blud.pages.near_touch(s, key) || !blud.open.web(url) { return no(mut s, key, id, "Links open only from a click in the app.") }
@@ -131,7 +208,7 @@ pub fn heard(mut s: blud.State, key: str, body: str) {
         }
         "say" => {
             let text = c.str_or("text", "") ?? ""
-            s.pages.apps.pleas.push(Plea { key: key.clone(), id, words: "send this message from ${from(s, key)}?", detail: text.clone(), say: text })
+            plead(mut s, Plea { key: key.clone(), id, words: "send this message from ${from(s, key)}?", detail: text.clone(), say: text })
         }
         "call" => {
             let name = c.str_or("name", "") ?? ""
@@ -180,16 +257,49 @@ pub fn answered(mut s: blud.State, key: str, what: What, body: str) {
             if !(c.bool_or("callable", false) ?? false) { return no(mut s, key, id, "This app cannot call that tool.") }
             if c.bool_or("readOnly", false) ?? false { return run(mut s, key, id, name, arguments) }
             let title = c.str_or("title", "") ?? ""
-            s.pages.apps.pleas.push(Plea { key: key.clone(), id, words: "let ${from(s, key)} run ${if title == "" { name.clone() } else { title }}?", detail: std.json.format_pretty(arguments) ?? arguments.clone(), name: name.clone(), arguments: arguments.clone() })
+            plead(mut s, Plea { key: key.clone(), id, words: "let ${from(s, key)} run ${if title == "" { name.clone() } else { title }}?", detail: std.json.format_pretty(arguments) ?? arguments.clone(), name: name.clone(), arguments: arguments.clone() })
         }
         .Answer(id) => say(mut s, key, id, if body == "" { "{}" } else { body })
+        .Tool => {
+            let tool = part(c, "tool")
+            if tool == "" { return }
+            let .Some(i) = s.pages.at(key) else { return }
+            s.pages.leaves[i].about = tool
+            context(mut s, key)
+        }
+        .Part { id, name } => {
+            let got = try {
+                let r = c.field("contents")?.index(0)?
+                let blob = r.str_or("blob", "")?
+                Part { name: name.clone(), data: if blob == "" { r.str_or("text", "")? } else { blob }, coded: blob != "" }
+            }
+            let .Ok(p) = got else { return no(mut s, key, id, "$name has no contents.") }
+            keep(mut s, p)
+            say(mut s, key, id, "{}")
+        }
     }
+}
+
+priv fn keep(mut s: blud.State, p: Part) { s.out.push(.View(.Keep { name: p.name.clone(), body: p.data.clone(), coded: p.coded })) }
+
+priv fn save(mut s: blud.State, p: Plea) {
+    let later = false
+    for f in p.parts {
+        if f.from == "" {
+            keep(mut s, f)
+            continue
+        }
+        let .Some(h) = home(s, p.key) else { continue }
+        later = true
+        send(mut s, p.key, .Part { id: p.id, name: f.name.clone() }, request("mcpApps.readResource", h) { mut w => w.field_str("uri", f.from) })
+    }
+    if !later { say(mut s, p.key, p.id, "{}") }
 }
 
 pub fn refused(mut s: blud.State, key: str, what: What, why: str) {
     match what {
-        .Item => {}
-        .Info { id, .. } => no(mut s, key, id, why)
+        .Item | .Tool => {}
+        .Info { id, .. } | .Part { id, .. } => no(mut s, key, id, why)
         .Answer(id) => no(mut s, key, id, why)
     }
 }
@@ -206,8 +316,9 @@ pub fn settle(mut s: blud.State, key: str, name: str, yes: bool) {
     let .Some(i) = s.pages.apps.pleas.find_index({ p => p.key == key && (name == "" || name.ends_with(" ${p.id}")) }) else { return }
     let p = s.pages.apps.pleas.try_remove(i) ?? return
     if !yes { return no(mut s, key, p.id, "Declined by the user.") }
+    if !p.parts.is_empty() { return save(mut s, p) }
     if p.say == "" { return run(mut s, key, p.id, p.name, p.arguments) }
     let .Some(h) = home(s, key) else { return }
-    s.out.push(.Send { thread: h.talk.clone(), text: p.say.clone(), steer: true })
+    s.out.push(.Send { thread: h.talk.clone(), text: p.say.clone(), steer: false })
     say(mut s, key, p.id, "{}")
 }

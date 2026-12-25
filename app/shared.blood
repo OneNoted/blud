@@ -26,6 +26,8 @@ pub struct Tab {
     pub quiet: bool = false
     pub streams: bool = true
     pub reveal: str = ""
+    pub apart: bool = false
+    pub gear: Option<blud.device.Gear> = .None
 }
 
 @derive(Eq, Show)
@@ -72,6 +74,10 @@ pub struct Pane {
     pub address: str = ""
     pub px: ui.motion.Track = ui.motion.Track.rest(0.0)
     pub py: ui.motion.Track = ui.motion.Track.rest(0.0)
+    pub calls: str = ""
+    pub alone: bool = false
+    pub lens: bool = false
+    priv known: bool = false
     priv asked: bool = false
     priv key: str = ""
     priv wide: u32 = 0
@@ -88,6 +94,8 @@ pub struct Shared {
     pub spent: Vec<ui.ImageId> = []
     pub big: str = ""
     pub on: str = ""
+    pub seats: Vec<blud.device.Seat> = []
+    pub seated: bool = false
     pub framed: bool = false
     priv held: Option<blud.live.Press> = .None
     priv moved: bool = false
@@ -118,6 +126,8 @@ pub enum Act {
     Address { thread: str, text: str }
     Go(str)
     Again(str)
+    Lend
+    Press { thread: str, what: str }
 }
 
 pub fn Shared.new() -> Shared { Shared {} }
@@ -128,6 +138,7 @@ priv fn text(c: std.json.Cursor, key: str) -> str { c.str_or(key, "") ?? "" }
 
 pub fn read_tab(s: std.json.Cursor) -> Tab fails { std.json.Bad } {
     let t = Tab { id: s.field("tabId")?.as_str()?, opener: text(s, "openerTabId"), streams: text(s, "runtime") == "server", quiet: !(s.bool_or("reveal", true) ?? true) }
+    t.apart = s.bool_or("headless", false) ?? false
     if s.opt_field("revealRequest")? is .Some(r) { t.reveal = text(r, "id") }
     let n = s.field("navStatus")?
     t.url = text(n, "url")
@@ -166,12 +177,17 @@ priv fn Pane.settle(mut p: Pane) {
 pub fn Pane.put(mut p: Pane, move t: Tab, opened: bool) {
     let was = p.tabs.find_index { x => x.id == t.id }
     let calls = t.reveal != "" && (if was is .Some(i) { p.tabs[i].reveal != t.reveal } else { true })
+    let fresh = !t.quiet && (if t.reveal == "" { opened } else { calls && (p.known || opened || was is .Some(_)) })
     let id = t.id.clone()
     let child = t.opener != "" && t.opener == p.on
     if t.quiet && (if was is .Some(i) { !p.tabs[i].quiet } else { opened && child && p.drive }) { t.quiet = false }
     let shows = !t.quiet && t.streams
     let from = if p.current() is .Some(i) { p.tabs[i].url.clone() } else { "" }
     if was is .Some(i) { p.tabs[i] = move t } else { p.tabs.push(move t) }
+    if shows && fresh {
+        p.shut.retain { x => x != id }
+        p.calls = id.clone()
+    }
     if shows && (if p.drive { opened && child } else { opened || calls }) { p.on = id }
     p.settle()
     if p.current() is .Some(i) && p.tabs[i].url != from { p.address = p.tabs[i].url.clone() }
@@ -182,8 +198,18 @@ pub fn Pane.lose(mut p: Pane, id: str) {
     p.tabs.retain { t => t.id != id }
     p.shut.retain { x => x != id }
     p.saves.retain { x => x.tab != id }
+    if p.calls == id { p.calls = "" }
     if p.on == id && p.tabs.any({ t => t.id == opener }) { p.on = opener }
     p.settle()
+}
+
+pub fn Pane.called(p: Pane) -> Option<u64> { if p.calls == "" { .None } else { p.tabs.find_index { t => t.id == p.calls && !t.quiet && t.streams } } }
+
+pub fn Pane.answer(mut p: Pane) -> bool {
+    let .Some(i) = p.called() else { return false }
+    p.on = p.tabs[i].id.clone()
+    p.calls = ""
+    true
 }
 
 pub fn read_list(body: str) -> Vec<Tab> fails { std.json.Bad } {
@@ -197,8 +223,9 @@ pub fn listed(mut s: blud.State, thread: str, body: str) {
     let .Some(k) = s.shared.at(thread) else { return }
     let .Ok(all) = try read_list(body) else { return }
     let ids: Vec<str> = [t.id.clone() for t in all]
-    s.shared.panes[k].tabs.retain { t => ids.contains(t.id) }
+    s.shared.panes[k].tabs.retain { t => ids.contains(t.id) || t.gear is .Some(_) }
     for t in all { s.shared.panes[k].put(t.clone(), false) }
+    s.shared.panes[k].known = true
     s.shared.moved = true
 }
 
@@ -226,6 +253,66 @@ pub fn event(mut s: blud.State, item: str) fails { std.json.Bad } {
     s.shared.moved = true
 }
 
+priv fn dress(mut s: blud.State, k: u64, opened: bool) {
+    let thread = s.shared.panes[k].thread.clone()
+    let mine = [x.clone() for x in s.shared.seats if x.thread == thread]
+    for t in s.shared.panes[k].tabs.clone() { if t.gear is .Some(g) && !mine.any({ x => x.gear == g }) { s.shared.panes[k].lose(t.id) } }
+    for x in mine {
+        let id = blud.device.tab_id(x.gear)
+        let new = !s.shared.panes[k].tabs.any({ t => t.id == id })
+        s.shared.panes[k].put(Tab { id, title: x.name.clone(), gear: .Some(x.gear.clone()) }, opened && new)
+    }
+}
+
+pub fn seat(mut s: blud.State, all: Vec<blud.device.Seat>) {
+    let known = std.mem.replace(mut s.shared.seated, true)
+    if s.shared.seats == all { return }
+    s.shared.seats = all.clone()
+    for k in 0..s.shared.panes.len() { dress(mut s, k, known) }
+    s.shared.moved = true
+}
+
+pub fn glass_said(mut s: blud.State, key: str, body: str) {
+    let own = key[blud.device.LENS.len()..].clone()
+    let .Some(k) = s.shared.panes.find_index({ p => p.key == own }) else { return }
+    let c = std.json.Cursor.new(body)
+    match text(c, "blud") {
+        "ready" => {
+            let .Some(i) = s.shared.panes[k].current() else { return }
+            let .Some(g) = s.shared.panes[k].tabs[i].gear.clone() else { return }
+            s.out.push(.View(.Attach(blud.browser.Aim { key: own, thread: s.shared.panes[k].thread.clone(), tab: s.shared.panes[k].on.clone(), w: 0, h: 0, path: blud.device.socket(g), lens: key.clone() })))
+        }
+        "key" => tell(mut s, k, "{\"type\":\"reset-video\",\"ack\":false}")
+        "size" => {
+            let (w, h) = (number(c, "w"), number(c, "h"))
+            if w <= 0.0 || h <= 0.0 || (w == s.shared.panes[k].vw && h == s.shared.panes[k].vh) { return }
+            s.shared.panes[k].vw = w
+            s.shared.panes[k].vh = h
+            s.shared.panes[k].wide = 1
+            s.shared.moved = true
+        }
+        _ => {}
+    }
+}
+
+pub fn glass_lost(mut s: blud.State, key: str, why: str) {
+    for k in 0..s.shared.panes.len() {
+        if !s.shared.panes[k].lens || (key != "" && "${blud.device.LENS}${s.shared.panes[k].key}" != key) { continue }
+        leave(mut s, k)
+        if why != "" {
+            s.shared.panes[k].stage = .Stopped
+            s.shared.panes[k].why = why.clone()
+        }
+        s.shared.moved = true
+    }
+}
+
+pub fn glass_frame(mut s: blud.State, move f: blud.live.Frame) {
+    f.key = f.key[blud.device.LENS.len()..].clone()
+    s.shared.fresh.retain { x => x.key != f.key }
+    s.shared.fresh.push(move f)
+}
+
 priv fn room(s: blud.State, session: str, w: f32, h: f32) -> (f32, f32) {
     if w < 330.0 || h < 240.0 { return (0.0, 0.0) }
     let .Some(k) = s.shared.at(session) else { return (0.0, 0.0) }
@@ -237,7 +324,7 @@ priv fn room(s: blud.State, session: str, w: f32, h: f32) -> (f32, f32) {
     (0.0, (STRIP + std.num.min(across * p.vh / p.vw, h * 0.42)).floor() + p.extra(across) + (if others(p).len() > 1 { LINE } else { 0.0 }) + 14.0)
 }
 
-priv fn Pane.extra(p: Pane, w: f32) -> f32 { BAR + (if w < SLIM { LINE } else { 0.0 }) + p.saves.len().to_f32() * LINE }
+priv fn Pane.extra(p: Pane, w: f32) -> f32 { BAR + (if w < SLIM { LINE } else { 0.0 }) + (if p.alone { LINE } else { 0.0 }) + p.saves.len().to_f32() * LINE }
 
 pub fn split(mut s: blud.State, i: u64, w: f32, h: f32) {
     let (beside, above) = room(s, s.tiles[i].session, w, h)
@@ -255,7 +342,9 @@ priv fn tell(mut s: blud.State, k: u64, body: str) {
 priv fn leave(mut s: blud.State, k: u64) {
     let key = std.mem.replace(mut s.shared.panes[k].key, "")
     if key == "" { return }
-    if s.shared.panes[k].drive { s.out.push(.View(.Say { key: key.clone(), body: "{\"type\":\"releaseControl\"}" })) }
+    let lens = std.mem.replace(mut s.shared.panes[k].lens, false)
+    if s.shared.panes[k].drive && !lens { s.out.push(.View(.Say { key: key.clone(), body: "{\"type\":\"releaseControl\"}" })) }
+    if lens { s.out.push(.Draw(.Close("${blud.device.LENS}$key"))) }
     s.out.push(.View(.Detach(key)))
     s.shared.panes[k].calm()
     s.shared.panes[k].drive = false
@@ -280,7 +369,7 @@ priv fn give(mut s: blud.State, k: u64) {
     s.shared.panes[k].secret = ""
     s.shared.held = .None
     s.shared.moved = true
-    tell(mut s, k, "{\"type\":\"releaseControl\"}")
+    if !s.shared.panes[k].lens { tell(mut s, k, "{\"type\":\"releaseControl\"}") }
 }
 
 priv struct Sight { tile: u64, session: str, w: f32, h: f32, zoom: f32 }
@@ -315,11 +404,13 @@ priv fn choosing(s: blud.State, p: Pane) -> bool { p.drive && s.now - p.used < I
 pub fn tend(mut s: blud.State) {
     if !(s.net is .Open) { return }
     let now = s.now
+    if s.shared.big != "" && !(s.shared.at(s.shared.big) is .Some(k) && s.shared.panes[k].open()) { s.calls.push(.Shared(.Shut)) }
     let all = sights(s)
     for x in all {
         if s.starting(x.session) is .Some(_) { continue }
         let k = s.shared.at(x.session) ?? {
             s.shared.panes.push(Pane { thread: x.session.clone() })
+            dress(mut s, s.shared.panes.len() - 1, false)
             s.shared.panes.len() - 1
         }
         s.shared.panes[k].seen = now
@@ -331,6 +422,12 @@ pub fn tend(mut s: blud.State) {
             leave(mut s, k)
             continue
         }
+        if !s.shared.panes[k].drive && s.shared.panes[k].answer() { s.shared.moved = true }
+        let alone = s.host.lends() && s.shared.panes[k].current() is .Some(at) && s.shared.panes[k].tabs[at].apart
+        if s.shared.panes[k].alone != alone {
+            s.shared.panes[k].alone = alone
+            s.shared.moved = true
+        }
         let want = "${x.session}/${s.shared.panes[k].on}"
         if s.shared.panes[k].key != "" && s.shared.panes[k].key != want {
             let drove = s.shared.panes[k].drive
@@ -339,6 +436,17 @@ pub fn tend(mut s: blud.State) {
             if !s.shared.panes[k].image.is_none() { s.shared.spent.push(s.shared.panes[k].image) }
             s.shared.panes[k].image = ui.ImageId.none()
         }
+        let gear: Option<blud.device.Gear> = if s.shared.panes[k].current() is .Some(at) { s.shared.panes[k].tabs[at].gear.clone() } else { .None }
+        if gear is .Some(g) && s.shared.panes[k].key == "" {
+            let why = blud.device.closed_to(g)
+            if why != "" {
+                s.shared.panes[k].stage = .Stopped
+                s.shared.panes[k].why = why
+                continue
+            }
+            s.shared.panes[k].vw = 412.0
+            s.shared.panes[k].vh = 915.0
+        }
         let (w, h) = cap(s, s.shared.panes[k], x)
         if s.shared.panes[k].key == "" {
             if s.shared.panes[k].stage is .Stopped || now < s.shared.panes[k].next { continue }
@@ -346,11 +454,16 @@ pub fn tend(mut s: blud.State) {
             s.shared.panes[k].stage = .Joining
             s.shared.panes[k].wide = w
             s.shared.panes[k].high = h
+            s.shared.panes[k].lens = gear is .Some(_)
+            if gear is .Some(_) {
+                s.out.push(.Draw(.Show(blud.device.lens(want, w, h))))
+                continue
+            }
             s.out.push(.View(.Attach(blud.browser.Aim { key: want, thread: x.session.clone(), tab: s.shared.panes[k].on.clone(), w, h, drive: s.shared.panes[k].drive })))
         } else if w > s.shared.panes[k].wide || w.to_f32() < s.shared.panes[k].wide.to_f32() * 0.8 || h > s.shared.panes[k].high {
             s.shared.panes[k].wide = w
             s.shared.panes[k].high = h
-            tell(mut s, k, "{\"type\":\"frameCap\",\"maxWidth\":$w,\"maxHeight\":$h}")
+            if s.shared.panes[k].lens { s.out.push(.Draw(.Show(blud.device.lens(want, w, h)))) } else { tell(mut s, k, "{\"type\":\"frameCap\",\"maxWidth\":$w,\"maxHeight\":$h}") }
         }
         let still = now - s.shared.panes[k].used
         let left = s.desk.focused() != .Some(x.tile) && s.shared.big != x.session
@@ -378,7 +491,7 @@ pub fn due(s: blud.State) -> bool { !s.shared.fresh.is_empty() || !s.shared.spen
 pub fn bake(mut s: blud.State, mut w: ui.Window) -> bool needs { ui.WindowHost } {
     let first = false
     for f in move std.mem.take(mut s.shared.fresh) {
-        s.out.push(.View(.Took(f.key.clone())))
+        s.out.push(if s.shared.panes.any({ p => p.key == f.key && p.lens }) { .Draw(.Took("${blud.device.LENS}${f.key}")) } else { .View(.Took(f.key.clone())) })
         let .Some(k) = s.shared.panes.find_index({ p => p.key == f.key }) else { continue }
         let id = w.replace_image(s.shared.panes[k].image, f.rgba, f.w.to_u64(), f.h.to_u64())
         if id.is_none() { continue }
@@ -402,11 +515,12 @@ pub fn learn(mut s: blud.State, move n: blud.browser.News) {
         }
         .Open(key) => {
             let .Some(k) = s.shared.panes.find_index({ p => p.key == key }) else { return }
-            if s.shared.panes[k].drive { tell(mut s, k, "{\"type\":\"takeControl\"}") }
+            if s.shared.panes[k].drive && !s.shared.panes[k].lens { tell(mut s, k, "{\"type\":\"takeControl\"}") }
         }
         .Said { key, body } => { if s.shared.panes.find_index({ p => p.key == key }) is .Some(k) { let _ = try said(mut s, k, body) } }
         .Over { key, code, why } => {
             let .Some(k) = s.shared.panes.find_index({ p => p.key == key }) else { return }
+            if std.mem.replace(mut s.shared.panes[k].lens, false) { s.out.push(.Draw(.Close("${blud.device.LENS}$key"))) }
             s.shared.panes[k].key = ""
             s.shared.panes[k].calm()
             s.shared.panes[k].drive = false
@@ -428,6 +542,7 @@ pub fn learn(mut s: blud.State, move n: blud.browser.News) {
         }
         .Kept { name, why } => s.read.tell(s.desk.focused() ?? 0, if why == "" { "saved $name" } else { why })
         .Picked { key, chooser, paths, none } => {
+            if key.starts_with(blud.attach.FILES) { return blud.attach.chosen(mut s, key, paths, none) }
             let k = s.shared.panes.find_index({ p => p.key == key && p.chooser is .Some(c) && c.id == chooser }) ?? {
                 if !paths.is_empty() { s.read.tell(s.desk.focused() ?? 0, "the page is no longer asking for a file") }
                 return
@@ -533,12 +648,14 @@ pub fn keys_on(s: blud.State, tile: u64) -> bool {
 pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
     match move a {
         .Touch { tile, thread, event } => { if s.shared.at(thread) is .Some(k) { touch(mut s, k, tile, event, mut cmds) } }
+        .Lend => s.out.push(.Lend)
+        .Press { thread, what } => { if s.shared.at(thread) is .Some(k) && s.shared.panes[k].drive { tell(mut s, k, "{\"type\":\"$what\"}") } }
         .Take(thread) => {
             let .Some(k) = s.shared.at(thread) else { return }
             let tile = tile_of(s, thread)
             if s.shared.big != thread && s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) }
             let url = if s.shared.panes[k].current() is .Some(i) { s.shared.panes[k].tabs[i].url.clone() } else { "" }
-            leave(mut s, k)
+            if !s.shared.panes[k].lens { leave(mut s, k) }
             s.shared.panes[k].drive = true
             s.shared.panes[k].used = s.now
             s.shared.panes[k].address = url
@@ -558,6 +675,7 @@ pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
             give(mut s, k)
             let on = s.shared.panes[k].on.clone()
             s.shared.panes[k].shut.push(on)
+            s.shared.panes[k].calls = ""
             s.shared.moved = true
         }
         .Show(thread) => {
@@ -728,7 +846,10 @@ priv fn touch(mut s: blud.State, k: u64, tile: u64, e: ui.InputEvent, mut cmds: 
         s.shared.panes[k].menu = .None
         s.shared.held = .Some(blud.live.press(button))
     }
-    for t in blud.live.touches(e, s.shared.held, x, y) { tell(mut s, k, t.wire()) }
+    let (w, h) = (s.shared.panes[k].vw, s.shared.panes[k].vh)
+    for t in blud.live.touches(e, s.shared.held, x, y) {
+        if !s.shared.panes[k].lens { tell(mut s, k, t.wire()) } else { for one in blud.device.wire(t, w, h) { tell(mut s, k, one) } }
+    }
     if e.kind is .Up { .. } | .Cancel { s.shared.held = .None }
 }
 
@@ -743,6 +864,7 @@ pub fn button(mut v: ui.View<blud.Msg>, s: blud.State, key: str, words: str, mai
 }
 
 pub fn driver(p: Pane) -> str {
+    if p.lens && p.stage is .Live { return if p.drive { "you are driving" } else { "" } }
     if p.stage is .Joining && p.who == "" { return "connecting" }
     match p.who {
         "agent" => "agent is driving"
@@ -754,6 +876,13 @@ pub fn driver(p: Pane) -> str {
 
 priv fn at_work(s: blud.State, thread: str) -> bool { if s.tiles.find_index({ t => t.session == thread }) is .Some(i) { s.tiles[i].thread.live() is .Some(_) } else { false } }
 
+priv fn hue(s: blud.State, p: Pane) -> ui.Color { if p.who == "agent" && at_work(s, p.thread) { s.look.amber } else if p.who == "you" || (p.lens && p.drive) { s.look.text } else { s.look.faint } }
+
+priv fn turns(s: blud.State, p: Pane) -> Vec<blud.toolbar.Key> {
+    if p.drive { return [blud.toolbar.Key { key: "give", sign: .Back, says: "give back", msg: .Shared(.Give(p.thread.clone())), word: true }] }
+    if s.host.may(if p.lens { "orchestration:operate" } else { "preview:operate" }) && p.who != "another-viewer" { [blud.toolbar.Key { key: "take", sign: .Point, says: "take control", msg: .Shared(.Take(p.thread.clone())), word: true }] } else { [] }
+}
+
 priv fn strip(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
     let .Some(i) = p.current() else { return }
     let t = p.tabs[i]
@@ -761,31 +890,27 @@ priv fn strip(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
     let who = if open { driver(p) } else { "" }
     let big = s.shared.big == p.thread
     let slim = open && w < SLIM
-    let actions = if slim { 0.0 } else if !open { 6.0 } else { who.len().to_f32() + 16.0 } + (if big || !open { 7.0 } else { 17.0 })
-    let free = std.num.max(w - (actions + 5.0) * CELL, 60.0)
+    let keys: Vec<blud.toolbar.Key> = if open && !slim { turns(s, p) } else { [] }
+    if !open { keys.push(blud.toolbar.Key { key: "show", sign: .Full, says: "show", msg: .Shared(.Show(p.thread.clone())), word: true }) } else if big { keys.push(blud.toolbar.Key { key: "shut", sign: .Small, says: "close, esc", msg: .Shared(.Shut) }) } else {
+        keys.push(blud.toolbar.Key { key: "big", sign: .Full, says: "full screen", msg: .Shared(.Big(p.thread.clone())) })
+        keys.push(blud.toolbar.Key { key: "hide", sign: .Close, says: "hide it", msg: .Shared(.Hide(p.thread.clone())) })
+    }
+    let taken = blud.toolbar.wide(keys) + (if slim { 80.0 } else { who.str_width().to_f32() * CELL + 24.0 })
+    let free = std.num.max(w - taken, 60.0)
     let name = ui.tokens.fit(t.name(), std.num.max(free / NAME, 4.0).floor().to_u64(), .Right)
     let left = free - name.str_width().to_f32() * NAME - 14.0
     v.row("strip", ui.Box { w: .Fixed(w), h: .Fixed(STRIP), align: .Center, gap: 8.0 }) { mut v =>
         say(mut v, "name", name, blud.look.STRONG, s.look.body)
         if !open && left > 60.0 && t.title != "" { say(mut v, "place", ui.tokens.fit(place(t.url), (left / CELL).floor().to_u64(), .Right), blud.look.SIDE, s.look.faint) }
         v.space()
-        if !open { return word(mut v, s, "show", "show", .Show(p.thread.clone())) }
-        if !slim { wheel(mut v, s, p, who) }
-        if big { word(mut v, s, "shut", "close", .Shut) } else {
-            word(mut v, s, "big", "full size", .Big(p.thread.clone()))
-            word(mut v, s, "hide", "hide", .Hide(p.thread.clone()))
-        }
+        blud.toolbar.row(mut v, s, "does", keys, if slim { "" } else { who }, if slim { 80.0 } else { 200.0 }, hue(s, p))
     }
     if !slim { return }
     v.row("wheel", ui.Box { w: .Fixed(w), h: .Fixed(LINE), align: .Center, gap: 8.0 }) { mut v =>
-        wheel(mut v, s, p, who)
+        say(mut v, "who", who, blud.look.SIDE, hue(s, p))
+        v.space()
+        for k in turns(s, p) { let _ = blud.toolbar.one(mut v, s, k, LINE) }
     }
-}
-
-priv fn wheel(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, who: str) {
-    say(mut v, "who", who, blud.look.SIDE, if p.who == "agent" && at_work(s, p.thread) { s.look.amber } else if p.who == "you" { s.look.text } else { s.look.faint })
-    if p.drive { return word(mut v, s, "give", "give back", .Give(p.thread.clone())) }
-    if s.host.may("preview:operate") && p.who != "another-viewer" { word(mut v, s, "take", "take control", .Take(p.thread.clone())) }
 }
 
 priv fn others(p: Pane) -> Vec<Tab> { [t.clone() for t in p.tabs if !t.quiet && t.streams] }
@@ -809,6 +934,8 @@ priv fn field_style(mut v: ui.View<blud.Msg>, s: blud.State, ground: ui.Color) -
     v.style(ui.Style { bg: .Some(ground), radius: blud.look.RADIUS, font: ui.Font.sized(13.0, blud.look.SIDE), color: .Some(s.look.text), caret_ink: .Some(s.look.text), pad: ui.Insets.xy(8.0, 2.0) })
 }
 
+const BUTTONS: [(str, str, blud.signs.Sign); 4] = [("back", "back", .Left), ("home", "home", .Home), ("recents", "recent apps", .Recents), ("power", "power", .Power)]
+
 priv fn steer(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
     if !p.drive {
         let url = if p.current() is .Some(i) { p.tabs[i].url.clone() } else { "" }
@@ -818,10 +945,26 @@ priv fn steer(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
         return
     }
     v.row("steer", ui.Box { w: .Fixed(w), h: .Fixed(BAR), align: .Start, gap: 4.0 }) { mut v =>
-        word(mut v, s, "back", "back", .Back(p.thread.clone()))
-        word(mut v, s, "reload", "reload", .Reload(p.thread.clone()))
+        if p.lens {
+            let keys: Vec<blud.toolbar.Key> = [blud.toolbar.Key { key: b.0.clone(), sign: b.2, says: b.1.clone(), msg: .Shared(.Press { thread: p.thread.clone(), what: b.0.clone() }) } for b in BUTTONS]
+            return blud.toolbar.after(mut v, s, "buttons", keys, "", s.look.faint)
+        }
+        let _ = blud.toolbar.one(mut v, s, blud.toolbar.Key { key: "back", sign: .Left, says: "", msg: .Shared(.Back(p.thread.clone())) }, 24.0)
+        let _ = blud.toolbar.one(mut v, s, blud.toolbar.Key { key: "reload", sign: .Again, says: "", msg: .Shared(.Reload(p.thread.clone())) }, 24.0)
         v.field("address", "address", p.address, ui.FieldSpec { h: .Fixed(24.0), style: field_style(mut v, s, s.look.raised) }) { move t => .Shared(.Address { thread: p.thread.clone(), text: move t }) }
         v.on_key(.Enter, ui.Mods {}, .Shared(.Go(p.thread.clone())))
+    }
+}
+
+priv fn alone(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
+    if !p.alone { return }
+    let long = "t3 code's window is closed, so this is a separate browser without your sign-ins"
+    let words = if w > (long.len() + 30).to_f32() * CELL { long } else { "a separate browser, not signed in" }
+    v.row("alone", ui.Box { w: .Fixed(w), h: .Fixed(LINE), align: .Center, gap: 8.0 }) { mut v =>
+        say(mut v, "t", ui.tokens.fit(words, std.num.max((w / CELL).floor() - 30.0, 4.0).to_u64(), .Right), blud.look.SIDE, s.look.quiet)
+        v.space()
+        word(mut v, s, "t3", "open t3 code", .Lend)
+        if s.host.may("preview:operate") && !p.drive { word(mut v, s, "in", "sign in here", .Take(p.thread.clone())) }
     }
 }
 
@@ -829,10 +972,11 @@ priv fn saves(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
     for i in 0..p.saves.len() {
         let x = p.saves[i]
         v.row_ix(1000 + i, ui.Box { w: .Fixed(w), h: .Fixed(LINE), align: .Center }) { mut v =>
-            say(mut v, "t", ui.tokens.fit("${x.name}, ${blud.attach.size(x.size)}", ((w - 130.0) / CELL).floor().to_u64(), .Right), blud.look.SIDE, s.look.quiet)
+            let bytes = blud.attach.size(x.size)
+            let name = ui.tokens.fit(x.name, std.num.max((w - 270.0) / CELL - bytes.len().to_f32(), 6.0).floor().to_u64(), .Middle)
+            blud.attach.label(mut v, s, name, x.name, "", bytes)
             v.space()
-            word(mut v, s, "save", "save", .Save { thread: p.thread.clone(), id: x.id.clone() })
-            word(mut v, s, "off", "forget", .Forget { thread: p.thread.clone(), id: x.id.clone() })
+            for k in [blud.toolbar.Key { key: "save", sign: .Save, says: "save it", msg: .Shared(.Save { thread: p.thread.clone(), id: x.id.clone() }) }, blud.toolbar.Key { key: "off", sign: .Close, says: "forget it", msg: .Shared(.Forget { thread: p.thread.clone(), id: x.id.clone() }) }] { let _ = blud.toolbar.one(mut v, s, k, LINE) }
         }
     }
 }
@@ -886,6 +1030,7 @@ priv fn dialog(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, wide: f32) {
             let on = v.style(ui.Style { bg: .Some(s.look.raised), hover_bg: .Some(s.look.selected), radius: blud.look.RADIUS, pad: ui.Insets.xy(8.0, 0.0) })
             v.row("secret", ui.Box { h: .Fixed(26.0), align: .Center, style: on }) { mut v => say(mut v, "t", if p.secret == "" { "password" } else { std.text.repeat("*", std.num.min(p.secret.str_width(), 40)) }, blud.look.SIDE, if p.secret == "" { s.look.faint } else { s.look.text }) }
             v.on_input() { move e => if e.kind is .Down { .. } | .Text { .. } | .Key { .. } | .Up { .. } { .Send(.Shared(.Hidden { thread: thread.clone(), event: e.clone() })) } else { .Pass } }
+            v.tab_stop()
         }
         v.row("does", ui.Box { h: .Fixed(26.0), gap: 8.0 }) { mut v =>
             if !p.drive { return button(mut v, s, "take", "take control to answer", true, .Shared(.Take(thread.clone()))) }
@@ -931,10 +1076,12 @@ priv fn panel(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, tile: u64, w: f3
         if !p.open() { return }
         tabs(mut v, s, p, w)
         steer(mut v, s, p, w)
+        alone(mut v, s, p, w)
         saves(mut v, s, p, w)
         v.stack("page", ui.Box { w: .Fixed(w), h: .Fixed(tall), style: ground }) { mut v =>
             v.stack("glass", ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v => inside(mut v, s, p, w, at, painted) }
             v.on_input() { move e => hear(s, p, tile, e) }
+            v.tab_stop()
             if p.stage is .Stopped { stopped(mut v, s, p, w) }
             dialog(mut v, s, p, w)
             chooser(mut v, s, p, w)
@@ -951,7 +1098,7 @@ priv fn stopped(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, w: f32) {
     v.col("why", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.all(12.0) }) { mut v =>
         let lines = blud.composer.wrap(p.why, std.num.max((w - 40.0) / CELL, 8.0).floor().to_u64())
         for i in 0..std.num.min(lines.len(), 6) { v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(LINE) }) { mut v => say(mut v, "t", p.why[lines[i].from..lines[i].to], blud.look.SIDE, s.look.quiet) } }
-        button(mut v, s, "again", "try again", false, .Shared(.Again(p.thread.clone())))
+        if p.current() is .Some(i) && p.tabs[i].gear is .Some(g) && blud.device.closed_to(g) != "" { button(mut v, s, "t3", "open t3 code", false, .Shared(.Lend)) } else { button(mut v, s, "again", "try again", false, .Shared(.Again(p.thread.clone()))) }
     }
 }
 

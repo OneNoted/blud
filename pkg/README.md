@@ -26,4 +26,9 @@ Carry these over when updating to a newer Blood release, unless it already has t
 | `ui/linux/wayland_linux.c`, `shell_linux.h`, `protocols_linux.c`, `third_party/pointer-gestures-unstable-v1-*` | A pinch on a touchpad arrives as precise scrolling with Ctrl held |
 | `ui/linux/glyphs_linux.inc`, `text_linux.c`, `wgpu_linux.c`, `ui_linux.h` | Emoji in colour, fonts for every script the app's own font lacks, and wide characters that take exactly two cells |
 | `ui/package.blood` and the other manifests | Test batches and the test-only `verify` dependency are left out |
+| `ui/linux/wayland_linux.c`, `shell_linux.c`, `shell_linux.h`, `ui/ui_host_abi_gen.h`, `ui/host/abi.blood`, `ui/window/core.blood` | `Window.drag` says where files are dragged over the window on Wayland, and `Window.dropped` gives the list that was let go |
+| `ui/linux/wayland_linux.c`, `shell_linux.c` | `blood_ui_clipboard_beside` puts html or a picture on the clipboard beside the text |
+| `ui/gpu/paint_rect.blood`, `ui/picture.blood` | An image in a `PaintRect` takes the rect's radius and the colour of its fill, also where nothing clips it, and `Window.trace` keeps that colour |
+| `ui/routing/projection.blood` | A control that names no other place for its focus ring wears the ring itself |
+| `ui/view.blood`, `ui/routing/routes.blood` | Tab passes over nodes that only listen, unless `View.tab_stop` says they take the keyboard |
 | `ui/linux/wgpu_linux.c`, `pictures_linux.inc` | Two window pictures instead of three, fewer drawing steps, and one picture shown at two sizes in a frame |

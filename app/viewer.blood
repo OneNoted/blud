@@ -5,12 +5,15 @@ const LINE: f32 = blud.select.LINE
 const HEAD: f32 = 52.0
 const FENCE: str = "````````````"
 const MOST: f32 = 860.0
-const LONGEST: u64 = 1_000_000
+pub const LONGEST: u64 = 1_000_000
+const ROWS: u64 = 2000
 
 pub struct Viewer {
     pub path: str
     pub tile: blud.Tile
     pub text: str = ""
+    took: i64 = 0
+    line: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -27,11 +30,93 @@ pub enum Act {
 
 priv fn room(s: blud.State) -> (f32, f32) { (std.num.min(s.w - (if s.w < 640.0 { 8.0 } else { 80.0 }), MOST).floor(), std.num.max(s.h - HEAD - 24.0, 80.0).floor()) }
 
-pub fn words(mut s: blud.State, thread: str, path: str, text: str) {
+/// Quotes in a table follow https://www.rfc-editor.org/rfc/rfc4180
+priv fn cells_of(line: str, mark: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let one = ""
+    let quoted = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '"' {
+            if quoted && i + 1 < line.len() && line.byte(i + 1) == '"' {
+                one.push("\"")
+                i += 1
+            } else { quoted = !quoted }
+        } else if c == mark && !quoted {
+            out.push(std.mem.take(mut one))
+        } else {
+            let end = std.text.next_grapheme(line, i)
+            one.push(line[i..end])
+            i = end
+            continue
+        }
+        i += 1
+    }
+    out.push(one)
+    out
+}
+
+pub fn tabled(text: str, mark: u8) -> str {
+    let all = [l.clone() for l in text.lines() if l.trim() != ""]
+    if all.is_empty() { return "" }
+    let wide = cells_of(all[0], mark).len()
+    if wide < 2 { return "" }
+    let out = ""
+    for n in 0..std.num.min(all.len(), ROWS) {
+        out.push("|")
+        let cells = cells_of(all[n], mark)
+        for k in 0..wide { out.push(" ${if k < cells.len() { cells[k].trim().replace("|", "\\|").replace("*", "\\*").replace("_", "\\_").replace("`", "\\`") } else { "" }} |") }
+        out.push("\n")
+        if n == 0 { out.push("|${std.text.repeat("---|", wide)}\n") }
+    }
+    if all.len() > ROWS { out.push("\nand ${all.len() - ROWS} more rows\n") }
+    out
+}
+
+priv fn mark_of(path: str) -> u8 {
+    match blud.ways.ending(path) {
+        "csv" => ','
+        "tsv" => '\t'
+        _ => 0
+    }
+}
+
+pub fn words(mut s: blud.State, thread: str, path: str, text: str, line: u64 = 0) {
     let (w, h) = room(s)
-    let shown = if blud.ways.markdown(path) { text.clone() } else { "$FENCE${std.path.extension(path) ?? ""}\n$text\n$FENCE\n" }
+    let grid = if mark_of(path) > 0 { tabled(text, mark_of(path)) } else { "" }
+    let shown = if grid != "" { grid } else if blud.ways.markdown(path) { text.clone() } else { "$FENCE${std.path.extension(path) ?? ""}\n$text\n$FENCE\n" }
     let t = blud.thread.Thread.of_text(thread, path, std.path.parent(path) ?? "", shown)
-    let v = Viewer { path: path.clone(), tile: blud.Tile { id: OWN, session: thread.clone(), thread: t, w, h }, text: text.clone() }
+    let v = Viewer { path: path.clone(), tile: blud.Tile { id: OWN, session: thread.clone(), thread: t, w, h }, text: text.clone(), line: if grid == "" && !blud.ways.markdown(path) { line } else { 0 } }
+    v.tile.flow.stuck = false
+    v.fit()
+    if v.row() is .Some(at) {
+        v.tile.flow.scroll(at.to_f32() * LINE - h * 0.35, h)
+        v.tile.flow.stuck = false
+    }
+    s.viewer = .Some(v)
+    s.calls.push(.Viewer(.Look))
+}
+
+pub fn Viewer.row(v: Viewer) -> Option<u64> {
+    if v.line == 0 { return .None }
+    let at: Option<u64> = .None
+    for i in 0..v.tile.flow.blocks.len() {
+        v.tile.flow.pages(i) { _x, down, _part, page =>
+            let n: u64 = 0
+            for k in 0..page.lines.len() {
+                if !(page.lines[k].kind is .Code) || page.lines[k].more { continue }
+                n += 1
+                if n == v.line && at is .None { at = .Some(v.tile.flow.blocks[i].top + (down / LINE).round().to_u64() + k) }
+            }
+        }
+    }
+    at
+}
+
+pub fn note(mut s: blud.State, thread: str, title: str, text: str) {
+    let (w, h) = room(s)
+    let v = Viewer { path: title.clone(), tile: blud.Tile { id: OWN, session: thread.clone(), thread: blud.thread.Thread.of_text(thread, title, "", text), w, h }, text: text.clone() }
     v.tile.flow.stuck = false
     v.fit()
     s.viewer = .Some(v)
@@ -70,7 +155,10 @@ pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
                         if l.sort is .Note | .Back { v.tile.flow.jump(under.key, l, h) } else if l.file { s.out.push(.Show { tile: s.desk.focused() ?? 0, folder: v.tile.thread.folder.clone(), path: l.to.clone(), line: l.line }) } else { s.out.push(.Browse(l.to.clone())) }
                     }
                 }
-                .Copy => s.out.push(.Copy(v.text.clone()))
+                .Copy => {
+                    v.took = s.now
+                    s.out.push(.Copy(v.text.clone()))
+                }
                 .Edit => s.out.push(.Edit(v.path.clone()))
                 .Turn { block, part, spot } => v.tile.flow.turn(block, part, spot)
                 .Look => cmds.focus(focus())
@@ -110,13 +198,16 @@ pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
             v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(HEAD), align: .Center, gap: 6.0, pad: ui.Insets.xy(blud.look.PAD, 0.0) }) { mut v =>
                 blud.ink.title(mut v, "name", ui.tokens.fit(blud.ways.name_of(x.path), std.num.max((w - 240.0) / 9.7, 8.0).floor().to_u64(), .Right), 17.0, s.look.text, 24.0)
                 v.space()
-                blud.pages.press_word(mut v, s, "copy", "copy", .Viewer(.Copy))
-                if x.path.contains("/") { blud.pages.press_word(mut v, s, "edit", "open in editor", .Viewer(.Edit)) }
-                blud.pages.press_word(mut v, s, "shut", "close", .Viewer(.Shut))
+                let keys: Vec<blud.toolbar.Key> = [blud.toolbar.Key { key: "copy", sign: .Copy, says: if x.took > 0 { blud.acts.lined(x.text) } else { "copy it all" }, msg: .Viewer(.Copy), done: x.took > 0 && s.now < x.took + 1400 }]
+                if x.path.contains("/") { keys.push(blud.toolbar.Key { key: "edit", sign: .Edit, says: "open in your editor", msg: .Viewer(.Edit) }) }
+                keys.push(blud.toolbar.Key { key: "shut", sign: .Close, says: "close, esc", msg: .Viewer(.Shut) })
+                blud.toolbar.row(mut v, s, "does", keys, "", 200.0, s.look.faint)
             }
             v.stack("flow", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
                 let from = x.tile.flow.offset
-                for ground in [true, false] { x.tile.flow.print(mut v, x.tile.thread, s.look, w, from, h, ground) }
+                x.tile.flow.print(mut v, x.tile.thread, s.look, w, from, h, true)
+                if x.row() is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: blud.look.PAD - 6.0, y: at.to_f32() * LINE - from, w: w - blud.look.PAD * 2.0 + 12.0, h: LINE }, fill: s.look.selected }) }
+                x.tile.flow.print(mut v, x.tile.thread, s.look, w, from, h, false)
                 blud.pages.paint(mut v, s, blud.pages.laid(s, x.tile, from, h))
                 if x.tile.flow.thumb(w, h) is .Some(b) { let _ = v.paint_rect(ui.PaintRect { at: b, fill: s.look.line, radius: 2.0 }) }
                 v.space()

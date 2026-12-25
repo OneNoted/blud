@@ -7,7 +7,7 @@ pub enum State { Idle, Pending, Running, Waiting, Completed, Failed, Cancelled, 
 pub enum Intent { Start, Queued, Steer }
 
 @derive(Copy, Eq, Show)
-pub enum Phase { Plain, Commentary, Partial, Final }
+pub enum Phase { Plain, Commentary, Partial, Final, Shown }
 
 @derive(Copy, Eq, Show)
 pub enum Op { Create, Edit, Delete, Move }
@@ -27,6 +27,8 @@ pub struct Attached {
     pub name: str = ""
     pub mime: str = ""
     pub bytes: u64 = 0
+    pub paper: bool = false
+    pub pasted: bool = false
 }
 
 @derive(Eq, Show)
@@ -41,6 +43,7 @@ pub struct Sent {
     pub idle: str = ""
     pub fresh: bool = false
     pub switched: str = ""
+    pub notes: Vec<blud.context.Record> = []
 }
 
 @derive(Eq, Show)
@@ -188,6 +191,7 @@ pub struct Notice {
     pub after: u64 = 0
     pub from: str = ""
     pub stuck: bool = false
+    pub tasks: Vec<str> = []
 }
 
 @derive(Eq, Show)
@@ -344,6 +348,7 @@ pub struct Queued {
     pub message: str = ""
     pub text: str = ""
     pub files: Vec<Attached> = []
+    pub notes: Vec<blud.context.Record> = []
     pub held: bool = false
     pub at: i64 = 0
     pub fixed: bool = false
@@ -439,6 +444,14 @@ pub struct Turns {
 }
 
 @derive(Eq, Show)
+pub struct Host {
+    pub phase: str = ""
+    pub resumes: bool = true
+    pub known: bool = false
+    pub own: str = ""
+}
+
+@derive(Eq, Show)
 pub struct Request {
     priv id: str = ""
     priv kind: str = ""
@@ -457,6 +470,7 @@ pub struct Said {
     priv run: str = ""
     priv text: str = ""
     priv files: Vec<Attached> = []
+    priv notes: Vec<blud.context.Record> = []
     priv auto: bool = false
     priv guest: bool = false
 }
@@ -509,6 +523,7 @@ pub struct Snapshot {
     priv older: bool = false
     priv edge: Option<u64> = .None
     priv turns: Turns = Turns {}
+    priv host: Host = Host {}
 }
 
 pub struct Page {
@@ -547,7 +562,7 @@ pub enum Change {
     Provider(Provider)
     Checkpoint { point: Point, seen: Option<Checkpoint> }
     Setup(Setup)
-    Turns(Turns)
+    Turns { turns: Option<Turns>, host: Host }
     Gone
     Offer { id: str, open: bool }
 }
@@ -586,6 +601,7 @@ const PATCH: u64 = 16384
 const BRIEF: u64 = 240
 const WORDS: u64 = 8192
 const HITS: u64 = 50
+const ANSWERS: str = "async-answer:"
 
 pub fn State.parse(s: str) -> State {
     match s {
@@ -754,7 +770,7 @@ priv fn read_files(c: std.json.Cursor) -> Vec<Attached> fails { std.json.Bad } {
     if array(c, "attachments")? is .Some(list) {
         let each = list
         while each.next_elem()? is .Some(a) {
-            out.push(Attached { id: word(a, "id")?, name: word(a, "name")?, mime: word(a, "mimeType")?, bytes: number(a, "sizeBytes")? })
+            out.push(Attached { id: word(a, "id")?, name: word(a, "name")?, mime: word(a, "mimeType")?, bytes: number(a, "sizeBytes")?, paper: word(a, "type")? == "file", pasted: object(a, "source")? is .Some(from) && word(from, "_tag")? == "pasted-text" })
         }
     }
     out
@@ -791,6 +807,7 @@ priv fn read_sent(c: std.json.Cursor, mut text: str) -> Sent fails { std.json.Ba
             s.guest = word(g, "name")?
             text = word(g, "text")?
         }
+        s.notes = blud.context.read(x)?
     }
     if object(c, "modelSwitch")? is .Some(m) {
         if object(m, "to")? is .Some(to) { s.switched = word(to, "model")? }
@@ -1083,11 +1100,13 @@ priv fn Row.fill(mut r: Row, kind: str, c: std.json.Cursor, whole: bool) fails {
             r.files = read_files(c)?
             r.sizes = read_sizes(c)?
             r.live = flag(c, "streaming", false)?
-            r.what = .Reply(match word(c, "phase")? {
-                "commentary" => .Commentary
-                "partial_answer" => .Partial
-                "final_answer" => .Final
-                _ => .Plain
+            r.what = .Reply(if word(c, "delivery")? == "async" { .Shown } else {
+                match word(c, "phase")? {
+                    "commentary" => .Commentary
+                    "partial_answer" => .Partial
+                    "final_answer" => .Final
+                    _ => .Plain
+                }
             })
         }
         "reasoning" => {
@@ -1116,7 +1135,7 @@ priv fn Row.fill(mut r: Row, kind: str, c: std.json.Cursor, whole: bool) fails {
             if c.opt_field("input")? is .Some(i) { r.text = brief(i)? }
             if blud.pages.told_user(c)? is .Some(words) {
                 r.text = words
-                r.what = .Reply(.Plain)
+                r.what = .Reply(.Shown)
             } else {
                 r.what = if blud.pages.read(c)? is .Some(p) { .Page(p) } else { .Tool(read_tool(c, whole, mut more)?) }
             }
@@ -1237,7 +1256,13 @@ priv fn Row.fill_notice(mut r: Row, kind: str, c: std.json.Cursor) fails { std.j
             r.text = word(c, "summary")?
             n.detail = word(c, "detail")?
             if word(c, "outcome")? == "failed" { n.level = .Error }
-            if object(c, "source")? is .Some(s) { n.thread = word(s, "childThreadId")? }
+            if object(c, "source")? is .Some(s) {
+                n.thread = word(s, "childThreadId")?
+                if array(s, "taskIds")? is .Some(list) {
+                    let each = list
+                    while each.next_elem()? is .Some(id) { if id.kind()? is .Str { n.tasks.push(id.as_str()?) } }
+                }
+            }
         }
         _ => {
             r.text = word(c, "label")?
@@ -1427,6 +1452,7 @@ priv fn read_said(c: std.json.Cursor) -> Said fails { std.json.Bad } {
             s.guest = true
             if !words.is_empty() { s.text = move words }
         }
+        s.notes = blud.context.read(x)?
     }
     s
 }
@@ -1554,6 +1580,16 @@ priv fn read_turns(c: std.json.Cursor) -> Option<Turns> fails { std.json.Bad } {
     .Some(Turns { steer: direct || restarts, squeeze: flag(t, "activeSteeringDuringCompaction", false)? })
 }
 
+priv fn read_host(c: std.json.Cursor) -> Host fails { std.json.Bad } {
+    let h = Host { phase: word(c, "startupPhase")?, own: word(c, "startupPhaseThreadId")? }
+    let .Some(can) = object(c, "capabilities")? else { return h }
+    if object(can, "turns")? is .Some(t) {
+        h.resumes = flag(t, "supportsNativeResume", true)?
+        h.known = true
+    }
+    h
+}
+
 priv fn read_snapshot(c: std.json.Cursor) -> Snapshot fails { std.json.Bad } {
     let p = c.field("projection")?
     let s = Snapshot {
@@ -1581,7 +1617,10 @@ priv fn read_snapshot(c: std.json.Cursor) -> Snapshot fails { std.json.Bad } {
     }
     if array(p, "providerSessions")? is .Some(list) {
         let each = list
-        while each.next_elem()? is .Some(e) { if read_turns(e)? is .Some(t) { s.turns = t } }
+        while each.next_elem()? is .Some(e) {
+            if read_turns(e)? is .Some(t) { s.turns = t }
+            s.host = read_host(e)?
+        }
     }
     if array(p, "providerTurns")? is .Some(list) {
         let each = list
@@ -1670,7 +1709,7 @@ priv fn read_change(kind: str, c: std.json.Cursor) -> Option<Change> fails { std
         "plan.updated" => if word(c, "kind")? == "todo_list" { .Some(.Todo(read_todo(c)?)) } else { .Some(.Offer { id: word(c, "id")?, open: word(c, "status")? == "active" }) }
         "provider-turn.updated" => .Some(.Meter(read_meter(c)?))
         "provider-thread.updated" => .Some(.Provider(read_provider(c)?))
-        "provider-session.attached" | "provider-session.updated" => if read_turns(c)? is .Some(t) { .Some(.Turns(t)) } else { .None }
+        "provider-session.attached" | "provider-session.updated" => .Some(.Turns { turns: read_turns(c)?, host: read_host(c)? })
         "checkpoint.captured" => {
             let point = read_checkpoint(c)?
             let seen: Option<Checkpoint> = if point.ordinal == 0 || point.run.is_empty() { .None } else { .Some(move point) }
@@ -1781,6 +1820,8 @@ pub struct Thread {
     pub checkpoints: Vec<Checkpoint> = []
     pub points: Vec<Point> = []
     pub turns: Turns = Turns {}
+    pub host: Host = Host {}
+    pub phases: u64 = 0
     pub cards: Vec<str> = []
     pub offers: Vec<str> = []
     pub waits: Vec<str> = []
@@ -1914,28 +1955,14 @@ pub fn Thread.fate(t: Thread, r: Row) -> Fate {
     if r.state is .Cancelled { .Declined } else if off { .Stopped } else { .Failed }
 }
 
-@derive(Eq, Show)
-pub struct Tale { pub ran: Tally = Tally {}, pub declined: u64 = 0, pub stopped: u64 = 0, pub failed: u64 = 0 }
+pub fn Row.sets_up(r: Row) -> bool { r.what is .Command(_) && r.id.contains("native-item:workspace-preparation") }
 
-pub fn Thread.tale(t: Thread, line: u64) -> Tale {
-    let l = t.lines[line]
-    let out = Tale { ran: l.tally, failed: l.tally.failed.to_u64() }
-    if l.count() > 200 { return out }
-    for i in l.from..l.to {
-        let r = t.row(i)
-        if !(r.state is .Cancelled | .Interrupted) && !r.failed() { continue }
-        let fate = t.fate(r)
-        if fate is .Declined {
-            out.declined += 1
-            untally(mut out.ran, r)
-        }
-        if fate is .Stopped { out.stopped += 1 }
-        if !(fate is .Failed) && r.failed() { out.failed -= 1 }
-    }
-    out
+pub fn Thread.sets_up(t: Thread, run: str) -> Option<i64> {
+    for r in t.rows { if r.run == run && r.state.busy() && r.sets_up() { return .Some(r.begun) } }
+    .None
 }
 
-priv fn chore(r: Row) -> bool { r.what is .Command(_) && r.state.over() && !r.failed() && r.id.contains("native-item:workspace-preparation") }
+priv fn chore(r: Row) -> bool { r.sets_up() && !r.failed() }
 
 priv fn empty(r: Row) -> bool { chore(r) || (r.what is .You(_) | .Reply(_) | .Thought) && r.files.is_empty() && blank(r.text) }
 
@@ -1947,13 +1974,20 @@ priv fn Thread.handed(t: Thread, r: Row) -> bool {
     t.rows.any { o => o.what is .Agent && o.title == title && o.run == r.run }
 }
 
-priv fn Thread.visible(t: Thread, at: u64) -> bool { !empty(t.rows[at]) && !t.handed(t.rows[at]) && !t.told_twice(t.rows[at]) && t.allowed(at) && !t.asks_now(t.rows[at]) }
+priv fn Thread.folded_answer(t: Thread, r: Row) -> bool {
+    if !(r.what is .You(_)) || !r.files.is_empty() || !r.link.starts_with(ANSWERS) { return false }
+    let asked: view str = r.link[ANSWERS.len()..]
+    let .Some(at) = t.ask_at.get_cloned_str(asked) else { return false }
+    t.rows[at].what is .Question(f) && f.questions.any { q => q.answer != "" }
+}
+
+priv fn Thread.visible(t: Thread, at: u64) -> bool { !t.folded_answer(t.rows[at]) && !empty(t.rows[at]) && !t.handed(t.rows[at]) && !t.told_twice(t.rows[at]) && t.allowed(at) && !t.asks_now(t.rows[at]) }
 
 priv fn Thread.asks_now(t: Thread, r: Row) -> bool {
     if r.inherited { return false }
     if !r.card.is_empty() { return r.card[0].open && !(r.card[0].kind is .Sign) }
     match r.what {
-        .Approval(_) => t.open.contains(r.link)
+        .Approval(_) => t.open.contains(r.link) || (r.state.busy() && !t.requests.contains(r.link) && t.live() is .Some(_))
         .Question(f) => !f.questions.is_empty() && t.open.contains(r.link)
         _ => false
     }
@@ -2071,17 +2105,31 @@ priv fn Thread.renumber(mut t: Thread, i: u64, same: Option<Line>, clock: u64) {
     }
 }
 
-priv fn before(a: Row, b: Row) -> bool { a.order < b.order || (a.order == b.order && a.id < b.id) }
+priv fn Thread.wish_of(t: Thread, at: u64) -> Option<u64> {
+    let r = t.rows[at]
+    if !(r.what is .Approval(_)) || r.text == "" { return .None }
+    let own: Option<u64> = .None
+    for k in 0..t.rows.len() {
+        let o = t.rows[k]
+        if o.what is .Command(_) && o.run == r.run && o.text == r.text && o.order < r.order && !(own is .Some(b) && t.rows[b].order > o.order) { own = .Some(k) }
+    }
+    own
+}
+
+priv fn Thread.rank(t: Thread, at: u64) -> (u64, u64) { if t.wish_of(at) is .Some(k) { (t.rows[k].order, 0) } else { (t.rows[at].order, 1) } }
+
+priv fn Thread.before(t: Thread, a: u64, b: u64) -> bool {
+    let (x, y) = (t.rank(a), t.rank(b))
+    x < y || (x == y && t.rows[a].id < t.rows[b].id)
+}
 
 priv fn Thread.place(mut t: Thread, at: u64) {
     let pos = t.shown.len()
     let probe = pos
     while probe > 0 {
         probe -= 1
-        let o = t.rows[t.shown[probe]]
-        if o.inherited { continue }
-        let r = t.rows[at]
-        if before(o, r) { break }
+        if t.rows[t.shown[probe]].inherited { continue }
+        if t.before(t.shown[probe], at) { break }
         pos = probe
     }
     t.spots[at].placed = true
@@ -2315,6 +2363,7 @@ priv fn Thread.take_run(mut t: Thread, move run: Run) -> bool {
     let was_held = false
     let was_busy = false
     let was_gone = false
+    let was_ended: i64 = 0
     let at = t.runs.len()
     if t.run_at.get_cloned(id) is .Some(i) {
         r.spend = t.runs[i].spend
@@ -2322,6 +2371,7 @@ priv fn Thread.take_run(mut t: Thread, move run: Run) -> bool {
         was_held = held(t.runs[i])
         was_busy = t.runs[i].state.busy()
         was_gone = t.runs[i].state is .RolledBack
+        was_ended = t.runs[i].ended
         at = i
         t.runs[i] = move r
     } else {
@@ -2332,6 +2382,8 @@ priv fn Thread.take_run(mut t: Thread, move run: Run) -> bool {
         }
     }
     let state = t.runs[at].state
+    if !state.busy() { t.phases = 0 }
+    if was_busy != state.busy() || was_ended != t.runs[at].ended { let _ = t.tick() }
     if !(state is .Queued) {
         let message = t.runs[at].message.clone()
         t.said.retain { s => s.id != message }
@@ -2534,11 +2586,13 @@ priv fn Thread.renew_queue(mut t: Thread) -> bool {
             auto = s.auto
             q.text = s.text.clone()
             q.files = s.files.clone()
+            q.notes = s.notes.clone()
             q.fixed = s.guest
         }
         if !heard && t.you_at.get_cloned(r.message) is .Some(at) {
             q.text = t.rows[at].text.clone()
             q.files = t.rows[at].files.clone()
+            if t.rows[at].what is .You(sent) { q.notes = sent.notes.clone() }
         }
         if !auto { next.push(move q) }
     }
@@ -2657,6 +2711,8 @@ priv fn Thread.load(mut t: Thread, move s: Snapshot) {
         todo: t.todo.clone()
         usage: t.usage
         turns: s.turns
+        host: s.host.clone()
+        phases: if s.host.phase == "" { 0 } else { std.num.max(t.phases, 1) }
     }
     for r in move s.runs {
         n.run_at.insert(r.id.clone(), n.runs.len())
@@ -2681,9 +2737,9 @@ priv fn Thread.load(mut t: Thread, move s: Snapshot) {
     for at in 0..first {
         if !n.visible(at) { continue }
         n.spots[at].placed = true
-        n.shown.push(at)
-        n.fold(n.shown.len() - 1)
+        if n.wish_of(at) is .Some(own) && n.shown.find_index({ k => k == own }) is .Some(k) { n.shown.insert(k, at) ?? () } else { n.shown.push(at) }
     }
+    for pos in 0..n.shown.len() { n.fold(pos) }
     for i in 0..n.lines.len() {
         let old: Option<Line> = .None
         if t.line_of(n.row(n.lines[i].from).id) is .Some(k) {
@@ -2732,10 +2788,10 @@ priv fn Thread.weave(mut t: Thread, fresh: Vec<u64>) {
     let next: Vec<u64> = []
     let own: Vec<u64> = []
     for i in fresh { if t.rows[i].inherited { next.push(i) } else { own.push(i) } }
-    own.sort_by { a, b => if before(t.rows[a], t.rows[b]) { .Less } else { .Greater } }
+    own.sort_by { a, b => if t.before(a, b) { .Less } else { .Greater } }
     let at: u64 = 0
     for k in t.shown {
-        while at < own.len() && !t.rows[k].inherited && before(t.rows[own[at]], t.rows[k]) {
+        while at < own.len() && !t.rows[k].inherited && t.before(own[at], k) {
             next.push(own[at])
             at += 1
         }
@@ -2857,9 +2913,9 @@ priv fn Thread.take(mut t: Thread, move change: Change) -> bool {
             if move seen is .Some(p) { t.take_checkpoint(move p) } else { false }
         }
         .Setup(s) => t.take_setup(move s)
-        .Turns(k) => {
-            t.turns = k
-            false
+        .Turns { turns, host } => {
+            if turns is .Some(k) { t.turns = k }
+            t.take_host(move host)
         }
         .Gone => {
             t.gone = true
@@ -2871,6 +2927,14 @@ priv fn Thread.take(mut t: Thread, move change: Change) -> bool {
             true
         }
     }
+}
+
+priv fn Thread.take_host(mut t: Thread, move h: Host) -> bool {
+    if h.own != "" && h.own != t.id { h.phase = "" }
+    if h.phase != "" && h.phase != t.host.phase { t.phases += 1 }
+    let changed = h != t.host
+    t.host = move h
+    changed
 }
 
 priv fn Thread.take_meter(mut t: Thread, move m: Meter) -> bool {

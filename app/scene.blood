@@ -58,7 +58,7 @@ struct Fact { id: u64, says: str, w: f32, tall: f32 }
 struct Sample { t: u64, x: f32, y: f32 }
 
 @derive(Copy)
-struct Roll { sheet: u64, at: ui.motion.Track }
+struct Roll { sheet: u64, at: ui.motion.Track, slack: bool = false, was: Option<f32> = .None }
 
 @derive(Copy, Eq)
 enum Hand { None, Pan, Sheet, Tap, Hot(u64), Dots }
@@ -78,9 +78,6 @@ struct Out { eye: blud.desk.Eye, fits: bool }
 
 @derive(Copy)
 struct Struck { id: u64, at: u64 }
-
-@derive(Copy)
-struct Landed { x: f32, y: f32, at: u64, green: bool, id: u64 }
 
 @derive(Copy)
 struct Grown { id: u64, y: f32, at: u64 }
@@ -137,6 +134,9 @@ pub struct Scene {
     cards: Vec<Card> = []
     facts: Vec<Fact> = []
     rolls: Vec<Roll> = []
+    grown: Vec<Grown> = []
+    bends: Vec<Bend> = []
+    rises: Vec<Rise> = []
     frozen: Vec<blud.world.Form> = []
     hand: Hand = .None
     path: Vec<Sample> = []
@@ -149,11 +149,8 @@ pub struct Scene {
     paper: ui.Picture = ui.Picture.new()
     trace: ui.Picture = ui.Picture.new()
     struck: Vec<Struck> = []
-    ran: Vec<u64> = []
-    landed: Vec<Landed> = []
     answered: Vec<Answered> = []
     carried: Option<Carried> = .None
-    grown: Vec<Grown> = []
     afar: ui.motion.Track = ui.motion.Track.rest(0.0)
     slip: ui.motion.Track = ui.motion.Track.rest(0.0)
     marked: bool = false
@@ -1080,8 +1077,13 @@ pub fn State.rolling_sheet(s: State) -> bool {
 }
 
 pub fn State.shown_at(s: State, i: u64) -> f32 {
+    let at = s.rolled_to(i)
+    if s.pics.scale <= 0.0 { at } else { (at * s.pics.scale).round() / s.pics.scale }
+}
+
+priv fn State.rolled_to(s: State, i: u64) -> f32 {
     let f = s.tiles[i].flow
-    if s.scene.roll(s.tiles[i].id) is .Some(r) && s.scene.rolls[r].at.is_active(s.scene.now) { return s.scene.rolls[r].at.sample(s.scene.now).x }
+    if s.scene.roll(s.tiles[i].id) is .Some(r) && s.scene.rolls[r].at.is_active(s.scene.now) { return s.scene.rolls[r].at.sample(s.scene.now).x + (if s.scene.rolls[r].slack { f.offset } else { 0.0 }) }
     f.offset
 }
 
@@ -1109,10 +1111,27 @@ pub fn State.roll_to(mut s: State, i: u64, to: f32, by: ui.motion.Spring) {
     s.scene.rolls.push(blud.scene.Roll { sheet: id, at: t })
 }
 
-pub fn State.grew(mut s: State, i: u64, y: f32) {
+pub fn State.rise(mut s: State, i: u64, from: f32, to: f32) {
     let id = s.tiles[i].id
-    s.scene.grown.retain { g => g.id != id }
-    s.scene.grown.push(blud.scene.Grown { id, y, at: s.scene.now })
+    let room = s.tiles[i].room()
+    let far = s.tiles[i].flow.offset + room + blud.look.GAP + 8.0 - from
+    if far <= 0.0 || far > 1400.0 { return }
+    let at = ui.motion.Track.rest(far)
+    at.retarget(0.0, .Spring(blud.light.CARRY.enter), s.scene.now, 0.2)
+    s.scene.rises.retain { r => r.id != id }
+    s.scene.rises.push(blud.scene.Rise { id, from, to, at })
+    s.scene.moved = true
+}
+
+pub fn State.bend(mut s: State, id: u64, given: blud.transcript.Shift) {
+    let m = given
+    if s.alive_at(id) is .Some(k) { s.alive[k].lines = std.num.max(s.alive[k].lines.to_i64() + (given.by / blud.transcript.LINE).round().to_i64(), 0).to_u64() }
+    for b in s.scene.bends { if b.id == id && b.y == m.y && b.up == m.up && b.by > 0.0 && m.by > 0.0 && b.at.is_active(s.scene.now) { m.by += b.by * (1.0 - ui.clamp01(b.at.sample(s.scene.now).x)) } }
+    let at = ui.motion.Track.rest(0.0)
+    at.retarget(1.0, .Spring(if m.up { ui.motion.REFLOW.enter } else { ui.motion.GLIDE.enter }), s.scene.now, 0.001)
+    s.scene.bends.retain { b => b.id != id }
+    s.scene.bends.push(blud.scene.Bend { id, y: m.y, by: std.num.clamp(m.by, 0.0 - blud.scene.FAR_BEND, blud.scene.FAR_BEND), up: m.up, at })
+    s.scene.moved = true
 }
 
 pub fn State.follow_down(mut s: State, i: u64, from: f32, to: f32) {
@@ -1120,8 +1139,18 @@ pub fn State.follow_down(mut s: State, i: u64, from: f32, to: f32) {
     let v: f32 = if s.scene.roll(id) is .Some(r) { s.scene.rolls[r].at.sample(s.scene.now).v } else { 0.0 }
     if s.scene.roll(id) is .Some(r) { let _ = s.scene.rolls.try_remove(r) }
     let t = ui.motion.Track.rest(from)
-    t.start_from(ui.motion.Pose { x: from, v }, to, .Spring(blud.scene.FOLLOW), s.scene.now, 0.05)
-    s.scene.rolls.push(blud.scene.Roll { sheet: id, at: t })
+    t.start_from(ui.motion.Pose { x: from - to, v }, 0.0, .Spring(blud.scene.FOLLOW), s.scene.now, 0.05)
+    s.scene.rolls.push(blud.scene.Roll { sheet: id, at: t, slack: true, was: .Some(from) })
+}
+
+pub fn State.aimed_from(s: State, i: u64) -> Option<f32> { if s.scene.roll(s.tiles[i].id) is .Some(r) { s.scene.rolls[r].was } else { .None } }
+
+pub fn State.take_aim(mut s: State, i: u64) {
+    let .Some(r) = s.scene.roll(s.tiles[i].id) else { return }
+    let .Some(was) = s.scene.rolls[r].was else { return }
+    s.scene.rolls[r].was = .None
+    let v = s.scene.rolls[r].at.sample(s.scene.now).v
+    s.scene.rolls[r].at.start_from(ui.motion.Pose { x: was - s.tiles[i].flow.offset, v }, 0.0, .Spring(blud.scene.FOLLOW), s.scene.now, 0.05)
 }
 
 priv fn State.scroll_sheet(mut s: State, id: u64, by: f32, precise: bool) {
@@ -1188,10 +1217,15 @@ pub fn State.edge_on(mut s: State) {
     s.carry_free(moved, ((h.x - h.px) / zoom, (h.y - h.py) / zoom))
 }
 
+pub fn State.sheets_until(s: State) -> u64 {
+    let end = std.num.max(std.num.max(blud.figures.until(s), blud.pages.until(s)), blud.grown.until(s))
+    if s.scene.world.calm { end } else { std.num.max(end, s.inbox.glides) }
+}
+
 pub fn State.until(s: State) -> u64 {
     let end = std.num.max(s.scene.world.until(), s.scene.slip.end_ns())
     for r in s.scene.rolls { end = std.num.max(end, r.at.end_ns() + 60_000_000) }
-    for t in [blud.lanes.until(s), blud.shared.until(s), s.scene.plays_until(), blud.grown.until(s), if s.scene.page.end_ns() == 0 { 0 } else { s.scene.page.end_ns() + 30_000_000 }] { end = std.num.max(end, t) }
+    for t in [s.alive_until(), s.bars_until(), s.sheets_until(), blud.lanes.until(s), blud.shared.until(s), s.scene.plays_until(), if s.scene.page.end_ns() == 0 { 0 } else { s.scene.page.end_ns() + 30_000_000 }] { end = std.num.max(end, t) }
     end
 }
 
@@ -1228,7 +1262,7 @@ pub fn State.pointer(s: State) -> ui.PointerCursor {
         return if e.left == e.top { .ResizeNWSE } else { .ResizeNESW }
     }
     if s.scene.hand is .Pan { return .Default }
-    if s.pages.warm != "" { return .Pointer }
+    if s.pages.warm != "" || s.bars.near.act is .Some(_) || s.bars.near.does is .Some(_) { return .Pointer }
     if s.over_reply() { return .Text }
     if blud.pages.pointer(s) is .Some(p) { return p }
     if s.scene.over.id > 0 && s.scene.over.part is .Head {

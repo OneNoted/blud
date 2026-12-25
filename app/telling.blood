@@ -25,6 +25,7 @@ priv fn thousands(n: u64) -> str {
 }
 
 priv fn first(s: str) -> (str, str) {
+    if s.trim() == "Resumed thread" { return ("resumed", "") }
     let words = s.trim()
     let at = words.find("\n") ?? return (words, "")
     (words[0..at].trim(), words[at + 1..].trim())
@@ -46,16 +47,39 @@ priv fn stopped(why: str) -> str {
 }
 
 priv fn squeeze(r: blud.thread.Row, n: blud.thread.Notice) -> str {
-    if r.state.busy() { return "making the conversation shorter so it fits" }
-    if r.state is .Failed { return "the conversation could not be made shorter" }
-    if n.after > 0 && n.before > n.after { return "made the conversation shorter, from ${thousands(n.before)} to ${thousands(n.after)} tokens" }
-    if n.after > 0 && n.before == 0 { "made the conversation shorter, now ${thousands(n.after)} tokens" } else { "made the conversation shorter" }
+    if r.state.busy() { return "making room, its memory is full" }
+    if r.state is .Failed { return "it could not make room in its memory" }
+    if n.after > 0 && n.before > n.after { return "kept a summary, ${thousands(n.before)} to ${thousands(n.after)}" }
+    if n.after > 0 && n.before == 0 { "kept a summary, now ${thousands(n.after)}" } else { "kept a summary" }
+}
+
+priv fn ran(text: str) -> Option<(str, str)> {
+    let s = blud.transcript.one_line(text)
+    if !s.starts_with("Command \"") { return .None }
+    let mark = "\" finished"
+    let at = s.rfind(mark) ?? 0
+    if at < 9 { return .None }
+    let line = s[9..at].clone()
+    for flag in [" -lc ", " -c "] { if line.contains(flag) && (line.find(flag) ?? 99) < 24 {
+        line = line[(line.find(flag) ?? 0) + flag.len()..].trim()
+        while line.starts_with("'") || line.starts_with("\"") { line = line[1..].clone() }
+        break
+    } }
+    let end = s[at + mark.len()..].trim()
+    let name = blud.turn.program(line)
+    let what = if name.starts_with("a ") { "the ${name[2..]}" } else { name }
+    .Some((if end == "" || end == "(exit 0)" { "$what finished" } else { "$what ended${if end.starts_with("(exit ") { " with ${end.replace("(", "").replace(")", "")}" } else { " $end" }}" }, line))
 }
 
 priv fn woken(r: blud.thread.Row, n: blud.thread.Notice) -> Say {
     let (head, rest) = first(r.text)
+    if ran(r.text) is .Some(q) {
+        head = q.0.clone()
+        rest = if n.detail.contains(q.1) { "" } else { "```sh\n${q.1}\n```" }
+    }
     let more = if rest == "" { n.detail.clone() } else if n.detail == "" { rest } else { "$rest\n\n${n.detail}" }
     if more.trim() == head { more = "" }
+    head = blud.plain.news(head)
     Say { head, to: thread_link(n.thread), tail: if n.thread == "" { "" } else { "open it" }, more, bad: n.level is .Error }
 }
 
@@ -114,6 +138,7 @@ pub fn before(r: blud.thread.Row) -> str {
 pub fn fault(r: blud.thread.Row) -> Say {
     let .Error(f) = r.what else { return Say {} }
     let head = if r.text.trim() == "" { r.title.clone() } else { r.text.trim() }
+    if blud.turn.recovered(r) is .Some(n) { return Say { head: if n == 1 { "tried once more and went on" } else { "tried $n times more and went on" } } }
     let out: Vec<str> = []
     if f.attempt > 0 {
         let of = if f.most > 0 { " of ${f.most}" } else { "" }
@@ -218,7 +243,7 @@ pub fn detail(r: blud.thread.Row, columns: u64, last: u64) -> Option<blud.prose.
     let want = blud.prose.Want { columns, fold: true, breaks: true }
     match r.what {
         .Command(c) => if c.output == "" { .None } else { .Some(blud.prose.raw_page(blud.transcript.last_lines(c.output, last), want)) }
-        .Edit(e) => if e.patch == "" || r.failed() { .None } else { .Some(blud.prose.diff(blud.transcript.named_patch(e), blud.prose.Want { columns })) }
+        .Edit(e) => if e.patch == "" || r.failed() { .None } else { .Some(blud.prose.diff(if e.files.len() == 1 { e.patch } else { blud.transcript.named_patch(e) }, blud.prose.Want { columns })) }
         .Thought => .Some(blud.prose.layout(r.text, want))
         .Search(s) => if s.hits.is_empty() { .None } else { .Some(blud.prose.layout(found(s), blud.prose.Want { columns })) }
         .Web(w) => if w.links.is_empty() { .None } else { .Some(blud.prose.layout(online(w), blud.prose.Want { columns })) }
@@ -242,7 +267,7 @@ priv fn row(facts: str) -> blud.thread.Row {
 test "what happened is said in full words" {
     let names: Vec<(str, str, str)> = [("t3-thread://v1/t2", "Move billing", "working")]
     let squeezed = row(r#""type":"compaction","beforeTokenCount":182400,"afterTokenCount":24100,"summary":"Kept the plan.""#)
-    assert notice(squeezed, names) == .Some(Say { head: "made the conversation shorter, from 182k to 24k tokens", more: "Kept the plan." })
+    assert notice(squeezed, names) == .Some(Say { head: "kept a summary, 182k to 24k", more: "Kept the plan." })
     let handed = row(r#""type":"handoff","toModel":"opus","fromModelSelections":[{"instanceId":"codex","model":"gpt"}]"#)
     assert notice(handed, names) is .Some(s) && s.head == "handed the conversation over from gpt to opus"
     let split = row(r#""type":"fork","targetThreadId":"t1","source":{"type":"run","threadId":"t2","runId":"r"}"#)
@@ -259,4 +284,11 @@ test "a message says who sent it unless it was you" {
     assert sender(row(r#""type":"user_message","text":"hi","createdBy":"agent","senderThreadId":"t2""#), names) is .Some(s) && s.name == "Move billing" && s.more == "hi"
     assert sender(row(r#""type":"user_message","text":"hi","createdBy":"agent","scheduledTaskId":"s""#), names) is .Some(s) && s.head == "from a schedule"
     assert sender(row(r#""type":"user_message","text":"Ada (guest): hi","createdBy":"user","context":{"version":1,"guest":{"name":"Ada","text":"hi"}}"#), names) is .Some(s) && s.head == "from a guest, Ada" && s.open && s.more == "hi"
+}
+
+test "a background command that ended is called by its name" {
+    let q = ran("Command \"/usr/bin/bash -lc 'bun run watch --all; sleep\u{2026}\" finished (exit 0)") ?? ("", "")
+    assert q.0 == "bun watch finished" && q.1.starts_with("bun run watch --all")
+    assert (ran("Command \"make all\" finished (exit 2)") ?? ("", "")).0 == "make all ended with exit 2"
+    assert ran("Your timer is up") is .None
 }

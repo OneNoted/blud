@@ -29,6 +29,7 @@ pub struct View {
     pub top: u32 = 0
     pub scale: f32 = 1.0
     pub flows: bool = false
+    pub own: bool = false
 }
 
 @derive(Eq, Show)
@@ -39,6 +40,7 @@ pub enum Order {
     Touch { key: str, touch: blud.live.Touch }
     Post { key: str, body: str }
     Nudge { key: str, body: str }
+    Snap(str)
     Took(str)
     Named { id: u64, spots: Vec<str> }
     Quit
@@ -49,6 +51,7 @@ pub enum News {
     Frame(blud.live.Frame)
     Said { key: str, body: str }
     Kid { key: str, body: str }
+    Snapped { key: str, data: str }
     Lost { key: str, why: str }
     Up(u64)
     None(str)
@@ -56,7 +59,7 @@ pub enum News {
 }
 
 @derive(Eq, Show)
-priv enum Wait { Context(str), Target(str), Session(str), Window(str), Still { key: str, top: u32 } }
+priv enum Wait { Context(str), Target(str), Session(str), Window(str), Still { key: str, top: u32 }, Snap(str), Go(str) }
 
 priv struct Page {
     view: View
@@ -147,7 +150,7 @@ pub fn browsers(home: str, path: str, forced: str) -> Vec<str> needs { std.sys.F
 pub fn flags(folder: str, port: u16, scale: f32) -> Vec<str> {
     [
         "--headless", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
-        "--hide-scrollbars", "--mute-audio", "--block-new-web-contents", "--disable-extensions", "--disable-sync",
+        "--hide-scrollbars", "--block-new-web-contents", "--disable-extensions", "--disable-sync",
         "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-breakpad",
         "--disable-domain-reliability", "--disable-client-side-phishing-detection", "--disable-quic", "--no-pings",
         "--password-store=basic", "--use-mock-keychain", "--proxy-server=socks5://127.0.0.1:$port",
@@ -163,7 +166,15 @@ pub struct Setup {
     pub temp: str = "/tmp"
     pub vars: Vec<str> = []
     pub plates: str = ""
+    pub fonts: str = ""
 }
+
+priv fn faces(folder: str) -> str {
+    let place = folder.replace("&", "&amp;").replace("<", "&lt;")
+    "<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\"><fontconfig><include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include><dir>$place</dir></fontconfig>"
+}
+
+test "pages find the face blud writes in" { assert faces("/a & b/fonts").contains("<dir>/a &amp; b/fonts</dir>") }
 
 pub fn Setup.read() -> Setup needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? "/"
@@ -171,6 +182,11 @@ pub fn Setup.read() -> Setup needs { std.sys.Env, std.sys.Fs } {
     let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"
     let vars: Vec<str> = ["XDG_DATA_HOME=$data"]
     for name in ["PATH", "LANG", "LC_ALL", "XDG_DATA_DIRS", "TZ"] { if std.sys.Env.var(name) is .Some(x) { vars.push("$name=$x") } }
+    let voice = std.sys.Env.var("PULSE_SERVER") ?? {
+        let own = "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/pulse/native"
+        if own.starts_with("/run/") || own.starts_with("/home/") { "unix:$own" } else { "" }
+    }
+    if voice != "" { vars.push("PULSE_SERVER=$voice") }
     Setup { home, path: std.sys.Env.var("PATH") ?? "", forced: std.sys.Env.var("BLUD_BROWSER") ?? "", temp: if temp.starts_with("/") { temp } else { "/tmp" }, vars, plates: blud.plates.folder() }
 }
 
@@ -196,6 +212,7 @@ priv fn spawn(setup: Setup, exe: str, folder: str, port: u16, scale: f32) -> (i3
     let _ = std.sys.ProcSys.actions_dup(mut actions, raw, 4)
     let vars: Vec<str> = ["HOME=$folder", "XDG_CONFIG_HOME=$folder", "XDG_CACHE_HOME=$folder", "TMPDIR=$folder"]
     for x in setup.vars { vars.push(x.clone()) }
+    if setup.fonts != "" { vars.push("FONTCONFIG_FILE=$folder/faces.conf") }
     let words: Vec<str> = [exe.clone()]
     words.append_move(flags(folder, port, scale))
     let pid = std.sys.SpawnPid { value: 0 }
@@ -271,8 +288,13 @@ priv fn Shell.settle(mut b: Shell, i: u64, session: str) {
     let _ = b.send(session, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\",\"resourceType\":\"Document\"},{\"urlPattern\":${blud.live.quote(origin(v.address))}}]}")
     let _ = b.send(session, "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}")
     let _ = b.send(session, "Emulation.setDeviceMetricsOverride", metrics(v))
-    let _ = b.send(session, "Page.setDocumentContent", "{\"frameId\":\"$target\",\"html\":${blud.live.quote(v.wrap)}}")
-    let _ = b.send(session, "Runtime.evaluate", eval("look(${v.full},${v.top})"))
+    if v.own {
+        let id = b.send(session, "Runtime.evaluate", eval("0"))
+        b.waits.insert(id, .Go(v.key.clone()))
+    } else {
+        let _ = b.send(session, "Page.setDocumentContent", "{\"frameId\":\"$target\",\"html\":${blud.live.quote(v.wrap)}}")
+        let _ = b.send(session, "Runtime.evaluate", eval("look(${v.full},${v.top})"))
+    }
     let _ = b.send(session, "Page.startScreencast", CAST)
     b.ask("Browser.getWindowForTarget", "{\"targetId\":\"$target\"}", .Window(v.key.clone()))
     for t in std.mem.take(mut b.pages[i].queue) { b.touch(i, t) }
@@ -381,6 +403,12 @@ priv fn Shell.answered(mut b: Shell, wait: Wait, c: std.json.Cursor) fails { std
             b.pages[i].late_top = top.to_f32()
             b.pages[i].late = std.enc.base64_decode_vec(x.field("data")?.as_str_raw()?, .Standard) ?? []
         }
+        .Snap(_) => {}
+        .Go(key) => {
+            let .Some(i) = b.at(key) else { return }
+            let (session, to) = (b.pages[i].session.clone(), b.pages[i].view.address.clone())
+            let _ = b.send(session, "Page.navigate", "{\"url\":${blud.live.quote(to)}}")
+        }
         .Window(key) => {
             let .Some(i) = b.at(key) else { return }
             b.pages[i].window = if r is .Some(x) { x.i64_or("windowId", -1)? } else { -1 }
@@ -458,7 +486,7 @@ priv fn Shell.paused(mut b: Shell, i: u64, session: str, p: std.json.Cursor) fai
         let body = std.enc.base64_str(b.pages[i].html.view_of()[part.0..part.1], .Standard)
         let mime = b.pages[i].view.mime.clone()
         let extra = if part.2 { ",{\"name\":\"Content-Range\",\"value\":\"bytes ${part.0}-${part.1 - 1}/$all\"}" } else { "" }
-        let _ = b.send(session, "Fetch.fulfillRequest", "{\"requestId\":$id,\"responseCode\":${if part.2 { 206u64 } else { 200 }},\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":\"$mime\"},{\"name\":\"Accept-Ranges\",\"value\":\"bytes\"},{\"name\":\"Content-Security-Policy\",\"value\":\"sandbox allow-scripts allow-forms\"}$extra],\"body\":\"$body\"}")
+        let _ = b.send(session, "Fetch.fulfillRequest", "{\"requestId\":$id,\"responseCode\":${if part.2 { 206u64 } else { 200 }},\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":\"$mime\"},{\"name\":\"Accept-Ranges\",\"value\":\"bytes\"},{\"name\":\"Content-Security-Policy\",\"value\":\"${if b.pages[i].view.own { "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'" } else { "sandbox allow-scripts allow-forms" }}\"}$extra],\"body\":\"$body\"}")
     } else if url.starts_with("http://127.0.0.1") {
         let _ = b.send(session, "Fetch.failRequest", "{\"requestId\":$id,\"errorReason\":\"AccessDenied\"}")
     } else {
@@ -469,7 +497,12 @@ priv fn Shell.paused(mut b: Shell, i: u64, session: str, p: std.json.Cursor) fai
 priv fn Shell.hear(mut b: Shell, link: blud.link.Link, src: [u8]) needs { blud.link.UiWake } fails { std.json.Bad } {
     let c = std.json.Cursor.new(src)
     if c.get_field("id")? is .Some(id) {
-        if b.waits.remove(id.as_u64()?) is .Some(w) { b.answered(w, c)? }
+        let .Some(w) = b.waits.remove(id.as_u64()?) else { return }
+        if w is .Snap(key) {
+            let data = if c.opt_field("result")? is .Some(r) { r.str_or("data", "")? } else { "" }
+            return link.tell(.Page(.Snapped { key: key.clone(), data }))
+        }
+        b.answered(w, c)?
         return
     }
     let method = c.str_or("method", "")?
@@ -627,6 +660,7 @@ priv fn start(setup: Setup, mut p: std.sys.Poller, scale: f32) -> Option<Shell>
         let seed = std.sys.Fs.temp_seed("pages")
         let folder = "${setup.temp}/blud-pages-${std.sys.Process.pid()}-${seed.1}"
         if (try std.sys.Fs.create_dir_mode(folder, 0o700)).is_err() { continue }
+        if setup.fonts != "" { let _ = try std.sys.Fs.write("$folder/faces.conf", std.bytes.of_str(faces(setup.fonts))) }
         let .Ok(moat) = try blud.moat.Moat.dig(mut p) else { continue }
         let made = try spawn(setup, exe, folder, moat.port, scale)
         if made is .Ok(x) {
@@ -695,6 +729,7 @@ priv fn Shell.order(mut b: Shell, mut p: std.sys.Poller, link: blud.link.Link, p
                 if b.pages[i].view.path == v.path || v.path == "" { return b.adjust(i, v) }
                 b.close(v.key)
             }
+            if v.own { return b.begin(v, std.bytes.of_str(v.wrap)) }
             if v.flows || v.address == "about:blank" { return b.begin(v, []) }
             let got = try fetch(places, v.path)
             match move got {
@@ -707,6 +742,13 @@ priv fn Shell.order(mut b: Shell, mut p: std.sys.Poller, link: blud.link.Link, p
         .Touch { key, touch } => { if b.at(key) is .Some(i) { b.touch(i, touch) } }
         .Post { key, body } => b.run(key, "post($body)")
         .Nudge { key, body } => b.run(key, "nudge($body)")
+        .Snap(key) => {
+            let .Some(i) = b.at(key) else { return }
+            let session = b.pages[i].session.clone()
+            if session == "" { return }
+            let id = b.send(session, "Page.captureScreenshot", "{\"format\":\"png\"}")
+            b.waits.insert(id, .Snap(key))
+        }
         .Took(key) => { if b.at(key) is .Some(i) { b.pages[i].held = false } }
         .Named { id, spots } => b.moat.named(mut p, id, spots)
         .Quit => {}

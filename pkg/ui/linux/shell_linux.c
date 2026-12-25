@@ -331,7 +331,7 @@ static void push(LinuxShell *s, HostEvent ev) {
     pthread_mutex_unlock(&s->mu);
 }
 
-static void signal_wake(LinuxShell *s) {
+UI_LINUX_INTERNAL void signal_wake(LinuxShell *s) {
     if (!s || s->wake_fds[1] < 0) return;
     if (!ui_shell_wake_claim(&s->core.wake)) return;
     uint8_t one = 1u;
@@ -2440,6 +2440,9 @@ void blood_ui_wait(uint64_t wait_ms) {
 #ifndef UI_LINUX_SHELL_UNITY
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
+UI_LINUX_INTERNAL uint64_t wayland_clipboard_beside(LinuxShell *s, uint64_t kind, const uint8_t *bytes, size_t len);
+UI_LINUX_INTERNAL uint64_t wayland_drag(LinuxShell *s, float *at);
+UI_LINUX_INTERNAL uint64_t wayland_dropped(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
 #endif
@@ -2455,6 +2458,12 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
     return 0uLL;
 }
 
+uint64_t blood_ui_clipboard_beside(uint64_t host, uint64_t kind, const uint8_t *bytes, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !bytes || len == 0uLL || len > (64uLL * 1024uLL * 1024uLL)) return 0uLL;
+    return s->kind == UI_SURFACE_WAYLAND ? wayland_clipboard_beside(s, kind, bytes, (size_t)len) : 0uLL;
+}
+
 uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || (len > 0uLL && !text) || len > (4uLL * 1024uLL * 1024uLL)) return 0uLL;
@@ -2462,6 +2471,18 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_write(s, text, (size_t)len);
     if (s->kind == UI_SURFACE_XCB) return x11_clipboard_write(s, text, (size_t)len);
     return 0uLL;
+}
+
+uint64_t blood_ui_drag(uint64_t host, float *at, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || len < 2uLL || s->kind != UI_SURFACE_WAYLAND) return 0uLL;
+    return wayland_drag(s, at);
+}
+
+uint64_t blood_ui_dropped(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND) return 0uLL;
+    return wayland_dropped(s, out, cap);
 }
 
 
@@ -2575,6 +2596,7 @@ uint64_t blood_linux_close(uint64_t host) {
 
 // Unified WindowHost ABI (blood_ui_*, headless build without Wayland/XCB headers).
 uint64_t blood_ui_capabilities(void) { return 0uLL; }
+uint64_t blood_ui_clipboard_beside(uint64_t host, uint64_t kind, const uint8_t *bytes, uint64_t len) { (void)host; (void)kind; (void)bytes; (void)len; return 0uLL; }
 uint64_t blood_ui_suspended(uint64_t host) { (void)host; return 0uLL; }
 uint64_t blood_ui_now_ns(void) { return 0uLL; }
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
@@ -2765,6 +2787,8 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     errno = ENOSYS;
     return 0uLL;
 }
+uint64_t blood_ui_drag(uint64_t host, float *at, uint64_t len) { (void)host; (void)at; (void)len; return 0uLL; }
+uint64_t blood_ui_dropped(uint64_t host, uint8_t *out, uint64_t cap) { (void)host; (void)out; (void)cap; return 0uLL; }
 #endif
 
 // Linux has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood
