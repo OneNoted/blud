@@ -10,6 +10,7 @@ Carry these over when updating to a newer Blood release, unless it already has t
 
 | File | Change |
 |---|---|
+| `ui/linux/wayland_linux.c`, `x11_linux.c`, `shell_linux.c`, `shell_linux.h` | Send a Space key release so a drag can pan the canvas without typing a space |
 | `ui/linux/wayland_linux.c`, `x11_linux.c`, `ui/ui_host_abi.h` | Right and middle buttons, sideways scrolling, and telling a touchpad from a wheel |
 | `ui/linux/wayland_linux.c`, `shell_linux.c`, `ui/ui_host_abi.h`, `ui/host/abi.blood`, `ui/interaction.blood` | Diagonal resize and grabbing pointer shapes on Wayland |
 | `ui/linux/near_gpu.h`, `wgpu_linux.c`, `protocols_linux.c`, `third_party/linux-dmabuf-v1-*` | Start Vulkan only, and only the driver of the GPU the compositor uses, so Mesa and the other GPU's driver stay out of memory |

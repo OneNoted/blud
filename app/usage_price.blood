@@ -1,0 +1,146 @@
+namespace blud.usage
+
+const RATES: [str; 4] = ["inputCostPerMillionTokens", "outputCostPerMillionTokens", "cacheReadCostPerMillionTokens", "cacheWriteCostPerMillionTokens"]
+
+pub struct Price {
+    pub model: str = ""
+    pub alias: str = ""
+    pub rates: Vec<str> = ["", "", "", ""]
+    pub custom: bool = false
+    pub busy: bool = false
+    pub error: str = ""
+}
+
+pub fn writable(s: blud.State) -> bool { s.host.does("usagePriceOverrides") && s.host.may("settings:write") && !away(s) && s.offers.settings != "" }
+
+priv fn price_of(settings: str, model: str) -> Price fails { std.json.Bad } {
+    let c = std.json.Cursor.new(settings)
+    let inner = c.opt_field("settings")? ?? c
+    let p = Price { model: model.clone() }
+    if inner.opt_field("usageModelAliases")? is .Some(all) { p.alias = all.str_or(model, "")? }
+    if inner.opt_field("usagePriceOverrides")? is .Some(all) && all.opt_field(model)? is .Some(r) {
+        p.custom = true
+        for i in 0..4u64 { if r.opt_field(RATES[i])? is .Some(n) { p.rates[i] = std.text.from_utf8_lossy(n.raw()?) } }
+    }
+    p
+}
+
+priv fn rate(raw: str) -> Option<f64> {
+    let clean = std.text.lower(raw.trim().replace(",", "."))
+    let value = (try std.num.parse_f64(clean)).ok()?
+    if !value.is_finite() || value < 0.0 { return .None }
+    if value == 0.0 { for ch in clean.split("e")[0].chars() { if ch >= '1' && ch <= '9' { return .None } } }
+    .Some(value)
+}
+
+priv fn patch(p: Price, aliases: bool, reset: bool) -> Option<str> {
+    let model = p.model.trim()
+    let alias = p.alias.trim()
+    if model == "" || (!reset && (model == alias || (!aliases && alias != ""))) { return .None }
+    let prices: Vec<str> = []
+    if !reset && alias == "" {
+        for i in 0..4u64 {
+            if i >= 2 && p.rates[i].trim() == "" { continue }
+            let n = rate(p.rates[i])?
+            prices.push("${std.json.encode(RATES[i])}:${std.json.encode(n)}")
+        }
+    }
+    let key = std.json.encode(model)
+    let price = if prices.is_empty() { "null" } else { "{${std.text.join(prices, ",")}}" }
+    let mapping = if reset || alias == "" { "null" } else { std.json.encode(alias) }
+    let extra = if aliases { ",\"usageModelAliases\":{$key:$mapping}" } else { "" }
+    .Some("{\"patch\":{\"usagePriceOverrides\":{$key:$price}$extra}}")
+}
+
+priv fn cyclic(settings: str, model: str, alias: str) -> bool {
+    let seen: Set<str> = Set.new()
+    let at = alias.clone()
+    while at != "" {
+        if at == model || !seen.insert(at.clone()) { return true }
+        let .Ok(next) = try price_of(settings, at) else { break }
+        at = next.alias.clone()
+    }
+    false
+}
+
+priv fn save_price(mut s: blud.State, reset: bool) {
+    if !writable(s) { return }
+    let .Some(p) = s.usage.price else { return }
+    if p.busy { return }
+    let next = p.clone()
+    if !reset && p.alias.trim() != "" && cyclic(s.offers.settings, p.model.trim(), p.alias.trim()) {
+        next.error = "this mapping leads back to the same model"
+    } else if patch(p, s.host.does("usageModelAliases"), reset) is .Some(body) {
+        next.busy = true
+        next.error = ""
+        blud.work.ask(mut s, .Usage(.Price(body.clone())))
+    } else { next.error = "check the model and enter nonnegative input and output prices" }
+    s.usage.price = .Some(next)
+}
+
+priv fn custom_models(settings: str) -> Vec<str> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(settings)
+    let inner = c.opt_field("settings")? ?? c
+    let out: Vec<str> = []
+    for key in ["usagePriceOverrides", "usageModelAliases"] {
+        let .Some(list) = inner.opt_field(key)? else { continue }
+        let each = list
+        while each.next_field()? is .Some(f) {
+            let model = f.key_str()?
+            if !out.contains(model) { out.push(model) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn price_field(mut v: ui.View<blud.Msg>, s: blud.State, i: u64, label: str, words: str) {
+    v.row(label, ui.Box { h: .Fixed(44.0), align: .Center }) { mut v =>
+        v.text("what", label, v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.body)))
+        v.space()
+        let field = v.style(ui.Style { bg: .Some(s.look.raised), radius: 4.0, font: ui.Font.sized(14.0, blud.look.TEXT), color: .Some(s.look.text), caret_ink: .Some(s.look.text), pad: ui.Insets.xy(8.0, 5.0) })
+        v.field("price", if i == 5 { "model id" } else if i == 4 { "optional" } else if i >= 2 { "input price" } else { "required" }, words, ui.FieldSpec { w: .Fixed(std.num.min(330.0, s.w * 0.53)), h: .Fixed(32.0), style: field }) { move t => .Usage(.Type(i, move t)) }
+    }
+}
+
+priv fn editor(mut v: ui.View<blud.Msg>, s: blud.State, p: Price) {
+    let models = custom_models(s.offers.settings) ?? []
+    let z = blud.sheetframe.size(s, 620.0, 485.0 + models.len().to_f32() * 36.0)
+    blud.sheetframe.draw(mut v, s, z, "model prices", .Usage(.Cancel), .None) { mut v =>
+        v.key(.Char { ch: 'u' }, ui.Mods { cmd: true }, .Usage(.Shut))
+        v.scroll("prices", ui.Box { h: .Fill, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            blud.work.lines(mut v, "what", "usd per million tokens, for past and future usage on this computer. blank cache prices use the input price. enter 0 for free tokens.", z.w - 40.0, blud.look.SIDE, s.look.body)
+            price_field(mut v, s, 5, "model", p.model)
+            if s.host.does("usageModelAliases") { price_field(mut v, s, 4, "count as", p.alias) }
+            if p.alias.trim() != "" {
+                blud.work.lines(mut v, "mapped", "usage will count toward the other model. this replaces any custom price.", z.w - 40.0, blud.look.SIDE, s.look.body)
+            } else { for i in 0..4u64 { price_field(mut v, s, i, ["input", "output", "cache read", "cache write"][i], p.rates[i]) } }
+            if p.error != "" { blud.work.lines(mut v, "error", p.error, z.w - 40.0, blud.look.SIDE, s.look.red) }
+            v.row("buttons", ui.Box { h: .Fixed(50.0), align: .Center, gap: 12.0 }) { mut v =>
+                if p.busy { v.text("saving", "saving", v.style(blud.look.ink(blud.look.TEXT, 14.0, s.look.quiet))) } else {
+                    blud.shared.button(mut v, s, "save", "save", true, .Usage(.Save(false)))
+                    blud.shared.button(mut v, s, "discard", "discard", false, .Usage(.Cancel))
+                    if p.custom || p.alias != "" { blud.shared.button(mut v, s, "reset", "reset to automatic", false, .Usage(.Save(true))) }
+                }
+            }
+            for model in models {
+                v.row("edit $model", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
+                    blud.changes.word(mut v, s, "edit", model, p.model == model, .Usage(.Edit(model.clone())))
+                }
+            }
+        }
+    }
+}
+
+test "model prices preserve free cache reads, omitted cache writes and aliases" {
+    let p = Price { model: "acacia", rates: ["0,1", "3", "0", ""] }
+    let body = patch(p, false, false) ?? ""
+    assert price_of(r#"{"settings":{"usagePriceOverrides":{"acacia":{"inputCostPerMillionTokens":0.1,"outputCostPerMillionTokens":3,"cacheReadCostPerMillionTokens":0}}}}"#, "acacia")?.rates == ["0.1", "3", "0", ""]
+    assert cyclic(r#"{"usageModelAliases":{"bamboo":"acacia"}}"#, "acacia", "bamboo")
+    let saved = std.json.Cursor.new(body).field("patch")?.field("usagePriceOverrides")?.field("acacia")?
+    assert saved.field("inputCostPerMillionTokens")?.as_f64()? == 0.1
+    assert saved.field("cacheReadCostPerMillionTokens")?.as_f64()? == 0.0 && saved.opt_field("cacheWriteCostPerMillionTokens")?.is_none()
+    assert rate("1e-324").is_none() && rate("-1").is_none()
+    assert patch(p, false, true) == .Some(r#"{"patch":{"usagePriceOverrides":{"acacia":null}}}"#)
+    assert patch(Price { model: "acacia", alias: "bamboo" }, true, false) == .Some(r#"{"patch":{"usagePriceOverrides":{"acacia":null},"usageModelAliases":{"acacia":"bamboo"}}}"#)
+}

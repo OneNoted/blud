@@ -8,17 +8,16 @@ const AWAY: i64 = 5 * blud.clock.MINUTE
 const REACH: f32 = 5000.0
 
 pub fn State.settle_in(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if blud.sheetframe.open(s) { return cmds.focus(blud.sheetframe.focus()) }
     s.scene.hushed = false
     s.pages.focus = ""
     if s.shared.on != s.open_session() { s.shared.on = "" }
     if s.pulls_page.open && !s.sheet.open && !s.usage.open && s.settings == .Closed { return cmds.focus(s.pulls_page.panels[0].focus()) }
     if s.sheet.open { cmds.focus(blud.start.focus(s)) } else if s.over.open { s.hold(mut cmds) }
-    if s.settings != .Closed { return cmds.focus(blud.settings.focus()) }
     if s.inbox.keys && !s.sheet.open { return cmds.focus(blud.inbox.filter_id()) }
     if s.over.open { return }
     if s.desk.focused() is .Some(t) { s.scene.touch(t) }
     s.arrange()
-    if s.usage.open { return cmds.focus(blud.usage.focus()) }
     if blud.terminal.active(s, s.desk.focused() ?? 0) { return cmds.focus(blud.scene.view_id()) }
     if blud.panes.covered(s) { return cmds.focus(blud.scene.view_id()) }
     if !s.sheet.open && s.desk.focused() is .Some(t) { s.typing = t
@@ -223,8 +222,9 @@ pub fn State.unread(s: State) -> Option<u64> {
 
 pub fn quiet(m: Msg) -> bool {
     match m {
-        .Tick | .Blink | .Hint(_) | .Hinted(_) | .Hush => true
+        .Settings(_) | .Usage(_) | .Share(_) | .Tick | .Blink | .Hint(_) | .Hinted(_) | .Hush => true
         .Ask { act, .. } => act is .Wait
+        .Canvas(.Over(_) | .Move { .. } | .Space(_)) => true
         .World(_) | .Shared(.Handle { .. }) => true
         .Over(.Stir(_) | .Rest | .Out | .Roll(_)) => true
         .Inbox(.Stir(_) | .Out | .Rest | .Beat | .Wheel { .. }) => true
@@ -280,6 +280,7 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             s.settle_in(mut cmds)
         }
         .Terminal { tile, act } => blud.terminal.on(mut s, tile, act, mut cmds)
+        .Canvas(a) => blud.canvas.on(mut s, move a, mut cmds)
         .Pane(a) => blud.panes.on(mut s, move a, mut cmds)
         .Carry(a) => blud.carry.on(mut s, a, mut cmds)
         .Waiting => {
@@ -312,11 +313,12 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             s.settle_in(mut cmds)
         }
         .Walk(d) => {
-            if blud.lanes.walk(mut s, d) { return blud.lanes.hand(s, mut cmds) }
+            if !s.desk.free && blud.lanes.walk(mut s, d) { return blud.lanes.hand(s, mut cmds) }
             s.desk.walk(d)
             s.settle_in(mut cmds)
         }
         .Undo => {
+            s.canvas.motion = .None
             if blud.menu.undo(mut s) is .Some(t) {
                 s.scene.touch(t)
                 s.settle_in(mut cmds)
@@ -354,7 +356,10 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             if s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) }
         }
-        .Write { tile, event } => s.write(tile, event, mut cmds)
+        .Write { tile, event } => {
+            if s.desk.free && event.kind is .Key { .. } | .Text { .. } && std.mem.take(mut s.canvas.space) is .Some(space) { s.write(tile, space, mut cmds) }
+            s.write(tile, event, mut cmds)
+        }
         .Over(_) => {}
         .Agents => {
             blud.lanes.toggle(mut s)
@@ -365,6 +370,7 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.sized && s.active && !info.focused { s.went_at = s.now }
             if s.sized && !s.active && info.focused && s.went_at > 0 && s.now >= s.went_at + AWAY { s.left_at = s.went_at }
             if !s.active && info.focused { s.pulls_page.waiting = true }
+            if !info.focused { s.canvas.space = .None }
             s.active = info.focused
             let first = !s.sized
             let grew = s.w != info.w || s.h != info.h
@@ -476,8 +482,9 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
         .Slash(a) => blud.slash.on(mut s, a)
         .Inbox(a) => blud.inbox.on(mut s, move a, mut cmds)
         .Settings(page) => {
-            s.settings = page
-            if page is .Closed { s.settle_in(mut cmds) } else { cmds.focus(blud.settings.focus()) }
+            s.settings = if page == s.settings { .Closed } else { page }
+            s.tip.hush()
+            blud.sheetframe.restore(s, mut cmds)
         }
         .Retry => {
             if s.net is .Open { return }
@@ -623,6 +630,11 @@ pub fn State.entries(s: State) -> Vec<blud.palette.Entry> {
     if s.desk.focused() is .Some(t) && s.tile_at(t) is .Some(i) && s.tiles[i].flow.blocks.any({ b => b.acts }) {
         for a in LAST { out.push(blud.palette.Entry { id: "a:last ${a.0}", group: .Action, title: a.1.clone(), hint: a.2.clone() }) }
     }
+    out.push(blud.palette.Entry { id: "a:canvas", group: .Action, title: if s.desk.free { "switch to one session" } else { "switch to free canvas" }, hint: "alt v" })
+    if s.desk.free {
+        out.push(blud.palette.Entry { id: "a:tidy", group: .Action, title: "tidy up by project" })
+        out.push(blud.palette.Entry { id: "a:all", group: .Action, title: "show all sessions on the canvas", hint: "alt 0" })
+    }
     out.push(blud.tell.entry(s))
     out.push(blud.ink.entry(s))
     out.push(blud.palette.Entry { id: "a:pulls", group: .Action, title: "see pull requests", hint: "ctrl shift p" })
@@ -711,6 +723,9 @@ priv fn State.run_entry(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
         "new" => cmds.send(.New { choose: false })
         "settle" => cmds.send(.Settle)
         "close" => { if (if s.over.open { s.desk.tile(s.over.on) } else { s.desk.focused() }) is .Some(t) { cmds.send(.Close(t)) } }
+        "canvas" => cmds.send(.Canvas(.Toggle))
+        "tidy" => cmds.send(.Canvas(.Tidy))
+        "all" => cmds.send(.Canvas(.All))
         "overview" => cmds.send(.Over(.Toggle))
         "undo" => cmds.send(.Undo)
         "agents" => cmds.send(.Agents)
@@ -753,6 +768,8 @@ pub fn State.escape(s: State) -> Option<Msg> {
     if s.share.open { return .Some(.Share(.Shut)) }
     if s.settings != .Closed { return .Some(.Settings(.Closed)) }
     if s.pulls_page.open { return .Some(.Pull { owner: 0, act: .Back }) }
+    if s.usage.open { return .Some(.Usage(if s.usage.price.is_some() { .Cancel } else if s.usage.model != "" { .Model("") } else { .Shut })) }
+    if s.canvas.drag is .Some(_) || s.canvas.menu { return .Some(.Canvas(.Cancel)) }
     if s.inbox.keys { return .Some(.Inbox(.Leave)) }
     if s.work.pop is .Some(_) { return .Some(.Work(.Shut)) }
     if s.work.mention.menu is .Some(_) { return .Some(.Work(.Mention(.Shut))) }
@@ -768,6 +785,7 @@ pub fn State.escape(s: State) -> Option<Msg> {
 }
 
 pub fn keys(mut v: ui.View<Msg>, s: State) {
+    if blud.sheetframe.open(s) { return }
     if s.work.project.open { v.key(.Escape, ui.Mods {}, .Work(.Project(.Close))); return }
     if blud.terminal.keys(mut v, s) { return }
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New { choose: false })
@@ -786,6 +804,8 @@ pub fn keys(mut v: ui.View<Msg>, s: State) {
         return
     }
     let alt = ui.Mods { opt: true }
+    v.key(.Char { ch: 'v' }, alt, .Canvas(.Toggle))
+    if s.desk.free { v.key(.Char { ch: '0' }, alt, .Canvas(.All)) }
     v.key(.Char { ch: 'o' }, alt, .Over(.Toggle))
     for n in 0..3u64 {
         v.key(.Char { ch: '1' + n.to_u32() }, ui.Mods { cmd: true }, .Pane(.Number(n)))

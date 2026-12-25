@@ -1,6 +1,6 @@
 <img src="docs/banner.webp" alt="blud, all your T3 Code sessions, side by side">
 
-**All your coding agents, one calm place.** blud is a native desktop app for [T3 Code](https://t3.codes). A list on the left says which session needs you. The session you open fills the room, and you can put up to three next to each other.
+**All your coding agents, one calm place.** blud is a native desktop app for [T3 Code](https://t3.codes). A list on the left says which session needs you. The session you open fills the room, with up to three next to each other, or all of them lie freely on a canvas.
 
 blud is an unofficial project. It is not affiliated with, endorsed by or maintained by T3 Tools, Inc. It connects to the T3 Code you already run.
 
@@ -15,18 +15,23 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **You can follow the work.** A light shows what the agent does right now, in words: thinking, running a command, paused, waiting for a limit to end. Its thinking can be read in full, and nothing jumps while you read further up. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
 - **A session keeps everything in its own pane.** Its conversation, terminal, files, changes, agents and pull request are tabs in it, and a picture opens in it too. Nothing you open moves or covers the session next to it.
 - **You drag things where you want them.** Take a row from the list and drop it left, right or on top of a session: the place lights up and says what will happen. Move a session by its title, or drop it on the list to put it away while it keeps running.
+- **Or you spread out.** `Alt V` turns the room into a free canvas. Sessions lie where you put them, complete with their tabs, and open nothing that moves or zooms the rest. Zoomed out, each becomes a card you can still read and answer.
 - **It has a real terminal.** `Ctrl J` opens it in the session's folder, with every terminal T3 Code already has there, also the ones an agent or a project script started. fish, vim and top work as they should, and lines you select go into your reply.
 - **You look through the project.** `Alt F` shows its files as a tree, finds them by name or by what is in them, and quotes the lines you choose.
 - **Pull requests have a page.** `Ctrl Shift P` lists them for all your projects, what waits for you first. Read the description, the checks, the discussion and the changes, then comment, review or merge.
 - **You read what changed beside the conversation.** `Alt E` shows this session's changes, the last turn's or everything uncommitted. Click a line and what you say about it goes into your reply with its file and line. Commit, push, pull and open a pull request from the same place. A commit takes only what this session changed, unless you tick more, and says what it will do first.
 - **You see the whole crew.** `Alt G` opens a session's sub-agents beside the conversation, one lane each over time, starting with the one that waits for you. The one you pick is right below, to read, to answer and to talk to.
-- **You know what you have left.** `Ctrl U` shows the limits of every account, when they reset and whether they run out before that, and what your agents used and cost by day, model and agent. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
+- **You know what you have left.** `Ctrl U` shows what your agents used and cost over a day, a week, a month or a quarter, by model, provider or day, sorted by any column, and the limits of every account, when they reset and whether they run out before that. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
 - **Agents can show you things.** Pictures, films, diagrams and maths sit in the message that brings them, and a page an agent publishes is live inside its session. The browser and the Android device it shares with you float in a small window, which you can move, enlarge, take over and give back.
 - **It's a real desktop app.** One small program, drawn on your GPU. A browser runs only while a page is on screen, shut off from your files, cookies and home network.
 
 <img src="docs/agents.webp" alt="A session with its six agents beside the conversation, each with a lane, one of them waiting for an approval">
 
 <img src="docs/terminal.webp" alt="A session with its terminal beside the conversation, after a test run">
+
+<img src="docs/canvas.webp" alt="The free canvas with two sessions, one showing its changes, one waiting for an answer">
+
+<img src="docs/usage.webp" alt="Usage over the last 30 days as a panel over the view, with a chart by provider and a table by model">
 
 `Alt O` shows every project on one page, where you can answer, pin, settle and drag sessions between groups.
 
@@ -100,6 +105,7 @@ Then choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it s
 | `Ctrl J` | Terminal. In it every key belongs to the program, `Ctrl J` leaves it again |
 | `Alt F` | Files of the session's folder |
 | `Ctrl Shift P` | Pull requests |
+| `Alt V` | One session, or the free canvas |
 | `Alt O` | Every project on one page |
 | `Escape` | Closes what is on top. It never stops an agent, `Ctrl .` does |
 
@@ -112,6 +118,7 @@ Then choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it s
 | `Ctrl 1` to `Ctrl 3`, `Alt Left`, `Alt Right` | Go to a pane. `Alt H` and `Alt L` do the same |
 | `Alt Q` | Close the pane and leave the session running |
 | `Alt S`, `Alt Z` | Settle the session, or undo |
+| On the canvas | Drag a title to move, an edge to resize. `Space` and drag, or the middle button, moves around. `Ctrl` and the wheel, or a pinch, zooms. `Alt 0` shows everything and goes back |
 | `Alt B` | Back to where you were |
 | `Alt M`, or right click | Everything you can do with a session, such as fork it or ask in a side chat |
 | `Ctrl Shift N` | Start a session and pick the project first. In the new session box `Ctrl Shift` with `M` `O` `A` `W` picks the model, its options, the access and the folder |

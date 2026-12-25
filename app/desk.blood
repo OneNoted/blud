@@ -3,10 +3,23 @@ namespace blud.desk
 const KEPT: u64 = 50
 pub const LIMIT: u64 = 3
 
-priv struct Closed { tile: u64, at: u64, step: u64 }
+priv struct Closed {
+    tile: u64
+    at: u64
+    step: u64
+    place: Option<blud.world.Spot> = .None
+    moved: Vec<blud.canvas.Place> = []
+    eye: Option<blud.canvas.Eye> = .None
+}
 
 pub struct Desk {
     pub panes: Vec<u64> = []
+    pub free: bool = false
+    pub board: blud.canvas.Board = blud.canvas.Board {}
+    pub other: Vec<u64> = []
+    priv elsewhere: Vec<u64> = []
+    priv history: Vec<u64> = []
+    priv saved: Vec<Closed> = []
     pub cuts: Vec<f32> = []
     priv known: Map<str, ()> = Map.new()
     priv recent: Vec<u64> = []
@@ -18,6 +31,12 @@ pub struct Desk {
 pub fn Desk.new() -> Desk { Desk {} }
 
 pub fn Desk.clear(mut d: Desk) {
+    d.free = false
+    d.board = blud.canvas.Board {}
+    d.other = []
+    d.elsewhere = []
+    d.saved = []
+    d.history = []
     d.panes = []
     d.cuts = []
     d.recent = []
@@ -48,9 +67,10 @@ pub fn Desk.focus_tile(mut d: Desk, tile: u64) -> bool {
 
 pub fn Desk.open(mut d: Desk, session: str, beside: bool = false) -> u64 {
     let tile = d.handle(session)
+    if d.free { d.board.seek = tile }
     if d.focus_tile(tile) { return tile }
     d.closed.retain { c => c.tile != tile }
-    if d.panes.is_empty() || (beside && d.panes.len() < LIMIT) {
+    if d.free { d.panes.push(tile) } else if d.panes.is_empty() || (beside && d.panes.len() < LIMIT) {
         d.panes.push(tile)
         d.cuts = []
     } else {
@@ -89,6 +109,31 @@ pub fn Desk.put_over(mut d: Desk, session: str, pane: u64) -> u64 {
     tile
 }
 
+pub fn Desk.parked(d: Desk) -> u64 { if d.elsewhere.is_empty() { 0 } else { d.elsewhere[d.elsewhere.len() - 1] } }
+
+pub fn Desk.switch(mut d: Desk, follow: bool = true) {
+    let was = d.focused()
+    std.mem.swap(mut d.panes, mut d.other)
+    std.mem.swap(mut d.recent, mut d.elsewhere)
+    std.mem.swap(mut d.past, mut d.history)
+    std.mem.swap(mut d.closed, mut d.saved)
+    d.free = !d.free
+    if !follow { return }
+    if was is .Some(t) {
+        if d.free {
+            if d.panes.is_empty() { for id in d.other.clone() { let _ = d.open(d.session(id).to_owned()) } }
+            if !d.focus_tile(t) { let _ = d.open(d.session(t).to_owned()) }
+        } else if !d.focus_tile(t) && d.panes.len() <= 1 { let _ = d.open(d.session(t).to_owned()) }
+    }
+}
+
+pub fn Desk.placed(mut d: Desk, move before: Vec<blud.canvas.Place>, eye: Option<blud.canvas.Eye> = .None) {
+    if before.is_empty() { return }
+    d.steps += 1
+    if d.closed.len() >= KEPT { let _ = d.closed.try_remove(0) }
+    d.closed.push(Closed { tile: 0, at: 0, step: d.steps, moved: move before, eye })
+}
+
 pub fn Desk.mark(mut d: Desk) {
     let .Some(t) = d.focused() else { return }
     if !d.past.is_empty() && d.past[d.past.len() - 1] == t { return }
@@ -111,6 +156,11 @@ pub fn Desk.back(mut d: Desk) -> bool {
 }
 
 pub fn Desk.walk(mut d: Desk, dir: blud.plan.Dir) {
+    if d.free {
+        let id = d.board.neighbour(d.focused() ?? 0, dir)
+        if d.focus_tile(id) { d.board.seek = id }
+        return
+    }
     let .Some(i) = d.panes.find_index({ t => d.focused() == .Some(t) }) else { return }
     let at = if dir is .Left | .Up { i.saturating_sub(1) } else { std.num.min(i + 1, d.panes.len() - 1) }
     let _ = d.focus_tile(d.panes[at])
@@ -120,15 +170,16 @@ pub fn Desk.remove(mut d: Desk, tile: u64) {
     d.panes.retain { t => t != tile }
     d.recent.retain { t => t != tile }
     d.past.retain { t => t != tile }
-    d.cuts = []
+    if d.free { d.board.places.retain { p => p.id != tile } } else { d.cuts = [] }
 }
 
 pub fn Desk.close(mut d: Desk, tile: u64) -> bool {
     let .Some(at) = d.panes.find_index({ t => t == tile }) else { return false }
+    let place: Option<blud.world.Spot> = if d.free { d.board.at(tile) } else { .None }
     d.remove(tile)
     d.steps += 1
     if d.closed.len() >= KEPT { let _ = d.closed.try_remove(0) }
-    d.closed.push(Closed { tile, at, step: d.steps })
+    d.closed.push(Closed { tile, at, step: d.steps, place })
     true
 }
 
@@ -137,10 +188,11 @@ pub fn Desk.last(d: Desk) -> u64 { if d.closed.is_empty() { 0 } else { d.closed[
 pub fn Desk.unclose(mut d: Desk, tile: u64) -> bool {
     let .Some(i) = d.closed.find_index({ c => c.tile == tile }) else { return false }
     let at = d.closed[i].at
+    if d.closed[i].place is .Some(p) { d.board.put(tile, p) }
     let _ = d.closed.try_remove(i)
-    if d.panes.len() >= LIMIT { let _ = d.open(d.session(tile).to_owned(), true) } else {
+    if !d.free && d.panes.len() >= LIMIT { let _ = d.open(d.session(tile).to_owned(), true) } else {
         d.panes.insert(std.num.min(at, d.panes.len()), tile) ?? ()
-        d.cuts = []
+        if !d.free { d.cuts = [] }
     }
     d.focus_tile(tile)
 }
@@ -148,6 +200,13 @@ pub fn Desk.unclose(mut d: Desk, tile: u64) -> bool {
 pub fn Desk.undo(mut d: Desk) -> Option<u64> {
     if d.closed.is_empty() { return .None }
     let t = d.closed[d.closed.len() - 1].tile
+    if t == 0 && d.free {
+        let last = d.closed.try_pop() ?? return .None
+        for p in last.moved { if d.panes.contains(p.id) { d.board.put(p.id, p.at) } }
+        if last.eye is .Some(e) { d.board.eye = e }
+        d.board.back = .None
+        return d.focused()
+    }
     if d.unclose(t) { .Some(t) } else { .None }
 }
 
@@ -156,7 +215,15 @@ pub fn Desk.prune(mut d: Desk, keep: str -> bool) -> u64 {
     for t in gone { d.remove(t) }
     let past = [t for t in d.past if keep(d.session(t).to_owned())]
     d.past = move past
-    let kept = [c.clone() for c in d.closed if keep(d.session(c.tile).to_owned())]
+    let other = [t for t in d.other if keep(d.session(t).to_owned())]
+    d.other = move other
+    d.elsewhere.retain { t => d.other.contains(t) }
+    let history = [t for t in d.history if keep(d.session(t).to_owned())]
+    d.history = move history
+    let saved = [c.clone() for c in d.saved if c.tile == 0 || keep(d.session(c.tile).to_owned())]
+    d.saved = move saved
+    let kept = [c.clone() for c in d.closed if c.tile == 0 || keep(d.session(c.tile).to_owned())]
+    if !d.free { d.board.places.retain { p => d.other.contains(p.id) } }
     d.closed = move kept
     gone.len()
 }

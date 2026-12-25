@@ -656,6 +656,12 @@ static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_
     return s->compose_held;
 }
 
+UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key) {
+    if (!s->xkb_st || s->no_key) return;
+    if (xkb_state_key_get_one_sym(s->xkb_st, key) == XKB_KEY_space)
+        push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = xkb_mods(s->xkb_st), .a = 32, .t_ns = mono_ns() });
+}
+
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }

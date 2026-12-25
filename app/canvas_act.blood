@@ -1,0 +1,258 @@
+namespace blud.canvas
+
+priv fn phase(s: blud.State, m: Motion) -> f32 {
+    if s.scene.world.calm { return 1.0 }
+    let left = 1.0 - std.num.min(s.scene.now.saturating_sub(m.start).to_f32() / LONG.to_f32(), 1.0)
+    1.0 - left * left * left
+}
+
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+pub fn eye(s: blud.State) -> Eye {
+    let e = s.desk.board.eye
+    let .Some(m) = s.canvas.motion else { return e }
+    let t = phase(s, m)
+    Eye { x: mix(m.from.x, e.x, t), y: mix(m.from.y, e.y, t), zoom: mix(m.from.zoom, e.zoom, t) }
+}
+
+priv fn place(s: blud.State, p: Place) -> blud.world.Spot {
+    let .Some(m) = s.canvas.motion else { return p.at }
+    let i = m.places.find_index({ q => q.id == p.id }) ?? return p.at
+    let from = m.places[i].at
+    let t = phase(s, m)
+    blud.world.Spot { x: mix(from.x, p.at.x, t), y: mix(from.y, p.at.y, t), ..p.at }
+}
+
+pub fn stop(mut s: blud.State) {
+    if s.canvas.motion is .None { return }
+    s.desk.board.eye = eye(s)
+    if s.canvas.motion is .Some(m) && !m.places.is_empty() {
+        for i in 0..s.desk.board.places.len() {
+            let at = place(s, s.desk.board.places[i])
+            s.desk.board.places[i].at = at
+        }
+    }
+    s.canvas.motion = .None
+}
+
+priv fn go(mut s: blud.State, to: Eye, move before: Vec<Place> = []) {
+    let from = eye(s)
+    s.canvas.motion = .None
+    if !s.scene.world.calm && (from != to || !before.is_empty()) {
+        s.canvas.motion = .Some(Motion { start: s.scene.now, from, places: move before })
+    }
+    s.desk.board.eye = to
+}
+
+pub fn until(s: blud.State) -> u64 { if s.canvas.motion is .Some(m) { m.start + LONG } else { 0 } }
+
+pub fn tick(mut s: blud.State) -> bool {
+    if s.canvas.motion is .None { return false }
+    if s.scene.now >= until(s) || s.scene.world.calm { s.canvas.motion = .None }
+    s.arrange()
+    true
+}
+
+pub fn prepare(mut s: blud.State) {
+    let f = s.frame()
+    if s.desk.board.places.len() != s.desk.panes.len() {
+        for id in s.desk.panes {
+            if s.desk.board.at(id) is .None {
+                let at = s.desk.board.free(f)
+                s.desk.board.put(id, at)
+            }
+        }
+    }
+    let seek = std.mem.take(mut s.desk.board.seek)
+    if seek != 0 && s.desk.board.at(seek) is .Some(a) {
+        let to = eye(s).show(a, f)
+        go(mut s, to)
+    }
+    let e = eye(s)
+    let visible: Vec<Place> = []
+    let on = s.desk.focused() ?? 0
+    for p in s.desk.board.places {
+        let a = e.screen(place(s, p))
+        if a.x >= f.w || a.right() <= 0.0 || a.y >= f.h || a.bottom() <= 0.0 { continue }
+        visible.push(Place { id: p.id, at: blud.world.Spot { w: a.w.round(), h: a.h.round(), ..a } })
+    }
+    if visible.find_index({ p => p.id == on }) is .Some(i) && i + 1 < visible.len() {
+        let p = visible[i]
+        let _ = visible.try_remove(i)
+        visible.push(p)
+    }
+    s.canvas.visible = move visible
+}
+
+priv fn tidy(mut s: blud.State) {
+    stop(mut s)
+    let all = s.desk.board.places.clone()
+    let projects: Vec<str> = []
+    for p in all {
+        let key = if s.session(s.desk.session(p.id)) is .Some(i) { s.sessions[i].project.clone() } else { "" }
+        projects.push(key)
+    }
+    let x = GAP
+    let done: Vec<str> = []
+    for name in projects {
+        if done.contains(name) { continue }
+        done.push(name.clone())
+        let y = GAP
+        let w: f32 = 0.0
+        for n in 0..all.len() {
+            if projects[n] != name { continue }
+            let a = all[n].at
+            s.desk.board.places[n].at = blud.world.Spot { x, y, ..a }
+            w = std.num.max(w, a.w)
+            y += a.h + GAP
+        }
+        x += w + GAP
+    }
+    let to = s.desk.board.whole(s.frame())
+    if all == s.desk.board.places && to == s.desk.board.eye { return }
+    s.desk.placed(all.clone(), .Some(s.desk.board.eye))
+    s.desk.board.back = .None
+    go(mut s, to, move all)
+}
+
+pub fn wheel(mut s: blud.State, event: blud.scene.Event) -> bool {
+    let .Wheel { dx, dy, x, y, precise, zoom, aside } = event else { return false }
+    if s.canvas.drag is .Some(_) { return true }
+    if !zoom && s.canvas.visible.any({ p => p.at.holds(x, y) }) { return false }
+    stop(mut s)
+    let e = s.desk.board.eye
+    s.desk.board.back = .None
+    if zoom {
+        let factor = (0.0 - std.num.clamp(dy, -60.0, 60.0) * (if precise { 0.01 } else { 0.006 })).exp()
+        s.desk.board.eye = s.desk.board.zoomed(e.zoom * factor, x, y)
+    } else {
+        let k = (if precise { 1.0 } else { 2.5 }) / e.zoom
+        s.desk.board.eye.x += (if aside && dx == 0.0 { dy } else { dx }) * k
+        if !aside { s.desk.board.eye.y += dy * k }
+    }
+    if s.desk.board.eye != e {
+        s.due.touch(s.now)
+        s.arrange()
+    }
+    true
+}
+
+priv fn drag(mut s: blud.State, x: f32, y: f32, alt: bool) {
+    let .Some(d) = s.canvas.drag.clone() else { return }
+    let (dx, dy) = (x - d.x, y - d.y)
+    if !d.moved && dx.abs() + dy.abs() < 4.0 { return }
+    d.moved = true
+    d.remove = x < 0.0 && d.grip == Grip {}
+    if d.id == 0 {
+        s.desk.board.eye = Eye { x: d.eye.x - dx / d.eye.zoom, y: d.eye.y - dy / d.eye.zoom, ..d.eye }
+        s.desk.board.back = .None
+    } else if d.row {
+        let a = blud.world.Spot { x: d.eye.x + x / d.eye.zoom - d.old.w * 0.5, y: d.eye.y + (y - 26.0) / d.eye.zoom, ..d.old }
+        d.snap = s.desk.board.pull(Drag { old: a, ..d.clone() }, 0.0, 0.0, alt)
+    } else {
+        d.snap = s.desk.board.pull(d, dx, dy, alt || d.remove)
+        s.desk.board.put(d.id, d.snap.at)
+    }
+    if !d.row { s.arrange() }
+    s.canvas.drag = .Some(move d)
+}
+
+priv fn drop(mut s: blud.State, cancel: bool, mut cmds: ui.Cmds<blud.Msg>) {
+    let .Some(d) = std.mem.take(mut s.canvas.drag) else { return }
+    if cancel {
+        if d.id == 0 { s.desk.board.eye = d.eye }
+        else if !d.row { s.desk.board.put(d.id, d.old) }
+    } else if d.row {
+        if !d.moved { return cmds.send(.Inbox(.Open(s.desk.session(d.id).to_owned()))) }
+        if d.remove { return }
+        if s.desk.board.at(d.id) is .Some(at) { s.desk.placed([Place { id: d.id, at }]) }
+        s.inbox.keys = false
+        s.go(s.desk.session(d.id).to_owned(), true)
+        s.desk.board.seek = 0
+        s.desk.board.put(d.id, d.snap.at)
+    } else if d.id != 0 {
+        if d.moved && d.remove {
+            s.desk.board.put(d.id, d.old)
+            let _ = s.desk.close(d.id)
+        } else if d.moved && d.old != d.snap.at {
+            s.desk.placed([Place { id: d.id, at: d.old }])
+        } else if !d.moved && compact(d.eye.screen(d.old)) { return cmds.send(.Canvas(.Read(d.id))) }
+    }
+    s.due.touch(s.now)
+    s.settle_in(mut cmds)
+}
+
+pub fn on(mut s: blud.State, move action: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    if !(action is .Toggle) && !s.desk.free { return }
+    if !(action is .Over(_)) { s.canvas.menu = !s.canvas.menu && action is .Menu }
+    match move action {
+        .Toggle => {
+            if s.desk.free && s.pics.shown is .Some(pic) && pic.tile != 0 { blud.attach.shut(mut s) }
+            if s.desk.free && s.figures.gallery is .Some(g) && g.tile != 0 { blud.figures.close(mut s) }
+            for g in s.canvas.pictures { if !g.image.is_none() { s.figures.spent.push(g.image) } }
+            s.canvas = Canvas {}
+            s.desk.switch()
+            if s.desk.free && s.desk.focused() is .Some(id) && s.desk.board.at(id) is .Some(at) {
+                let a = s.desk.board.eye.screen(at)
+                if a.right() <= 0.0 || a.bottom() <= 0.0 || a.x >= s.frame().w || a.y >= s.frame().h { s.desk.board.seek = id }
+            }
+            s.inbox.keys = false
+            s.panes.beside = false
+            s.arrange()
+        }
+        .All => {
+            stop(mut s)
+            let to = if std.mem.take(mut s.desk.board.back) is .Some(e) { e } else {
+                s.desk.board.back = .Some(s.desk.board.eye)
+                s.desk.board.whole(s.frame())
+            }
+            go(mut s, to)
+        }
+        .Read(id) => {
+            let at = s.desk.board.at(id) ?? return
+            let _ = s.desk.focus_tile(id)
+            let f = s.frame()
+            let z = std.num.max(1.0, std.num.max(350.0 / at.w, 330.0 / at.h))
+            let e = s.desk.board.zoomed(z, f.w * 0.5, f.h * 0.5)
+            go(mut s, e.show(at, f))
+        }
+        .Tidy => tidy(mut s)
+        .Menu => return
+        .Over(g) => return s.canvas.over = g
+        .Move { x, y, alt } => return drag(mut s, x, y, alt)
+        .Drop => return drop(mut s, false, mut cmds)
+        .Cancel => return drop(mut s, true, mut cmds)
+        .Start { id, grip, x, y } => {
+            stop(mut s)
+            let old = s.desk.board.at(id) ?? blud.world.Spot {}
+            s.canvas.space = .None
+            s.canvas.drag = .Some(Drag { id, grip, x, y, old, eye: s.desk.board.eye })
+            if id == 0 { return }
+            s.inbox.keys = false
+            let _ = s.desk.focus_tile(id)
+        }
+        .Row { key, x, y } => {
+            stop(mut s)
+            let id = s.desk.handle(blud.lanes.home(s, key))
+            let old = s.desk.board.at(id) ?? s.desk.board.size(s.frame())
+            return s.canvas.drag = .Some(Drag { id, x, y, old, row: true, eye: s.desk.board.eye })
+        }
+        .Space(event) => {
+            if s.canvas.drag is .Some(_) { return }
+            if event.kind is .KeyUp { .. } {
+                if std.mem.take(mut s.canvas.space) is .Some(e) && s.desk.focused() is .Some(tile) { cmds.send(.Write { tile, event: e.clone() }) }
+            } else if !(event.repeat) { s.canvas.space = .Some(move event) }
+            return
+        }
+        .Picture { tile, act } => {
+            let _ = s.desk.focus_tile(blud.panes.owner(s, tile))
+            blud.figures.select(mut s, tile)
+            return blud.figures.on(mut s, move act, mut cmds)
+        }
+        .Answer { session, request, does } => {
+            if blud.inbox.ripe(s, request) { let _ = blud.ask.give(mut s, session, request, does) }
+            return
+        }
+    }
+    s.settle_in(mut cmds)
+}

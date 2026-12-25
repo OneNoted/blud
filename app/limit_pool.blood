@@ -1,0 +1,111 @@
+namespace blud.limits
+
+pub struct Pool {
+    pub driver: str
+    pub name: str
+    pub used: f64 = 0.0
+    pub elapsed: Option<f64> = .None
+    pub pace: Option<Pace> = .None
+    pub resets: Vec<(i64, u64)> = []
+    pub count: u64 = 0
+}
+
+priv struct Member { slot: u64, weight: f64, window: Window, refill: f64 }
+
+priv fn capacity(a: Account, kind: Kind) -> f64 {
+    if a.driver == "codex" && kind is .Session | .Weekly {
+        return match a.plan {
+            "ChatGPT Plus Subscription" => 1.0
+            "ChatGPT Pro 100 Subscription" => 5.0
+            "ChatGPT Pro 200 Subscription" => 20.0
+            _ => 0.0
+        }
+    }
+    if a.driver == "claudeAgent" && kind is .Session {
+        return match a.plan { "Pro" => 1.0, "Max" => 5.0, "Ultra" => 20.0, _ => 0.0 }
+    }
+    0.0
+}
+
+priv fn member(a: Account, slot: u64, w: Window, now: i64) -> Member {
+    let m = Member { slot, weight: capacity(a, w.kind), window: w.clone(), refill: w.share }
+    if !(w.kind is .Session) { return m }
+    for k in a.windows {
+        if k.share < 100.0 || !((a.driver == "codex" && k.kind is .Weekly) || (a.driver == "claudeAgent" && k.id == "seven_day")) { continue }
+        m.window.share = 100.0
+        m.window.minutes = 0
+        let cutoff = std.num.max(now, a.checked)
+        if w.resets <= cutoff || k.resets <= cutoff {
+            m.window.resets = 0
+            m.refill = 0.0
+        } else if w.resets <= k.resets || w.share >= 100.0 {
+            m.window.resets = std.num.max(w.resets, k.resets)
+            m.refill = 100.0
+        } else {
+            m.window.resets = k.resets
+            m.refill = 100.0 - w.share
+        }
+        break
+    }
+    m
+}
+
+priv fn combine(driver: str, all: Vec<Member>, now: i64) -> Pool {
+    let equal = all.any { m => m.weight == 0.0 }
+    let p = Pool { driver: driver.clone(), name: std.text.lower(all[0].window.name), count: all.len() }
+    let (total, timed, spent, elapsed) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for m in all {
+        let weight = if equal { 1.0 } else { m.weight }
+        total += weight
+        p.used += weight * m.window.share
+        if m.window.elapsed(now) is .Some(k) {
+            timed += weight
+            spent += weight * m.window.share
+            elapsed += k * weight
+        }
+    }
+    p.used /= total
+    if timed > 0.0 {
+        p.elapsed = .Some(elapsed / timed)
+        let gap = (spent - elapsed * 100.0) / timed
+        p.pace = .Some(if gap > 5.0 { .Ahead } else if gap < -5.0 { .Under } else { .On })
+    }
+    for m in all {
+        if m.window.resets <= now { continue }
+        let weight = if equal { 1.0 } else { m.weight }
+        p.resets.push((m.window.resets, (m.refill * weight / total).round().to_u64()))
+    }
+    p.resets.sort_by { a, b => a.0.cmp(b.0) }
+    p
+}
+
+pub fn pools(all: Vec<Account>, now: i64) -> Vec<Pool> {
+    let groups: Vec<(str, Vec<Member>)> = []
+    for i in 0..all.len() {
+        let a = all[i]
+        for w in a.windows {
+            let slot = "${a.driver} ${w.kind.rank()}"
+            let key = if a.driver == "codex" && w.id != "individual" { slot.clone() } else { "$slot ${w.id}" }
+            if groups.any({ g => g.0 == key && g.1.any({ m => m.slot == i }) }) { key = "$slot ${w.id}" }
+            let at = groups.find_index({ g => g.0 == key }) ?? {
+                groups.push((key.clone(), []))
+                groups.len() - 1
+            }
+            groups[at].1.push(member(a, i, w, now))
+        }
+    }
+    [combine(all[g.1[0].slot].driver, g.1, now) for g in groups if g.1.len() > 1]
+}
+
+test "known plan capacities weight a pool, unknown plans count equally and a spent week blocks the session" {
+    let a = Account { driver: "codex", plan: "ChatGPT Plus Subscription", windows: [Window { kind: .Session, share: 60.0, minutes: 300, resets: 150 * blud.clock.MINUTE }] }
+    let b = Account { plan: "ChatGPT Pro 100 Subscription", ..a.clone() }
+    b.windows[0].share = 0.0
+    let p = pools([a.clone(), b.clone()], 0)
+    assert p[0].used == 10.0 && p[0].elapsed == .Some(0.5) && p[0].pace == .Some(.Under)
+    b.plan = ""
+    assert pools([a.clone(), b.clone()], 0)[0].used == 30.0
+    b.windows.push(Window { kind: .Weekly, share: 100.0, resets: blud.clock.DAY })
+    let q = pools([a, b], 0)
+    assert q[0].used == 80.0 && q[0].resets[1] == (blud.clock.DAY, 50)
+}
