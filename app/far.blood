@@ -6,9 +6,11 @@ pub struct Computer {
     pub name: str = ""
     pub ways: Vec<str> = []
     pub way: str = ""
+    pub ssh: Option<blud.near.Tunnel> = .None
 }
 
 pub enum News {
+    Near(blud.near.Note)
     Port { target: blud.ports.Target, url: str, result: Result<u16, blud.ports.Trouble> }
     Known(Vec<Computer>)
     Note { host: str, note: blud.link.Note }
@@ -17,6 +19,7 @@ pub enum News {
 }
 
 pub enum Order {
+    Near { job: blud.near.Job, here: str }
     Port(blud.ports.Job)
     Ask { host: str, order: blud.link.Order }
     Join { serial: u64, words: str, code: str }
@@ -118,6 +121,7 @@ priv struct Peer {
 }
 
 priv enum Job {
+    Near { job: blud.near.Job, here: str, known: Vec<str> }
     Preview { target: blud.ports.Target, serial: u64, url: str, access: blud.computers.Access, stop: std.sync.Shared<Atomic<u32>>, client: Option<std.os.Fd> }
     Net { run: std.sync.Shared<Run>, places: blud.auth.Places }
     Forward { run: std.sync.Shared<Run>, fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, generation: u64 }
@@ -154,7 +158,7 @@ priv fn discard(move job: Job) needs { std.sys.Poll, std.sys.Net } {
             release(move run)
         }
         .Renew { run, .. } => release(move run)
-        .Pair { .. } | .Revoke(_) => {}
+        .Near { .. } | .Pair { .. } | .Revoke(_) => {}
     }
 }
 
@@ -167,13 +171,14 @@ priv fn enqueue(q: Queue, move job: Job) needs { std.sys.Poll, std.sys.Net } {
 
 priv fn work(q: Queue, device: blud.computers.Device, local: blud.auth.Places, hub: Hub)
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
+        blud.cdp.Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
         std.tasks.Tasks, blud.link.UiWake, blud.road.Road
     } {
     loop {
         let job = q.jobs.recv() ?? return
         if q.stop.load(.SeqCst) != 0 { discard(move job); continue }
         let done: Done = match move job {
+            .Near { job, here, known } => nearby_work(move job, here, known, local, hub, device, q.stop)
             .Preview { target, serial, url, access, stop, client } => {
                 let result = stop.with { flag =>
                     try blud.door.preview(flag, client, access, device, target.port) {
@@ -318,6 +323,7 @@ priv fn Fleet.orders(mut f: Fleet, hub: Hub, places: blud.auth.Places, q: Queue)
     while !hub.orders.is_closed() {
         let .Ok(order) = hub.next() else { return true }
         match move order {
+            .Near { job, here } => nearby(mut f, hub, q, move job, move here)
             .Port(job) => port_order(mut f, hub, q, places, job)
             .Ask { host, order } => f.ask(hub, host, move order)
             .Join { serial, words, code } => f.add(hub, serial, try blud.door.invite(words, code))
@@ -366,6 +372,7 @@ priv fn Fleet.finish(mut f: Fleet, hub: Hub, places: blud.auth.Places, q: Queue)
             .Paired { serial, result } => {
                 let added = try {
                     let access = match result { .Ok(a) => a.clone(), .Err(e) => fail e.clone() }
+                    if access.host.ssh.is_some() && f.all.any({ h => h.id == access.host.id }) { fail blud.computers.Trouble { why: "that computer is already on your list" } }
                     f.paired(hub, places, access)?
                     access.host.id.clone()
                 }
@@ -440,7 +447,7 @@ priv fn Fleet.close(move f: Fleet, places: blud.auth.Places) needs { std.sys.Net
 
 pub fn serve(hub: Hub, places: blud.auth.Places)
     needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
+        blud.cdp.Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
         std.tasks.Tasks, blud.link.UiWake, blud.road.Road
     } {
     let all = blud.computers.known(places)
@@ -452,6 +459,7 @@ pub fn serve(hub: Hub, places: blud.auth.Places)
         for h in all { hub.tell(.Note { host: h.id.clone(), note: .Refused { why: "check that blud can read its device key" } }) }
         while (try hub.orders.recv()) is .Ok(order) {
             match order {
+                .Near { job, .. } => blud.near.unavailable(hub, job)
                 .Port(_) => {}
                 .Join { serial, .. } | .Take { serial, .. } => hub.tell(.Barred { serial, why: "check that blud can read its device key" })
                 .Forget(id) => {

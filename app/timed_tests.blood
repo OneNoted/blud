@@ -1,0 +1,150 @@
+namespace blud.timed
+
+const SAMPLE: str = r#"{"id":"task","title":"harbour","prompt":"check the tide","projectId":"api","threadId":null,"threadMode":"new_thread","enabled":true,"schedule":{"type":"fixed_time","timeOfDay":"09:00","weekdays":[1,2,3,4,5]},"workspaceStrategy":{"type":"worktree","baseRef":"trunk","startFromOrigin":false},"modelSelection":{"instanceId":"agent","model":"small","options":[{"id":"effort","value":"low"}]},"runtimeMode":"approval-required","interactionMode":"default","nextRunAt":"2026-12-28T08:00:00Z","lastRunStatus":"succeeded","lastRunQueued":true}"#
+
+priv fn sample() -> blud.State {
+    let s = blud.State { look: blud.look.Look.of(.Dark), now: blud.demo.NOW, net: .Open, offset: blud.clock.HOUR }
+    s.host.can = ["oneTimeSchedules", "scheduledTaskThreadModes", "scheduledTaskSendMode", "scheduledTaskGateScripts"]
+    s.projects.push(blud.session.Project { id: "api", title: "harbour" })
+    receive(mut s, "", true, "{\"tasks\":[$SAMPLE],\"timeZone\":\"Europe/Stockholm\"}")
+    s.timed.open = true
+    s.timed.id = "task"
+    s
+}
+
+test "fixed time changes preserve the branch, agent options, access, weekdays and required id" {
+    let s = sample()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .Change, mut cmds)
+    assert s.timed.editing && problem(s) == ""
+    on(mut s, .Text("new prompt"), mut cmds)
+    let body = payload(s)
+    let c = std.json.Cursor.new(body)
+    assert blud.pulls.flag(c, "requireExisting") && blud.pulls.field(c, "id") == "task"
+    assert blud.pulls.field(c, "prompt") == "new prompt" && blud.pulls.field(c, "runtimeMode") == "approval-required"
+    assert body.contains(r#""baseRef":"trunk","startFromOrigin":false"#) && body.contains(r#""weekdays":[1,2,3,4,5]"#) && body.contains(r#""id":"effort","value":"low""#)
+    assert preview(s).contains("every weekday at 09:00")
+    receive(mut s, "", false, "{\"tasks\":[]}")
+    assert problem(s) != ""
+    on(mut s, .Save, mut cmds)
+    assert s.out.is_empty()
+}
+
+test "a new setting, schedule or nested workspace option cannot be lost to an edit" {
+    for raw in [SAMPLE.replace("fixed_time", "monthly"), SAMPLE.replace("\"timeOfDay\"", "\"future\":true,\"timeOfDay\""), SAMPLE.replace("\"title\"", "\"future\":{},\"title\""), SAMPLE.replace("\"baseRef\"", "\"repositories\":[],\"baseRef\"")] {
+        assert !(compatible(read(raw, "")) ?? false)
+    }
+}
+
+test "webhook rules survive an edit and the stored secret is left alone" {
+    let s = sample()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    let schedule = r#"{"type":"webhook","signature":{"header":"x-signature","encoding":"hex","prefix":"sha256="},"filters":[{"path":"body.action","op":"in","value":["new","again"]}],"dedupe":{"replayKey":"{{body.id}}","coalesceWindowSeconds":30},"maxDeliveryAgeMinutes":10}"#
+    let row = SAMPLE.replace(raw_of(std.json.Cursor.new(SAMPLE), "schedule"), schedule).replace("\"threadId\":null", "\"threadId\":null,\"webhook\":{\"hasSecret\":true}")
+    receive(mut s, "", true, "{\"tasks\":[$row]}")
+    on(mut s, .Change, mut cmds)
+    assert s.timed.editing && problem(s) == ""
+    let body = payload(s)
+    assert !body.contains("secret") && body.contains("x-signature") && body.contains(r#"["new","again"]"#) && body.contains(r#""coalesceWindowSeconds":30"#)
+    s.timed.more = true
+    s.timed.form.put("secret", "temporary value")
+    let b = page(s, 324.0)
+    assert !b.paper.spots.any({ h => h.says.contains("temporary value") })
+    on(mut s, .Save, mut cmds)
+    assert s.timed.pending.len() == 1
+    let d = s.timed.pending[0].clone()
+    heard(mut s, d, "", "refused temporary value", "")
+    assert !s.timed.error.contains("temporary value")
+    on(mut s, .Back, mut cmds)
+    assert s.timed.form.get("secret") == ""
+}
+
+test "pause and deletion roll back without replacing a newer stream snapshot" {
+    let s = sample()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    assert agenda(s).rows[0].result == "queued"
+    on(mut s, .Request("setEnabled"), mut cmds)
+    assert agenda(s).rows[0].rank == 5
+    let pause = s.timed.pending[0].clone()
+    receive(mut s, "", false, "{\"tasks\":[${SAMPLE.replace("true", "false")}]}")
+    assert agenda(s).rows[0].rank == 5
+    receive(mut s, "", false, "{\"tasks\":[${SAMPLE.replace("harbour", "acacia")}]}")
+    heard(mut s, pause, "", "permission denied", "")
+    assert agenda(s).rows[0].rank != 5 && agenda(s).rows[0].title == "acacia"
+    on(mut s, .Request("delete"), mut cmds)
+    assert s.timed.pending.is_empty()
+    on(mut s, .Ask("delete"), mut cmds)
+    on(mut s, .Request("delete"), mut cmds)
+    assert agenda(s).rows.is_empty() && s.timed.list()
+    let deletion = s.timed.pending[0].clone()
+    heard(mut s, deletion, "", "permission denied", "")
+    assert agenda(s).rows.len() == 1 && s.timed.error.contains("permission denied")
+}
+
+test "a second computer has its own permissions, time zone and ticket even for an identical task id" {
+    let s = sample()
+    s.far.push(blud.hosts.Post { id: "b", name: "bamboo", net: .Open })
+    receive(mut s, "b", true, "{\"tasks\":[${SAMPLE.replace("T08:00:00Z", "T14:00:00Z")}],\"timeZone\":\"America/New_York\"}")
+    let g = agenda(s)
+    assert g.rows.len() == 2 && g.rows[1].repeat.contains("America/New_York")
+    s.timed.far = "b"
+    send(mut s, "runNow")
+    assert s.out.len() == 1 && blud.hosts.whither(s, s.out[0]) == "b"
+    s.far[0].host.rights = .Some([])
+    assert agenda(s).rows.len() == 1
+    s.far[0].net = .Lost("")
+    assert agenda(s).rows.len() == 1 && !agenda(s).notes.is_empty()
+}
+
+test "once uses local clock time, intervals reject overflow, weekdays start tomorrow if today passed" {
+    let s = sample()
+    let f = fresh(s, "api")
+    f.put("date", "2026-12-25")
+    f.put("once", "00:30")
+    assert blud.spend.instant(f.once(s)) == "2026-12-24T23:30:00.000Z"
+    f.put("date", "2027-02-29")
+    assert f.once(s) == 0
+    f.put("interval", "18446744073709551615")
+    assert f.every() == 0 && minutes("24:00") < 0 && minutes("9:05") == 545
+    s.host.zone = "Europe/Stockholm"
+    s.timed.start(f)
+    assert preview(s).contains("friday 25 december")
+}
+
+test "references in a scheduled prompt keep the complete target after editing" {
+    let s = sample()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .Change, mut cmds)
+    let words = "read [a.ts](src/a.ts) first"
+    on(mut s, .Text(words.clone()), mut cmds)
+    assert blud.pulls.field(std.json.Cursor.new(payload(s)), "prompt") == words
+}
+
+test "a saved fresh session cannot silently become an ordinary session on an older computer" {
+    let s = sample()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .Change, mut cmds)
+    s.timed.form.put("threadId", "a")
+    s.timed.form.put("threadMode", "fresh_session")
+    s.host.can.clear()
+    on(mut s, .Save, mut cmds)
+    assert s.timed.error.contains("update") && s.out.is_empty()
+}
+
+test "a half-written task comes back until it is saved or cancelled" {
+    let s = sample()
+    s.timed.clear()
+    s.timed.id = ""
+    let cmds = ui.Cmds.new<blud.Msg>()
+    on(mut s, .New(""), mut cmds)
+    on(mut s, .Text("look at the tide"), mut cmds)
+    on(mut s, .Set("at", "${blud.demo.NOW + 5 * blud.clock.HOUR}"), mut cmds)
+    on(mut s, .Back, mut cmds)
+    assert s.timed.list() && heading(s) == ""
+    on(mut s, .New(""), mut cmds)
+    assert s.timed.form.get("prompt") == "look at the tide" && s.timed.draft.text == "look at the tide" && s.timed.form.once(s) / 60000 == (blud.demo.NOW + 5 * blud.clock.HOUR) / 60000
+    on(mut s, .Drop, mut cmds)
+    on(mut s, .Back, mut cmds)
+    on(mut s, .New(""), mut cmds)
+    assert s.timed.form.get("prompt") == ""
+}

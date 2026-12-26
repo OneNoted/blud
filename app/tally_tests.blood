@@ -1,0 +1,135 @@
+namespace blud.tally
+
+priv const T: i64 = 1_798_122_648_000
+
+priv const TURNS: str = r#"{"providerTurns":[
+{"startedAt":"2026-12-24T10:00:00.000Z","completedAt":"2026-12-24T10:01:00.000Z","status":"completed","model":"claude-opus-5-6","turnTokenUsage":{"usageScope":"main_agent","usageStatus":"complete","hasSubagents":true,"inputTokens":1000000,"cachedInputTokens":900000,"cacheCreationTokens":50000,"outputTokens":10000,"reasoningTokens":4000,"models":["claude-opus-5-6"],"otherUsage":{"inputTokens":500000,"outputTokens":1000}}},
+{"startedAt":"2026-12-24T11:00:00.000Z","completedAt":"2026-12-24T11:01:00.000Z","status":"completed","turnTokenUsage":{"usageScope":"main_agent","usageStatus":"partial","hasSubagents":false,"inputTokens":100,"outputTokens":20,"models":["claude-opus-5-6[1m]"]}},
+{"startedAt":"2026-12-24T12:00:00.000Z","completedAt":"2026-12-24T12:01:00.000Z","status":"interrupted","turnTokenUsage":{"usageScope":"main_agent","usageStatus":"unavailable","hasSubagents":false}},
+{"startedAt":"2026-12-24T12:30:00.000Z","completedAt":"2026-12-24T12:30:01.000Z","status":"completed","turnTokenUsage":{"usageScope":"main_agent","usageStatus":"unavailable","hasSubagents":false,"localCommand":true}},
+{"startedAt":null,"completedAt":null,"status":"cancelled"},
+{"startedAt":"2026-12-24T13:00:00.000Z","completedAt":null,"status":"running"}
+],"providerThreads":[{"contextUsage":null}]}"#
+
+priv fn prices() -> Map<str, Rate> {
+    prices_of([
+        blud.spend.Bucket { model: "claude-opus-5-6", tokens: blud.spend.Tokens { plain: 1_000_000, cached: 10_000_000, wrote: 1_000_000, out: 1_000_000 }, split: .Some(blud.spend.Split { input: 4.0, cached: 2.0, wrote: 5.0, out: 20.0 }) }
+        blud.spend.Bucket { model: "gemini-4-neon", tokens: blud.spend.Tokens { plain: 1_000_000, out: 1_000_000 }, split: .Some(blud.spend.Split { input: 3.0, out: 15.0 }) }
+        blud.spend.Bucket { model: "free", tokens: blud.spend.Tokens { plain: 5, out: 5 }, bare: 1 }
+    ])
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 }
+
+test "a turn is read into plain, cached and written input, and what other agents used inside it" {
+    let p = read("main", TURNS)
+    assert p.turns == 5 && p.silent == 1
+    assert p.doses.len() == 2
+    assert p.doses[0].tokens == blud.spend.Tokens { plain: 50_000, cached: 900_000, wrote: 50_000, out: 10_000, thought: 4000 }
+    assert p.doses[0].loose_in == 500_000 && p.doses[0].loose_out == 1000
+    assert p.last is .Some(d) && d.tokens.all() == 120
+    assert read("x", "not json").turns == 0
+    assert read("x", "{}").doses.is_empty()
+}
+
+test "a price comes from what the same computer paid for the same model" {
+    let t = Tally {}
+    t.prices.insert("", prices())
+    let p = read("main", TURNS)
+    let own = price(Dose { model: "claude-opus-5-6", tokens: p.doses[0].tokens }, t.rate("", "claude-opus-5-6")) ?? 0.0
+    assert near(own, 0.2 + 0.18 + 0.25 + 0.2)
+    let whole = price(p.doses[0], t.rate("", "claude-opus-5-6")) ?? 0.0
+    assert near(whole, own + 0.63 * 0.5 + 0.02)
+    assert t.rate("elsewhere", "Claude-Opus-5-6[1m]").is_some()
+    assert t.rate("", "gemini-4-neon-xhigh").is_some() && t.rate("", "google/gemini-4-neon").is_some()
+    assert t.rate("", "free") is .None && t.rate("", "claude-opus-5") is .None
+    assert price(Dose { model: "gemini-4-neon", tokens: blud.spend.Tokens { cached: 5 } }, t.rate("", "gemini-4-neon")) is .None
+    let b = t.bill([Dose { model: "qwen", tokens: blud.spend.Tokens { plain: 7, out: 3 } }], .None, "", "")
+    assert !b.priced && b.bare == ["qwen"] && b.all() == 10 && b.words() == ""
+    let paid = t.bill([Dose { model: "qwen", tokens: blud.spend.Tokens { plain: 7, out: 3 } }], .Some(blud.thread.Paid { amount: 0.5, coin: "usd" }), "", "")
+    assert paid.priced && paid.bare.is_empty() && near(paid.cost, 0.5)
+}
+
+priv fn kid(id: str, parent: str, updated: i64) -> blud.session.Session { blud.session.Session { id: id.clone(), parent: parent.clone(), root: "main", kin: .Agent, title: "Look at $id", model: "claude-opus-5-6", updated } }
+
+test "every helper counts once, also those of helpers, and forks and side chats do not" {
+    let all: Vec<blud.session.Session> = [kid("a", "main", 1), kid("b", "a", 2), kid("a", "main", 1), blud.session.Session { id: "fork", parent: "main", kin: .Fork }, blud.session.Session { id: "main", parent: "b", kin: .Agent }]
+    let side = kid("side", "main", 1)
+    side.side = true
+    all.push(move side)
+    let kin = below(all, "main")
+    assert [k.id.clone() for k in kin] == ["a", "b"]
+    assert below(all, "a").len() == 2
+}
+
+priv fn turn(input: u64, out: u64) -> str { "{\"providerTurns\":[{\"startedAt\":\"2026-12-24T10:00:00.000Z\",\"completedAt\":\"2026-12-24T10:01:00.000Z\",\"turnTokenUsage\":{\"usageStatus\":\"complete\",\"inputTokens\":$input,\"outputTokens\":$out,\"models\":[\"claude-opus-5-6\"]}}]}" }
+
+priv fn row(id: str, parent: str, stamp: str) -> str { "{\"id\":\"$id\",\"projectId\":\"p\",\"title\":\"Look at $id\",\"modelSelection\":{\"instanceId\":\"claude\",\"model\":\"claude-opus-5-6\"},\"lineage\":{\"parentThreadId\":\"$parent\",\"rootThreadId\":\"main\",\"relationshipToParent\":\"subagent\"},\"createdAt\":\"$stamp\",\"updatedAt\":\"$stamp\"}" }
+
+priv fn take(mut s: blud.State) -> Vec<(u64, str, str)> {
+    let out: Vec<(u64, str, str)> = []
+    for e in std.mem.take(mut s.out) { if e is .Fly { ticket, tag, payload } { out.push((ticket, tag.clone(), payload.clone())) } }
+    out
+}
+
+priv fn answer(mut s: blud.State, ticket: u64, body: str) { s.hear(.Reply { ticket, body: body.clone() }) }
+
+test "opening the popup asks once for the session, its helpers and the prices, and adds up what arrives" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), now: T, net: .Open }
+    s.sessions = [blud.session.Session { id: "main", model: "claude-opus-5-6" }]
+    look(mut s, "main")
+    let first = take(mut s)
+    assert [x.1.clone() for x in first] == ["orchestration.getThreadProjection", "orchestration.getThreadFamily", "server.getUsageSummary"]
+    assert first[0].2 == r#"{"threadId":"main","fields":["providerTurns","providerThreads"]}"#
+    assert first[2].2.contains(r#""provisional":true"#) && first[2].2.contains(r#""resolution":"day""#)
+    assert !sum(s, "main").ready
+    answer(mut s, first[0].0, turn(1_000_000, 0))
+    assert sum(s, "main").ready && !sum(s, "main").all().priced
+    s.tally.prices.insert("", prices())
+    assert near(sum(s, "main").main.cost, 4.0)
+    answer(mut s, first[1].0, "{\"threads\":[${row("main", "", "2026-12-24T09:00:00.000Z")},${row("a", "main", "2026-12-24T10:00:00.000Z")},${row("b", "a", "2026-12-24T10:00:00.000Z")}]}")
+    let next = take(mut s)
+    assert next.len() == 2 && sum(s, "main").waiting == 2 && sum(s, "main").count == 2
+    answer(mut s, next[0].0, turn(500_000, 0))
+    answer(mut s, next[1].0, turn(250_000, 100_000))
+    let z = sum(s, "main")
+    assert z.waiting == 0 && near(z.helpers.cost, 2.0 + 1.0 + 2.0) && near(z.all().cost, 9.0)
+    assert z.lines[0].id == "b" && z.lines[0].name == "Look at b"
+    assert z.all().all() == 1_850_000
+    look(mut s, "main")
+    let again = take(mut s)
+    assert again.len() == 2
+    answer(mut s, again[1].0, "{\"threads\":[${row("a", "main", "2026-12-24T10:00:00.000Z")},${row("b", "a", "2026-12-24T10:00:05.000Z")}]}")
+    let only = take(mut s)
+    assert only.len() == 1 && only[0].2.contains("\"b\"")
+    assert sum(s, "main").waiting == 0
+}
+
+test "helpers that work inside the main agent's turn are told apart from it" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), now: T, net: .Open }
+    s.sessions = [blud.session.Session { id: "main", model: "claude-opus-5-6" }]
+    s.tally.on = "main"
+    s.tally.prices.insert("", prices())
+    s.tally.parts.insert("main", read("main", TURNS))
+    let alone = sum(s, "main")
+    assert alone.count == 0 && alone.main.loose == 501_000
+    s.tally.kin = [Kin { id: "n", native: true }]
+    let told = sum(s, "main")
+    assert told.main.loose == 0 && told.helpers.loose == 501_000
+    assert near(told.all().cost, alone.all().cost) && told.all().all() == alone.all().all()
+    assert near(told.helpers.cost, 0.315 + 0.02)
+}
+
+test "a computer that does not answer says so and keeps what is known" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), now: T, net: .Lost("away") }
+    s.sessions = [blud.session.Session { id: "main" }]
+    look(mut s, "main")
+    assert s.out.is_empty() && s.tally.why.contains("is back")
+    s.net = .Open
+    look(mut s, "main")
+    let all = take(mut s)
+    s.hear(.Failure { ticket: all[0].0, tag: "refused", why: "no such session" })
+    assert s.tally.why.starts_with("could not read") && s.tally.flying.is_empty()
+    s.hear(.Failure { ticket: all[2].0, tag: "refused", why: "not allowed" })
+    assert (s.tally.priced.get_cloned_str("") ?? 0) == T + blud.clock.MINUTE
+}

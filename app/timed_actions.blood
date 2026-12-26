@@ -1,0 +1,232 @@
+namespace blud.timed
+
+pub fn Timed.writes(t: Timed) -> bool { t.list() || t.editing }
+pub fn Timed.big(t: Timed) -> bool { t.editing && t.pick == "" && t.field is "" | "gateScript" }
+pub fn Timed.placeholder(t: Timed) -> str {
+    if t.list() { "search tasks or projects" } else if t.pick != "" { "find a ${t.pick}" } else if t.field != "" { t.hint.clone() } else { "what should the agent do?" }
+}
+
+pub fn focus(s: blud.State) -> ui.Id {
+    let root = ui.key("root").child("board").child("page")
+    if s.timed.writes() { root.child("in").child("content").child("field").child("text") } else { root }
+}
+
+pub fn frame(t: Timed, w: f32) -> blud.composer.Frame {
+    blud.composer.Frame { width: w, focused: true, most: if t.big() { 4 } else { 1 }, placeholder: t.placeholder() }
+}
+
+priv fn Timed.sync(mut t: Timed) {
+    if t.list() { t.query = t.draft.text.clone(); t.at = 0.0 }
+    else if t.pick != "" { t.at = 0.0 }
+    else if t.editing {
+        t.form.put(if t.field == "" { "prompt" } else { t.field.clone() }, t.draft.full())
+        t.error = ""
+    }
+}
+
+pub fn paste(mut s: blud.State, text: str) {
+    if !s.timed.open || !s.timed.writes() { return }
+    s.timed.draft.write(text)
+    s.timed.sync()
+}
+
+pub fn slot(key: str) -> blud.start.Slot {
+    match key { "model" => .Model, "effort" => .Options, "access" => .Access, _ => .Project }
+}
+
+priv fn Timed.resume(mut t: Timed) {
+    t.pick = ""
+    t.field = ""
+    t.hint = ""
+    t.draft = blud.composer.Draft.of(t.form.get("prompt"))
+    t.at = t.before
+}
+
+priv fn choose(mut s: blud.State, key: str, r: blud.start.Row) {
+    if key == "project" {
+        let far = s.far_by(r.id)
+        if s.timed.id != "" && far != s.timed.far { return }
+        if r.id != s.timed.form.get("projectId") || s.timed.far != far {
+            s.timed.far = far
+            let f = fresh(s, r.id)
+            s.timed.form.choice = f.choice.clone()
+            s.timed.form.put("projectId", r.id)
+            s.timed.form.put("threadId", "")
+            s.timed.form.put("workspace", "worktree")
+            for k in ["branch", "baseRef", "worktreePath"] { s.timed.form.put(k, "") }
+        }
+    } else if key == "session" {
+        s.timed.form.put("threadId", r.id)
+        if r.id != "" && s.timed.form.get("threadMode") == "new_thread" { s.timed.form.put("threadMode", "continue") }
+    } else {
+        let choice = s.timed.form.choice.clone()
+        choice.put(s.offers_at(s.timed.far), slot(key), r, s.taste)
+        s.timed.form.choice = choice
+    }
+    s.timed.resume()
+    if key == "project" { branches(mut s) }
+}
+
+pub fn Timed.start(mut t: Timed, move f: Form) {
+    t.editing = true
+    t.before = 0.0
+    t.form = f
+    t.error = ""
+    t.ask = ""
+    t.resume()
+}
+
+priv fn later(mut s: blud.State, session: str, text: str) {
+    let project = if session == "" { s.sheet.project.clone() } else if s.session(session) is .Some(i) { s.sessions[i].project.clone() } else { return }
+    let f = fresh(s, project)
+    f.put("prompt", text)
+    f.put("kind", "once")
+    if session == "" {
+        f.choice = s.sheet.choice.clone()
+        f.put("workspace", if f.choice.tree { "worktree" } else if f.choice.path != "" { "existing_worktree" } else { "root" })
+        f.put("baseRef", f.choice.base)
+        f.put("worktreePath", blud.hosts.bare(f.choice.path))
+        f.put("fetch", if blud.start.fetch(s) { "yes" } else { "no" })
+        s.sheet.open = false
+    } else if s.session(session) is .Some(i) {
+        f.choice = blud.menu.chosen(s, s.sessions[i])
+        f.put("threadMode", "continue")
+        f.put("threadId", session)
+        if s.sessions[i].plan_mode { f.put("interactionMode", "plan") }
+    }
+    s.timed.clear()
+    s.timed.open = true
+    s.timed.since = s.now
+    s.timed.far = s.far_by(project)
+    s.timed.id = ""
+    s.timed.start(f)
+    s.timed.said = .Some((session.clone(), text.clone()))
+    if session == "" && s.timed.form.get("baseRef") == "" { branches(mut s) }
+}
+
+pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match act {
+        .Open => {
+            s.timed.open = true
+            s.timed.since = s.now
+            s.timed.clear()
+            s.timed.id = ""
+        }
+        .Back => {
+            if s.timed.ask != "" { s.timed.ask = "" }
+            else if s.timed.delivery != "" { s.timed.delivery = ""; s.timed.at = 0.0 }
+            else if s.timed.pick != "" || s.timed.field != "" { s.timed.resume() }
+            else if s.timed.editing { s.timed.clear() }
+            else if s.timed.id != "" { s.timed.id = ""; s.timed.clear() }
+            else { return blud.board.on(mut s, .Shut, mut cmds) }
+        }
+        .Drop => {
+            s.timed.form = Form {}
+            s.timed.pick = ""
+            s.timed.field = ""
+            cmds.send(.Timed(.Back))
+        }
+        .Refresh => {
+            retry(mut s)
+            if s.timed.task() is .Some(a) && a.kind == "webhook" && !s.timed.editing { send(mut s, "listWebhookDeliveries") }
+        }
+        .Read(far, id) => {
+            s.timed.clear()
+            s.timed.open = true
+            s.timed.far = far.clone()
+            s.timed.id = id.clone()
+            if s.timed.task() is .Some(a) && a.kind == "webhook" && allowed(s, far) { send(mut s, "listWebhookDeliveries") }
+        }
+        .New(far) => {
+            let project = s.projects.find_index({ p => !p.archived && !blud.hosts.lent(p.id) && s.far_by(p.id) == far })
+            let id = if project is .Some(i) { s.projects[i].id.clone() } else { "" }
+            let f = fresh(s, id)
+            s.timed.clear()
+            s.timed.id = ""
+            s.timed.far = far.clone()
+            if s.timed.left.take() is .Some(had) && had.0 == far { f = had.1 }
+            s.timed.start(f)
+            branches(mut s)
+        }
+        .Later(session, text) => later(mut s, session, text)
+        .Session(key) => {
+            let (far, id) = if s.timed.list() { blud.hosts.parts(key) } else { (s.timed.far.clone(), key.clone()) }
+            if !blud.menu.fetch(mut s, id) || s.far_of(id) != far { s.timed.error = "this session is no longer available"; return }
+            s.timed.open = false
+            return cmds.send(.Open(id.clone()))
+        }
+        .Change => {
+            let a = s.timed.task() ?? return
+            if (compatible(a) ?? false) && (try edit(s, a)) is .Ok(f) { s.timed.start(f.clone()) }
+            else { s.timed.error = "this task has settings blud can't safely change. edit it in t3 code" }
+        }
+        .Ask(method) => { s.timed.ask = method.clone(); s.timed.at = 0.0 }
+        .Request(method) => {
+            if method is "delete" | "rotateWebhookToken" && s.timed.ask != method { return }
+            send(mut s, method)
+            if method == "delete" && s.timed.task() is .Some(a) && pending(s.timed, a, "delete") { s.timed.clear(); s.timed.id = "" }
+        }
+        .Delivery(id) => send(mut s, "getWebhookDelivery", id)
+        .Copy => if s.timed.task() is .Some(a) {
+            let url = address(a)
+            if url != "" && allowed(s, s.timed.far) { s.out.push(.Copy(url)) }
+        }
+        .More => s.timed.more = !s.timed.more
+        .Field(key, hint) => {
+            s.timed.before = s.timed.at
+            s.timed.at = 0.0
+            s.timed.field = key.clone()
+            s.timed.hint = hint.clone()
+            s.timed.draft = blud.composer.Draft.of(s.timed.form.get(key))
+            s.timed.draft.mark = 0
+        }
+        .Pick(key) => {
+            s.timed.pick = key.clone()
+            s.timed.before = s.timed.at
+            s.timed.at = 0.0
+            s.timed.draft = blud.composer.Draft.of("")
+        }
+        .Choose(key, r) => choose(mut s, key, r)
+        .Set(key, value) => {
+            if key == "days" { s.timed.form.days = if value == "daily" { [0,1,2,3,4,5,6] } else { [1,2,3,4,5] } }
+            if key == "threadMode" && value == "new_thread" { s.timed.form.put("threadId", "") }
+            if key == "workspace" { s.timed.form.put("branch", "") }
+            if key == "at" { settle(mut s, std.num.parse_i64(value) ?? return) } else { s.timed.form.put(key, value) }
+            s.timed.error = ""
+        }
+        .Filter(add, n) => s.timed.form.filter(add, n)
+        .Day(n) => {
+            if s.timed.form.days.contains(n) { s.timed.form.days.retain { i => i != n } }
+            else { s.timed.form.days.push(n); s.timed.form.days.sort() }
+        }
+        .Save => {
+            s.timed.error = problem(s)
+            if s.timed.error == "" { let body = payload(s); send(mut s, "upsert", body) }
+            s.timed.at = 0.0
+        }
+        .Text(text) => { s.timed.draft = blud.composer.Draft.of(text); s.timed.sync(); return }
+        .Roll(by, most) => { s.timed.at = std.num.clamp(s.timed.at + by, 0.0, most); return }
+        .Edit { event, w } => {
+            if event.kind is .Key { key, .. } && key is .Escape { return cmds.send(.Timed(.Back)) }
+            let f = frame(s.timed, w)
+            let rev = s.timed.draft.rev
+            match s.timed.draft.on(event, f) {
+                .Enter => cmds.focus(focus(s))
+                .Copy(t) => if s.timed.field != "secret" { s.out.push(.Copy(t)) }
+                .Paste | .PasteWords => s.out.push(.PasteWords(CLIP))
+                .Send | .SendOther => if s.timed.big() { paste(mut s, "\n") } else if s.timed.field != "" { cmds.send(.Timed(.Back)) }
+                _ => {}
+            }
+            if s.timed.draft.rev != rev { s.timed.sync() }
+            return
+        }
+    }
+    if s.timed.open { s.board.last = .Timed }
+    if !s.hand.on { cmds.focus(focus(s)) }
+}
+
+pub fn address(a: Task) -> str {
+    let endpoint = blud.pulls.sub(std.json.Cursor.new(a.raw), "webhook")
+    let url = blud.pulls.field(endpoint, "url")
+    if url == "" { blud.pulls.field(endpoint, "path") } else { url }
+}

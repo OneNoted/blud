@@ -1,0 +1,285 @@
+namespace blud.timed
+
+pub struct Form {
+    pub values: Map<str, str> = Map.new()
+    pub days: Vec<u64> = [1, 2, 3, 4, 5]
+    pub filters: Vec<u64> = []
+    pub serial: u64 = 0
+    pub choice: blud.start.Choice = blud.start.Choice {}
+    pub original: str = ""
+    pub signed: bool = false
+}
+
+pub fn Form.get(f: Form, key: str) -> str { f.values.get_cloned_str(key) ?? "" }
+pub fn Form.put(mut f: Form, key: str, value: str) { f.values.insert(key.clone(), value.clone()) }
+pub fn Form.num(f: Form, key: str) -> u64 { std.num.parse_u64(f.get(key).trim()) ?? 0 }
+pub fn Form.title(f: Form) -> str {
+    if f.get("title").trim() != "" { return f.get("title").trim() }
+    ui.tokens.fit(f.get("prompt").trim().split("\n")[0], 64, .Right)
+}
+
+pub fn fresh(s: blud.State, project: str) -> Form {
+    let f = Form { choice: blud.start.Choice.first(s.offers_at(s.far_by(project)), project) }
+    f.choice.runtime = if s.host_at(s.far_by(project)).limited { .Ask } else { .Full }
+    let hour = ((s.now + s.offset) / blud.clock.HOUR + 1) * blud.clock.HOUR
+    f.put("date", blud.spend.day_words(blud.clock.day(hour, 0)))
+    f.put("once", blud.clock.time(hour, 0))
+    f.put("projectId", project)
+    f.put("kind", "fixed_time")
+    f.put("time", "09:00")
+    f.put("interval", "15")
+    f.put("unit", "minutes")
+    f.put("threadMode", "new_thread")
+    f.put("sendMode", "queue")
+    f.put("workspace", "worktree")
+    f.put("fetch", "yes")
+    f.put("enabled", "yes")
+    f.put("interactionMode", "default")
+    f.put("header", "x-hub-signature-256")
+    f.put("prefix", "sha256=")
+    f.put("encoding", "hex")
+    f
+}
+
+pub fn Form.filter(mut f: Form, add: bool, n: u64) {
+    if !add { f.filters.retain { i => i != n }; return }
+    if f.filters.len() >= 16 { return }
+    f.serial += 1
+    f.filters.push(f.serial)
+    f.put("op${f.serial}", "equals")
+}
+
+priv fn only(c: std.json.Cursor, fields: str) -> bool fails { std.json.Bad } {
+    let keys = fields.split(" ")
+    let each = c
+    while each.next_field()? is .Some(k) { if !keys.contains(k.key_str()?) { return false } }
+    true
+}
+
+pub fn compatible(a: Task) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(a.raw)
+    if !only(c, "id title prompt enabled schedule projectId threadId threadMode sendMode workspaceStrategy modelSelection runtimeMode interactionMode createdBy creationSource createdAt updatedAt nextRunAt lastRunAt lastRunStatus lastRunError lastRunQueued lastRunInProgress runCount gateScript webhook blockedByPolicy")? { return false }
+    let x = c.field("schedule")?
+    match a.kind {
+        "once" => if !only(x, "type runAt")? || blud.session.millis(blud.pulls.field(x, "runAt")) == 0 { return false }
+        "fixed_time" => if !only(x, "type weekdays timeOfDay")? { return false }
+        "interval" => if !only(x, "type everyMs")? || x.u64_or("everyMs", 0)? % 60000 != 0 { return false }
+        "webhook" => {
+            if !only(x, "type signature dedupe filters maxDeliveryAgeMinutes")? { return false }
+            if x.opt_field("signature")? is .Some(sig) && (!only(sig, "header prefix encoding")? || !(blud.pulls.field(sig, "encoding") is "hex" | "base64")) { return false }
+            if x.opt_field("dedupe")? is .Some(d) && !only(d, "replayKey coalesceKey coalesceWindowSeconds")? { return false }
+            for raw in blud.pulls.items(x, "filters") {
+                let item = std.json.Cursor.new(raw)
+                if !only(item, "path op value")? || !(blud.pulls.field(item, "op") is "equals" | "notEquals" | "in" | "exists" | "startsWith") { return false }
+            }
+        }
+        _ => return false
+    }
+    let place = c.field("workspaceStrategy")?
+    if !only(place, "type baseRef startFromOrigin worktreePath branch")? || !(blud.pulls.field(place, "type") is "root" | "worktree" | "existing_worktree") { return false }
+    let model = c.field("modelSelection")?
+    if !only(model, "instanceId model options")? { return false }
+    for raw in blud.pulls.items(model, "options") {
+        let o = std.json.Cursor.new(raw)
+        if !only(o, "id value")? || !(o.field("value")?.kind()? is .Str | .Bool) { return false }
+    }
+    blud.commands.Runtime.parse(blud.pulls.field(c, "runtimeMode")).is_some() && blud.pulls.field(c, "interactionMode") is "default" | "plan" && blud.pulls.field(c, "threadMode") is "" | "new_thread" | "continue" | "fresh_session" && blud.pulls.field(c, "sendMode") is "" | "queue" | "auto"
+}
+
+pub fn weekdays(x: std.json.Cursor) -> Vec<u64> {
+    let days: Vec<u64> = []
+    for r in blud.pulls.items(x, "weekdays") { let i = std.num.parse_u64(r) ?? 7; if i <= 6 && !days.contains(i) { days.push(i) } }
+    if days.is_empty() { return [0,1,2,3,4,5,6] }
+    days.sort()
+    days
+}
+
+pub fn edit(s: blud.State, a: Task) -> Form fails { std.json.Bad } {
+    let f = fresh(s, a.project)
+    f.original = a.raw.clone()
+    let c = std.json.Cursor.new(a.raw)
+    for k in ["title", "prompt", "threadId", "interactionMode", "gateScript"] { f.put(k, blud.pulls.field(c, k)) }
+    f.put("enabled", if a.enabled { "yes" } else { "no" })
+    f.put("threadMode", c.str_or("threadMode", if a.thread == "" { "new_thread" } else { "continue" })?)
+    f.put("sendMode", c.str_or("sendMode", "queue")?)
+    f.choice.runtime = blud.commands.Runtime.parse(blud.pulls.field(c, "runtimeMode")) ?? .Ask
+    f.choice.model = .Some(blud.commands.Selection.read(c.field("modelSelection")?)?)
+    let place = c.field("workspaceStrategy")?
+    f.put("workspace", blud.pulls.field(place, "type"))
+    for k in ["baseRef", "worktreePath", "branch"] { f.put(k, blud.pulls.field(place, k)) }
+    f.put("fetch", if place.bool_or("startFromOrigin", false)? { "yes" } else { "no" })
+    let x = c.field("schedule")?
+    f.put("kind", a.kind)
+    match a.kind {
+        "once" => {
+            let at = blud.session.millis(blud.pulls.field(x, "runAt"))
+            f.settle(s, at)
+        }
+        "fixed_time" => { f.days = weekdays(x); f.put("time", blud.pulls.field(x, "timeOfDay")) }
+        "interval" => {
+            let n = x.u64_or("everyMs", 0)? / 60000
+            if n % 60 == 0 { f.put("unit", "hours"); f.put("interval", "${n / 60}") } else { f.put("interval", "$n") }
+        }
+        "webhook" => {
+            f.signed = blud.pulls.flag(blud.pulls.sub(c, "webhook"), "hasSecret")
+            if x.opt_field("signature")? is .Some(sig) {
+                f.put("signed", "yes")
+                for k in ["header", "prefix", "encoding"] { f.put(k, blud.pulls.field(sig, k)) }
+            }
+            if x.opt_field("maxDeliveryAgeMinutes")? is .Some(n) { f.put("age", "${n.as_u64()?}") }
+            if x.opt_field("dedupe")? is .Some(d) {
+                for k in ["replayKey", "coalesceKey"] { f.put(k, blud.pulls.field(d, k)) }
+                if d.opt_field("coalesceWindowSeconds")? is .Some(n) { f.put("window", "${n.as_u64()?}") }
+            }
+            for row in blud.pulls.items(x, "filters") {
+                let r = std.json.Cursor.new(row)
+                f.filter(true, 0)
+                let i = f.serial
+                let op = blud.pulls.field(r, "op")
+                f.put("op$i", op)
+                f.put("path$i", blud.pulls.field(r, "path"))
+                f.put("value$i", if op == "in" { std.text.join(blud.pulls.names(r, "value"), ", ") } else { blud.pulls.field(r, "value") })
+            }
+        }
+        _ => {}
+    }
+    f
+}
+
+pub fn Form.once(f: Form, s: blud.State) -> i64 {
+    let day = date(f.get("date"), now_day(s)) ?? return 0
+    let m = minutes(f.get("once"))
+    if m < 0 { return 0 }
+    let at = blud.clock.instant(day * blud.clock.DAY + m * 60000, s.offset, s.shifts)
+    let old = blud.session.millis(blud.pulls.field(blud.pulls.sub(std.json.Cursor.new(f.original), "schedule"), "runAt"))
+    if old / 60000 == at / 60000 { old } else { at }
+}
+
+pub fn Form.every(f: Form) -> u64 {
+    let n = f.num("interval")
+    if n > 2_500_000_000 { return 0 }
+    n * (if f.get("unit") == "hours" { 3600000 } else { 60000 })
+}
+
+pub fn problem(s: blud.State) -> str {
+    let t = s.timed
+    let f = t.form
+    let h = s.host_at(t.far)
+    if t.id != "" && !(t.task() is .Some(a) && a.raw == f.original) { return "this task changed. go back and open it again before saving" }
+    if f.get("prompt").trim() == "" { return "write what the agent should do" }
+    if f.get("projectId") == "" { return "choose a project" }
+    if f.choice.model.is_none() { return "choose a model under more" }
+    if f.get("workspace") == "existing_worktree" && f.get("worktreePath").trim() == "" { return "enter the folder of the existing copy" }
+    if (f.get("threadMode") == "fresh_session" || f.get("threadMode") == "continue" && f.get("threadId") == "") && !h.does("scheduledTaskThreadModes") { return "choose an existing session or update t3 code for session reuse" }
+    if f.get("sendMode") == "auto" && !h.does("scheduledTaskSendMode") { return "update t3 code to join a busy session" }
+    if f.get("gateScript").trim() != "" && !h.does("scheduledTaskGateScripts") { return "update t3 code to check a command before running" }
+    match f.get("kind") {
+        "once" => {
+            if !h.does("oneTimeSchedules") { return "update t3 code for one-time tasks" }
+            if f.once(s) <= s.now && f.get("enabled") == "yes" || f.once(s) == 0 { return "choose a moment that is still to come" }
+        }
+        "interval" => if f.every() == 0 { return "enter a whole number of minutes or hours" }
+        "fixed_time" => if minutes(f.get("time")) < 0 || f.days.is_empty() { return "choose at least one day and a time like 09:00" }
+        "webhook" => {
+            if f.get("signed") == "yes" && (f.get("header").trim() == "" || !f.signed && f.get("secret").trim() == "") { return "enter a signature header and secret" }
+            if f.get("age") != "" && (f.num("age") < 1 || f.num("age") > 1440) { return "use 1 to 1440 minutes for the age limit" }
+            if f.get("window") != "" && (f.num("window") < 10 || f.num("window") > 3600) { return "combine requests for 10 to 3600 seconds" }
+            for i in f.filters { if f.get("path$i").trim() == "" { return "enter a path for each filter, like body.action" } }
+        }
+        _ => return "update blud to edit this kind of schedule"
+    }
+    ""
+}
+
+priv fn hook(mut w: std.json.Writer, f: Form) {
+    if f.get("signed") == "yes" {
+        w.field_object("signature") { mut w =>
+            for k in ["header", "encoding", "prefix"] { w.field_str(k, f.get(k)) }
+            if f.get("secret").trim() != "" { w.field_str("secret", f.get("secret").trim()) }
+        }
+    } else { w.field_null("signature") }
+    if f.num("age") > 0 { w.field_u64("maxDeliveryAgeMinutes", f.num("age")) } else { w.field_null("maxDeliveryAgeMinutes") }
+    w.field_object("dedupe") { mut w =>
+        for k in ["replayKey", "coalesceKey"] { if f.get(k) != "" { w.field_str(k, f.get(k)) } }
+        if f.num("window") > 0 { w.field_u64("coalesceWindowSeconds", f.num("window")) }
+    }
+    w.field_array("filters") { mut w =>
+        for i in f.filters {
+            w.object { mut w =>
+                let op = f.get("op$i")
+                w.field_str("op", op)
+                w.field_str("path", f.get("path$i"))
+                if op == "in" { w.field_array("value") { mut w => for v in f.get("value$i").split(",") { w.str(v.trim()) } } }
+                else if op != "exists" { w.field_str("value", f.get("value$i")) }
+            }
+        }
+    }
+}
+
+pub fn payload(s: blud.State) -> str {
+    let t = s.timed
+    let f = t.form
+    let h = s.host_at(t.far)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        if t.id != "" { w.field_str("id", t.id); w.field_bool("requireExisting", true) }
+        w.field_str("title", f.title())
+        w.field_str("prompt", f.get("prompt").trim())
+        w.field_bool("enabled", f.get("enabled") == "yes")
+        w.field_str("projectId", f.get("projectId"))
+        if f.get("threadId") != "" { w.field_str("threadId", f.get("threadId")) }
+        else if blud.pulls.field(std.json.Cursor.new(f.original), "threadId") != "" { w.field_bool("unbindThread", true) }
+        if h.does("scheduledTaskThreadModes") { w.field_str("threadMode", f.get("threadMode")) }
+        if h.does("scheduledTaskSendMode") { w.field_str("sendMode", f.get("sendMode")) }
+        if h.does("scheduledTaskGateScripts") {
+            if f.get("gateScript").trim() == "" { w.field_null("gateScript") } else { w.field_str("gateScript", f.get("gateScript").trim()) }
+        }
+        w.field_str("runtimeMode", f.choice.runtime.wire())
+        w.field_str("interactionMode", f.get("interactionMode"))
+        if f.choice.model is .Some(m) { blud.commands.put_model(mut w, m) }
+        w.field_object("workspaceStrategy") { mut w =>
+            let kind = f.get("workspace")
+            w.field_str("type", kind)
+            if kind == "existing_worktree" { w.field_str("worktreePath", f.get("worktreePath")) }
+            if kind == "worktree" {
+                w.field_str("baseRef", base(f))
+                w.field_bool("startFromOrigin", f.get("fetch") == "yes")
+            }
+            if f.get("branch") != "" { w.field_str("branch", f.get("branch")) }
+        }
+        w.field_object("schedule") { mut w =>
+            let kind = f.get("kind")
+            w.field_str("type", kind)
+            match kind {
+                "once" => w.field_str("runAt", blud.spend.instant(f.once(s)))
+                "interval" => w.field_u64("everyMs", f.every())
+                "fixed_time" => {
+                    w.field_str("timeOfDay", clock(minutes(f.get("time"))))
+                    if f.days.len() != 7 { w.field("weekdays", f.days) }
+                }
+                "webhook" => hook(mut w, f)
+                _ => {}
+            }
+        }
+    }
+    w.finish()
+}
+
+pub fn base(f: Form) -> str {
+    if f.get("baseRef").trim() != "" { f.get("baseRef").trim() } else if f.get("default") != "" { f.get("default") } else { "main" }
+}
+
+pub fn branches(mut s: blud.State) {
+    let far = s.timed.far.clone()
+    let id = s.timed.form.get("projectId")
+    s.timed.form.put("default", "")
+    if id == "" || !s.up(far) { return }
+    let i = s.projects.find_index({ p => p.id == id && (s.hand.on || p.host == far) }) ?? return
+    let folder = blud.hosts.bare(s.projects[i].folder)
+    if folder == "" { return }
+    let call = blud.commands.refs(folder)
+    let ticket = s.ticket()
+    s.asked.insert(ticket, .Timed(Due { method: "refs", id, far: far.clone(), generation: s.timed.generation }))
+    s.toward.insert(ticket, far)
+    s.out.push(.Fly { ticket, tag: call.tag.clone(), payload: call.payload.clone() })
+}

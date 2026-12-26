@@ -20,9 +20,11 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **Or you spread out.** `Alt V` turns the room into a free canvas. Sessions lie where you put them, complete with their tabs, and open nothing that moves or zooms the rest. Zoomed out, each becomes a card you can still read and answer.
 - **It has a real terminal.** `Ctrl J` opens it in the session's folder, with every terminal T3 Code already has there, also the ones an agent or a project script started. fish, vim and top work as they should, and lines you select go into your reply.
 - **You look through the project.** `Alt F` shows its files as a tree, finds them by name or by what is in them, and quotes the lines you choose.
-- **Pull requests have a page.** `Ctrl Shift P` lists them for all your projects, what waits for you first. Read the description, the checks, the discussion and the changes, then comment, review or merge.
+- **Pull requests, issues and schedules share a page.** `Ctrl Shift P` opens it. Pull requests and issues of all your projects are listed with yours first. Read, comment, review and merge, or start a session on an issue, and the list says that one is on it.
+- **You can say "later".** Write what an agent should do and when, as you would say it: tomorrow morning, friday at 9, every weekday, or when a web address is called. The list reads like a day plan. Right click the send button, or hold it on the phone, to schedule what you just typed.
 - **You read what changed beside the conversation.** `Alt E` shows this session's changes, the last turn's, everything uncommitted, the whole branch or one commit, in one column or side by side. Click a line and what you say about it goes into your reply with its file and line. Commit, push, pull and open a pull request from the same place. A commit takes only what this session changed, unless you tick more, and says what it will do first.
 - **You see the whole crew.** `Alt G` opens a session's sub-agents beside the conversation, one lane each over time, starting with the one that waits for you. The one you pick is right below, to read, to answer and to talk to.
+- **You see what a session used.** A small bar under each session shows how full its context is. Press it for the tokens and the cost so far, with the main agent and its helpers apart, and one more press shows which helper used what.
 - **You know what you have left.** `Ctrl U` shows what your agents used and cost over a day, a week, a month or a quarter, by model, provider or day, sorted by any column, and the limits of every account, when they reset and whether they run out before that. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
 - **Agents can show you things.** Pictures, films, diagrams and maths sit in the message that brings them, and a page an agent publishes is live inside its session. The browser and the Android device it shares with you float in a small window, which you can move, enlarge, take over and give back.
 - **It's a real desktop app.** One small program, drawn on your GPU. A browser runs only while a page is on screen, shut off from your files, cookies and home network.
@@ -32,6 +34,10 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 <img src="docs/terminal.webp" alt="A session with its terminal beside the conversation, after a test run">
 
 <img src="docs/canvas.webp" alt="The free canvas with two sessions, one showing its changes, one waiting for an answer">
+
+<img src="docs/cost.webp" alt="A session with its context, tokens and cost, the main agent and seven helpers apart">
+
+<img src="docs/plan.webp" alt="Scheduled tasks as a day plan, with what runs today, tomorrow, later, when called, and what is paused">
 
 <img src="docs/usage.webp" alt="Usage over the last 30 days as a panel over the view, with a chart by provider and a table by model">
 
@@ -60,7 +66,7 @@ blud pair
 blud
 ```
 
-To add another computer, click this computer's name at the bottom of the list and paste a pairing link from the other one. blud talks to it directly over https, Tailscale or your own network, with a key that never leaves this machine. The same page links two computers. It says what a link allows before you make one, and nothing is linked until you choose.
+To add another computer, click this computer's name at the bottom of the list. blud lists the ones it finds in your SSH config and Tailscale, and connects one with a press if T3 Code runs there. It contacts none of them before that. Or paste a pairing link. blud talks to the other computer directly over https, Tailscale or your own network, with a key that never leaves this machine. The same page links two computers. It says what a link allows before you make one, and nothing is linked until you choose.
 
 Just looking? `BLUD_DEMO=1 blud` opens it with made-up sessions and doesn't need T3 Code.
 
@@ -108,7 +114,7 @@ Then choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it s
 | `Alt G` | Sub-agents. `Down` and `Up` go through them while the reply box is empty. A click on an agent's name in the messages opens it as well |
 | `Ctrl J` | Terminal. In it every key belongs to the program, `Ctrl J` leaves it again |
 | `Alt F` | Files of the session's folder |
-| `Ctrl Shift P` | Pull requests |
+| `Ctrl Shift P` | Pull requests, issues and scheduled tasks |
 | `Alt V` | One session, or the free canvas |
 | `Alt O` | Every project on one page |
 | `Escape` | Closes what is on top. It never stops an agent, `Ctrl .` does |

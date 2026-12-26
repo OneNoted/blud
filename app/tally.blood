@@ -1,0 +1,405 @@
+namespace blud.tally
+
+const AT_ONCE: u64 = 6
+const AGAIN: i64 = 10_000
+const PRICES_FRESH: i64 = 30 * blud.clock.MINUTE
+const PRICES_BACK: i64 = 89
+const FEW: u64 = 6
+
+@derive(Eq)
+pub enum Act { Look(str), Fold, Go(str) }
+
+@derive(Eq)
+pub enum Due { Family(str), Turns(str), Prices(str) }
+
+@derive(Copy, Eq, Show)
+pub struct Rate { pub plain: Option<f64> = .None, pub cached: Option<f64> = .None, pub wrote: Option<f64> = .None, pub out: Option<f64> = .None }
+
+@derive(Eq, Show)
+pub struct Dose {
+    pub model: str = ""
+    pub tokens: blud.spend.Tokens = blud.spend.Tokens {}
+    pub loose_in: u64 = 0
+    pub loose_out: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Part {
+    pub id: str = ""
+    pub stamp: i64 = 0
+    pub turns: u64 = 0
+    pub silent: u64 = 0
+    pub doses: Vec<Dose> = []
+    pub last: Option<Dose> = .None
+    pub paid: Option<blud.thread.Paid> = .None
+}
+
+pub struct Kin { pub id: str = "", pub name: str = "", pub model: str = "", pub stamp: i64 = 0, pub live: bool = false, pub native: bool = false }
+
+pub struct Tally {
+    pub on: str = ""
+    pub far: str = ""
+    pub unfolded: bool = false
+    pub known: bool = false
+    pub why: str = ""
+    pub kin: Vec<Kin> = []
+    pub found: Vec<blud.session.Session> = []
+    pub parts: Map<str, Part> = Map.new()
+    pub queue: Vec<str> = []
+    pub flying: Vec<str> = []
+    pub again: i64 = 0
+    pub prices: Map<str, Map<str, Rate>> = Map.new()
+    pub priced: Map<str, i64> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct Bill {
+    pub tokens: blud.spend.Tokens = blud.spend.Tokens {}
+    pub loose: u64 = 0
+    pub cost: f64 = 0.0
+    pub priced: bool = false
+    pub bare: Vec<str> = []
+}
+
+pub fn Bill.all(b: Bill) -> u64 { b.tokens.all() + b.loose }
+
+pub fn Bill.add(mut b: Bill, o: Bill) {
+    b.tokens = plus(b.tokens, o.tokens)
+    b.loose += o.loose
+    b.cost += o.cost
+    b.priced = b.priced || o.priced
+    for m in o.bare { if !b.bare.contains(m) { b.bare.push(m.clone()) } }
+}
+
+pub fn Bill.words(b: Bill) -> str { if b.priced { blud.spend.usd(b.cost) } else { "" } }
+
+pub struct Line { pub id: str, pub name: str, pub bill: Bill, pub live: bool }
+
+pub struct Sum {
+    pub ready: bool = false
+    pub main: Bill = Bill {}
+    pub helpers: Bill = Bill {}
+    pub last: Option<Bill> = .None
+    pub lines: Vec<Line> = []
+    pub count: u64 = 0
+    pub waiting: u64 = 0
+    pub silent: u64 = 0
+    pub live: bool = false
+    pub told: bool = false
+}
+
+pub fn Sum.all(s: Sum) -> Bill {
+    let b = s.main.clone()
+    b.add(s.helpers)
+    b
+}
+
+priv fn plus(a: blud.spend.Tokens, b: blud.spend.Tokens) -> blud.spend.Tokens {
+    blud.spend.Tokens { plain: a.plain + b.plain, cached: a.cached + b.cached, wrote: a.wrote + b.wrote, out: a.out + b.out, thought: a.thought + b.thought }
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn tidy(model: str) -> str {
+    let m = std.text.lower(model.trim())
+    m.split("[")[0].clone()
+}
+
+priv fn names(model: str) -> Vec<str> {
+    let m = tidy(model)
+    let out: Vec<str> = [m.clone()]
+    let ways = m.split("/")
+    if ways.len() > 1 { out.push(ways[ways.len() - 1].clone()) }
+    for i in 0..out.len() {
+        for end in ["-minimal", "-low", "-medium", "-high", "-xhigh", "-max"] { if out[i].ends_with(end) { out.push(out[i][..out[i].len() - end.len()].clone()) } }
+    }
+    out
+}
+
+priv fn each(n: u64, cost: f64) -> Option<f64> { if n == 0 || cost <= 0.0 { .None } else { .Some(cost / n.to_f64()) } }
+
+pub fn prices_of(all: [blud.spend.Bucket]) -> Map<str, Rate> {
+    let sums: Map<str, (blud.spend.Tokens, blud.spend.Split)> = Map.new()
+    for b in all {
+        let .Some(k) = b.split else { continue }
+        if b.told || b.bare > 0 { continue }
+        let had = sums.get_cloned_str(tidy(b.model)) ?? (blud.spend.Tokens {}, blud.spend.Split {})
+        sums.insert(tidy(b.model), (plus(had.0, b.tokens), blud.spend.Split { input: had.1.input + k.input, cached: had.1.cached + k.cached, wrote: had.1.wrote + k.wrote, out: had.1.out + k.out }))
+    }
+    let out: Map<str, Rate> = Map.new()
+    for entry in sums.entries() {
+        let (t, k) = entry.1
+        out.insert(entry.0.clone(), Rate { plain: each(t.plain, k.input), cached: each(t.cached, k.cached), wrote: each(t.wrote, k.wrote), out: each(t.out, k.out) })
+    }
+    out
+}
+
+pub fn Tally.rate(t: Tally, far: str, model: str) -> Option<Rate> {
+    for name in names(model) {
+        if t.prices.get_view_str(far) is .Some(own) && own.get_cloned_str(name) is .Some(r) { return .Some(r) }
+        for other in t.prices.values_view() { if other.get_cloned_str(name) is .Some(r) { return .Some(r) } }
+    }
+    .None
+}
+
+priv fn cost(n: u64, rate: Option<f64>) -> Option<f64> { if n == 0 { .Some(0.0) } else { .Some(n.to_f64() * rate?) } }
+
+pub fn price(d: Dose, rate: Option<Rate>) -> Option<f64> {
+    let r = rate?
+    let t = d.tokens
+    let read = cost(t.plain, r.plain)? + cost(t.cached, r.cached)? + cost(t.wrote, if r.wrote is .None { r.plain } else { r.wrote })?
+    let all = read + cost(t.out, r.out)?
+    if d.loose_in > 0 { all += if t.input() > 0 { read / t.input().to_f64() * d.loose_in.to_f64() } else { cost(d.loose_in, r.plain)? } }
+    .Some(all + cost(d.loose_out, r.out)?)
+}
+
+pub fn Tally.bill(t: Tally, doses: [Dose], paid: Option<blud.thread.Paid>, far: str, model: str) -> Bill {
+    let b = Bill {}
+    for d in doses {
+        let name = if d.model == "" { model.clone() } else { d.model.clone() }
+        b.tokens = plus(b.tokens, d.tokens)
+        b.loose += d.loose_in + d.loose_out
+        if d.tokens.all() + d.loose_in + d.loose_out == 0 { continue }
+        if price(d, t.rate(far, name)) is .Some(c) {
+            b.cost += c
+            b.priced = true
+        } else if name != "" && !b.bare.contains(tidy(name)) { b.bare.push(tidy(name)) }
+    }
+    if paid is .Some(p) && std.text.upper(p.coin) == "USD" {
+        b.cost = p.amount
+        b.priced = true
+        b.bare = []
+    }
+    b
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> u64 { c.u64_or(key, 0) ?? 0 }
+
+priv fn dose(u: std.json.Cursor, model: str) -> Dose {
+    let cached = number(u, "cachedInputTokens")
+    let wrote = number(u, "cacheCreationTokens")
+    let d = Dose { model: model.clone(), tokens: blud.spend.Tokens { plain: less(number(u, "inputTokens"), cached + wrote), cached, wrote, out: number(u, "outputTokens"), thought: number(u, "reasoningTokens") } }
+    let all = blud.pulls.items(u, "models")
+    if all.len() > 0 { d.model = std.json.Cursor.new(all[0]).as_str() ?? d.model.clone() }
+    if (try u.opt_field("otherUsage")) is .Ok(.Some(o)) {
+        d.loose_in = number(o, "inputTokens")
+        d.loose_out = number(o, "outputTokens")
+    }
+    d
+}
+
+pub fn read(id: str, body: str) -> Part {
+    let c = std.json.Cursor.new(body)
+    let p = Part { id: id.clone() }
+    let latest: i64 = -1
+    for raw in blud.pulls.items(c, "providerTurns") {
+        let turn = std.json.Cursor.new(raw)
+        if blud.pulls.field(turn, "startedAt") == "" { continue }
+        p.turns += 1
+        let ended = blud.session.millis(blud.pulls.field(turn, "completedAt"))
+        let .Ok(.Some(u)) = try turn.opt_field("turnTokenUsage") else {
+            if ended > 0 { p.silent += 1 }
+            continue
+        }
+        if blud.pulls.field(u, "usageStatus") == "unavailable" {
+            if !blud.pulls.flag(u, "localCommand") { p.silent += 1 }
+            continue
+        }
+        let d = dose(u, blud.pulls.field(turn, "model"))
+        if ended >= latest && d.tokens.all() > 0 {
+            latest = ended
+            p.last = .Some(d.clone())
+        }
+        if p.doses.find_index({ x => x.model == d.model }) is .Some(i) {
+            p.doses[i].tokens = plus(p.doses[i].tokens, d.tokens)
+            p.doses[i].loose_in += d.loose_in
+            p.doses[i].loose_out += d.loose_out
+        } else { p.doses.push(move d) }
+    }
+    for raw in blud.pulls.items(c, "providerThreads") {
+        let u = blud.pulls.sub(std.json.Cursor.new(raw), "contextUsage")
+        let .Ok(.Some(k)) = try u.opt_field("cost") else { continue }
+        let one = blud.thread.Paid { amount: k.f64_or("amount", 0.0) ?? 0.0, coin: blud.pulls.field(k, "currency") }
+        if p.paid is .Some(had) && had.coin == one.coin { p.paid = .Some(blud.thread.Paid { amount: had.amount + one.amount, coin: had.coin.clone() }) } else if p.paid is .None { p.paid = .Some(move one) }
+    }
+    p
+}
+
+pub fn below(all: [blud.session.Session], top: str) -> Vec<Kin> {
+    let ids: Vec<str> = [top.clone()]
+    let out: Vec<Kin> = []
+    let n: u64 = 0
+    while n < ids.len() {
+        for x in all {
+            if x.parent != ids[n] || !(x.kin is .Agent) || x.side || ids.contains(x.id) { continue }
+            ids.push(x.id.clone())
+            out.push(Kin { id: x.id.clone(), name: x.title.clone(), model: x.model.clone(), stamp: x.updated, live: x.live is .Some(_), native: x.native })
+        }
+        n += 1
+    }
+    out
+}
+
+pub fn sum(s: blud.State, session: str) -> Sum {
+    let t = s.tally
+    let out = Sum {}
+    let (model, live): (str, bool) = if s.session(session) is .Some(i) { (s.sessions[i].model.clone(), s.sessions[i].live is .Some(_)) } else { ("", false) }
+    out.live = live
+    let .Some(own) = t.parts.get_view_str(session) else { return out }
+    out.ready = true
+    out.silent = own.silent
+    out.told = own.paid is .Some(_)
+    out.main = t.bill(own.doses, own.paid, t.far, model)
+    if own.last is .Some(d) { out.last = .Some(t.bill([d.clone()], .None, t.far, model)) }
+    if t.on != session { return out }
+    out.count = t.kin.len()
+    if own.paid is .None && out.main.loose > 0 && t.kin.any({ k => k.native }) {
+        let bare = [Dose { model: d.model.clone(), tokens: d.tokens } for d in own.doses]
+        let alone = t.bill(bare, .None, t.far, model)
+        out.helpers.loose = out.main.loose
+        out.helpers.cost = std.num.max(out.main.cost - alone.cost, 0.0)
+        out.helpers.priced = out.main.priced
+        out.main = move alone
+    }
+    for k in t.kin {
+        let part = t.parts.get_view_str(k.id)
+        let .Some(p) = part else {
+            out.waiting += 1
+            continue
+        }
+        let b = t.bill(p.doses, p.paid, t.far, k.model)
+        if !(k.native && b.all() == 0) { out.silent += p.silent }
+        if b.all() > 0 && p.paid is .None { out.told = false }
+        out.helpers.add(b)
+        out.lines.push(Line { id: k.id.clone(), name: k.name.clone(), bill: move b, live: k.live })
+    }
+    out.lines.sort_by { a, b => if a.bill.cost != b.bill.cost { blud.spend.down(a.bill.cost, b.bill.cost) } else { b.bill.all().cmp(a.bill.all()) } }
+    out
+}
+
+pub fn shown(z: Sum, unfolded: bool, low: bool = false) -> u64 { if unfolded { std.num.min(z.lines.len(), if low { 3 } else { FEW }) } else { 0 } }
+
+priv fn ask(mut s: blud.State, far: str, move due: Due, call: blud.commands.Call) {
+    let ticket = s.ticket()
+    s.asked.insert(ticket, .Tally(move due))
+    s.toward.insert(ticket, far.clone())
+    s.out.push(.Fly { ticket, tag: call.tag.clone(), payload: call.payload.clone() })
+}
+
+pub fn call(due: Due, s: blud.State) -> blud.commands.Call {
+    match due {
+        .Family(id) => blud.commands.family(id)
+        .Turns(id) => blud.commands.Call { tag: "orchestration.getThreadProjection", payload: "{\"threadId\":${std.json.encode(id)},\"fields\":[\"providerTurns\",\"providerThreads\"]}" }
+        .Prices(far) => {
+            let day = blud.clock.day(s.now, 0)
+            let zone = s.host_at(far).zone
+            blud.commands.Call { tag: "server.getUsageSummary", payload: "{\"sinceDay\":\"${blud.spend.day_words(day - PRICES_BACK)}\",\"untilDay\":\"${blud.spend.day_words(day)}\",\"timeZone\":${std.json.encode(if zone == "" { "UTC" } else { zone })},\"resolution\":\"day\",\"provisional\":true}" }
+        }
+    }
+}
+
+priv fn send(mut s: blud.State, move due: Due) {
+    let far = s.tally.far.clone()
+    let what = call(due, s)
+    ask(mut s, far, move due, what)
+}
+
+priv fn pump(mut s: blud.State) {
+    while s.tally.flying.len() < AT_ONCE && !s.tally.queue.is_empty() {
+        let id = s.tally.queue[0].clone()
+        let _ = try s.tally.queue.remove(0)
+        s.tally.flying.push(id.clone())
+        send(mut s, .Turns(id))
+    }
+}
+
+pub fn look(mut s: blud.State, session: str) {
+    let far = s.far_of(session)
+    if s.tally.on != session {
+        s.tally.on = session.clone()
+        s.tally.kin = []
+        s.tally.found = []
+        s.tally.queue = []
+        s.tally.known = false
+        s.tally.unfolded = false
+    }
+    s.tally.far = far.clone()
+    s.tally.why = ""
+    if !s.up(far) {
+        if !s.tally.parts.contains(session) { s.tally.why = "this fills in when ${if far == "" { "t3 code" } else { s.named(far) }} is back" }
+        return
+    }
+    s.tally.again = s.now + AGAIN
+    if !s.tally.flying.contains(session) {
+        s.tally.flying.push(session.clone())
+        send(mut s, .Turns(session.clone()))
+    }
+    send(mut s, .Family(session.clone()))
+    if (s.tally.priced.get_cloned_str(far) ?? 0) <= s.now {
+        s.tally.priced.insert(far.clone(), s.now + PRICES_FRESH)
+        send(mut s, .Prices(far))
+    }
+}
+
+pub fn showing(s: blud.State) -> Option<str> {
+    if s.hand.on { return if s.tally.on == "" { .None } else { .Some(s.tally.on.clone()) } }
+    if s.work.pop is .Some(p) && p.what is .Context(tile) && s.tile_at(tile) is .Some(i) { .Some(s.tiles[i].session.clone()) } else { .None }
+}
+
+pub fn tend(mut s: blud.State) {
+    let .Some(id) = showing(s) else { return }
+    let busy = s.session(id) is .Some(i) && s.sessions[i].live is .Some(_) || s.tally.kin.any({ k => k.live })
+    if s.now >= s.tally.again && (busy || !s.tally.known) && s.tally.flying.is_empty() { look(mut s, id) }
+}
+
+pub fn fetch(mut s: blud.State, id: str) -> bool {
+    if s.session(id) is .None && s.tally.found.find_index({ x => x.id == id }) is .Some(i) { s.sessions.push(s.tally.found[i].clone()) }
+    s.session(id) is .Some(_)
+}
+
+pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match move act {
+        .Look(id) => look(mut s, id)
+        .Fold => s.tally.unfolded = !s.tally.unfolded
+        .Go(id) => {
+            if !fetch(mut s, id) { return }
+            s.work.pop = .None
+            cmds.send(.Open(id))
+        }
+    }
+}
+
+pub fn heard(mut s: blud.State, move due: Due, body: str, why: str, far: str) {
+    match move due {
+        .Prices(place) => {
+            let read = try blud.spend.Summary.read(body, 90, "", .None)
+            if why == "" && read is .Ok(sheet) && !sheet.buckets.is_empty() { s.tally.prices.insert(place, prices_of(sheet.buckets)) }
+            else { s.tally.priced.insert(place, s.now + blud.clock.MINUTE) }
+        }
+        .Family(id) => {
+            if id != s.tally.on { return }
+            if why != "" { return s.tally.why = "could not read the helpers of this session" }
+            let all = blud.lanes.family(body)
+            if far != "" { for i in 0..all.len() { blud.hosts.bring(far, mut all[i]) } }
+            s.tally.kin = below(all, id)
+            s.tally.found = move all
+            s.tally.known = true
+            s.tally.queue = []
+            for k in s.tally.kin {
+                if s.tally.flying.contains(k.id) || s.tally.parts.get_view_str(k.id) is .Some(p) && p.stamp == k.stamp { continue }
+                s.tally.queue.push(k.id.clone())
+            }
+            pump(mut s)
+        }
+        .Turns(id) => {
+            s.tally.flying.retain { x => x != id }
+            if why == "" {
+                let p = read(id, body)
+                if s.tally.kin.find_index({ k => k.id == id }) is .Some(i) { p.stamp = s.tally.kin[i].stamp }
+                s.tally.parts.insert(id, move p)
+            } else if id == s.tally.on { s.tally.why = "could not read what this session used. ${blud.start.first(why)}" }
+            else if s.tally.parts.get_view_str(id) is .None { s.tally.parts.insert(id.clone(), Part { id, silent: 1 }) }
+            pump(mut s)
+        }
+    }
+}

@@ -1,0 +1,66 @@
+namespace blud.door
+
+priv fn reap(pid: i32) needs { std.sys.ProcSys } {
+    if pid <= 0 { return }
+    let _ = std.sys.ProcSys.kill(pid, 9)
+    let status = std.sys.SpawnStatus { value: 0 }
+    while (try std.sys.ProcSys.wait(pid, mut status, 0)) is .Err(e) {
+        if e.name() != "EINTR" { return }
+    }
+}
+
+priv fn pipe(t: blud.near.Tunnel) -> Wire needs { blud.cdp.Pair, std.sys.ProcSys, std.sys.Net } fails { Broken } {
+    let args = blud.near.args(t.target, .Some(t.at.clone()))
+    if args.is_empty() { fail Broken {} }
+    let argv: Vec<str> = ["ssh"]
+    argv.append_move(move args)
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = blud.cdp.Pair.make(1, 524_289, 0, mut ends) ?? fail Broken {}
+    let ours = std.os.from_raw(ends.read)
+    let theirs = std.os.from_raw(ends.write)
+    defer std.sys.Net.close_quiet(move theirs)
+    errdefer std.sys.Net.close_quiet(move ours)
+    std.sys.Net.set_nonblocking(ours, true) ?? fail Broken {}
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 { fail Broken {} }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    if std.sys.ProcSys.actions_dup(mut actions, ends.write, 0) != 0 ||
+        std.sys.ProcSys.actions_dup(mut actions, ends.write, 1) != 0 ||
+        std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", 1, 0) != 0 { fail Broken {} }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let _ = std.sys.ProcSys.spawn_attrs(mut pid, "ssh", .Some(actions), .None, argv, std.sys.inherited_env()) ?? fail Broken {}
+    if pid.value <= 0 { fail Broken {} }
+    Wire { raw: ends.read, plain: .Some(move ours), ssh: pid.value }
+}
+
+priv fn forwarded(mut w: Watch, stop: Atomic<u32>, id: str, t: blud.near.Tunnel) -> Contact
+    needs { blud.cdp.Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    if stop.load(.SeqCst) != 0 || !blud.computers.safe(id) { fail Broken {} }
+    let wire = pipe(t)?
+    errdefer disconnect(move wire)
+    let (said, label, offset) = check(mut wire, mut w, stop, t.at, id, std.sys.Clock.now() + 8 * SECOND)?
+    Contact { wire, at: t.at.clone(), id: said, label, offset }
+}
+
+priv fn way(c: Contact) -> str { if c.wire.ssh > 0 { "ssh" } else { c.at.origin() } }
+
+priv fn available(mut w: Watch, stop: Atomic<u32>, id: str, offered: Vec<line.route.Address>) -> Vec<str>
+    needs { blud.cdp.Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+    let ways: Vec<str> = []
+    for a in offered {
+        if !a.tls && !mesh(a) { continue }
+        let c = contact(mut w, stop, id, line.route.Routes.of([a.clone()]), mesh(a), .None, true) ?? continue
+        ways.push(c.at.origin())
+        c.close()
+    }
+    ways
+}
+
+priv fn mesh(a: line.route.Address) -> bool { !a.tls && a.host.ends_with(".ts.net") }
+
+priv fn tailnet(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, .. } => ip.bits() >> 22 == 401
+        .V6 { ip, .. } => ip.hi >> 16 == 0xfd7a_115c_a1e0
+    }
+}

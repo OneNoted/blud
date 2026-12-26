@@ -1,0 +1,185 @@
+namespace blud.near
+
+const PAIR: str = r#"sh -c '
+base=${T3CODE_HOME:-"$HOME/.t3"}
+PATH="$PATH:$base/bin:$HOME/.t3/bin:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:$HOME/.volta/bin:$HOME/.local/share/mise/shims:$HOME/.mise/shims:$HOME/.asdf/shims:$HOME/.bun/bin"
+for bin in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin; do
+  if [ -d "$bin" ]; then PATH="$PATH:$bin"; fi
+done
+export PATH
+cli=$(command -v t3) || {
+  for exe in "$base"/runtime/versions/*/t3; do
+    if [ -x "$exe" ] && [ -f "$(dirname "$exe")/.install-complete" ]; then cli=$exe; fi
+  done
+}
+[ -n "$cli" ] || exit 81
+dir="$base/userdata"
+[ -f "$dir/server-runtime.json" ] || dir="$base/dev"
+[ -f "$dir/server-runtime.json" ] || exit 82
+[ -f "$dir/environment-id" ] || exit 83
+printf "blud-id "
+head -c 129 "$dir/environment-id" || exit 83
+printf "\nblud-runtime "
+head -c 16385 "$dir/server-runtime.json" || exit 83
+printf "\n"
+exec "$cli" pair --ttl 2m --label blud
+'"#
+
+pub struct Offer {
+    pub tunnel: Tunnel
+    pub invite: line.pairing.Invite
+}
+
+priv fn numeric(a: line.route.Address) -> bool {
+    let host = a.host.replace("[", "").replace("]", "")
+    (try std.sys.IpAddr.parse(host)).is_ok() && host != "0.0.0.0" && host != "::"
+}
+
+pub fn args(t: Target, forward: Option<line.route.Address>) -> Vec<str> {
+    if !plain(t.host) || local(std.text.ascii_lower_str(t.host)) { return [] }
+    let out: Vec<str> = [
+        "-T", "-oBatchMode=yes", "-oConnectTimeout=5", "-oConnectionAttempts=1",
+        "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no", "-oVerifyHostKeyDNS=no", "-oCheckHostIP=no",
+        "-oRemoteCommand=none", "-oSessionType=default", "-oControlPath=none", "-oControlMaster=no",
+        "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oForwardX11=no", "-oPermitLocalCommand=no",
+        "-oForkAfterAuthentication=no", "-oServerAliveInterval=15", "-oServerAliveCountMax=2",
+    ]
+    if t.port != 0 { out.push("-p"); out.push("${t.port}") }
+    if forward is .Some(a) {
+        if a.tls || a.port == 0 || (!a.loopback() && !numeric(a)) { return [] }
+        out.push("-oStdinNull=no")
+        out.push("-W")
+        out.push("${a.host}:${a.port}")
+    } else { out.push("-n") }
+    out.push("--")
+    out.push(t.host.clone())
+    if forward.is_none() { out.push(PAIR.clone()) }
+    out
+}
+
+priv fn trouble(why: str) -> blud.computers.Trouble { blud.computers.Trouble { why: why.clone() } }
+
+const FAILED: str = "couldn’t read the reply. run t3 pair there and paste the link"
+const OLD: str = "update t3 code and its t3 command on that computer, then try again"
+const STOPPED: str = "t3 code isn’t running there. open it there and try again"
+const TIMEOUT: str = "no answer in time. check the connection and try ssh in a terminal"
+
+priv fn explain(exit: std.sys.Exit, err: str) -> str {
+    let text = std.text.ascii_lower_str(err)
+    defer text.zeroize()
+    if exit is .Code { code: 81 } { return "couldn’t find t3 there. install the t3 command or paste a pairing link" }
+    if exit is .Code { code: 82 } || text.contains("no running t3 code") { return STOPPED.clone() }
+    if exit is .Code { code: 83 } || text.contains("orchestration protocol") || text.contains("unknown command") || text.contains("unrecognized") || text.contains("unknown option") { return OLD.clone() }
+    if text.contains("host identification has changed") || text.contains("offending ") { return "the ssh key changed. verify it with the owner before connecting again" }
+    if text.contains("host key verification") || text.contains("no host key") { return "unknown ssh key. connect in a terminal first and verify the fingerprint" }
+    if text.contains("signing failed") || text.contains("security key") || text.contains("agent refused") || text.contains("user presence") { return "unlock your ssh key or touch your security key in a terminal, then try again" }
+    if text.contains("invalid user") || text.contains("unknown user") || text.contains("not allowed to log in") { return "check the user for this computer in your ssh config and try again" }
+    if text.contains("password") || text.contains("keyboard-interactive") { return "ssh needs a password. set up key access or paste a pairing link" }
+    if text.contains("permission denied") || text.contains("authentication failed") { return "ssh refused access. check the user and unlock your key in a terminal" }
+    if text.contains("timed out") { return TIMEOUT.clone() }
+    if text.contains("resolve hostname") || text.contains("name or service") { return "can’t find that name. check your ssh config or turn on tailscale" }
+    if exit is .Code { code: 255 } { return "can’t reach ssh. check that the computer is awake and remote login is on" }
+    if text.contains("policy") { return "pairing is restricted there. check sharing & access in t3 code" }
+    FAILED.clone()
+}
+
+priv fn relay(c: std.json.Cursor) -> Option<line.route.Address> {
+    let t = c.field("connectTunnel") ?? return .None
+    if t.bool_or("unreachable", false) ?? true { return .None }
+    let name = std.text.ascii_lower_str(t.str_or("hostname", "") ?? "")
+    if !plain(name) || !name.starts_with("prod-") || !name.ends_with(".t3coderelay.com") { return .None }
+    let digest = name.split(".")[0].clone()
+    if digest.len() != 21 || name != "$digest.t3coderelay.com" { return .None }
+    for i in 5..21u64 { if !std.text.is_ascii_hexdigit(name.byte(i)) { return .None } }
+    .Some(line.route.Address { host: name, port: 443, tls: true })
+}
+
+priv fn parse(row: Row, raw: str) -> Offer fails { blud.computers.Trouble } {
+    let bad = trouble(FAILED)
+    let id = ""
+    let runtime = ""
+    defer runtime.zeroize()
+    let token = ""
+    let direct = ""
+    defer token.zeroize()
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = raw.find_from("\n", at) ?? raw.len()
+        let line: view str = raw[at..end]
+        if line.starts_with("blud-id ") {
+            if id != "" { fail bad.clone() }
+            id = line[8..].trim()
+        } else if line.starts_with("blud-runtime ") {
+            if runtime != "" || line.len() > 16_397 { fail bad.clone() }
+            runtime = line[13..].trim()
+        } else if line.starts_with("Pairing URL: ") {
+            if (try line.find_from("/pair#", 13)) is .Ok(cut) { direct = line[13..cut].clone() }
+        } else if line.starts_with("Token: ") {
+            if token != "" { fail bad.clone() }
+            token = line[7..].trim()
+        }
+        at = end + 1
+    }
+    if !blud.computers.safe(id) || token == "" || token.len() > 256 { fail bad.clone() }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { fail bad.clone() }
+    }
+    let c = std.json.Cursor.new(runtime)
+    let origin = c.str_or("origin", "") ?? fail bad.clone()
+    let a = line.route.Address.read(origin) ?? fail bad.clone()
+    let remote = a.host.replace("[", "").replace("]", "")
+    if a.tls || !(a.loopback() || (numeric(a) && row.names.contains(remote))) || a.port.to_u64() != (c.u64_or("port", 0) ?? 0) {
+        fail trouble("t3 code listens on a different address. paste its pairing link below")
+    }
+    let tunnel = Tunnel { target: row.target.clone(), at: a.clone() }
+    let addresses: Vec<line.route.Address> = []
+    if relay(c) is .Some(r) { addresses.push(r) }
+    if row.dns != "" && plain(row.dns) && row.dns.ends_with(".ts.net") {
+        addresses.push(line.route.Address { host: row.dns.clone(), port: 443, tls: true })
+        let bind = c.str_or("host", "") ?? ""
+        if bind is "0.0.0.0" | "::" || (a.reach() is .Mesh && row.names.contains(remote)) {
+            addresses.push(line.route.Address { host: row.dns.clone(), port: a.port, tls: false })
+        }
+    }
+    if (try line.route.Address.read(direct)) is .Ok(url) && url.tls && !url.loopback() && url.for_pairing() && row.names.contains(url.host) && !addresses.contains(url) {
+        addresses.push(url.clone())
+    }
+    Offer { tunnel, invite: line.pairing.Invite { environment: id, name: row.target.host.clone(), addresses, code: std.mem.take(mut token) } }
+}
+
+pub fn request(row: Row) -> Offer needs { std.sys.Process } fails { blud.computers.Trouble } {
+    let cmd = std.sys.command("ssh")
+    cmd.args = args(row.target, .None)
+    if cmd.args.is_empty() { fail trouble("check this computer’s name in your ssh config") }
+    cmd.timeout_ns = 15_000_000_000
+    let out = try { std.sys.run_bytes(cmd, 65_536)? } catch {
+        std.sys.IoError { kind, .. } => fail if kind is .TimedOut { trouble(TIMEOUT) } else { trouble("can’t start ssh. install openssh here or paste a pairing link") }
+    }
+    defer { std.crypto.Wipe.wipe_in_place(mut out.stdout); std.crypto.Wipe.wipe_in_place(mut out.stderr) }
+    if out.timed_out { fail trouble(TIMEOUT) }
+    if out.truncated { fail trouble(FAILED) }
+    if !(out.status is .Code { code: 0 }) {
+        let err = std.bytes.to_str(out.stderr) ?? ""
+        defer err.zeroize()
+        fail trouble(explain(out.status, err))
+    }
+    let raw = std.bytes.to_str(out.stdout) ?? fail trouble(FAILED)
+    defer raw.zeroize()
+    parse(row, raw)?
+}
+
+pub fn save(mut w: std.json.Writer, t: Tunnel) {
+    w.field_str("ssh", t.target.name())
+    w.field_str("remote", t.at.origin())
+}
+
+pub fn load(c: std.json.Cursor) -> Option<Tunnel> {
+    let saved = c.str_or("ssh", "") ?? ""
+    let target = if saved.starts_with("[") { host(saved)? }
+        else if plain(saved) && !local(std.text.ascii_lower_str(saved)) { Target { host: saved } }
+        else { return .None }
+    let at = line.route.Address.read(c.str_or("remote", "") ?? "") ?? return .None
+    if at.tls || !(at.loopback() || numeric(at)) { return .None }
+    .Some(Tunnel { target, at })
+}

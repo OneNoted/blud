@@ -1,0 +1,227 @@
+namespace blud.timed
+
+const GROUPS: [str; 6] = ["today", "tomorrow", "this week", "later", "when called", "paused"]
+const DAYS: [str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+
+pub fn recurrence(days: Vec<u64>, time: str, zone: str) -> str {
+    let names = [DAYS[i].clone() for i in days if i <= 6]
+    let prefix = if days.len() == 7 { "every day" } else if days == [1,2,3,4,5] { "every weekday" } else { std.text.join(names, ", ") }
+    let suffix = if zone == "" { "" } else { " $zone" }
+    "$prefix at $time$suffix"
+}
+
+pub fn interval(ms: u64) -> str {
+    let count = if ms % 3600000 == 0 { ms / 3600000 } else if ms % 60000 == 0 { ms / 60000 } else { ms / 1000 }
+    let unit = if ms % 3600000 == 0 { "hour" } else if ms % 60000 == 0 { "minute" } else { "second" }
+    if count == 1 { "every $unit" } else { "every $count ${unit}s" }
+}
+
+
+priv fn agrees(s: blud.State, far: str) -> bool {
+    let .Some(feed) = s.timed.feeds.get_view_str(far) else { return false }
+    feed.tasks.any { a => a.kind == "fixed_time" && a.next > 0 && blud.clock.time(a.next, blud.clock.offset_at(a.next, s.offset, s.shifts)) == blud.pulls.field(blud.pulls.sub(std.json.Cursor.new(a.raw), "schedule"), "timeOfDay") }
+}
+
+pub fn where_time(s: blud.State, far: str) -> str {
+    let zone = s.timed.zone(far)
+    if zone == blud.usage.zone(s) || agrees(s, far) { "" } else if zone == "" { "computer time" } else { zone }
+}
+
+priv fn exact(s: blud.State, at: i64) -> str {
+    let shift = blud.clock.offset_at(at, s.offset, s.shifts)
+    let d = blud.clock.day(at, shift)
+    let year = blud.clock.civil(d).0 != blud.clock.civil(blud.clock.day(s.now, s.offset)).0
+    let gap = d - blud.clock.day(s.now, s.offset)
+    let word = if gap == 0 { "today" } else if gap == 1 { "tomorrow" } else if gap == -1 { "yesterday" } else { "on ${blud.clock.date(d, year)}" }
+    "$word at ${blud.clock.time(at, shift)}"
+}
+
+pub fn when(s: blud.State, a: Task) -> str {
+    let x = blud.pulls.sub(std.json.Cursor.new(a.raw), "schedule")
+    match a.kind {
+        "webhook" => "when the web address is called"
+        "interval" => interval(x.u64_or("everyMs", 0) ?? 0)
+        "once" => "once ${exact(s, blud.session.millis(blud.pulls.field(x, "runAt")))}"
+        "fixed_time" => recurrence(weekdays(x), blud.pulls.field(x, "timeOfDay"), where_time(s, a.far))
+        _ => "a newer kind of schedule"
+    }
+}
+
+pub fn project(s: blud.State, id: str, far: str) -> str {
+    for p in s.projects { if p.id == id && (s.hand.on || p.host == far) { return p.title.clone() } }
+    if id == "" { "choose a project" } else { "project unavailable" }
+}
+
+priv fn result(a: Task) -> str {
+    if a.status == "failed" && a.reason != "" { "failed, ${a.reason}" } else { a.status.clone() }
+}
+
+pub fn group(s: blud.State, a: Task, enabled: bool) -> u64 {
+    if !enabled { return 5 }
+    if a.kind == "webhook" { return 4 }
+    if a.next <= 0 { return 3 }
+    let today = blud.clock.day(s.now, s.offset)
+    let gap = blud.clock.day(a.next, blud.clock.offset_at(a.next, s.offset, s.shifts)) - today
+    if gap <= 0 { 0 } else if gap == 1 { 1 } else if gap + (today + 3) % 7 < 7 { 2 } else { 3 }
+}
+
+pub struct Row {
+    pub title: str, pub far: str, pub id: str, pub place: str, pub next: i64, pub rank: u64
+    pub repeat: str, pub result: str, pub failed: bool, pub block: str, pub thread: str, pub soon: str
+}
+
+pub struct Agenda {
+    pub rows: Vec<Row> = []
+    pub notes: Vec<str> = []
+    pub hosts: Vec<(str, str)> = []
+}
+
+priv fn soon(s: blud.State, a: Task, rank: u64) -> str {
+    if rank >= 4 || a.next == 0 || a.blocked != "" { return "" }
+    let mins = (a.next - s.now + 59999) / 60000
+    if mins <= 0 { return "due now" }
+    if mins == 1 { return "in a minute" }
+    if mins < 60 { return "in $mins minutes" }
+    if rank <= 1 { return blud.clock.time(a.next, blud.clock.offset_at(a.next, s.offset, s.shifts)) }
+    let d = blud.clock.day(a.next, blud.clock.offset_at(a.next, s.offset, s.shifts))
+    let (_, month, n) = blud.clock.civil(d)
+    "${DAYS[((d + 4) % 7).to_u64()]} $n ${blud.clock.MONTHS[month - 1][..3]}"
+}
+
+priv fn pending(t: Timed, a: Task, method: str) -> bool { t.pending.any { d => d.id == a.id && d.far == a.far && d.method == method } }
+
+priv fn showing_enabled(t: Timed, a: Task) -> bool {
+    for d in t.pending { if d.id == a.id && d.far == a.far && d.method == "setEnabled" { return d.enable } }
+    a.enabled
+}
+
+pub fn Agenda.add(mut g: Agenda, s: blud.State, far: str, host: str, name: str) {
+    let prefix = if name == "" { "" } else { "$name  " }
+    if !s.up(far) { g.notes.push("${prefix}offline. reconnect in computers"); return }
+    if !s.host_at(far).may("orchestration:read") { g.notes.push("${prefix}ask the owner to share sessions"); return }
+    let .Some(feed) = s.timed.feeds.get_view_str(far) else {
+        g.notes.push(if s.now - s.timed.since > 12000 { "${prefix}no answer. refresh or update t3 code" } else { "${prefix}reading the schedule" })
+        return
+    }
+    if feed.error != "" { g.notes.push("$prefix${feed.error}"); return }
+    if !allowed(s, far) { g.notes.push("${prefix}read only. ask for permission to run sessions") }
+    else { g.hosts.push((host.clone(), name.clone())) }
+    for a in feed.tasks {
+        if pending(s.timed, a, "delete") { continue }
+        let rank = group(s, a, showing_enabled(s.timed, a))
+        let place = project(s, a.project, far)
+        g.rows.push(Row { title: a.title.clone(), far: host.clone(), id: a.id.clone(), place: if name == "" { place } else { "$place  $name" }, next: a.next, rank,
+            repeat: when(s, a), result: result(a), failed: a.status == "failed", block: a.blocked.clone(), soon: soon(s, a, rank),
+            thread: if a.status is "running" | "queued" { a.thread.clone() } else { "" } })
+    }
+}
+
+pub fn agenda(s: blud.State) -> Agenda {
+    let g = Agenda {}
+    g.add(s, "", "", if s.far.is_empty() { "" } else if s.own.name == "" { "this computer" } else { s.own.name.clone() })
+    for p in s.far { g.add(s, p.id, p.id, p.name) }
+    g
+}
+
+priv fn matches(r: Row, terms: Vec<blud.query.Term>) -> bool {
+    for t in terms {
+        let hit = match t.key {
+            .Project | .On => std.text.lower(r.place).contains(t.want)
+            .Title => std.text.lower(r.title).contains(t.want)
+            .Is => std.text.lower("${GROUPS[r.rank]} ${r.result}").contains(t.want)
+            _ => std.text.lower("${r.title} ${r.place} ${r.repeat} ${r.result} ${GROUPS[r.rank]}").contains(t.want)
+        }
+        if hit == t.not { return false }
+    }
+    true
+}
+
+pub fn spot(mut b: blud.pulls.Page, x: f32, y: f32, w: f32, h: f32, label: str, move act: Act) {
+    b.paper.spots.push(blud.usage.Spot { at: ui.Rect { x, y, w, h }, says: label.clone(), msg: .Timed(act) })
+}
+
+pub fn buttons(mut b: blud.pulls.Page, s: blud.State, all: Vec<(str, Act)>, main: bool = false) {
+    let x: f32 = 0.0
+    for i in 0..all.len() {
+        let label = blud.pulls.fit(all[i].0, b.w - 26.0)
+        if x > 0.0 && x + label.str_width().to_f32() * 7.6 + 26.0 > b.w { x = 0.0; b.y += 48.0 }
+        x += b.paper.button(s, label, x, b.y + 8.0, main && i == 0, true, .Timed(all[i].1.clone())) + 10.0
+    }
+    b.y += 50.0
+}
+
+pub fn heading(s: blud.State) -> str {
+    let t = s.timed
+    if t.list() { "" } else if t.editing && t.pick != "" { if t.pick is "project" | "session" { "which ${t.pick}" } else { t.pick.clone() } } else if t.editing && t.field != "" { t.hint.clone() } else if t.editing { if t.id == "" { "new task" } else { "change task" } } else if t.delivery != "" { "delivery" } else { "scheduled task" }
+}
+
+priv fn today(rows: Vec<Row>) -> str {
+    let n: u64 = 0
+    let first = ""
+    for r in rows {
+        if r.rank != 0 || r.soon == "" { continue }
+        if n == 0 { first = if r.soon.starts_with("in ") || r.soon == "due now" { r.soon.clone() } else { "at ${r.soon}" } }
+        n += 1
+    }
+    if n == 0 { "nothing more today" } else if n == 1 { "one more today, $first" } else { "$n more today, the next $first" }
+}
+
+pub fn show(s: blud.State, w: f32, move g: Agenda) -> blud.pulls.Page {
+    let b = blud.pulls.Page { owner: 0, w }
+    let l = s.look
+    b.say(s.timed.error, l.red)
+    for note in g.notes { b.say(note, l.quiet) }
+    g.rows.sort_by { a, b => if a.rank != b.rank { a.rank.cmp(b.rank) } else { a.next.cmp(b.next) } }
+    let last: u64 = 10
+    let terms = blud.query.read(s.timed.query)
+    if !g.hosts.is_empty() {
+        let fresh = "new task"
+        let room = fresh.str_width().to_f32() * 7.5
+        if g.rows.is_empty() || s.hand.on && g.hosts.len() > 1 { if !g.rows.is_empty() { b.say(today(g.rows), l.quiet) } }
+        else {
+            let said = today(g.rows)
+            if said.str_width().to_f32() * 7.4 > w - room - 24.0 { said = said.split(",")[0].clone() }
+            b.paper.slim(said, l.quiet, 2.0, b.y + 10.0)
+            b.paper.firm(fresh, l.text, w - room, b.y + 10.0)
+            spot(mut b, w - room - 8.0, b.y, room + 12.0, 40.0, fresh, .New(g.hosts[0].0.clone()))
+            b.y += 38.0
+        }
+        if s.hand.on && g.hosts.len() > 1 { buttons(mut b, s, [("new on ${h.1}", Act.New(h.0.clone())) for h in g.hosts]) }
+    }
+    for r in g.rows {
+        if !matches(r, terms) { continue }
+        if last != r.rank { b.heading(l, GROUPS[r.rank]); last = r.rank }
+        let top = b.y
+        b.rule(l)
+        b.y += 10.0
+        let wide = w >= 605.0
+        let left: f32 = if wide && r.soon != "" { 155.0 } else { 2.0 }
+        let link = r.thread != ""
+        let right: f32 = if link { 96.0 } else { 0.0 }
+        if left > 2.0 { b.paper.firm(blud.pulls.fit(r.soon, 152.0), l.literal, 2.0, b.y + 1.0) }
+        b.paper.put(blud.pulls.fit(r.title, w - left - right), blud.look.STRONG, 14.0, l.text, left, b.y, 22.0)
+        if link { b.paper.right(r.result, l.amber, w - 3.0, b.y + 1.0) }
+        b.y += 23.0
+        let facts: Vec<str> = [if r.repeat.starts_with("once ") && r.soon != "" { "once" } else { r.repeat.clone() }, r.place.clone()]
+        if !wide && r.soon != "" { let _ = try facts.insert(0, r.soon.clone()) }
+        b.paper.slim(ui.tokens.fit(std.text.join(facts, "  "), std.num.max((w - left) / 7.4, 1.0).floor().to_u64(), .Right), l.quiet, left, b.y)
+        b.y += 30.0
+        if r.failed {
+            b.y -= 8.0
+            b.y += b.paper.told(r.result, l.red, left, b.y, w - left) + 10.0
+        }
+        b.say(r.block, l.quiet)
+        spot(mut b, 0.0, top, if link { w - 88.0 } else { w }, b.y - top, r.title, .Read(r.far.clone(), r.id.clone()))
+        if link { spot(mut b, w - 88.0, top, 88.0, b.y - top, "open session", .Session(blud.hosts.key(r.far, r.thread))) }
+    }
+    if last == 10 {
+        b.y += 22.0
+        if !terms.is_empty() { b.say("no matching tasks", l.quiet); buttons(mut b, s, [("clear search", .Text(""))]) }
+        else if !g.hosts.is_empty() {
+            b.say("nothing scheduled yet. write a prompt and choose when it runs.", l.quiet)
+            if !(s.hand.on && g.hosts.len() > 1) { buttons(mut b, s, [("new task", .New(g.hosts[0].0.clone()))], true) }
+        }
+        if !g.notes.is_empty() && g.hosts.is_empty() && !g.notes.any({ n => n.ends_with("reading the schedule") }) { buttons(mut b, s, [("try again", .Refresh)]) }
+    }
+    b
+}

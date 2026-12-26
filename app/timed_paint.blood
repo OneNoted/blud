@@ -1,0 +1,138 @@
+namespace blud.timed
+
+priv fn delivery(mut b: blud.pulls.Page, s: blud.State, raw: str) {
+    let c = std.json.Cursor.new(raw)
+    let l = s.look
+    let outcome = blud.pulls.field(c, "outcome").replace("_", " ")
+    b.say("${blud.pulls.field(c, "method")}  $outcome  ${blud.pulls.field(c, "receivedAt")}", l.text)
+    b.say(blud.pulls.field(c, "error"), l.red)
+    if blud.pulls.flag(c, "signatureVerified") { b.say("signature verified", l.quiet) }
+    if blud.pulls.flag(c, "pendingWindow") { b.say("waiting for related requests", l.quiet) }
+    let missing = blud.pulls.names(c, "missingFields")
+    if !missing.is_empty() { b.say("missing ${std.text.join(missing, ", ")}", l.quiet) }
+    for k in ["renderedPrompt", "query", "headers", "body"] {
+        let words = if k == "headers" { std.json.format_pretty(raw_of(c, k)) ?? "" } else { blud.pulls.field(c, k) }
+        if words == "" { continue }
+        b.heading(l, if k == "renderedPrompt" { "prompt" } else { k.clone() })
+        full(mut b, words, l.body)
+    }
+    if blud.pulls.flag(c, "bodyTruncated") { b.say("only the first part was kept", l.quiet) }
+}
+
+priv fn full(mut b: blud.pulls.Page, words: str, ink: ui.Color) {
+    let room = blud.pulls.cells(b.w)
+    for line in words.lines() {
+        for part in blud.inbox.wrap(line, room, room, 4096) { b.paper.body(part, ink, 0.0, b.y); b.y += 22.0 }
+    }
+    b.y += 10.0
+}
+
+priv fn webhook(mut b: blud.pulls.Page, s: blud.State, a: Task) {
+    let l = s.look
+    b.heading(l, "web address")
+    let url = address(a)
+    if !url.starts_with("http") { b.say("connect t3 code for a public address", l.quiet) }
+    full(mut b, url, l.body)
+    buttons(mut b, s, [("copy", .Copy), ("new address", .Ask("rotateWebhookToken"))])
+    b.heading(l, "recent deliveries")
+    if s.timed.deliveries.is_empty() { b.say(if pending(s.timed, a, "listWebhookDeliveries") { "checking deliveries" } else { "no deliveries yet" }, l.quiet) }
+    for raw in s.timed.deliveries {
+        let c = std.json.Cursor.new(raw)
+        let outcome = blud.pulls.field(c, "outcome").replace("_", " ")
+        let time = exact(s, blud.session.millis(blud.pulls.field(c, "receivedAt")))
+        line(mut b, s, outcome, time, .Delivery(blud.pulls.field(c, "id")))
+    }
+    buttons(mut b, s, [("refresh deliveries", .Request("listWebhookDeliveries"))])
+}
+
+priv fn detail(mut b: blud.pulls.Page, s: blud.State) {
+    let l = s.look
+    let t = s.timed
+    if t.delivery != "" && allowed(s, t.far) { return delivery(mut b, s, t.delivery) }
+    b.say(t.error, l.red)
+    if !s.host_at(t.far).may("orchestration:read") { b.say("ask the owner to share sessions", l.quiet); return }
+    let .Some(a) = t.task() else {
+        b.say(if !t.feeds.contains(t.far) { "reading the schedule" } else { "this task isn't available. refresh to check again" }, l.quiet)
+        buttons(mut b, s, [("refresh", .Refresh)])
+        return
+    }
+    let c = std.json.Cursor.new(a.raw)
+    b.y += 14.0
+    let n = std.num.max((b.w / 10.4).floor(), 1.0).to_u64()
+    for one in blud.inbox.wrap(a.title, n, n, 4) { b.paper.put(one, blud.look.STRONG, 17.0, l.text, 0.0, b.y, 25.0); b.y += 25.0 }
+    b.y += 5.0
+    let place = project(s, a.project, t.far)
+    b.say(if s.far.is_empty() && s.hosts.is_empty() { place.clone() } else { "$place  ${s.named(t.far)}" }, l.quiet)
+    let enabled = showing_enabled(t, a)
+    b.say(when(s, a), l.text)
+    if !enabled { b.say("paused", l.quiet) } else if a.next != 0 && a.kind != "once" { b.say("next ${exact(s, a.next)}", l.literal) }
+    b.say(a.blocked, l.quiet)
+    let last = blud.session.millis(blud.pulls.field(c, "lastRunAt"))
+    b.say(if last == 0 { result(a) } else if a.status == "running" { "running, started ${exact(s, last)}" } else if a.status == "succeeded" { "went well ${exact(s, last)}" } else { "${result(a)}  ${exact(s, last)}" }, if a.status == "failed" { l.red } else { l.quiet })
+    if a.thread != "" { buttons(mut b, s, [("open session", .Session(a.thread.clone()))]) }
+    if !allowed(s, t.far) { b.say("connect with permission to run sessions to make changes", l.quiet) }
+    else if t.ask != "" {
+        let remove = t.ask == "delete"
+        b.say(if remove { "delete this task? existing sessions will stay." } else { "replace the address? the old address will stop working." }, l.text)
+        buttons(mut b, s, [(if remove { "yes, delete" } else { "replace address" }, .Request(t.ask.clone())), ("cancel", .Back)])
+    } else {
+        let all: Vec<(str, Act)> = []
+        if a.blocked == "" && a.kind != "webhook" { all.push((if pending(t, a, "runNow") { "starting" } else { "run now" }, .Request("runNow"))) }
+        all.push((if enabled { "pause" } else { "resume" }, .Request("setEnabled")))
+        all.push(("change", .Change))
+        all.push(("delete", .Ask("delete")))
+        buttons(mut b, s, all, a.blocked == "" && a.kind != "webhook")
+    }
+    b.heading(l, "prompt")
+    full(mut b, blud.pulls.field(c, "prompt"), l.body)
+    let gate = blud.pulls.field(c, "gateScript")
+    if gate != "" { b.heading(l, "check first"); full(mut b, gate, l.body) }
+    if a.kind == "webhook" && allowed(s, t.far) { webhook(mut b, s, a) }
+}
+
+pub fn page(s: blud.State, w: f32) -> blud.pulls.Page {
+    if s.timed.list() { return show(s, w, agenda(s)) }
+    let b = blud.pulls.Page { owner: 0, w }
+    if s.timed.editing { editor(mut b, s) } else { detail(mut b, s) }
+    b
+}
+
+pub fn Timed.top(t: Timed) -> f32 { if !t.writes() { 0.0 } else if t.big() { 115.0 } else { 49.0 } }
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
+    blud.board.page(mut v, s, .Timed, heading(s), .Timed(.Back), .Some(.Timed(.Refresh))) { mut v, w, height =>
+        let t = s.timed
+        let b = page(s, w)
+        let h = std.num.max(40.0, height - t.top())
+        let most = std.num.max(0.0, b.y + 32.0 - h)
+        let y = 0.0 - std.num.min(t.at, most)
+        v.stack("content", ui.Box { w: .Fixed(w), h: .Fixed(height) }) { mut v =>
+            if t.writes() {
+                blud.board.well(mut v, s, w, t.top(), t.big()) { mut v =>
+                    let d = if t.field == "secret" { blud.composer.Draft.of(if t.draft.text == "" { "" } else { "••••••••" }) } else { t.draft.clone() }
+                    blud.composer.draw(mut v, "text", d, s.look, frame(t, w)) { move e => .Send(.Timed(.Edit { event: move e, w })) }
+                }
+            }
+            v.col("scroll", blud.sidebar.at(0.0, t.top(), w, h)) { mut v =>
+                v.stack("body", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    blud.usage.print(mut v, s, b.paper, 0.0, y, 0.0, h)
+                    for i in 0..b.paper.spots.len() {
+                        let hit = b.paper.spots[i]
+                        let r = hit.at
+                        if r.y + y > h || r.y + y + r.h < 0.0 { continue }
+                        v.col_ix(i, blud.sidebar.at(r.x, r.y + y, r.w, r.h)) { mut v =>
+                            v.stack("press", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(ui.Style { hover_bg: .Some(blud.usage.glow(s.look, hit.bare)), radius: 3.0 }) }) { mut v =>
+                                v.on_click(hit.msg.clone())
+                                v.describe(0, hit.says)
+                            }
+                            v.on_input() { move e => match e.kind { .Wheel { dy, .. } => .Send(.Timed(.Roll(dy, most))), _ => .Pass } }
+                            blud.tip.on(mut v, s, hit.says, "")
+                        }
+                    }
+                    if most > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w - 3.0, y: -y * h / (most + h), w: 3.0, h: h * h / (most + h) }, fill: s.look.line }) }
+                }
+                v.on_input() { move e => match e.kind { .Wheel { dy, .. } => .Send(.Timed(.Roll(dy, most))), _ => .Pass } }
+            }
+        }
+    }
+}

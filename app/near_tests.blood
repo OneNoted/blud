@@ -1,0 +1,141 @@
+namespace blud.near
+
+const STATUS: str = r#"{
+    "Self":{"HostName":"acacia","DNSName":"acacia.tail.ts.net.","TailscaleIPs":["100.64.0.1"]},
+    "Peer":{
+        "a":{"HostName":"bamboo","DNSName":"bamboo.tail.ts.net.","Online":true,"OS":"linux","TailscaleIPs":["100.64.0.2"]},
+        "b":{"HostName":"harbour","Online":true,"OS":"macOS"},
+        "c":{"HostName":"phone","Online":true,"OS":"android"},
+        "d":{"HostName":"tablet","Online":true,"OS":"iOS"},
+        "e":{"HostName":"away","Online":false,"OS":"linux"},
+        "f":{"HostName":"-option","Online":true,"OS":"linux"}
+    }
+}"#
+
+priv fn sample() -> Row { Row { target: Target { host: "bamboo" }, names: ["bamboo"] } }
+
+test "use the ssh alias, recognise the tailscale address and leave phones and ourselves out" {
+    let conf = "Host = \"leaf\" *.tail.ts.net !phone # other\n HostName bamboo.tail.ts.net\nHost desk\n HostName acacia\nHost me\n HostName localhost\nHost tablet"
+    let known = "100.64.0.2,bamboo ssh-ed25519 key\n|1|hash|hash key\n@revoked harbour key\nphone key\n100.64.0.1 key"
+    let all = collect(Sources { aliases: conf, known, status: STATUS.clone(), here: "acacia" }).0
+    assert all.len() == 2 && all[0].target.host == "leaf" && all[0].used && all[0].config
+    assert all[0].names.contains("bamboo") && all[0].dns == "bamboo.tail.ts.net"
+    assert all[1].target.host == "harbour" && !all[1].used
+}
+
+test "known hosts respect explicit ports and take priority over new aliases" {
+    let all = collect(Sources { aliases: "Host z\nHost leaf\nHostName bamboo\nPort 2222\n", known: "@cert-authority [bamboo]:2222,[bamboo]:2244 key\n[BAMBOO]:2244 key\n[away]:99999 key" }).0
+    assert all.len() == 3 && all[0].target.host == "leaf" && all[0].target.port == 0
+    assert all[1].target.name() == "[bamboo]:2244" && all[2].target.host == "z"
+    assert args(all[1].target, .None).contains("2244")
+}
+
+test "names can never introduce ssh options, remote code or a new forwarding target" {
+    for name in ["-oProxyCommand=hi", "-example", "--", "me@bamboo", "bamboo\n", "bamboo;exit", ".", "a/b", "a..b", "bamboo*", "127.0.0.1", "::1", "localhost", "*.test", "x".repeat(300)] {
+        assert args(Target { host: name.clone() }, .None).is_empty()
+    }
+    let one = args(sample().target, .None)
+    assert one.contains("-oBatchMode=yes") && one.contains("-oUpdateHostKeys=no") && one.contains("-oStrictHostKeyChecking=yes")
+    assert one[one.len() - 3] == "--" && one[one.len() - 2] == "bamboo" && one[one.len() - 1] == PAIR
+    assert !PAIR.contains("bamboo") && !PAIR.contains("serve ") && !PAIR.contains("install ") && PAIR.contains(" pair --ttl")
+    assert args(sample().target, .Some(line.route.Address.read("http://acacia:80")?)).is_empty()
+    let via = args(sample().target, .Some(line.route.Address.read("http://127.0.0.1:4000")?))
+    assert via.contains("-W") && via.contains("127.0.0.1:4000") && !via.contains(PAIR)
+}
+
+const ANSWER: str = "blud-id b\nblud-runtime {\"origin\":\"http://127.0.0.1:4000\",\"port\":4000,\"connectTunnel\":{\"hostname\":\"prod-0123456789abcdef.t3coderelay.com\"}}\nToken: sample_code-1\n"
+
+test "only verified routes can use the remote port and the pairing code is short lived" {
+    let row = sample()
+    let o = parse(row, ANSWER)?
+    assert o.invite.environment == "b" && o.invite.code == "sample_code-1" && o.invite.addresses.len() == 1
+    assert o.tunnel.at.host == "127.0.0.1" && o.invite.addresses[0].tls
+    assert parse(row, ANSWER.replace("t3coderelay.com", "example.com"))?.invite.addresses.is_empty()
+    for raw in [ANSWER.replace("127.0.0.1", "acacia"), ANSWER.replace("4000", "99999"), ANSWER.replace("id b", "id ../b"), ANSWER.replace("sample_code-1", "x".repeat(257)), ANSWER.replace("sample_code-1", "token;bad"), "${ANSWER}Token: again", "no result"] {
+        assert (try parse(row, raw)).is_err()
+    }
+}
+
+test "the ssh destination survives restart without storing a pairing link or a local port" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("blud-near")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p = blud.auth.Places.of(dir.path(), dir.path())
+        let o = parse(sample(), ANSWER)?
+        let h = blud.far.Computer { id: "b", name: "bamboo", way: "ssh", ssh: .Some(o.tunnel.clone()) }
+        blud.computers.store(p, [h.clone()])?
+        assert blud.computers.known(p) == [h.clone()]
+        let text = std.sys.Fs.read_text(std.path.join(dir.path(), "blud/computers.json"))?
+        assert !text.contains(o.invite.code) && !text.contains("token") && h.ways.is_empty()
+        blud.auth.keep(setting(p), "off")?
+        let s = blud.State { look: blud.look.Look.of(.Dark), saves: true, settings: .Computers }
+        restore(mut s, p)
+        page(mut s)
+        assert s.near.off && s.out.is_empty()
+    }
+}
+
+test "an old lookup cannot undo do not look and only a press can pair" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), saves: true, settings: .Computers }
+    let cmds = ui.Cmds.new<blud.Msg>()
+    page(mut s)
+    let serial = s.near.looking
+    assert s.out == [.Near(.Look(serial))]
+    on(mut s, .Switch, mut cmds)
+    learn(mut s, .Found { serial, rows: [sample()] })
+    assert s.near.off && s.near.rows.is_empty()
+    on(mut s, .Switch, mut cmds)
+    learn(mut s, .Found { serial: s.near.looking, rows: [sample()] })
+    assert shown(s).len() == 1 && s.connect.serial == 0
+    on(mut s, .Filter("acacia"), mut cmds)
+    assert shown(s).is_empty()
+    on(mut s, .Filter("BAM"), mut cmds)
+    assert shown(s).len() == 1
+    on(mut s, .Connect(sample().target), mut cmds)
+    let pairing = s.connect.serial
+    on(mut s, .Connect(sample().target), mut cmds)
+    assert pairing != 0 && s.connect.serial == pairing && s.near.busy.is_some()
+    s.far.push(blud.hosts.Post { id: "b", name: "harbour" })
+    learn(mut s, .Known { serial: pairing, id: "b" })
+    assert s.near.busy.is_none() && s.connect.serial == 0 && shown(s).is_empty()
+}
+
+test "terminal errors become fixed next steps and never repeat what the other computer said" {
+    for line in ["host key verification failed", "invalid user", "signing failed", "permission denied (password)", "no running t3 code", "orchestration protocol", "noise"] {
+        let note = explain(.Code { code: 255 }, "$line private")
+        assert note != "" && !note.contains("private")
+    }
+    assert explain(.Code { code: 81 }, "").contains("install")
+    assert explain(.Code { code: 82 }, "") == STOPPED
+}
+
+test "the selected computer can advertise a direct address but cannot redirect ssh to a stranger" {
+    let row = collect(Sources { status: STATUS.clone(), here: "acacia" }).0[0].clone()
+    let private = ANSWER.replace("127.0.0.1", "100.64.0.2")
+    let o = parse(row, private)?
+    assert o.invite.addresses.any({ a => a.origin() == "https://bamboo.tail.ts.net" })
+    assert o.invite.addresses.any({ a => a.origin() == "http://bamboo.tail.ts.net:4000" })
+    assert (try parse(row, private.replace("100.64.0.2", "100.64.0.3"))).is_err()
+    assert parse(row, ANSWER)?.invite.addresses.all({ a => a.tls })
+    assert !parse(row, "${ANSWER}Pairing URL: https://harbour/pair#token=sample")?.invite.addresses.any({ a => a.host == "harbour" })
+}
+
+test "the same tailscale computer under different aliases appears once" {
+    let conf = "Host leaf\n  HostName 100.64.0.2\nHost twig\n  HostName bamboo.tail.ts.net"
+    let all = collect(Sources { aliases: conf, known: "bamboo ssh-ed25519 sample", status: STATUS.clone(), here: "acacia" }).0
+    assert all.len() == 2 && all[0].target.host == "leaf" && all[0].used
+    assert all[0].names.contains("twig") && all[0].names.contains("bamboo")
+}
+
+test "a saved alias keeps its case and a bad destination stays out of ssh" {
+    let t = load(std.json.Cursor.new(r#"{"ssh":"Bamboo","remote":"http://127.0.0.1:4000"}"#))
+    assert t is .Some(saved) && saved.target.host == "Bamboo"
+    assert load(std.json.Cursor.new(r#"{"ssh":"-option","remote":"http://127.0.0.1:4000"}"#)).is_none()
+    assert load(std.json.Cursor.new(r#"{"ssh":"bamboo","remote":"http://unknown:4000"}"#)).is_none()
+}
+
+test "bad tailscale status leaves ssh names available and reports the failure" {
+    let (rows, valid) = collect(Sources { aliases: "Host bamboo", status: "unavailable" })
+    assert !valid && rows.len() == 1 && rows[0].target.host == "bamboo"
+}

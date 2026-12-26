@@ -1,0 +1,249 @@
+namespace blud.issues
+
+priv fn due_for(p: Panel, method: str, extra: str = "") -> Due {
+    Due { method: method.clone(), ref: p.ref.clone(), owner: p.owner, screen: p.screen.clone(), extra: extra.clone() }
+}
+
+priv fn put(mut w: std.json.Writer, r: Ref, project: bool = true) {
+    if project { w.field_str("projectId",r.project) }
+    w.field_str("tracker", r.tracker)
+    if r.host != "" { w.field_str("host",r.host) }
+    w.field_str("scope",r.scope)
+    if r.key != "" { w.field_str("key",r.key) }
+}
+
+priv fn ask(mut s: blud.State, move d: Due, move call: blud.commands.Call) {
+    let far = d.ref.far.clone()
+    if far != "" && s.peer(far).is_none() { return }
+    if !s.up(far) || !s.host_at(far).may("orchestration:read") { return }
+    if s.issues.pending.any({ q => q.owner == d.owner && q.ref == d.ref && (q.writing && d.writing || q.method == d.method && q.extra == d.extra && q.screen == d.screen) }) { return }
+    let ticket = s.ticket()
+    d.id = ticket
+    d.at = s.now
+    s.issues.pending.push(d.clone())
+    s.asked.insert(ticket,.Issue(d))
+    s.toward.insert(ticket,far)
+    let blud.commands.Call { tag,payload,.. } = move call
+    s.out.push(.Fly { ticket,tag,payload })
+}
+
+priv fn computers(s: blud.State) -> Vec<str> {
+    let ids = [""]
+    for p in s.far { ids.push(p.id.clone()) }
+    ids
+}
+
+pub fn load(mut s: blud.State, far: str, more: bool) {
+    let r = Ref { far: far.clone() }
+    let i = s.issues.source(far) ?? {
+        s.issues.feeds.push(Feed { far: far.clone() })
+        s.issues.feeds.len() - 1
+    }
+    let mode = s.issues.browse.clone()
+    let involvement = if mode is "mentioned" | "authored" { mode.clone() } else { "all" }
+    if !more { s.issues.feeds[i].trouble = "" }
+    for method in ["list","assigned"] {
+        let cursor = if !more { "" } else if method == "assigned" { s.issues.feeds[i].assigned_more.clone() } else { s.issues.feeds[i].cursors.clone() }
+        if more && cursor == "" { continue }
+        let call = blud.commands.read("issues.list") { mut w =>
+            w.field_str("state","all")
+            w.field_str("involvement", if method == "assigned" { "assigned" } else { involvement.clone() })
+            if mode == "created" { w.field_str("sort","created") }
+            if mode.starts_with("search ") { w.field_str("query",mode[7..]) }
+            w.field_u64("limit",100)
+            if more { let _ = try w.field_raw("cursors",cursor) }
+            else if method == "list" { w.field_bool("refresh",true) }
+        }
+        ask(mut s, Due { method: method.clone(), ref: r.clone(), extra: cursor.clone(),screen: mode.clone() }, move call)
+    }
+}
+
+priv fn accounts(mut s: blud.State, far: str) {
+    if s.issues.source(far).is_none() { s.issues.feeds.push(Feed { far: far.clone() }) }
+    ask(mut s, Due { method: "trackers", ref: Ref { far: far.clone() } }, blud.commands.Call { tag: "issueTrackers.list", payload: "{}" })
+}
+
+priv fn read(mut s: blud.State, n: u64, method: str, extra: str = "") {
+    let d = due_for(s.issues.panels[n],method,extra)
+    let call = blud.commands.read("issues.$method") { mut w =>
+        let r = d.ref.clone()
+        if method == "linkedThreads" { r.host = hostname(d.ref) }
+        if method is "candidates" | "templates" { r.key = "" }
+        put(mut w,r,method != "linkedThreads")
+        if method == "comments" { w.field_str("cursor",extra) }
+        if method == "candidates" && extra != "" { w.field_str("query",extra) }
+        if method == "detail" { w.field_bool("refresh",true) }
+    }
+    ask(mut s, move d, move call)
+}
+
+priv fn refresh(mut s: blud.State, n: u64) {
+    s.issues.panels[n].note = ""
+    let screen = s.issues.panels[n].screen.clone()
+    match screen {
+        "list" | "new" => for id in computers(s) { load(mut s,id,false) }
+        "trackers" => for id in computers(s) { accounts(mut s,id) }
+        "assignees" | "labels" => read(mut s,n,"candidates")
+        "templates" => if s.issues.source(s.issues.panels[n].ref.far) is .Some(i) && can_create(s.issues.feeds[i],s.issues.panels[n].ref,"templates") { read(mut s,n,"templates") }
+        "detail" => {
+            read(mut s,n,"detail")
+            let far = s.issues.panels[n].ref.far.clone()
+            if s.host_at(far).does("issueLinkedThreads") || s.host_at(far).can.is_empty() { read(mut s,n,"linkedThreads") }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect(mut s: blud.State) {
+    let all: Vec<Entry> = []
+    let seen: Set<str> = Set.new()
+    for x in s.issues.feeds {
+        if !s.host_at(x.far).may("orchestration:read") || x.far != "" && s.peer(x.far).is_none() { continue }
+        let viewers = std.json.Cursor.new(x.viewers)
+        let mine: Set<str> = Set.new()
+        for e in x.assigned { let _ = mine.insert(e.url.clone()) }
+        for assigned in [false,true] {
+            if assigned && s.issues.browse is "mentioned" | "authored" { continue }
+            for e in (if assigned { x.assigned } else { x.entries }) {
+                if !seen.insert(blud.pulls.key_of([x.far.clone(),e.url.clone()])) { continue }
+                let row = e.clone()
+                row.viewer = f(viewers,e.ref.host)
+                row.mine = mine.contains(e.url) || row.viewer != "" && e.people.any({ a => std.text.lower(a) == std.text.lower(row.viewer) })
+                all.push(move row)
+            }
+        }
+    }
+    let created = s.issues.browse == "created"
+    all.sort_by { a,b => if a.mine == b.mine { if created { b.created.cmp(a.created) } else { b.updated.cmp(a.updated) } } else if a.mine { .Less } else { .Greater } }
+    s.issues.list = move all
+}
+
+priv fn listing(mut feed: Feed, d: Due, c: std.json.Cursor) {
+    let entries: Vec<Entry> = []
+    for row in rows(c,"entries") {
+        let e = entry(std.json.Cursor.new(row),feed.far)
+        if e.ref.project != "" && e.ref.key != "" && e.title != "" && e.url != "" { entries.push(move e) }
+    }
+    let page = sub(c,"nextCursors")
+    let next = if (page.next_field() ?? .None).is_some() { raw(sub(c,"nextCursors")) } else { "" }
+    if d.method == "assigned" {
+        if d.extra == "" { feed.assigned = [] }
+        feed.assigned.append_move(move entries)
+        feed.assigned_more = next
+        feed.viewers = raw(sub(c,"viewers"))
+        return
+    }
+    feed.loaded = true
+    if d.extra == "" {
+        feed.trackers = raw(sub(c,"trackers"))
+        feed.scopes = []
+        for row in rows(c,"scopes") { feed.scopes.push(ref_of(std.json.Cursor.new(row),feed.far)) }
+        feed.entries = []
+    }
+    for e in entries {
+        let scope = e.ref.clone()
+        scope.key = ""
+        if !feed.scopes.any({ r => same(r,scope) }) { feed.scopes.push(move scope) }
+        feed.entries.push(e.clone())
+    }
+    feed.cursors = next
+    let notes: Vec<str> = []
+    for row in rows(c,"errors") {
+        let x = std.json.Cursor.new(row)
+        notes.push("${f(x,"projectTitle")}  ${f(x,"message")}")
+    }
+    for row in rows(c,"trackers") {
+        let x = std.json.Cursor.new(row)
+        if !yes(x,"configured") {
+            let note = if f(x,"detail") != "" { f(x,"detail") } else if f(x,"tracker") == "github" { "install gh and sign in on this computer" } else { "connect this tracker" }
+            let projects: Vec<str> = []
+            for item in rows(c,"entries") {
+                let row = std.json.Cursor.new(item)
+                if f(row,"host") == f(x,"host") && !projects.contains(f(row,"projectTitle")) { projects.push(f(row,"projectTitle")) }
+            }
+            let name = if projects.is_empty() { f(x,"host") } else { std.text.join(projects,", ") }
+            notes.push("$name  $note")
+        }
+    }
+    feed.trouble = std.text.join(notes,"\n")
+}
+
+pub fn heard(mut s: blud.State, move d: Due, body: str, why: str, far: str, tag: str = "") {
+    if !s.issues.pending.any({ x => x.id == d.id }) { return }
+    s.issues.pending.retain { x => x.id != d.id }
+    if far != d.ref.far { return }
+    let failed = why != "" || tag != ""
+    let c = std.json.Cursor.new(body)
+    if d.method is "list" | "assigned" && d.screen != s.issues.browse { return }
+    if d.method is "list" | "assigned" | "trackers" {
+        let i = s.issues.source(far) ?? return
+        if failed {
+            if d.method != "assigned" { s.issues.feeds[i].trouble = problem(tag,why) }
+        } else if d.method == "trackers" { s.issues.feeds[i].accounts = body.clone() }
+        else { listing(mut s.issues.feeds[i],d,c); collect(mut s) }
+        return
+    }
+    if d.method is "suggest" | "summaries" { return suggested(mut s,d,body,failed) }
+    let n = s.issues.index(d.owner) ?? return
+    if d.writing && !failed { return finished(mut s,n,d,c) }
+    if s.issues.panels[n].ref != d.ref { return }
+    if failed {
+        let note = if d.method == "connect" && !(tag is "unsafe" | "lost" | "offline" | "timeout") {
+            let reason = f(c,"reason")
+            if reason == "unknown-tracker" || why == "this computer does not support that tracker" { "this computer does not support that tracker" }
+            else if reason == "rejected" || why == "check your account and token" { "check your account and token" }
+            else { "could not connect. check the account and token" }
+        } else { problem(tag,why) }
+        if d.method != "linkedThreads" || s.issues.panels[n].note == "" { s.issues.panels[n].note = note }
+        return
+    }
+    match d.method {
+        "detail" => {
+            if !same(ref_of(c,far),d.ref) || f(c,"title") == "" { return s.issues.panels[n].note = "the tracker returned a different issue" }
+            s.issues.panels[n].detail = body.clone()
+            s.issues.panels[n].older = []
+            s.issues.panels[n].cursor = f(c,"commentsCursor")
+        }
+        "linkedThreads" => s.issues.panels[n].links = body.clone()
+        "comments" => if d.extra == s.issues.panels[n].cursor {
+            s.issues.panels[n].older.append_move(rows(c,"comments"))
+            s.issues.panels[n].cursor = f(c,"nextCursor")
+        }
+        "templates" => s.issues.panels[n].templates = body.clone()
+        "candidates" => if d.extra == "" { s.issues.panels[n].candidates = body.clone() }
+            else if d.extra == s.issues.panels[n].draft.text { s.issues.panels[n].fields.insert("found",body.clone()); s.issues.panels[n].fields.insert("query",d.extra.clone()) }
+        _ => {}
+    }
+}
+
+pub fn browse(mut s: blud.State,mode: str) {
+    if mode == s.issues.browse { return }
+    s.issues.browse = mode.clone()
+    s.issues.list = []
+    for feed in mut s.issues.feeds {
+        feed.entries = []
+        feed.assigned = []
+        feed.cursors = ""
+        feed.assigned_more = ""
+    }
+    for id in computers(s) { load(mut s,id,false) }
+}
+
+pub fn known(mut s: blud.State) {
+    let ids = computers(s)
+    s.issues.feeds.retain { x => ids.contains(x.far) }
+    s.issues.pending.retain { x => ids.contains(x.ref.far) }
+    s.issues.seeded.retain { x => ids.contains(x.ref.far) }
+    for p in mut s.issues.panels {
+        if !ids.contains(p.ref.far) { p.token.wipe(); p = Panel { owner: p.owner } }
+    }
+    collect(mut s)
+}
+
+pub fn tend(mut s: blud.State) {
+    for d in [x.clone() for x in s.issues.pending if s.now > x.at + 60_000] { heard(mut s,d.clone(),"","timeout",d.ref.far,"timeout") }
+}
+
+pub fn lost(mut s: blud.State, far: str) {
+    for d in [x.clone() for x in s.issues.pending if x.ref.far == far] { heard(mut s,d.clone(),"","lost",far,"lost") }
+}

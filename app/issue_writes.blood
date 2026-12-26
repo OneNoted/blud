@@ -1,0 +1,228 @@
+namespace blud.issues
+
+priv fn allowed(c: std.json.Cursor, part: str) -> bool {
+    if !yes(c,"writable") { return false }
+    let caps = sub(c,"capabilities")
+    let rights = sub(c,"viewerPermissions")
+    match part {
+        "states" => yes(rights,"setState") && rows(c,"states").len() > 1
+        "react" => yes(caps,"reactions")
+        "title" | "body" => yes(rights,"edit") && yes(caps,"edit")
+        _ => yes(rights,part) && yes(caps,part)
+    }
+}
+
+priv fn tracker(mut s: blud.State,n: u64,far: str,row: str,add: bool) {
+    let c = std.json.Cursor.new(row)
+    s.issues.panels[n].ref = Ref { far: far.clone(),tracker: f(c,"tracker"),host: f(c,"host") }
+    s.issues.panels[n].account = row.clone()
+    s.issues.panels[n].add = add
+    s.issues.panels[n].fields = Map.new()
+    if !add {
+        for item in rows(sub(c,"credential"),"fields") {
+            let key = f(std.json.Cursor.new(item),"key")
+            s.issues.panels[n].fields.insert(key.clone(),f(sub(c,"fields"),key))
+        }
+    }
+    go(mut s,n,if add || !yes(c,"connected") { "credentials" } else { "account" })
+}
+
+priv fn bound(s: blud.State,p: Panel,project: str) -> Vec<str> {
+    let i = s.issues.source(p.ref.far) ?? return []
+    let c = std.json.Cursor.new(s.issues.feeds[i].accounts)
+    for part in ["bindings","accountBindings"] {
+        let b = sub(sub(c,part),project)
+        if f(b,"tracker") != p.ref.tracker || f(b,"accountId") != f(std.json.Cursor.new(p.account),"accountId") { continue }
+        let list: Vec<str> = [f(b,"scope")]
+        list.append_move(blud.pulls.names(b,"additionalScopes"))
+        return list
+    }
+    []
+}
+
+priv fn binding(mut s: blud.State,n: u64,project: str) {
+    let picks = bound(s,s.issues.panels[n],project)
+    s.issues.panels[n].ref.project = project.clone()
+    go(mut s,n,"bind")
+    s.issues.panels[n].picks = move picks
+}
+
+priv fn credentials(mut s: blud.State,n: u64) {
+    let p = s.issues.panels[n]
+    let c = std.json.Cursor.new(p.account)
+    let id = f(c,"accountId")
+    let bind = p.screen == "bind"
+    let disconnect = p.screen == "disconnect"
+    if !s.host_at(p.ref.far).may("settings:write") { return s.issues.panels[n].note = "ask for permission to change settings" }
+    if !bind && !disconnect {
+        if s.peer(p.ref.far) is .Some(i) && !((try line.route.Address.read(s.far[i].way)).ok() is .Some(a) && a.is_private()) { return s.issues.panels[n].note = "use an encrypted connection before sending a token" }
+        if p.token.empty() || p.token.text().len() > 4096 { return s.issues.panels[n].note = "enter a valid token" }
+        for item in rows(sub(c,"credential"),"fields") {
+            let key = f(std.json.Cursor.new(item),"key")
+            let value = p.fields.get_cloned_str(key) ?? ""
+            if value.trim() == "" || value.len() > 512 { return s.issues.panels[n].note = "check $key before connecting" }
+        }
+    }
+    let method = if bind { "bindProject" } else { "connect" }
+    let call = blud.commands.read("issueTrackers.$method") { mut w =>
+        if bind {
+            w.field_str("projectId",p.ref.project)
+            if p.picks.is_empty() {
+                w.field_null("binding")
+                if id != "" { w.field_str("accountId",id) }
+            } else {
+                w.field_object("binding") { mut w =>
+                    w.field_str("tracker",p.ref.tracker)
+                    if id != "" { w.field_str("accountId",id) }
+                    w.field_str("scope",p.picks[0])
+                    if p.picks.len() > 1 { w.field_array("additionalScopes") { mut w => for i in 1..p.picks.len() { w.str(p.picks[i]) } } }
+                }
+            }
+        } else {
+            w.field_str("tracker",p.ref.tracker)
+            if p.add { w.field_bool("addAccount",true) } else if id != "" { w.field_str("accountId",id) }
+            if disconnect { w.field_null("token") }
+            else {
+                w.field_str("token",p.token.text().trim_view())
+                if p.fields.len() > 0 { w.field_object("fields") { mut w =>
+                    for key in p.fields.keys_view() { w.field_str(key,(p.fields.get_cloned_str(key) ?? "").trim()) }
+                } }
+            }
+        }
+    }
+    let d = due_for(p,method)
+    d.writing = true
+    s.issues.panels[n].token.wipe()
+    ask(mut s,move d,move call)
+}
+
+priv fn template(mut s: blud.State,n: u64,row: str) {
+    let r = s.issues.panels[n].ref.clone()
+    let c = std.json.Cursor.new(row)
+    for field in ["title","body","labels","assignees"] {
+        let part = if field is "labels" | "assignees" { field.clone() } else { "new $field" }
+        let value = if field == part { std.json.encode(blud.pulls.names(c,field)) } else { f(c,field) }
+        s.pulls_page.drafts.insert(name(r,part),value)
+    }
+    s.due.touch(s.now)
+    go(mut s,n,"create")
+}
+
+priv fn reactions(p: Panel) -> Vec<str> {
+    let c = std.json.Cursor.new(p.detail)
+    if p.subject == "" { return rows(c,"reactions") }
+    let list = rows(c,"comments")
+    list.append_cloned(p.older)
+    for row in list {
+        let x = std.json.Cursor.new(row)
+        if f(x,"id") == p.subject { return rows(x,"reactions") }
+    }
+    []
+}
+
+priv fn data(s: blud.State,p: Panel,method: str,value: str) -> blud.commands.Call {
+    blud.commands.read("issues.$method") { mut w =>
+        put(mut w,p.ref)
+        match method {
+            "create" => {
+                w.field_str("title",saved(s,p.ref,"new title").trim())
+                w.field_str("body",saved(s,p.ref,"new body"))
+                for part in ["labels","assignees"] { let _ = try w.field_raw(part,saved(s,p.ref,part,"[]")) }
+            }
+            "update" => if p.screen is "labels" | "assignees" { w.field_array(p.screen) { mut w => for item in p.picks { w.str(item) } } }
+                else { w.field_str(p.screen,if p.screen == "title" { p.draft.full().trim() } else { p.draft.full() }) }
+            "comment" => {
+                w.field_str("body",p.draft.full())
+                if yes(std.json.Cursor.new(p.detail),"commentAudiences") { w.field_str("audience",if p.public_reply { "public" } else { "internal" }) }
+            }
+            "setState" => w.field_str("state",value)
+            "react" => {
+                if p.subject != "" { w.field_str("subjectId",p.subject) }
+                let already = reactions(p).any { row => let c = std.json.Cursor.new(row); f(c,"content") == value && yes(c,"viewerHasReacted") }
+                w.field_bool("reacted",!already)
+                w.field_str("content",value)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn creation(s: blud.State,r: Ref) -> str {
+    std.json.encode([saved(s,r,key) for key in ["new title","new body","labels","assignees"]])
+}
+
+priv fn submit(mut s: blud.State,n: u64,value: str) {
+    let p = s.issues.panels[n]
+    if s.issues.pending.any({ d => d.ref == p.ref && d.writing }) { return }
+    if p.screen == "field" || p.ref.key == "" && p.screen is "labels" | "assignees" | "new title" | "new body" {
+        if p.screen is "labels" | "assignees" { s.pulls_page.drafts.insert(name(p.ref,p.screen),std.json.encode(p.picks)); s.due.touch(s.now) }
+        let cmds = ui.Cmds.new<blud.Msg>()
+        return back(mut s,n,mut cmds)
+    }
+    if !s.up(p.ref.far) { return s.issues.panels[n].note = "offline. reconnect before sending" }
+    if p.screen is "credentials" | "bind" | "disconnect" { return credentials(mut s,n) }
+    if !s.host_at(p.ref.far).may("source-control:write") { return s.issues.panels[n].note = "this computer allows reading only" }
+    let c = std.json.Cursor.new(p.detail)
+    let method = match p.screen {
+        "title" | "body" | "labels" | "assignees" => "update"
+        "states" => "setState"
+        "react" | "create" | "comment" => p.screen.clone()
+        _ => return
+    }
+    if method != "create" && !allowed(c,p.screen) { return s.issues.panels[n].note = "this action is unavailable" }
+    if method == "setState" && !blud.pulls.names(c,"states","name").contains(value) { return }
+    if p.screen is "title" | "comment" && p.draft.is_blank() { return s.issues.panels[n].note = "write something before sending" }
+    if p.screen == "create" && saved(s,p.ref,"new title").trim() == "" { return s.issues.panels[n].note = "give this issue a title" }
+    if p.screen == "title" && p.draft.full().len() > 1024 || p.draft.full().len() > 65536 || p.screen == "create" && (saved(s,p.ref,"new title").len() > 1024 || saved(s,p.ref,"new body").len() > 65536) { return s.issues.panels[n].note = "shorten the text before sending" }
+    let d = due_for(p,method,value)
+    if p.screen is "assignees" | "labels" { d.extra = std.json.encode(p.picks) }
+    if method == "setState" {
+        for row in rows(c,"states") {
+            if f(std.json.Cursor.new(row),"name") == value { d.extra = row.clone() }
+        }
+    }
+    d.draft = if method == "create" { creation(s,p.ref) } else { p.draft.full() }
+    d.writing = true
+    let call = data(s,p,method,value)
+    s.issues.panels[n].note = ""
+    ask(mut s,move d,move call)
+}
+
+priv fn finished(mut s: blud.State,n: u64,d: Due,c: std.json.Cursor) {
+    let same_page = s.issues.panels[n].ref == d.ref && s.issues.panels[n].screen == d.screen
+    if d.method is "bindProject" | "connect" {
+        load(mut s,d.ref.far,false)
+        accounts(mut s,d.ref.far)
+        if same_page {
+            s.issues.panels[n] = Panel { screen: "trackers", trail: [("list",0.0)], note: "saved" }
+            s.issues.at = 0.0
+        }
+        return
+    }
+    if d.method != "link" {
+        s.issues.pending.retain { x => !(x.ref.far == d.ref.far && (x.method is "list" | "assigned" || x.method == "detail" && same(x.ref,d.ref))) }
+        load(mut s,d.ref.far,false)
+    }
+    if d.method == "create" {
+        let key = f(c,"key")
+        if key == "" { return s.issues.panels[n].note = "check the tracker before creating this again" }
+        if creation(s,d.ref) == d.draft {
+            s.due.touch(s.now)
+            for part in ["new title","new body","labels","assignees"] { let _ = s.pulls_page.drafts.shift_remove(name(d.ref,part)) }
+        }
+        if same_page { show(mut s,n,Ref { key,..d.ref.clone() },false) }
+        return
+    }
+    let current = saved(s,d.ref,d.screen)
+    if d.screen is "comment" | "title" | "body" && current == d.draft {
+        let _ = s.pulls_page.drafts.shift_remove(name(d.ref,d.screen))
+        s.due.touch(s.now)
+    }
+    if !same_page && s.issues.panels[n].ref == d.ref && s.issues.panels[n].screen == "detail" { return refresh(mut s,n) }
+    if !same_page || d.screen is "comment" | "title" | "body" && current != d.draft { return }
+    let at = s.issues.panels[n].trail.get_cloned(0) ?? ("list",0.0)
+    s.issues.panels[n].trail = if n == 0 && at.0 == "list" { [at] } else { [] }
+    go(mut s,n,"detail",true)
+    refresh(mut s,n)
+    s.issues.panels[n].note = if d.method == "comment" { "comment sent" } else { "saved" }
+}

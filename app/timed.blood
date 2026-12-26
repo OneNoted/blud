@@ -1,0 +1,219 @@
+namespace blud.timed
+
+pub const CLIP: u64 = 8_999_999_999
+
+@derive(Eq)
+pub enum Act {
+    Open, Back, Drop, Refresh, New(str), Read(str, str), Later(str, str), Session(str), Change, Save
+    Request(str), Ask(str), Delivery(str), Copy, More, Field(str, str), Pick(str), Choose(str, blud.start.Row)
+    Set(str, str), Day(u64), Filter(bool, u64), Edit { event: ui.InputEvent, w: f32 }, Text(str), Roll(f32, f32)
+}
+
+@derive(Eq)
+pub struct Due { pub method: str, pub id: str, pub far: str, pub generation: u64, pub sensitive: bool = false, pub enable: bool = false }
+
+pub struct Task {
+    pub id: str
+    pub far: str
+    pub raw: str
+    pub title: str
+    pub project: str
+    pub thread: str
+    pub next: i64
+    pub enabled: bool
+    pub status: str
+    pub reason: str
+    pub blocked: str
+    pub kind: str
+}
+
+pub struct Feed {
+    pub zone: str = ""
+    pub error: str = ""
+    pub tasks: Vec<Task> = []
+}
+
+pub struct Timed {
+    pub open: bool = false
+    pub at: f32 = 0.0
+    pub feeds: Map<str, Feed> = Map.new()
+    pub pending: Vec<Due> = []
+    pub generation: u64 = 0
+    pub far: str = ""
+    pub id: str = ""
+    pub error: str = ""
+    pub ask: str = ""
+    pub editing: bool = false
+    pub more: bool = false
+    pub form: Form = Form {}
+    pub field: str = ""
+    pub hint: str = ""
+    pub pick: str = ""
+    pub query: str = ""
+    pub draft: blud.composer.Draft = blud.composer.Draft {}
+    pub deliveries: Vec<str> = []
+    pub delivery: str = ""
+    pub before: f32 = 0.0
+    pub since: i64 = 0
+    pub left: Option<(str, Form)> = .None
+    pub said: Option<(str, str)> = .None
+    pub spent: Option<str> = .None
+}
+
+pub fn Timed.list(t: Timed) -> bool { !t.editing && t.id == "" }
+pub fn Timed.zone(t: Timed, far: str) -> str { if t.feeds.get_view_str(far) is .Some(f) { f.zone.clone() } else { "" } }
+
+pub fn Timed.task(t: Timed) -> Option<view Task> {
+    let feed = t.feeds.get_view_str(t.far)?
+    feed.tasks.get_view(feed.tasks.find_index({ a => a.id == t.id })?)
+}
+
+pub fn Timed.clear(mut t: Timed) {
+    t.said = .None
+    if t.editing && t.id == "" && t.form.get("prompt").trim() != "" {
+        t.form.put("secret", "")
+        t.left = .Some((t.far.clone(), std.mem.replace(mut t.form, Form {})))
+    }
+    t.generation += 1
+    t.editing = false
+    t.form = Form {}
+    t.ask = ""
+    t.error = ""
+    t.field = ""
+    t.hint = ""
+    t.pick = ""
+    t.more = false
+    t.at = 0.0
+    t.delivery = ""
+    t.deliveries.clear()
+    t.draft = blud.composer.Draft.of(t.query)
+}
+
+pub fn read(raw: str, far: str) -> Task {
+    let c = std.json.Cursor.new(raw)
+    let status = match blud.pulls.field(c, "lastRunStatus") {
+        "succeeded" => if blud.pulls.flag(c, "lastRunQueued") { "queued" } else if blud.pulls.flag(c, "lastRunInProgress") { "running" } else { "succeeded" }
+        "never" | "" => "hasn't run yet"
+        other => other.clone()
+    }
+    Task { id: blud.pulls.field(c, "id"), far: far.clone(), raw: raw.clone(), title: blud.pulls.field(c, "title"),
+        project: blud.pulls.field(c, "projectId"), thread: blud.pulls.field(c, "threadId"),
+        next: blud.session.millis(blud.pulls.field(c, "nextRunAt")), enabled: blud.pulls.flag(c, "enabled"), status,
+        reason: blud.pulls.field(c, "lastRunError"), blocked: blud.pulls.field(c, "blockedByPolicy"),
+        kind: blud.pulls.field(blud.pulls.sub(c, "schedule"), "type") }
+}
+
+pub fn raw_of(c: std.json.Cursor, key: str) -> str { std.bytes.to_str(blud.pulls.sub(c, key).raw() ?? []) ?? "" }
+
+pub fn receive(mut s: blud.State, far: str, fresh: bool, one: str) {
+    let c = std.json.Cursor.new(one)
+    if !((try blud.pulls.sub(c, "tasks").kind()) is .Ok(.Array)) { return lost(mut s, far, "", "") }
+    let tasks = [read(row, far) for row in blud.pulls.items(c, "tasks")]
+    let opening = s.timed.open && !s.timed.editing && s.timed.far == far && s.timed.task().is_none()
+    s.timed.feeds.insert(far.clone(), Feed { zone: blud.pulls.field(c, "timeZone"), tasks })
+    if opening && s.timed.task() is .Some(a) && a.kind == "webhook" && allowed(s, far) { send(mut s, "listWebhookDeliveries") }
+}
+
+pub fn lost(mut s: blud.State, far: str, tag: str, why: str) {
+    let words = std.text.lower("$tag $why")
+    let error = if words.contains("forbidden") || words.contains("permission") || words.contains("unauthorized") { "ask the owner for access to scheduled tasks" }
+        else { "can't read schedules. refresh or update t3 code" }
+    s.timed.feeds.insert(far.clone(), Feed { error })
+}
+
+pub fn retry(mut s: blud.State) {
+    let ids = [h.id for h in s.streams.held if h.what is .Timed(_)]
+    for id in ids { s.out.push(.Drop(id)) }
+    s.streams.held.retain { h => !ids.contains(h.id) }
+    s.timed.since = s.now
+    s.timed.error = ""
+    blud.stream.tend(mut s)
+}
+
+pub fn allowed(s: blud.State, far: str) -> bool { s.up(far) && s.host_at(far).may("orchestration:operate") && s.host_at(far).may("orchestration:read") }
+
+pub fn send(mut s: blud.State, method: str, extra: str = "") {
+    let far = s.timed.far.clone()
+    let id = s.timed.id.clone()
+    if !allowed(s, far) { s.timed.error = "connect with permission to run sessions first"; return }
+    if method != "upsert" && s.timed.task().is_none() { return }
+    if s.timed.pending.any({ d => d.id == id && d.far == far && !d.method.starts_with("list") && !d.method.starts_with("get") }) { return }
+    let sensitive = method == "upsert" && s.timed.form.get("secret") != ""
+    let enable = !(s.timed.task() is .Some(a) && a.enabled)
+    let payload = if method == "upsert" { extra.clone() } else {
+        blud.commands.read("", { mut w =>
+            w.field_str("id", id)
+            if method == "setEnabled" { w.field_bool("enabled", enable) }
+            if method is "listWebhookDeliveries" | "getWebhookDelivery" { w.field_bool("acceptAnyOutcome", true) }
+            if method == "getWebhookDelivery" { w.field_str("deliveryId", extra) }
+        }).payload
+    }
+    let due = Due { method: method.clone(), id, far: far.clone(), generation: s.timed.generation, sensitive, enable }
+    let ticket = s.ticket()
+    s.asked.insert(ticket, .Timed(due.clone()))
+    s.toward.insert(ticket, far)
+    s.timed.pending.push(due)
+    s.timed.ask = ""
+    s.timed.error = ""
+    s.out.push(.Fly { ticket, tag: "scheduledTasks.$method", payload })
+}
+
+pub fn heard(mut s: blud.State, move due: Due, body: str, why: str, far: str) {
+    s.timed.pending.retain { d => d != due }
+    if due.far != far { return }
+    if due.method == "refs" {
+        if s.timed.generation == due.generation && s.timed.form.get("projectId") == due.id && s.timed.far == far && why == "" {
+            if (try blud.start.Refs.read(std.json.Cursor.new(body))) is .Ok(r) {
+                for b in r.list { if b.standard { s.timed.form.put("default", b.name); return } }
+                for name in ["main", "master"] {
+                    if r.list.any({ b => b.name == name || b.name == "origin/$name" }) { s.timed.form.put("default", name); return }
+                }
+            }
+        }
+        return
+    }
+    let here = s.timed.generation == due.generation && s.timed.far == far && s.timed.id == due.id
+    if why != "" {
+        let error = if due.sensitive { "couldn't save the signature. check the header and secret and try again" } else { "couldn't finish. ${blud.start.first(why)}" }
+        if here || s.timed.list() { s.timed.error = error }
+        return
+    }
+    let c = std.json.Cursor.new(body)
+    if due.method == "listWebhookDeliveries" { if here { s.timed.deliveries = blud.pulls.items(c, "deliveries") }; return }
+    if due.method == "getWebhookDelivery" { if here { s.timed.delivery = raw_of(c, "delivery"); s.timed.at = 0.0 }; return }
+    let feed = s.timed.feeds.get_cloned_str(far) ?? Feed {}
+    if due.method == "delete" {
+        feed.tasks.retain { x => x.id != due.id }
+        s.timed.feeds.insert(far.clone(), feed)
+        return
+    }
+    let a = read(raw_of(c, "task"), far)
+    if a.id == "" || due.id != "" && a.id != due.id { s.timed.error = "unexpected answer. refresh to check the task"; return }
+    for known in feed.tasks {
+        if known.id == a.id && blud.pulls.field(std.json.Cursor.new(known.raw), "updatedAt") > blud.pulls.field(std.json.Cursor.new(a.raw), "updatedAt") { a = known.clone(); break }
+    }
+    feed.tasks.retain { x => x.id != a.id }
+    feed.tasks.push(a.clone())
+    s.timed.feeds.insert(far.clone(), feed)
+    if here && due.method == "upsert" {
+        if s.timed.said.take() is .Some(from) { used_up(mut s, from.0, from.1) }
+        s.timed.form = Form {}
+        s.timed.clear()
+        s.timed.id = a.id.clone()
+        if a.kind == "webhook" { send(mut s, "listWebhookDeliveries") }
+    }
+}
+
+priv fn used_up(mut s: blud.State, session: str, text: str) {
+    if session == "" {
+        if s.sheet.draft.full().trim() != text.trim() { return }
+        s.sheet.draft = blud.composer.Draft.of("")
+        let _ = s.drafts.shift_remove("new")
+    } else {
+        let i = s.tiles.find_index({ t => t.session == session }) ?? return
+        if s.tiles[i].draft.full().trim() != text.trim() { return }
+        s.tiles[i].draft = blud.composer.Draft.of("")
+        s.keep_draft(i)
+    }
+    s.timed.spent = .Some(session.clone())
+}

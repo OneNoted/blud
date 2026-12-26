@@ -137,6 +137,7 @@ priv fn outgoing(r: Request, a: line.route.Address, device: blud.computers.Devic
 }
 
 pub struct Wire {
+    ssh: i32 = 0
     raw: i32
     plain: Option<std.os.Fd> = .None
     tls: Option<tls.io.Stream> = .None
@@ -164,8 +165,9 @@ pub fn Watch.wait(mut w: Watch, stop: Atomic<u32>, until: u64, raw: i32, read: b
     if up || down { let _ = try std.sys.Poll.deregister(mut w.poll, near) }
 }
 
-priv fn disconnect(move wire: Wire) needs { std.sys.Net } {
-    let Wire { plain, tls, .. } = move wire
+priv fn disconnect(move wire: Wire) needs { std.sys.ProcSys, std.sys.Net } {
+    let Wire { plain, tls, ssh, .. } = move wire
+    if ssh > 0 { reap(ssh) }
     if move plain is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     if move tls is .Some(s) { s.close() }
 }
@@ -312,15 +314,16 @@ priv fn check(mut wire: Wire, mut w: Watch, stop: Atomic<u32>, a: line.route.Add
     (said, line.pairing.tidy(c.str_or("label", "") ?? ""), offset)
 }
 
-priv fn contact(mut w: Watch, stop: Atomic<u32>, id: str, routes: line.route.Routes, plain: bool)
-    -> Contact needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+priv fn contact(mut w: Watch, stop: Atomic<u32>, id: str, routes: line.route.Routes, plain: bool, ssh: Option<blud.near.Tunnel> = .None, checking: bool = false)
+    -> Contact needs { blud.cdp.Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
     let reason = Broken {}
     let deadline = std.sys.Clock.now() + 10 * SECOND
     for i in routes.order(.Local) {
         let a = routes.all[i].address.clone()
-        if !a.allowed(plain) || (!plain && !a.tls) { continue }
+        if !a.tls && !(if ssh.is_some() || checking { mesh(a) } else { plain }) { continue }
         if stop.load(.SeqCst) != 0 || std.sys.Clock.now() >= deadline { break }
         for addr in addresses(a) {
+            if (ssh.is_some() || checking) && mesh(a) && !tailnet(addr) { continue }
             if stop.load(.SeqCst) != 0 || std.sys.Clock.now() >= deadline { break }
             let until = std.num.min(deadline, std.sys.Clock.now() + 3 * SECOND)
             let wire = open(mut w, stop, a, addr, until) ?? continue
@@ -330,10 +333,11 @@ priv fn contact(mut w: Watch, stop: Atomic<u32>, id: str, routes: line.route.Rou
             disconnect(move wire)
         }
     }
+    if ssh is .Some(t) { return forwarded(mut w, stop, id, t)? }
     fail reason
 }
 
-pub fn Contact.close(move c: Contact) needs { std.sys.Net } {
+pub fn Contact.close(move c: Contact) needs { std.sys.ProcSys, std.sys.Net } {
     let Contact { wire, .. } = move c
     disconnect(move wire)
 }
@@ -344,11 +348,13 @@ priv fn routes(h: blud.far.Computer) -> line.route.Routes {
     out
 }
 
-priv fn exchange(mut c: Contact, mut w: Watch, stop: Atomic<u32>, device: blud.computers.Device, form: str)
+priv fn exchange(mut c: Contact, mut w: Watch, stop: Atomic<u32>, device: blud.computers.Device, move form: str)
     -> line.pass.Pass needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Broken } {
+    defer form.zeroize()
     let now = wall() + c.offset
     let dpop = proof(device, "POST", "${c.at.origin()}${line.pass.PATH}", "", now)?
     let req = line.http.request("POST", c.at.authority(), line.pass.PATH, [("Content-Type", line.pass.FORM), ("DPoP", dpop)], form) ?? fail Broken {}
+    defer std.crypto.Wipe.wipe_in_place(mut req)
     let rest: Vec<u8> = []
     let r = c.wire.call(mut w, stop, req, std.sys.Clock.now() + 8 * SECOND, mut rest)?
     if r.status >= 400 && r.status < 500 { fail Broken { status: 401 } }
@@ -399,15 +405,16 @@ pub fn take(id: str, name: str, urls: Vec<str>, credential: str) -> line.pairing
     i
 }
 
-pub fn pair(i: line.pairing.Invite, home: str, device: blud.computers.Device, stop: Atomic<u32>) -> blud.computers.Access
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { blud.computers.Trouble } {
+pub fn pair(i: line.pairing.Invite, home: str, device: blud.computers.Device, stop: Atomic<u32>, ssh: Option<blud.near.Tunnel> = .None) -> blud.computers.Access
+    needs { blud.cdp.Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { blud.computers.Trouble } {
     let offline = blud.computers.Trouble { why: "check that t3 code is running at this address and try again" }
     let w = Watch { poll: std.sys.Poll.open() ?? fail offline.clone() }
     defer { let _ = try std.sys.Poll.close(mut w.poll) }
-    let c = try { contact(mut w, stop, i.environment, line.route.Routes.of(i.addresses), i.plain_allowed())? } catch {
+    let c = try { if ssh is .Some(t) { forwarded(mut w, stop, i.environment, t)? } else { contact(mut w, stop, i.environment, line.route.Routes.of(i.addresses), i.plain_allowed())? } } catch {
         Broken { status } => fail match status {
             409 => blud.computers.Trouble { why: "a different computer answered, so get a new link from the one you want" }
             426 => blud.computers.Trouble { why: "update t3 code on the other computer and try again" }
+            _ if ssh.is_some() => blud.computers.Trouble { why: "ssh couldn’t forward the connection. allow forwarding or paste a pairing link" }
             _ => offline.clone()
         }
     }
@@ -419,18 +426,19 @@ pub fn pair(i: line.pairing.Invite, home: str, device: blud.computers.Device, st
     let pass = try { exchange(mut c, mut w, stop, device, line.pass.pairing(i.code, client))? } catch {
         Broken { status } => fail if status == 401 { blud.computers.Trouble { why: "get a fresh pairing code on the other computer and try again" } } else { offline }
     }
-    let host = blud.far.Computer { id: c.id.clone(), name: if c.label != "" { c.label.clone() } else { i.name.clone() }, ways: [a.origin() for a in i.addresses], way: c.at.origin() }
+    let ways = if ssh.is_some() { available(mut w, stop, c.id, i.addresses) } else { [a.origin() for a in i.addresses] }
+    let host = blud.far.Computer { id: c.id.clone(), name: if ssh.is_some() || c.label == "" { i.name.clone() } else { c.label.clone() }, ways, way: way(c), ssh: ssh.clone() }
     blud.computers.Access { host, pass, offset: c.offset }
 }
 
 pub fn renew(old: blud.computers.Access, device: blud.computers.Device, stop: Atomic<u32>) -> blud.computers.Access
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+    needs { blud.cdp.Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
     let w = Watch { poll: std.sys.Poll.open() ?? fail Broken {} }
     defer { let _ = try std.sys.Poll.close(mut w.poll) }
-    let c = contact(mut w, stop, old.host.id, routes(old.host), old.pass.plain)?
+    let c = contact(mut w, stop, old.host.id, routes(old.host), old.pass.plain, old.host.ssh)?
     defer c.close()
     let pass = exchange(mut c, mut w, stop, device, line.pass.renewal(old.pass))?
-    let host = blud.far.Computer { way: c.at.origin(), ..old.host.clone() }
+    let host = blud.far.Computer { way: way(c), ..old.host.clone() }
     blud.computers.Access { host, pass, offset: c.offset }
 }
 
@@ -489,15 +497,15 @@ priv fn carry(fd: std.os.Fd, mut w: Watch, stop: Atomic<u32>, mut wire: Wire, mu
 pub struct Way { pub address: str, pub offset: i64, pub generation: u64 }
 
 priv fn forward(fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, device: blud.computers.Device, stop: Atomic<u32>, ways: std.sync.Channel<Way>, generation: u64, mut answered: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+    needs { blud.cdp.Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
     let w = Watch { poll: std.sys.Poll.open() ?? fail Broken {} }
     defer { let _ = try std.sys.Poll.close(mut w.poll) }
     let body = std.bytes.Bytes.new()
     let r = request(fd, mut w, stop, port, token, mut body)?
     let .Some(login) = access else { fail Broken { status: 401 } }
-    let c = contact(mut w, stop, login.host.id, routes(login.host), login.pass.plain)?
+    let c = contact(mut w, stop, login.host.id, routes(login.host), login.pass.plain, login.host.ssh)?
     defer c.close()
-    let _ = ways.try_send(Way { address: c.at.origin(), offset: c.offset, generation })
+    let _ = ways.try_send(Way { address: way(c), offset: c.offset, generation })
     let now = wall() + c.offset
     if r.signed && login.pass.expired(now) { fail Broken {} }
     let head = outgoing(r, c.at, device, login.pass.token, now)?
@@ -517,7 +525,7 @@ pub fn answer(fd: std.os.Fd, status: u64) needs { std.sys.Net } {
 }
 
 pub fn serve(fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, device: blud.computers.Device, stop: Atomic<u32>, ways: std.sync.Channel<Way>, generation: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { blud.cdp.Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let answered = false
     let result = try forward(fd, token, port, access, device, stop, ways, generation, mut answered)
     if !answered && result is .Err(err) { answer(fd, err.status) }
@@ -535,10 +543,10 @@ priv fn thumbprint(key: line.proof.Key) -> str {
 }
 
 pub fn forget(old: blud.computers.Access, device: blud.computers.Device, stop: Atomic<u32>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+    needs { blud.cdp.Pair, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
     let w = Watch { poll: std.sys.Poll.open() ?? return }
     defer { let _ = try std.sys.Poll.close(mut w.poll) }
-    let c = contact(mut w, stop, old.host.id, routes(old.host), old.pass.plain) ?? return
+    let c = contact(mut w, stop, old.host.id, routes(old.host), old.pass.plain, old.host.ssh) ?? return
     defer c.close()
     let path = "/api/auth/connect-devices/revoke"
     let dpop = proof(device, "POST", "${c.at.origin()}$path", old.pass.token, wall() + c.offset) ?? return

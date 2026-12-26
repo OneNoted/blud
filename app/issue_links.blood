@@ -1,0 +1,167 @@
+namespace blud.issues
+
+pub fn heading(p: Panel) -> str {
+    let c = caption(p)
+    let fresh = p.ref.key == ""
+    let x = std.json.Cursor.new(p.account)
+    match p.screen {
+        "list" => ""
+        "detail" | "more" => c
+        "comment" => "comment on $c"
+        "title" => "title of $c"
+        "body" => "description of $c"
+        "states" => "state of $c"
+        "assignees" => if fresh { "people on the new issue" } else { "people on $c" }
+        "labels" => if fresh { "labels of the new issue" } else { "labels of $c" }
+        "sessions" => "link $c to a session"
+        "react" => "react to $c"
+        "new" | "templates" | "create" | "choose new" => "new issue"
+        "new title" => "title of the new issue"
+        "new body" => "description of the new issue"
+        "filters" => "more ways to look"
+        "trackers" | "choose trackers" => "trackers"
+        "credentials" => "connect ${f(x,"displayName")}"
+        "account" => f(x,"displayName")
+        "disconnect" => "disconnect ${f(x,"displayName")}"
+        "bind" => "choose a ${f(x,"scopeNoun")}"
+        "field" => p.field.clone()
+        _ => p.screen.clone()
+    }
+}
+
+pub fn caption(p: Panel) -> str {
+    let name = f(std.json.Cursor.new(p.detail),"displayKey")
+    if name != "" { name } else if p.ref.key != "" { p.ref.key.clone() } else { "issues" }
+}
+
+pub fn link_call(x: Link) -> blud.commands.Call needs { std.sys.Random } fails { std.os.Errno } {
+    blud.commands.command(if x.remove { "thread.issue.unlink" } else { "thread.issue.link" },x.session) { mut w =>
+        put(mut w,x.entry.ref,!x.remove)
+        if !x.remove {
+            w.field_str("url",x.entry.url)
+            w.field_str("displayKey",x.entry.display)
+            w.field_str("title",x.entry.title)
+            w.field_str("source","manual")
+        }
+    }?
+}
+
+priv fn link(mut s: blud.State, owner: u64, e: Entry, id: str, remove: bool) {
+    if !s.host_at(e.ref.far).may("orchestration:operate") || !s.up(e.ref.far) || s.session(id).is_none() || s.far_of(id) != e.ref.far { return }
+    let due = Due { id: s.ticket(), method: "link", writing: true, owner, ref: e.ref.clone(), at: s.now, screen: "sessions", extra: id.clone() }
+    s.issues.pending.push(due.clone())
+    blud.work.ask(mut s,.Issue(Link { due, entry: e.clone(), session: id.clone(), remove }), e.ref.far)
+}
+
+pub fn started(mut s: blud.State, sent: blud.start.Sent) {
+    for e in s.issues.seeded.clone() {
+        if e.ref.project == sent.project && sent.text.contains(e.url) {
+            link(mut s,0,e,sent.session,false)
+            s.issues.seeded.retain { a => a.ref != e.ref }
+        }
+    }
+}
+
+pub fn trigger(word: str) -> bool {
+    if word.len() < 2 { return false }
+    if word.starts_with("https://") || word.starts_with("http://") { return word.contains("/issues/") || word.contains("/issue/") || word.contains("/browse/") }
+    if word.starts_with("#") { return (std.num.parse_u64(word[1..]) ?? 0) > 0 }
+    let cut = word.find("-") ?? return false
+    if cut == 0 || cut > 32 { return false }
+    for i in 0..cut { let b = word.byte(i); if !(b >= 'A' && b <= 'Z' || i > 0 && (b >= '0' && b <= '9' || b == '_')) { return false } }
+    (std.num.parse_u64(word[cut+1..]) ?? 0) > 0
+}
+
+pub fn pasted(mut s: blud.State,i: u64) {
+    let at = s.panes.visible.find_index({ p => p.id == s.tiles[i].id }) ?? return
+    let r = s.panes.visible[at].body
+    let box = ui.Rect { x: r.x+20.0+(if s.desk.free { 0.0 } else { s.side() }),y: r.y+r.h-94.0+(if s.desk.free { 0.0 } else { blud.host.tall(s) }),w: r.w-40.0,h: 94.0 }
+    blud.mention.look(mut s,s.tiles[i].session.clone(),true,box,s.tiles[i].draft.caret_box(s.tiles[i].box(true)))
+}
+
+priv fn exact(r: Ref,word: str) -> str {
+    if word.starts_with("#") { return if r.tracker is "github" | "gitlab" { word[1..].clone() } else { "" } }
+    if !word.starts_with("http") { return if word.starts_with("${r.scope}-") { word.clone() } else { "" } }
+    let parts = word.split("#")[0].split("?")[0].split("/")
+    if parts.len() < 5 || std.text.lower(parts[2]) != hostname(r) { return "" }
+    if parts[3] == "browse" && parts[4].starts_with("${r.scope}-") { return parts[4].clone() }
+    if parts.len() < 6 { return "" }
+    if parts[4] == "issue" && parts[5].starts_with("${r.scope}-") { return parts[5].clone() }
+    for i in 4..parts.len()-1 {
+        if parts[i] != "issues" { continue }
+        let end = if parts[i-1] == "-" { i-1 } else { i }
+        if std.text.lower(std.text.join(parts.slice(3,end),"/")) == std.text.lower(r.scope) && (std.num.parse_u64(parts[i+1]) ?? 0) > 0 { return parts[i+1].clone() }
+    }
+    ""
+}
+
+priv fn lookup(mut s: blud.State,r: Ref,home: str,word: str) -> bool {
+    let i = s.issues.source(r.far) ?? return false
+    let scopes = s.issues.feeds[i].scopes.clone()
+    let found = false
+    for a in scopes {
+        if a.project != r.project { continue }
+        let key = exact(a,word)
+        if key == "" || key.len() > 128 { continue }
+        let call = blud.commands.read("issues.summaries") { mut w =>
+            put(mut w,a)
+            w.field_array("keys") { mut w => w.str(key) }
+        }
+        ask(mut s,Due { method: "summaries",ref: a.clone(),extra: word.clone(),screen: home.clone() },move call)
+        found = true
+    }
+    found
+}
+
+priv fn hit(e: Entry, word: str) -> bool {
+    if word.starts_with("http") { return e.url == word || exact(e.ref,word) == e.ref.key && (e.ref.tracker != "linear" || e.url.split("/").get_cloned(3) == word.split("/").get_cloned(3)) }
+    std.text.lower(e.display).starts_with(std.text.lower(word))
+}
+
+priv fn option(e: Entry) -> blud.mention.Row {
+    blud.mention.Row { label: "${e.display}  ${e.title}", note: "${e.ref.scope}  ${e.state}", put: "[${e.display}](${e.url}) " }
+}
+
+pub fn suggest(mut s: blud.State, home: str, word: str, t: blud.mention.Trigger, box: ui.Rect, caret: ui.Rect) {
+    if s.work.mention.menu is .Some(m) && m.home == home && m.kind is .Issue && m.query == word && m.from == t.from { return }
+    let project = if home == "new" { s.sheet.project.clone() } else { let i = s.session(home) ?? return; s.sessions[i].project.clone() }
+    let far = s.far_by(project)
+    if !s.up(far) || !s.host_at(far).may("orchestration:read") { return }
+    let menu = blud.mention.Menu { home: home.clone(), kind: .Issue, from: t.from, to: t.to, query: word.clone(), box, caret }
+    for e in s.issues.list {
+        if e.ref.far == far && e.ref.project == project && hit(e,word) && blud.open.web(e.url) { menu.rows.push(option(e)) }
+    }
+    menu.known = !menu.rows.is_empty()
+    s.work.mention.menu = .Some(menu)
+    let r = Ref { far, project }
+    if !lookup(mut s,r,home,word) {
+        let call = blud.commands.read("issues.list") { mut w =>
+            w.field_str("projectId",r.project)
+            w.field_str("state","all")
+            w.field_u64("limit",50)
+        }
+        ask(mut s,Due { method: "suggest", ref: r, screen: home.clone() }, move call)
+    }
+}
+
+priv fn suggested(mut s: blud.State, d: Due, body: str, failed: bool) {
+    if d.method == "suggest" && !failed {
+        let i = s.issues.source(d.ref.far) ?? { s.issues.feeds.push(Feed { far: d.ref.far.clone() }); s.issues.feeds.len()-1 }
+        for row in rows(std.json.Cursor.new(body),"scopes") {
+            let r = ref_of(std.json.Cursor.new(row),d.ref.far)
+            if !s.issues.feeds[i].scopes.contains(r) { s.issues.feeds[i].scopes.push(r) }
+        }
+    }
+    let .Some(m) = s.work.mention.menu.clone() else { return }
+    if !(m.kind is .Issue) || m.home != d.screen || d.extra != "" && d.extra != m.query { return }
+    let c = std.json.Cursor.new(body)
+    let each = if d.method == "suggest" { sub(c,"entries") } else { c }
+    while (each.next_elem() ?? .None) is .Some(x) {
+        let e = entry(x,d.ref.far)
+        if !hit(e,m.query) || !blud.open.web(e.url) || m.rows.any({ r => r.put.contains(e.url) }) { continue }
+        m.rows.push(option(e))
+    }
+    if d.method == "suggest" && !failed && lookup(mut s,d.ref,m.home,m.query) { s.work.mention.menu = .Some(m); return }
+    m.known = true
+    if m.rows.is_empty() && !s.issues.pending.any({ q => q.method == "summaries" && q.screen == m.home && q.extra == m.query }) { s.work.mention.menu = .None } else { s.work.mention.menu = .Some(m) }
+}
