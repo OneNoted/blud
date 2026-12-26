@@ -48,6 +48,9 @@ Carry these over when updating to a newer Blood release, unless it already has t
 | `ui/linux/wgpu_linux.c`, `pictures_linux.inc` | Two window pictures instead of three, fewer drawing steps, and one picture shown at two sizes in a frame |
 | `ui/android/host/text_atlas_android.c`, `.h`, `vulkan_text_android.c` | The sheet that holds drawn lines of text is twice as tall and is reused one strip at a time. Lines still on the screen move along with their strip, so a long scroll draws only new lines instead of the whole screen again. `tools/gauge/atlas.sh` counts it |
 | `ui/android/java/.../BloodView.java` | A fling is placed at the time of the frame it is drawn in, not at the time its thread got to run |
+| `ui/gpu/paint_rect.blood`, `gpu/encode.blood`, `slab/slab.blood` | `View.paint_lights` names the group whose marks `Window.repaint` may replace. Before, it took the last painted group, whatever that was |
+| `ui/linux/shell_linux.c` | A new interface scale keeps the window's size and tells the app how much room is left |
+| `ui/android/editor.blood`, `ui/android/java/.../BloodEditor.java` | Pieces of text can be marked and drawn as one tag, removed with one press, and the field reports its own height |
 
 ## Terminal
 

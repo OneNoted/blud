@@ -67,6 +67,12 @@ Read with `blood map 'app/usage.blood'` and `blood show blud.usage.page` before 
 3. On the phone one variant in `Page` or `Over` (`android/phone.blood`), and its arms in `android/draw.blood` and `android/act.blood`.
 4. An entry in search: `State.entries` in `app/act.blood`, and `ORDERS` in `android/find.blood`.
 
+## Text and fonts
+
+- Measure text with `blud.type`: `wide`, `cells` and `fit` take the letters in use, which travel in the look as `s.look.letters`. Counting characters times a cell is only right for code.
+- Code, changes, files, commands and terminals use the `CODE*` faces of `app/look.blood`, everything else the others.
+- `app/letters.blood` holds the width of every letter of the text fonts. Make it again after changing a font file: `uv run --with fonttools python tools/letters.py assets/fonts app/letters.blood`.
+
 ## Orders between Blood and Java
 
 `android/shell.blood` and `Shell.java`, and `android/core.blood` and `Core.java`, share numbers. Change both. `blood test android/orders_tests.blood` fails when a number is missing, moved or used twice.
