@@ -126,6 +126,7 @@ typedef struct {
 
 struct UiText {
     FT_Library   ft;
+    uint32_t     fonts_rev;
     float        scale;
     FaceFile     faces[UI_FACE_SLOTS];
     FaceFile     fallback;
@@ -300,6 +301,7 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     }
     t->atlas_full = true;
     forget_shapes(t);
+    t->fonts_rev++;
     t->faces[face] = found;
     return found.set;
 }
@@ -889,6 +891,8 @@ uint32_t ui_text_place(UiText *t, const UiLaidGlyph *laid, uint32_t count, float
 }
 
 uint32_t ui_text_epoch(const UiText *t) { return t ? t->epoch : 0u; }
+
+uint32_t ui_text_fonts(const UiText *t) { return t ? t->fonts_rev : 0u; }
 
 bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
     if (!t || t->dirty_y1 <= t->dirty_y0) return false;

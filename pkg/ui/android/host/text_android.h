@@ -55,6 +55,7 @@ typedef struct BloodAndroidTextBitmap {
 // ordinary system face. Never delete the returned reference.
 struct BloodAndroidFonts;
 void blood_android_text_set_fonts(BloodAndroidText *t, struct BloodAndroidFonts *fonts);
+uint64_t blood_android_text_fonts_version(const BloodAndroidText *t);
 jobject blood_android_typeface(JNIEnv *env, struct BloodAndroidFonts *fonts, uint32_t face);
 
 // Create a text backend bound to `vm` (API 28+). Caches class, method, field, and

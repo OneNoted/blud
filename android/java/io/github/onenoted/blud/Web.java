@@ -334,7 +334,7 @@ final class Web {
         on.scale(k, k);
         on.translate(-old.getScrollX(), -old.getScrollY());
         old.draw(on);
-        Media.tell(seen, "web:" + key, false, w, h);
+        Media.tell(seen, "web:" + key, 0, w, h);
         seen.recycle();
         if (glimpse) Shell.send(Shell.WEB_SAYS, "seen");
     }

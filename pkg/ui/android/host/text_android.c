@@ -65,6 +65,7 @@ struct BloodAndroidText {
     jstring tnum_str, cap_h_str;
     jobject typefaces[BLOOD_TEXT_FACE_SLOTS];
     BloodAndroidFonts *fonts;
+    uint64_t fonts_seen;
 
     // Cached method and field IDs (not object references; never freed).
     jmethodID paint_init, paint_set_color, paint_set_text_size, paint_set_spacing, paint_set_typeface;
@@ -390,21 +391,24 @@ void blood_android_text_set_fonts(BloodAndroidText *t, BloodAndroidFonts *fonts)
     t->fonts = fonts;
 }
 
+uint64_t blood_android_text_fonts_version(const BloodAndroidText *t) { return t && t->fonts ? t->fonts->version : 0u; }
+
 // Builder reads directly from the APK's AssetManager and keeps system fallback.
 // All temporary Java objects live in the caller's local frame.
 static jobject build_asset(JNIEnv *env, jobject context, BloodFontAsset *asset) {
     jclass ctx = (*env)->FindClass(env, "android/content/Context");
     jmethodID get_assets, init, build, variation, create, get_weight;
+    bool file = asset->path[0] == '/';
     if (!ctx || !jni_mid(env, ctx, "getAssets", "()Landroid/content/res/AssetManager;", &get_assets)) return NULL;
     jobject assets = (*env)->CallObjectMethod(env, context, get_assets);
     if (jni_clear_exc(env) || !assets) return NULL;
 
     jclass cls = (*env)->FindClass(env, "android/graphics/Typeface$Builder");
-    if (!cls || !jni_mid(env, cls, "<init>", "(Landroid/content/res/AssetManager;Ljava/lang/String;)V", &init)
+    if (!cls || !jni_mid(env, cls, "<init>", file ? "(Ljava/lang/String;)V" : "(Landroid/content/res/AssetManager;Ljava/lang/String;)V", &init)
         || !jni_mid(env, cls, "build", "()Landroid/graphics/Typeface;", &build)) return NULL;
     jstring path = jni_new_string_utf8(env, asset->path, asset->len, NULL);
     if (!path) return NULL;
-    jobject builder = (*env)->NewObject(env, cls, init, assets, path);
+    jobject builder = file ? (*env)->NewObject(env, cls, init, path) : (*env)->NewObject(env, cls, init, assets, path);
     if (jni_clear_exc(env) || !builder) return NULL;
     if (asset->weight) {
         if (!jni_mid(env, cls, "setFontVariationSettings",
@@ -433,6 +437,8 @@ jobject blood_android_typeface(JNIEnv *env, BloodAndroidFonts *fonts, uint32_t f
         asset->tried = true;
         if ((*env)->PushLocalFrame(env, 12) == 0) {
             asset->typeface = jni_take_global(env, build_asset(env, fonts->context, asset));
+            blood_android_font_forget(asset->old, env);
+            asset->old = NULL;
             (*env)->PopLocalFrame(env, NULL);
         }
         jni_clear_exc(env);
@@ -569,6 +575,10 @@ float blood_android_text_measure(
     bool attached = false;
     if (!text_enter(t, &env, &attached)) return 0.0f;
 
+    if (t->fonts && t->fonts_seen != t->fonts->version) {
+        t->fonts_seen = t->fonts->version;
+        memset(t->widths, 0, sizeof t->widths);
+    }
     TextWidth *slot = width_slot(t, text, text_len, pt, face, family_len);
     if (slot != NULL && width_known(slot, text, text_len, pt, face)) {
         float known = slot->width;

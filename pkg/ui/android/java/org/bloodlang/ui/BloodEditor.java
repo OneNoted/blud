@@ -226,7 +226,7 @@ final class BloodEditor extends EditText {
         boolean changed = field != id || keyboard != kind || action != enter;
         // An echo, even one several frames old, must never reset the live Editable.
         if (!changed && revision == version) {
-            if (face != lastFace || size != lastSize || line != lastLine) {
+            if (face != lastFace || size != lastSize || line != lastLine || font != null && font != getTypeface()) {
                 configure(face, size, line, font);
             }
             return;

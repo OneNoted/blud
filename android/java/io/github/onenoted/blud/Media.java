@@ -40,7 +40,7 @@ import java.util.concurrent.TimeUnit;
 
 final class Media {
     static final int CAMERA = 1;
-    private static final int PHOTOS = 2, FILES = 3, PAGE = 4, EDGE = 2000, PATIENCE = 20_000, FRESH = 20_000;
+    private static final int PHOTOS = 2, FILES = 3, PAGE = 4, EDGE = 2000, PATIENCE = 20_000;
     private static final long LARGEST = 10_485_760, RAW = 134_217_728, PARCEL = 104_857_600, SAVED = 1_073_741_824, SEEN = 268_435_456;
     private static final List<String> KEPT = Arrays.asList("image/png", "image/jpeg", "image/webp", "image/gif");
     static final ThreadPoolExecutor hands = pool(3, new LinkedBlockingQueue<>());
@@ -267,28 +267,54 @@ final class Media {
         all.recycle();
     }
 
-    static void pixels(ImageDecoder.Source from, String key, boolean big, int w, int h) throws IOException {
-        int[] whole = new int[2];
+    private static Bitmap scaled(ImageDecoder.Source from, int[] whole, int w, int h, boolean partly) throws IOException {
         Bitmap seen = ImageDecoder.decodeBitmap(from, (decoder, info, source) -> {
             decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
-            decoder.setUnpremultipliedRequired(true);
+            decoder.setTargetColorSpace(android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB));
+            if (partly) decoder.setOnPartialImageListener(cut -> true);
             Size size = info.getSize();
             whole[0] = size.getWidth();
             whole[1] = size.getHeight();
             float k = Math.min(1f, Math.min(w / (float)whole[0], h / (float)whole[1]));
             decoder.setTargetSize(Math.max(1, Math.round(whole[0] * k)), Math.max(1, Math.round(whole[1] * k)));
         });
-        tell(seen, key, big, whole[0], whole[1]);
+        if (seen.getConfig() == Bitmap.Config.ARGB_8888) return seen;
+        Bitmap plain = seen.copy(Bitmap.Config.ARGB_8888, false);
+        seen.recycle();
+        if (plain == null) throw new IOException("no plain colours");
+        return plain;
+    }
+
+    static void pixels(ImageDecoder.Source from, String key, boolean big, int w, int h) throws IOException {
+        int[] whole = new int[2];
+        Bitmap seen = scaled(from, whole, w, h, false);
+        tell(seen, key, big ? 1 : 0, whole[0], whole[1]);
         seen.recycle();
     }
 
-    static void tell(Bitmap seen, String key, boolean big, int fullWidth, int fullHeight) {
+    static void peek(File part, String key, int w, int h) throws IOException {
+        int[] whole = new int[2];
+        Bitmap seen = scaled(ImageDecoder.createSource(part), whole, w, h, true);
+        tell(seen, key, 2, whole[0], whole[1]);
+        seen.recycle();
+    }
+
+    static void tell(Bitmap seen, String key, int kind, int fullWidth, int fullHeight) {
         byte[] name = key.getBytes(StandardCharsets.UTF_8);
         int w = seen.getWidth(), h = seen.getHeight();
         ByteBuffer out = ByteBuffer.allocate(21 + name.length + w * h * 4).order(ByteOrder.LITTLE_ENDIAN);
-        out.put((byte)(big ? 1 : 0)).putInt(w).putInt(h).putInt(fullWidth).putInt(fullHeight).putInt(name.length).put(name);
+        out.put((byte)kind).putInt(w).putInt(h).putInt(fullWidth).putInt(fullHeight).putInt(name.length).put(name);
         seen.copyPixelsToBuffer(ByteBuffer.wrap(out.array(), 21 + name.length, w * h * 4));
+        if (seen.hasAlpha() && seen.isPremultiplied()) straight(out.array(), 21 + name.length);
         Shell.send(Shell.PIXELS, out.array());
+    }
+
+    static void straight(byte[] px, int from) {
+        for (int i = from; i + 3 < px.length; i += 4) {
+            int a = px[i + 3] & 255;
+            if (a == 0 || a == 255) continue;
+            for (int c = 0; c < 3; c++) px[i + c] = (byte)Math.min(255, ((px[i + c] & 255) * 255 + a / 2) / a);
+        }
     }
 
     private static void lost(String key, boolean big) {
@@ -301,15 +327,17 @@ final class Media {
         String[] parts = asked.split("\n", 3);
         if (on == null || parts.length < 3) return;
         boolean big = parts[0].startsWith("1");
-        String room = parts[0].substring(1);
+        String room = parts[0].substring(1), url = parts[2].startsWith("web:") ? parts[2].substring(4) : parts[2];
+        long began = System.currentTimeMillis();
         looks.execute(() -> {
             try {
                 File here;
-                if (parts[2].startsWith("shot:")) here = shot(on, Long.parseLong(parts[2].substring(5)));
+                if (url.startsWith("shot:")) here = shot(on, Long.parseLong(url.substring(5)));
                 else {
-                    here = new File(Attic.room(on), "seen-" + Figures.mark(room + parts[1]));
-                    boolean kept = here.length() > 0, stale = parts[1].startsWith("file\u0001") && System.currentTimeMillis() > here.lastModified() + FRESH;
-                    if (!kept || stale) try { load(parts[2], here); } catch (IOException none) { if (!kept) throw none; }
+                    here = Figures.place(on, room, parts[1].replace('\u0001', '\n'));
+                    if (here.length() > 0) here.setLastModified(began);
+                    else if (url.isEmpty()) throw new IOException("not here");
+                    else Figures.load(url, !parts[2].startsWith("web:"), false, here, "", began, null);
                 }
                 if (big) last = here;
                 pixels(ImageDecoder.createSource(here), parts[1], big, w, h);
@@ -318,35 +346,6 @@ final class Media {
                 lost(parts[1], big);
             } catch (IOException | RuntimeException bad) { lost(parts[1], big); }
         });
-    }
-
-    private static void load(String asks, File to) throws IOException {
-        String url = asks.startsWith("web:") ? asks.substring(4) : asks;
-        if (url.startsWith("data:")) {
-            int comma = url.indexOf(',');
-            if (comma < 0 || !url.substring(0, comma).contains("base64")) throw new IOException("not a picture");
-            try { Files.write(to.toPath(), android.util.Base64.decode(url.substring(comma + 1), android.util.Base64.DEFAULT)); } catch (IllegalArgumentException bad) { throw new IOException("damaged"); }
-            return;
-        }
-        if (!url.equals(asks) && !Web.outside(Uri.parse(url))) throw new IOException("inside the network");
-        HttpURLConnection c = (HttpURLConnection)new URL(url).openConnection();
-        c.setConnectTimeout(PATIENCE);
-        c.setReadTimeout(PATIENCE);
-        c.setInstanceFollowRedirects(false);
-        File part = new File(to.getPath() + ".part");
-        try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
-            if (c.getResponseCode() != 200) throw new IOException("status " + c.getResponseCode());
-            byte[] some = new byte[65_536];
-            long all = 0;
-            for (int n; (n = in.read(some)) >= 0; ) {
-                if ((all += n) > RAW) throw new IOException("too large");
-                out.write(some, 0, n);
-            }
-        } catch (IOException bad) {
-            c.disconnect();
-            throw bad;
-        }
-        Files.move(part.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
     }
 
     static void upload(Context on, long id, String url) {
@@ -411,7 +410,7 @@ final class Media {
     static void count(Context on, boolean clear) {
         if (on == null) return;
         hands.execute(() -> {
-            File[] all = clear ? Attic.room(on).listFiles((room, name) -> name.startsWith("seen-") || name.startsWith("plate-") || name.equals("copied.png") || name.startsWith("file-") || name.equals("picture.png")) : null;
+            File[] all = clear ? Attic.room(on).listFiles((room, name) -> name.startsWith("seen-") || name.startsWith("icon-") || name.startsWith("plate-") || name.equals("copied.png") || name.startsWith("file-") || name.equals("picture.png")) : null;
             if (all != null) for (File one : all) one.delete();
             if (!clear) trim(on);
             Shell.send(Shell.STORED, String.valueOf(size(Attic.room(on))));

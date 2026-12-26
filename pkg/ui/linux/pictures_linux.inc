@@ -13,6 +13,10 @@ struct Picture {
     bool           shared;
     float          raster, want, x, y;
     UiLaidGlyph   *text;
+    TextRun       *runs;
+    uint8_t       *bytes;
+    uint32_t       run_count, fonts;
+    uint64_t       byte_len;
     WGPUBuffer     quad_buf, glyph_buf;
     WGPUBindGroup  group;
 };
@@ -40,6 +44,8 @@ static void drop_picture(Picture *p) {
     if (p->quad_buf) wgpuBufferRelease(p->quad_buf);
     if (p->glyph_buf) wgpuBufferRelease(p->glyph_buf);
     free(p->text);
+    free(p->runs);
+    free(p->bytes);
     free(p);
 }
 
@@ -52,6 +58,43 @@ static uint32_t room_for(uint32_t n) {
     uint32_t cap = 64u;
     while (cap < n) cap *= 2u;
     return cap;
+}
+
+static void keep_words(Picture *p, const TextRun *runs, uint32_t run_count, const uint8_t *bytes, uint64_t byte_len) {
+    free(p->runs);
+    free(p->bytes);
+    p->runs = run_count ? malloc((size_t)run_count * sizeof(TextRun)) : NULL;
+    p->bytes = byte_len ? malloc((size_t)byte_len) : NULL;
+    p->run_count = p->runs && (p->bytes || !byte_len) ? run_count : 0u;
+    p->byte_len = p->run_count ? byte_len : 0u;
+    if (p->run_count) memcpy(p->runs, runs, (size_t)run_count * sizeof(TextRun));
+    if (p->byte_len) memcpy(p->bytes, bytes, (size_t)byte_len);
+}
+
+static void lay_again(UiGpu *g, Picture *p) {
+    p->fonts = ui_text_fonts(g->text);
+    if (!p->run_count) return;
+    uint32_t n = 0;
+    UiLaidGlyph *laid = ui_text_lay(g->text, p->runs, p->run_count, p->bytes, p->byte_len, &n);
+    if (n > p->glyph_cap) {
+        WGPUBuffer wider = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)room_for(n) * sizeof(GlyphInst));
+        WGPUBindGroup group = wider ? frame_group(g, p->quad_buf, wider, g->linear) : NULL;
+        if (!group) {
+            if (wider) wgpuBufferRelease(wider);
+            free(laid);
+            return;
+        }
+        wgpuBindGroupRelease(p->group);
+        wgpuBufferRelease(p->glyph_buf);
+        p->group = group;
+        p->glyph_buf = wider;
+        p->glyph_cap = room_for(n);
+    }
+    free(p->text);
+    p->text = laid;
+    p->laid = n;
+    p->glyphs = 0;
+    p->raster = 0.0f;
 }
 
 uint32_t ui_gpu_picture(
@@ -67,6 +110,8 @@ uint32_t ui_gpu_picture(
     }
     if (slot >= MAX_PICTURES || !g->pics.all[slot]) return 0;
     Picture *p = g->pics.all[slot];
+    keep_words(p, runs, run_count, bytes, byte_len);
+    p->fonts = ui_text_fonts(g->text);
     uint32_t n = 0;
     UiLaidGlyph *laid = ui_text_lay(g->text, runs, run_count, bytes, byte_len, &n);
     free(p->text);
@@ -116,6 +161,7 @@ static void prepare_pictures(UiGpu *g, uint32_t count) {
         float span = m->uv[2] - m->uv[0];
         float zoom = span > 0.0f ? m->rect[2] / span : 0.0f;
         if (!(zoom > 0.0f) || !isfinite(zoom) || g->pics.view_count >= MAX_VIEWS) { m->image = 0u; continue; }
+        if (p->fonts != ui_text_fonts(g->text)) lay_again(g, p);
         float want = g->scale * zoom;
         float exact = fmaxf(want, LEAST_RASTER);
         bool still = p->want == want;

@@ -14,7 +14,7 @@ install -Dm755 "$root/vendor/wgpu/lib/libwgpu_native.so" "$stage/$name/lib/libwg
 strip --strip-unneeded "$stage/$name/blud" "$stage/$name/lib/libwgpu_native.so"
 patchelf --set-rpath "\$ORIGIN/lib" "$stage/$name/blud"
 patchelf --remove-rpath "$stage/$name/lib/libwgpu_native.so"
-install -Dm644 -t "$stage/$name/fonts" "$root"/assets/fonts/OpenMonoKinky-*.ttf
+install -Dm644 -t "$stage/$name/fonts" "$root"/assets/fonts/*.ttf
 install -Dm644 -t "$stage/$name/plates" "$root/assets/plates/plates.js"
 install -Dm644 -t "$stage/$name" "$root/assets/blud.desktop" "$root/assets/icon.svg" "$root/LICENSE"
 install -Dm755 -t "$stage/$name" "$root/tools/install.sh"

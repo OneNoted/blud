@@ -9,6 +9,7 @@ import android.graphics.ImageDecoder;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.util.Base64;
 
@@ -27,6 +28,10 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 final class Figures {
     private static final int PATIENCE = 20_000, WORDS_MOST = 1_000_000;
@@ -50,25 +55,78 @@ final class Figures {
         } catch (NoSuchAlgorithmException never) { throw new IllegalStateException(never); }
     }
 
+    private static final String ICON = "words\nicon\n";
+    private static final long FRESH = 600_000;
+    private static final ConcurrentHashMap<String, Object> locks = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Integer> turns = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, HttpURLConnection> lines = new ConcurrentHashMap<>();
+    private static final ExecutorService snips = Executors.newSingleThreadExecutor(), peeks = Executors.newSingleThreadExecutor();
+
+    private static final class Halted extends IOException { }
+
+    private static final class Watch {
+        final String key;
+        final int turn, w, h;
+        final long began = SystemClock.uptimeMillis();
+        final AtomicBoolean peeks = new AtomicBoolean();
+        long told = began + 150, seen = began, shown;
+
+        Watch(String key, int w, int h) {
+            this.key = key;
+            this.w = w;
+            this.h = h;
+            turn = turns.merge(key, 1, Integer::sum);
+        }
+
+        void stands() throws Halted { if (turns.getOrDefault(key, 0) != turn) throw new Halted(); }
+
+        void got(File part, long all, long total) throws Halted {
+            stands();
+            long now = SystemClock.uptimeMillis();
+            if (total <= 0 || now - told < 250) return;
+            told = now;
+            Shell.send(Shell.FIGURE_GOT, key + "\n" + all + "\n" + total);
+            if (now - seen < 700 || all - shown < Math.max(total / 8, 49_152) || total - all < total / 12 || !peeks.compareAndSet(false, true)) return;
+            seen = now;
+            shown = all;
+            Figures.peeks.execute(() -> {
+                try { if (turns.getOrDefault(key, 0) == turn) Media.peek(part, "fig:" + key, w, h); } catch (IOException | RuntimeException | OutOfMemoryError unread) { shown = Long.MAX_VALUE / 2; } finally { peeks.set(false); }
+            });
+        }
+    }
+
+    static void halt(String key) {
+        turns.merge(key, 1, Integer::sum);
+        HttpURLConnection line = lines.remove(key);
+        if (line != null) snips.execute(line::disconnect);
+    }
+
+    static File place(Context on, String room, String from) { return new File(Attic.room(on), "seen-" + mark(from.startsWith("https://") || from.startsWith("http://") ? from : room + from)); }
+
     static void fetch(Context on, int w, int h, String asked) {
         String[] parts = asked.split("\n", 5);
         if (on == null || parts.length < 5) return;
         boolean big = parts[0].charAt(0) == '1', quiet = parts[0].charAt(1) == '1';
         String room = parts[0].substring(2), key = parts[1], from = key.replace('\u0001', '\n'), mark = parts[3], at = parts[4];
-        boolean words = from.startsWith("words\n"), take = from.startsWith("take\n");
+        boolean words = from.startsWith("words\n"), take = from.startsWith("take\n"), own = at.startsWith("/");
+        String url = own ? parts[2] + at : at;
+        if (from.startsWith(ICON)) {
+            Media.looks.execute(() -> icon(on, room, key, from, at, url));
+            return;
+        }
+        Watch watch = big || quiet || words || take ? null : new Watch(key, w, h);
+        long began = System.currentTimeMillis();
         (words || take ? Media.hands : Media.looks).execute(() -> {
             try {
-                boolean own = at.startsWith("/") || at.isEmpty();
-                File here = new File(Attic.room(on), "seen-" + mark(own ? room + strip(from) : at)), known = new File(here.getPath() + ".mark");
-                boolean kept = here.length() > 0, same = kept && (mark.isEmpty() ? !strip(from).startsWith("file\n") : mark.equals(said(known)));
+                if (watch != null) watch.stands();
+                File here = place(on, room, strip(from));
+                boolean kept = here.length() > 0, same = kept && (mark.isEmpty() ? !strip(from).startsWith("file\n") : mark.equals(said(marked(here))));
                 if (at.isEmpty() && !kept) {
                     lost(key, big, false, false, "");
                     return;
                 }
-                if (!at.isEmpty() && !(same && !words)) {
-                    load(own ? parts[2] + at : at, own, here);
-                    if (own && !words && !mark.isEmpty()) Files.write(known.toPath(), mark.getBytes(StandardCharsets.UTF_8));
-                } else {
+                if (!at.isEmpty() && (words || !same)) load(url, own, own && (!mark.isEmpty() || !strip(from).startsWith("file\n")), here, mark, began, watch);
+                else {
                     here.setLastModified(System.currentTimeMillis());
                     if (quiet) return;
                 }
@@ -88,11 +146,34 @@ final class Figures {
                         throw new Bad("blud can't read this kind of picture", true);
                     }
                 }
-            } catch (OutOfMemoryError full) {
+            } catch (Halted stopped) { return; } catch (OutOfMemoryError full) {
                 Report.add("no memory for a picture, " + w + " by " + h);
                 lost(key, big, false, true, "this phone is short of memory");
-            } catch (Bad bad) { lost(key, big, bad.odd, bad.passing, bad.getMessage()); } catch (IOException | RuntimeException bad) { lost(key, big, false, true, at.startsWith("/") ? "t3 code did not send it" : "the web address did not answer"); }
+            } catch (Bad bad) { lost(key, big, bad.odd, bad.passing, bad.getMessage()); } catch (IOException | RuntimeException bad) {
+                if (watch != null && turns.getOrDefault(key, 0) != watch.turn) return;
+                Report.add("picture not loaded, " + (at.isEmpty() ? "from this phone" : own ? "from the computer" : "from the web") + ": " + bad.getClass().getSimpleName() + " " + String.valueOf(bad.getMessage()).replaceAll("https?://\\S+", "address"));
+                lost(key, big, false, true, at.isEmpty() || own ? "t3 code did not send it" : "the web address did not answer");
+            }
         });
+    }
+
+    private static File marked(File here) { return new File(here.getPath() + ".mark"); }
+
+    private static void icon(Context on, String room, String key, String from, String at, String url) {
+        File here = new File(Attic.room(on), "icon-" + mark(room + from));
+        byte[] had = null;
+        try {
+            if (here.length() > 0) {
+                had = Files.readAllBytes(here.toPath());
+                told(key, had);
+                if (System.currentTimeMillis() < here.lastModified() + FRESH) return;
+            }
+            File fresh = new File(here.getPath() + ".new");
+            load(url, at.startsWith("/"), false, fresh, "", System.currentTimeMillis(), null);
+            byte[] all = Files.readAllBytes(fresh.toPath());
+            Files.move(fresh.toPath(), here.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            if (had == null || !java.util.Arrays.equals(had, all)) told(key, all);
+        } catch (Bad bad) { if (had == null) lost(key, true, false, bad.passing, bad.getMessage()); } catch (IOException | RuntimeException bad) { if (had == null) lost(key, true, false, true, "t3 code did not send it"); }
     }
 
     private static String said(File from) {
@@ -111,37 +192,64 @@ final class Figures {
         Shell.send(Shell.FIGURE_BYTES, ByteBuffer.allocate(4 + name.length + all.length).order(ByteOrder.LITTLE_ENDIAN).putInt(name.length).put(name).put(all).array());
     }
 
-    private static void load(String at, boolean own, File to) throws IOException {
-        if (at.startsWith("data:")) {
-            int comma = at.indexOf(',');
-            if (comma < 0) throw new Bad("this picture is damaged", false);
-            if (!at.substring(0, comma).contains("base64")) throw new Bad("blud can't read this kind of picture", true);
-            try { Files.write(to.toPath(), Base64.decode(at.substring(comma + 1), Base64.DEFAULT)); } catch (IllegalArgumentException bad) { throw new Bad("this picture is damaged", false); }
-            return;
+    static void load(String at, boolean own, boolean keeps, File to, String mark, long began, Watch watch) throws IOException {
+        synchronized (locks.computeIfAbsent(to.getPath(), path -> new Object())) {
+            if (to.length() > 0 && to.lastModified() >= began && mark.equals(said(marked(to)))) return;
+            if (at.startsWith("data:")) unpack(at, to);
+            else if (!own && !at.startsWith("https://") && !at.startsWith("http://")) throw new Bad("there is nothing at its address", false);
+            else pull(at, own, keeps, to, mark, watch);
+            if (!mark.isEmpty()) Files.write(marked(to).toPath(), mark.getBytes(StandardCharsets.UTF_8));
         }
+    }
+
+    private static void unpack(String at, File to) throws IOException {
+        int comma = at.indexOf(',');
+        if (comma < 0) throw new Bad("this picture is damaged", false);
+        if (!at.substring(0, comma).contains("base64")) throw new Bad("blud can't read this kind of picture", true);
+        try { Files.write(to.toPath(), Base64.decode(at.substring(comma + 1), Base64.DEFAULT)); } catch (IllegalArgumentException bad) { throw new Bad("this picture is damaged", false); }
+    }
+
+    private static void pull(String at, boolean own, boolean keeps, File to, String mark, Watch watch) throws IOException {
         if (!own && !Web.outside(Uri.parse(at))) throw new Bad("blud does not open addresses inside your network for an agent", false);
+        File part = new File(to.getPath() + "." + (keeps ? mark(mark).substring(0, 8) : "once") + ".part");
+        long had = keeps ? part.length() : 0;
         HttpURLConnection c = (HttpURLConnection)new URL(at).openConnection();
         c.setConnectTimeout(PATIENCE);
         c.setReadTimeout(PATIENCE);
         c.setInstanceFollowRedirects(false);
-        File part = new File(to.getPath() + "." + Thread.currentThread().getId() + ".part");
+        c.setRequestProperty("Accept-Encoding", "identity");
+        if (had > 0) c.setRequestProperty("Range", "bytes=" + had + "-");
+        if (watch != null) lines.put(watch.key, c);
         try {
             int status = c.getResponseCode();
+            if (watch != null) watch.stands();
             if (status == 404 || status == 410) throw new Bad(own ? "the file is not there" : "there is nothing at its address", false);
-            if (status != 200) throw new Bad(status / 100 == 3 ? "its address leads somewhere else" : "it was refused (" + status + ")", false, status == 401 || status == 403 || status == 408 || status == 429 || status >= 500);
-            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
+            if (status == 416) {
+                part.delete();
+                throw new Bad("t3 code did not send it", false, true);
+            }
+            if (status != 200 && status != 206) throw new Bad(status / 100 == 3 ? "its address leads somewhere else" : "it was refused (" + status + ")", false, status == 401 || status == 403 || status == 408 || status == 429 || status >= 500);
+            boolean on = status == 206 && String.valueOf(c.getHeaderField("Content-Range")).startsWith("bytes " + had + "-");
+            if (!on) had = 0;
+            long all = had, total = c.getContentLengthLong() < 0 ? -1 : had + c.getContentLengthLong();
+            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part, on)) {
                 byte[] some = new byte[65_536];
-                long all = 0;
                 for (int n; (n = in.read(some)) >= 0; ) {
                     if ((all += n) > RAW) throw new Bad("the file is too large", false);
                     out.write(some, 0, n);
+                    if (watch != null) watch.got(part, all, total);
                 }
             }
+            if (total >= 0 && all != total) throw new IOException("cut short");
             Files.move(part.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException bad) {
             c.disconnect();
+            if (!keeps || (bad instanceof Bad && !((Bad)bad).passing)) part.delete();
+            if (watch != null) watch.stands();
             throw bad;
-        } finally { part.delete(); }
+        } finally {
+            if (watch != null) lines.remove(watch.key, c);
+        }
     }
 
     static String named(String name, File what) {
@@ -215,7 +323,7 @@ final class Figures {
                 Bitmap first = Build.VERSION.SDK_INT >= 27 ? film.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, wide, tall) : film.getFrameAtTime(0);
                 if (first == null) return;
                 Bitmap plain = first.getConfig() == Bitmap.Config.ARGB_8888 ? first : first.copy(Bitmap.Config.ARGB_8888, false);
-                Media.tell(plain, "web:" + parts[0], false, w, h);
+                Media.tell(plain, "web:" + parts[0], 0, w, h);
             } catch (RuntimeException unread) {
                 Report.add("no poster: " + unread.getClass().getSimpleName());
             } finally { try { film.release(); } catch (IOException | RuntimeException ignored) { } }

@@ -189,6 +189,7 @@ typedef struct {
 UiLaidGlyph   *ui_text_lay(UiText *t, const TextRun *runs, uint32_t run_count, const uint8_t *bytes, uint64_t byte_len, uint32_t *count);
 uint32_t       ui_text_place(UiText *t, const UiLaidGlyph *laid, uint32_t count, float scale, GlyphInst *out);
 uint32_t       ui_text_epoch(const UiText *t);
+uint32_t       ui_text_fonts(const UiText *t);
 float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 uint32_t       ui_text_cells(const uint8_t *text, uint32_t len);

@@ -69,6 +69,7 @@ struct BloodVkText {
     BloodAndroidTextAtlas *atlas;
     BloodAndroidTextQuad *scratch;
     uint32_t scratch_cap, dim;
+    uint64_t fonts_seen;
     bool run_cap_logged;
     VtPlane mask, color;
     VkDescriptorSet mixed_set;
@@ -572,6 +573,11 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
     }
     if (!vt_ensure_scratch(vt, run_n)) return false;
 
+    uint64_t fonts = blood_android_text_fonts_version(vt->text);
+    if (fonts != vt->fonts_seen) {
+        vt->fonts_seen = fonts;
+        blood_android_text_atlas_clear(vt->atlas);
+    }
     uint32_t base_n = 0u, ov_n = 0u;
     if (!blood_android_text_atlas_shape(
             vt->atlas, runs, run_n, bytes, nb, clips, nc, vt->scratch, run_n, &base_n, &ov_n)) {

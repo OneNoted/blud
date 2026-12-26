@@ -132,7 +132,7 @@ final class Plates {
 
     private static void tell(Job j, String says, Bitmap seen) {
         Shell.send(Shell.FIGURE_SAYS, j.key + "\n" + says);
-        Media.tell(seen, "web:" + j.key, false, seen.getWidth(), seen.getHeight());
+        Media.tell(seen, "web:" + j.key, 0, seen.getWidth(), seen.getHeight());
         seen.recycle();
     }
 

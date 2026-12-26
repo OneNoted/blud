@@ -79,6 +79,7 @@ final class Report {
 
     static void add(String line) {
         push(new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.ROOT).format(new Date()) + " " + Lines.clean(line));
+        android.util.Log.i("blud", Lines.clean(line));
         later.removeCallbacks(write);
         later.postDelayed(write, 400);
     }
