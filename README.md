@@ -27,7 +27,8 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **You see what a session used.** A small bar under each session shows how full its context is. Press it for the tokens and the cost so far, with the main agent and its helpers apart, and one more press shows which helper used what.
 - **You know what you have left.** `Ctrl U` shows what your agents used and cost over a day, a week, a month or a quarter, by model, provider or day, sorted by any column, and the limits of every account, when they reset and whether they run out before that. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
 - **Agents can show you things.** Pictures, films, diagrams and maths sit in the message that brings them, and a page an agent publishes is live inside its session. The browser and the Android device it shares with you float in a small window, which you can move, enlarge, take over and give back.
-- **You choose the letters.** Settings has four fonts, each shown in itself, and on the desktop every monospaced font you have installed. It changes at once, on your phone as well.
+- **You choose the letters.** Settings has four fonts, each shown in itself, and on the desktop every monospaced font you have installed. The text size goes up and down in small steps. Both change at once, on your phone as well.
+- **It keeps itself current.** When a new version is out, blud says so and tells you what changed. On the phone one press installs it.
 - **It's a real desktop app.** One small program, drawn on your GPU. A browser runs only while a page is on screen, shut off from your files, cookies and home network.
 
 <img src="docs/agents.webp" alt="A session with its six agents beside the conversation, each with a lane, one of them waiting for an approval">
@@ -90,14 +91,9 @@ dist/blud
 <details>
 <summary>Try the Android app</summary>
 
-The [Android app](android) has the same inbox, approvals, agents, changes and pictures in one hand, or in two columns on an unfolded phone. It needs Android 9 and an arm64 phone, and it is new enough that you build it yourself. On top of the tools above you need a JDK, the Android SDK and NDK r30:
+The [Android app](android) has the same inbox, approvals, agents, changes and pictures in one hand. On an unfolded phone the conversation has one half and everything else the other, and a half-closed one can stand on the table. It needs Android 9 and an arm64 phone.
 
-```sh
-ANDROID_NDK_HOME=/path/to/android-ndk-r30 sh android/build.sh
-adb install dist/android/blud.apk
-```
-
-Then choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it shows. The code on T3 Code's own sharing page works too. It connects at home, over Tailscale or with T3 Connect, and several computers share one list.
+Download the `.apk` from the [latest release](https://github.com/OneNoted/blud/releases/latest), open it and allow your browser to install apps. Later versions come through the app itself. Choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it shows. The code on T3 Code's own sharing page works too. It connects at home, over Tailscale or with T3 Connect, and several computers share one list.
 
 </details>
 
@@ -154,7 +150,7 @@ Then choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it s
 
 ## Not there yet
 
-The desktop app is Linux only. The Android app is still being tested and has no download yet. Files are dropped on the window under Wayland only, and iOS simulators open in T3 Code. Pairing lasts 30 days, then you run `blud pair` again. It gives blud the rights of T3 Code's own window on this machine, such as changing settings and committing, but not the ones for remote access. Another computer stays connected as long as you use it once a month. Words you typed on the phone and didn't send stay on the phone.
+The desktop app is Linux only. The Android app is new and comes as a download, not through a store. Files are dropped on the window under Wayland only, and iOS simulators open in T3 Code. Pairing lasts 30 days, then you run `blud pair` again. It gives blud the rights of T3 Code's own window on this machine, such as changing settings and committing, but not the ones for remote access. Another computer stays connected as long as you use it once a month. Words you typed on the phone and didn't send stay on the phone.
 
 ## Reading the code
 

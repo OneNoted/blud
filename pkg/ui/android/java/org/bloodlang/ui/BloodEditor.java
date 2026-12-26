@@ -1,8 +1,16 @@
 package org.bloodlang.ui;
 
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.Layout;
+import android.text.Spanned;
+import android.text.style.CharacterStyle;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.ReplacementSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -31,6 +39,51 @@ final class BloodEditor extends EditText {
     private int lastHeight;
     private int lastFace;
     private float lastSize, lastLine;
+    private int lastLength;
+    private byte[] lastMarks = new byte[0];
+    private String marked = "";
+
+    /** One piece of the text on a plate. It keeps its letters' width, so nothing around it moves. */
+    private final class Chip extends ReplacementSpan {
+        final String words;
+        final boolean picture;
+        final int ink, plate;
+
+        Chip(String words, boolean picture, int ink, int plate) {
+            this.words = words;
+            this.picture = picture;
+            this.ink = ink;
+            this.plate = plate;
+        }
+
+        @Override public int getSize(Paint paint, CharSequence text, int start, int end, Paint.FontMetricsInt font) {
+            if (font != null) paint.getFontMetricsInt(font);
+            return Math.round(paint.measureText(text, start, end));
+        }
+
+        @Override public void draw(Canvas canvas, CharSequence text, int start, int end, float x, int top, int y, int bottom, Paint paint) {
+            float wide = paint.measureText(text, start, end), edge = paint.measureText("["), dp = density;
+            float high = Math.min(bottom - top, lastLine);
+            int had = paint.getColor();
+            Paint.Style style = paint.getStyle();
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(plate);
+            canvas.drawRoundRect(x + 3 * dp, top + dp, x + wide - 3 * dp, top + high - dp, 4 * dp, 4 * dp, paint);
+            paint.setColor(ink);
+            if (picture) {
+                float px = x + 6 * dp, py = top + high / 2 - 4.5f * dp;
+                canvas.drawRoundRect(px, py, px + 10 * dp, py + 9 * dp, 2 * dp, 2 * dp, paint);
+                paint.setColor(plate);
+                canvas.drawRoundRect(px + 1.2f * dp, py + 1.2f * dp, px + 8.8f * dp, py + 7.8f * dp, dp, dp, paint);
+                paint.setColor(ink);
+                canvas.drawCircle(px + 3.4f * dp, py + 3.4f * dp, dp, paint);
+                canvas.drawRoundRect(px + 2.2f * dp, py + 5.6f * dp, px + 8 * dp, py + 7 * dp, 0.7f * dp, 0.7f * dp, paint);
+            }
+            if (end - start > 2) canvas.drawText(text, start + 1, end - 1, x + edge, y, paint);
+            paint.setColor(had);
+            paint.setStyle(style);
+        }
+    }
 
     BloodEditor(BloodView owner) {
         super(owner.getContext());
@@ -42,6 +95,9 @@ final class BloodEditor extends EditText {
         setMinHeight(0);
         setIncludeFontPadding(false);
         setSaveEnabled(false);
+        setPaintFlags(getPaintFlags() | Paint.SUBPIXEL_TEXT_FLAG | Paint.LINEAR_TEXT_FLAG);
+        setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE);
+        setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE);
         setVisibility(GONE);
         setOnEditorActionListener((v, code, event) -> {
             if (action == 3 && (event == null || !event.isCtrlPressed())) return false;
@@ -137,6 +193,7 @@ final class BloodEditor extends EditText {
     @Override protected void onTextChanged(CharSequence text, int start, int before, int count) {
         super.onTextChanged(text, start, before, count);
         if (field != 0 && !updating) lastEdit = android.os.SystemClock.uptimeMillis();
+        if (field != 0 && !updating && before > 0 && whole()) return;
         if (field != 0 && kind == 1) requestLayout();
         publish();
     }
@@ -165,9 +222,55 @@ final class BloodEditor extends EditText {
         super.onLayout(changed, l, t, r, b);
         if (field == 0 || kind != 1 || getLayout() == null) return;
         int height = Math.round(16 * getLayout().getHeight() / density) + 128;
-        if (height == lastHeight) return;
+        int length = getText().toString().getBytes(StandardCharsets.UTF_8).length;
+        if (height == lastHeight && length == lastLength) return;
         lastHeight = height;
-        owner.editorEvent(262, height, 0, header(0).array());
+        lastLength = length;
+        owner.editorEvent(262, height, length, header(0).array());
+    }
+
+    /** A piece that lost a letter goes as a whole, as one deletion. */
+    private boolean whole() {
+        Editable text = getText();
+        for (Chip one : text.getSpans(0, text.length(), Chip.class)) {
+            int from = text.getSpanStart(one), to = text.getSpanEnd(one);
+            if (from < 0 || text.subSequence(from, to).toString().equals(one.words)) continue;
+            text.removeSpan(one);
+            if (to <= from) continue;
+            text.delete(from, to);
+            return true;
+        }
+        return false;
+    }
+
+    private static int place(byte[] all, int at) { return new String(all, 0, Math.max(0, Math.min(at, all.length)), StandardCharsets.UTF_8).length(); }
+
+    private void mark(byte[] bytes, int length, int count, int ink, int plate) {
+        byte[] marks = java.util.Arrays.copyOfRange(bytes, 84, bytes.length);
+        if (count == 0 && marked.isEmpty()) return;
+        String now = getText().toString();
+        if (java.util.Arrays.equals(marks, lastMarks) && now.equals(marked)) return;
+        byte[] all = java.util.Arrays.copyOfRange(bytes, 96, 96 + length);
+        if (!now.equals(new String(all, StandardCharsets.UTF_8))) return;
+        lastMarks = marks;
+        marked = count == 0 ? "" : now;
+        Editable text = getText();
+        ByteBuffer data = ByteBuffer.wrap(bytes, 96 + length, 12 * count).order(ByteOrder.LITTLE_ENDIAN);
+        java.util.ArrayList<CharacterStyle> had = new java.util.ArrayList<>();
+        for (CharacterStyle one : text.getSpans(0, text.length(), CharacterStyle.class)) if (one instanceof Chip || one instanceof Tint) had.add(one);
+        for (int i = 0; i < count; i++) {
+            int from = place(all, data.getInt()), to = place(all, data.getInt()), kind = data.getInt();
+            if (to <= from) continue;
+            CharacterStyle same = null;
+            for (CharacterStyle one : had) if (text.getSpanStart(one) == from && text.getSpanEnd(one) == to && (kind == 0 ? one instanceof Tint && ((Tint)one).getForegroundColor() == ink : one instanceof Chip && ((Chip)one).ink == ink && ((Chip)one).plate == plate && ((Chip)one).picture == (kind == 2))) same = one;
+            if (same != null) had.remove(same);
+            else text.setSpan(kind == 0 ? new Tint(ink) : new Chip(now.substring(from, to), kind == 2, ink, plate), from, to, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        for (CharacterStyle one : had) text.removeSpan(one);
+    }
+
+    private static final class Tint extends ForegroundColorSpan {
+        Tint(int ink) { super(ink); }
     }
 
     private void configure(int face, float size, float line, Typeface font) {
@@ -225,7 +328,11 @@ final class BloodEditor extends EditText {
         if (getCurrentTextColor() != color) setTextColor(color);
         boolean changed = field != id || keyboard != kind || action != enter;
         // An echo, even one several frames old, must never reset the live Editable.
+        int length = ByteBuffer.wrap(bytes, 80, 16).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        ByteBuffer more = ByteBuffer.wrap(bytes, 84, 12).order(ByteOrder.LITTLE_ENDIAN);
+        int count = more.getInt(), ink = more.getInt() | 0xff000000, plate = more.getInt() | 0xff000000;
         if (!changed && revision == version) {
+            mark(bytes, length, count, ink, plate);
             if (face != lastFace || size != lastSize || line != lastLine || font != null && font != getTypeface()) {
                 configure(face, size, line, font);
             }
@@ -238,9 +345,12 @@ final class BloodEditor extends EditText {
         action = enter;
         BaseInputConnection.removeComposingSpans(getText());
         configure(face, size, line, font);
-        setText(new String(bytes, 80, bytes.length - 80, StandardCharsets.UTF_8));
-        setSelection(new String(bytes, 80, anchor, StandardCharsets.UTF_8).length(),
-                new String(bytes, 80, caret, StandardCharsets.UTF_8).length());
+        setText(new String(bytes, 96, length, StandardCharsets.UTF_8));
+        marked = "";
+        lastMarks = new byte[0];
+        mark(bytes, length, count, ink, plate);
+        setSelection(new String(bytes, 96, anchor, StandardCharsets.UTF_8).length(),
+                new String(bytes, 96, caret, StandardCharsets.UTF_8).length());
         lastHeight = 0;
         setVisibility(VISIBLE);
         requestFocus();

@@ -35,7 +35,9 @@ mkdir -p "$out/work/assets/plates"
 cp assets/plates/plates.js "$out/work/assets/plates/"
 
 cd "$out/work"
-"$tools/aapt2" compile --dir "$here/res" -o res.zip
+cp -r "$here/res" res
+[ -z "${BLUD_NEWER:-}" ] || sed -i "s#https://github.com/OneNoted/blud/releases/latest/download/#$BLUD_NEWER#" res/values/values.xml
+"$tools/aapt2" compile --dir res -o res.zip
 sed "s/io\.github\.onenoted\.blud\.attic/$id.attic/" "$here/AndroidManifest.xml" > AndroidManifest.xml
 "$tools/aapt2" link $debug -o base.apk -I "$jar" --manifest AndroidManifest.xml --rename-manifest-package "$id" --java gen -A assets -0 ttf \
     --min-sdk-version 28 --target-sdk-version 36 --version-code "${BLUD_BUILD:-1}" --version-name "${BLUD_VERSION:-0.1.0}" res.zip

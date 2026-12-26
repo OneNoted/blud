@@ -249,6 +249,8 @@ public final class MainActivity extends Activity {
         view.post(this::saver);
         view.post(() -> Shell.send(Shell.FRONT, new byte[] { 1 }));
         Core.front(true);
+        Newer.back(this);
+        view.postDelayed(() -> Newer.look(getApplicationContext(), false), 2500);
         Web.rest(false);
         Scan.rest(false);
     }

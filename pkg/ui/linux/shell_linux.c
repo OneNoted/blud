@@ -2264,12 +2264,15 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     if (scale_milli < 750uLL) scale_milli = 750uLL;
     if (scale_milli > 1600uLL) scale_milli = 1600uLL;
     float next_ui = (float)scale_milli / 1000.0f;
-    if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1u;
+    float had = ui_scale_of(s);
+    if (fabsf(next_ui - had) < 0.0005f) return 1u;
     s->ui_scale = next_ui;
     sync_wayland_min_size(s);
     sync_x11_min_size(s);
-    configure_x11_window_size(s);
-    resize_gpu_for_shell(s);
+    uint32_t w = (uint32_t)lroundf((float)s->w_pt * had / next_ui);
+    uint32_t h = (uint32_t)lroundf((float)s->h_pt * had / next_ui);
+    if (w == s->w_pt && h == s->h_pt) resize_gpu_for_shell(s);
+    else set_size(s, w, h);
     return 1u;
 }
 

@@ -19,9 +19,9 @@ import org.bloodlang.ui.BloodView;
 import java.nio.charset.StandardCharsets;
 
 final class Shell {
-    static final int THEME = 1, REPORT = 2, NEWS = 3, HERE = 4, PIXELS = 7, CHOSEN = 8,
+    static final int NEWER = 37, THEME = 1, REPORT = 2, NEWS = 3, HERE = 4, PIXELS = 7, CHOSEN = 8,
             READY = 9, SAVER = 10, FRONT = 11, WEB_SAYS = 12, LINKED = 13, PUT = 14, SAMPLE = 15, GIVEN = 16, KEPT = 17, FOLD = 18, PASTED = 19, STORED = 20, ROAD = 21, SHARED = 22, FELL = 23, AT = 24, RUNG = 25, FIGURE_LOST = 26, FIGURE_SAYS = 27, FIGURE_BYTES = 28, FIGURE_GOT = 30, SCANNED = 29, PROBED_PEER = 36;
-    private static final int COPY = 1, BUZZ = 2, WAKE = 3, SHARE = 4, LOG = 5, AGE = 6, SPAWN = 7, DIAL = 8, WAKE_UI = 9,
+    private static final int UPDATE = 84, COPY = 1, BUZZ = 2, WAKE = 3, SHARE = 4, LOG = 5, AGE = 6, SPAWN = 7, DIAL = 8, WAKE_UI = 9,
             DYE = 10, GUARD = 11, BROWSE = 12, PICTURE = 14, CHOOSE = 15, READ = 16, UPLOAD = 17, FORGET = 18,
             WRITE = 19, ZOOM = 20, WEB = 21, WEB_AT = 22, WEB_SHUT = 23, SHARE_PICTURE = 25,
             WEB_POST = 28, GIVE_PAGE = 29, KEEP = 30, WEB_PEEK = 31, PASTE = 32, COUNT = 33, JOT = 34, SHOWN = 35, TELL_ALL = 36, SPAWN_CORE = 50, NEAR = 51, TURN = 52, DROP_CORE = 53, PUT_FILE = 54, RING = 55, SWEEP = 56, FIGURE = 60, PLATE = 61, POSTER = 62, WEB_SNAP = 63, DENSE = 64, PULL = 65, LET_GO = 66, FENCE = 67, SCAN = 68, LOOK = 69, PROBE_PEER = 76, WEB_LOCAL = 80, WEB_NAV = 81, HALT = 82, FACE = 83;
@@ -94,6 +94,7 @@ final class Shell {
     private static long does(int code, long n, byte[] data) {
         switch (code) {
             case SPAWN_CORE: Core.spawn(n, data); break;
+            case UPDATE: ui(on -> { if (n == 1) Newer.get(on); else if (n >= 2) Newer.looks(on, n == 2); else Newer.look(on, true); }); break;
             case NEAR: return Core.near(text(data));
             case TURN: Core.turn(text(data)); break;
             case PROBE_PEER: new Thread(() -> probe(n, text(data)), "peer").start(); break;
