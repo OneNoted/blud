@@ -186,17 +186,19 @@ priv fn allows(only: Only, g: Group) -> bool {
     }
 }
 
-priv fn starts(hay: [u8], k: u64) -> bool {
-    let c = hay[k - 1]
-    fuzzy.boundary_after_u8(c, hay[k]) > 0 || (c < 128 && !std.text.is_ascii_alnum(c))
+priv struct Scratch {
+    pos: Vec<u64> = []
+    older: Vec<u64> = []
+    old: Vec<u64> = []
+    now: Vec<u64> = []
 }
 
-priv fn near(at: Vec<u64>, hay: [u8], letters: u64) -> bool {
+priv fn near(at: Vec<u64>, hay: str, letters: u64) -> bool {
     let strays: u64 = 0
     for i in 0..at.len() {
         let k = at[i]
         let joined = (i > 0 && at[i - 1] + 1 == k) || (i + 1 < at.len() && k + 1 == at[i + 1])
-        if !joined && k > 0 && !starts(hay, k) {
+        if !joined && k > 0 && !starts_str(hay, k) {
             if i == 0 { return false }
             strays += 1
         }
@@ -204,14 +206,14 @@ priv fn near(at: Vec<u64>, hay: [u8], letters: u64) -> bool {
     strays == 0 || (strays == 1 && letters > 2)
 }
 
-priv fn find(mut m: fuzzy.Matcher, word: str, hay: str) -> Option<fuzzy.Match> {
-    let .Some(hit) = m.match_indices(word, hay) else { return .None }
-    if near(hit.positions, hay, word.len()) { return .Some(move hit) }
-    let slot = fuzzy.AnchorSlot.new(word, .Fold)
-    let .Some(span) = m.anchored_span(slot, hay, .Exact) else { return .None }
-    let positions: Vec<u64> = []
-    for k in span.start..span.end { positions.push(k) }
-    .Some(fuzzy.Match { score: m.anchored_score(slot, hay, .Exact) ?? 0, positions })
+priv fn find_into(mut m: fuzzy.Matcher, word: str, slot: fuzzy.AnchorSlot, hay: str, mut pos: Vec<u64>) -> bool {
+    pos.clear()
+    if m.match_indices_folded_into(word, hay, .Fold, mut pos).is_none() { return false }
+    if near(pos, hay, word.len()) { return true }
+    let .Some(span) = m.anchored_span(slot, hay, .Exact) else { return false }
+    pos.clear()
+    for k in span.start..span.end { pos.push(k) }
+    true
 }
 
 priv fn mark(mut into: Vec<u64>, more: Vec<u64>) {
@@ -219,76 +221,139 @@ priv fn mark(mut into: Vec<u64>, more: Vec<u64>) {
     into.sort()
 }
 
-priv fn slips(word: str, other: str) -> Option<u64> {
-    let (a, b) = (std.bytes.of_str(word), std.bytes.of_str(other))
-    let most: u64 = if a.len() >= 8 { 2 } else { 1 }
-    if a.len() < 4 || b.len() + most < a.len() || (a[0] != b[0] && (a.len() < 5 || b.len() < 2 || a[0] != b[1])) { return .None }
-    let wide = std.num.min(b.len(), a.len() + most)
-    let older: Vec<u64> = []
-    let old: Vec<u64> = [n for n in 0..wide + 1]
-    for i in 1..=a.len() {
-        let now: Vec<u64> = Vec.with_capacity(wide + 1)
-        now.push(i)
-        for j in 1..=wide {
-            let cost: u64 = if a[i - 1] == b[j - 1] { 0 } else { 1 }
-            let best = std.num.min(std.num.min(old[j] + 1, now[j - 1] + 1), old[j - 1] + cost)
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] { best = std.num.min(best, older[j - 2] + 1) }
-            now.push(best)
-        }
-        older = move old
-        old = move now
+priv fn mark_range(mut into: Vec<u64>, from: u64, to: u64) {
+    if into.is_empty() {
+        for k in from..to { into.push(k) }
+        return
     }
-    let (best, at) = (old[wide], wide)
-    for j in a.len() - most..=wide { if old[j] < best || (old[j] == best && j > at) {
-        best = old[j]
+    for k in from..to { if !into.contains(k) { into.push(k) } }
+    into.sort()
+}
+
+priv fn slips_range(word: str, hay: str, from: u64, to: u64, mut sc: Scratch) -> Option<u64> {
+    let alen = word.len()
+    let blen = to - from
+    let most: u64 = if alen >= 8 { 2 } else { 1 }
+    if alen < 4 || blen + most < alen { return .None }
+    let a0 = ascii_low(word.byte(0))
+    let b0 = ascii_low(hay.byte(from))
+    if a0 != b0 && (alen < 5 || blen < 2 || a0 != ascii_low(hay.byte(from + 1))) { return .None }
+    let wide = std.num.min(blen, alen + most)
+    sc.older.clear()
+    sc.old.clear()
+    for n in 0..=wide { sc.old.push(n) }
+    for i in 1..=alen {
+        sc.now.clear()
+        sc.now.push(i)
+        let ai = ascii_low(word.byte(i - 1))
+        let ap = if i > 1 { ascii_low(word.byte(i - 2)) } else { 0u8 }
+        let row_min = i
+        for j in 1..=wide {
+            let bj = ascii_low(hay.byte(from + j - 1))
+            let cost: u64 = if ai == bj { 0 } else { 1 }
+            let best = std.num.min(std.num.min(sc.old[j] + 1, sc.now[j - 1] + 1), sc.old[j - 1] + cost)
+            if i > 1 && j > 1 && ai == ascii_low(hay.byte(from + j - 2)) && ap == bj { best = std.num.min(best, sc.older[j - 2] + 1) }
+            sc.now.push(best)
+            if best < row_min { row_min = best }
+        }
+        if row_min > most { return .None }
+        std.mem.swap(mut sc.older, mut sc.old)
+        std.mem.swap(mut sc.old, mut sc.now)
+    }
+    let (best, at) = (sc.old[wide], wide)
+    for j in alen - most..=wide { if sc.old[j] < best || (sc.old[j] == best && j > at) {
+        best = sc.old[j]
         at = j
     } }
     if best <= most { .Some(at) } else { .None }
 }
 
-priv fn nearly(word: str, hay: str) -> Option<Vec<u64>> {
+priv fn nearly_span(word: str, hay: str, mut sc: Scratch) -> Option<(u64, u64)> {
     if word.len() < 4 || hay == "" { return .None }
-    let low = std.text.ascii_lower_str(hay)
-    let want = std.text.ascii_lower_str(word)
     let at: u64 = 0
-    while at < low.len() {
-        if !std.text.is_ascii_alnum(low.byte(at)) && low.byte(at) < 128 {
+    while at < hay.len() {
+        let b = hay.byte(at)
+        if !std.text.is_ascii_alnum(b) && b < 128 {
             at += 1
             continue
         }
-        let end = at
-        while end < low.len() && (std.text.is_ascii_alnum(low.byte(end)) || low.byte(end) >= 128) { end += 1 }
-        if slips(want, low[at..end]) is .Some(long) { return .Some([k for k in at..at + long]) }
+        let end = at + 1
+        while end < hay.len() && (std.text.is_ascii_alnum(hay.byte(end)) || hay.byte(end) >= 128) { end += 1 }
+        if slips_range(word, hay, at, end, mut sc) is .Some(long) { return .Some((at, at + long)) }
         at = end
     }
     .None
 }
 
-priv fn better(mut best: i64, mut row: Row, grade: i64, at: Vec<u64>, title: bool, why: str) {
-    if grade <= best { return }
-    best = grade
-    if title { mark(mut row.title, at) } else if why != "" { row.why = why.clone() } else { mark(mut row.place, at) }
+priv fn slips(word: str, other: str) -> Option<u64> {
+    let sc = Scratch {}
+    slips_range(word, other, 0, other.len(), mut sc)
 }
 
-priv fn judge(mut m: fuzzy.Matcher, words: Vec<str>, whole: str, e: Entry, mut row: Row) -> Option<(i64, i64)> {
+priv fn nearly(word: str, hay: str) -> Option<Vec<u64>> {
+    let sc = Scratch {}
+    let (from, to) = nearly_span(word, hay, mut sc)?
+    .Some([k for k in from..to])
+}
+
+priv fn judge(mut m: fuzzy.Matcher, words: Vec<str>, slots: Vec<fuzzy.AnchorSlot>, whole: str, skip_slips: bool, e: Entry, mut row: Row, mut sc: Scratch) -> Option<(i64, i64)> {
     if words.is_empty() { return .Some((0, 0)) }
     let sum: i64 = 0
     let least = WHOLE
-    for word in words {
+    let first_hit: Option<(i64, u64, u64)> = .None
+    for w in 0..words.len() {
+        let word = words[w]
         let best: i64 = 0
-        if spot(word, e.title) is .Some(hit) { better(mut best, mut row, hit.grade, hit.at, true, "") } else if find(mut m, word, e.title) is .Some(hit) { better(mut best, mut row, LETTERS, hit.positions, true, "") }
-        if best < HEAD && spot(word, e.place) is .Some(hit) { better(mut best, mut row, hit.grade * 7 / 10, hit.at, false, "") }
-        if best < INSIDE { for a in e.also { if spot(word, a.1) is .Some(hit) { better(mut best, mut row, hit.grade * 11 / 20, [], false, if a.0 == "" { a.1.clone() } else { "${a.0} ${a.1}" }) } } }
-        if best == 0 && find(mut m, word, e.place) is .Some(hit) { better(mut best, mut row, LETTERS / 2, hit.positions, false, "") }
-        if best == 0 && nearly(word, e.title) is .Some(at) { better(mut best, mut row, SLIP, at, true, "") }
-        if best == 0 && nearly(word, e.place) is .Some(at) { better(mut best, mut row, SLIP / 2, at, false, "") }
+        let hit_title = spot_span(word, e.title)
+        if w == 0 { first_hit = hit_title }
+        if hit_title is .Some(hit) {
+            best = hit.0
+            mark_range(mut row.title, hit.1, hit.2)
+        } else if find_into(mut m, word, slots[w], e.title, mut sc.pos) {
+            best = LETTERS
+            mark(mut row.title, sc.pos)
+        }
+        if best < HEAD && spot_span(word, e.place) is .Some(hit) {
+            let grade = hit.0 * 7 / 10
+            if grade > best {
+                best = grade
+                mark_range(mut row.place, hit.1, hit.2)
+            }
+        }
+        if best < INSIDE {
+            for a in e.also {
+                if spot_span(word, a.1) is .Some(hit) {
+                    let grade = hit.0 * 11 / 20
+                    if grade > best {
+                        best = grade
+                        row.why = if a.0 == "" { a.1.clone() } else { "${a.0} ${a.1}" }
+                    }
+                }
+            }
+        }
+        if best == 0 && !skip_slips {
+            if find_into(mut m, word, slots[w], e.place, mut sc.pos) {
+                best = LETTERS / 2
+                mark(mut row.place, sc.pos)
+            } else if nearly_span(word, e.title, mut sc) is .Some(span) {
+                best = SLIP
+                mark_range(mut row.title, span.0, span.1)
+            } else if nearly_span(word, e.place, mut sc) is .Some(span) {
+                best = SLIP / 2
+                mark_range(mut row.place, span.0, span.1)
+            }
+        }
         if best == 0 { return .None }
         sum += best
         least = std.num.min(least, best)
     }
     let score = sum / words.len().to_i64()
-    if words.len() > 1 && spot(whole, e.title) is .Some(_) { score += 12 }
-    if spot(whole, e.title) is .Some(hit) && !hit.at.is_empty() && hit.at[0] == 0 { score += if hit.grade == WHOLE && hit.at.len() == e.title.len() { 38 } else { 8 } }
+    if words.len() == 1 {
+        if first_hit is .Some(hit) && hit.1 < hit.2 && hit.1 == 0 { score += if hit.0 == WHOLE && hit.2 - hit.1 == e.title.len() { 38 } else { 8 } }
+    } else if spot_span(whole, e.title) is .Some(hit) {
+        score += 12
+        if hit.1 < hit.2 && hit.1 == 0 { score += if hit.0 == WHOLE && hit.2 - hit.1 == e.title.len() { 38 } else { 8 } }
+    }
     .Some((least, score))
 }
 
@@ -303,6 +368,8 @@ pub fn Palette.rank(mut p: Palette) {
     let words = if only is .All { blud.query.plain(rest) } else { std.text.split_whitespace(rest) }
     let whole = std.text.join(words, " ")
     let m = fuzzy.Matcher.new(.Insensitive)
+    let slots = [fuzzy.AnchorSlot.new(w, .Fold) for w in words]
+    let sc = Scratch {}
     let found: Vec<Row> = []
     let ranks: Vec<Rank> = []
     let tops: [i64; 8] = [-99, -99, -99, -99, -99, -99, -99, -99]
@@ -313,7 +380,7 @@ pub fn Palette.rank(mut p: Palette) {
         let e = p.entries[i]
         if !allows(only, e.group) || !p.keeps(e) || hides(e, !words.is_empty()) { continue }
         let row = Row { entry: i }
-        let .Some(got) = judge(mut m, words, whole, e, mut row) else { continue }
+        let .Some(got) = judge(mut m, words, slots, whole, words.len() == 1 && top >= HEAD * 7 / 10, e, mut row, mut sc) else { continue }
         let k = kind(e.group)
         tops[k] = std.num.max(tops[k], got.1 + leaning(e.group))
         top = std.num.max(top, got.0)
@@ -455,25 +522,38 @@ priv fn Palette.tip(mut p: Palette, n: u64) -> Act {
 pub fn narrow(mut s: blud.State) {
     if !s.palette.open { return }
     let q = s.palette.query.clone()
+    let changed = s.palette.entries.len() > s.palette.own
     s.palette.entries.truncate(s.palette.own)
-    s.palette.entries.retain { e => !e.id.starts_with("v:") }
+    while !s.palette.entries.is_empty() && s.palette.entries[s.palette.entries.len() - 1].id.starts_with("v:") {
+        let _ = s.palette.entries.try_pop()
+        changed = true
+    }
     let add: Vec<Entry> = []
     blud.ports.entries(s, mut add, q)
-    s.palette.entries.append_move(move add)
+    if !add.is_empty() {
+        s.palette.entries.append_move(move add)
+        changed = true
+    }
     s.palette.own = s.palette.entries.len()
     if q.trim().starts_with(">") || q.trim().starts_with("#") {
+        if s.palette.only.is_some() { changed = true }
         s.palette.only = .None
         s.palette.tips = []
-        return s.palette.rank()
+        if changed { s.palette.rank() }
+        return
     }
-    let sifts = [t.clone() for t in blud.query.read(q) if t.key != blud.query.Key.Any || t.not]
-    s.palette.only = if sifts.is_empty() { .None } else {
+    let sifts = if q.contains(":") || q.contains("-") { [t.clone() for t in blud.query.read(q) if t.key != blud.query.Key.Any || t.not] } else { [] }
+    if sifts.is_empty() {
+        if s.palette.only.is_some() { changed = true }
+        s.palette.only = .None
+    } else {
         let all: Set<str> = Set.new()
         for x in s.sessions { if x.listed() && blud.query.fits(s, x, sifts) { let _ = all.insert(x.id.clone()) } }
-        .Some(move all)
+        s.palette.only = .Some(move all)
+        changed = true
     }
-    s.palette.tips = if blud.query.writes(q) { blud.query.hints(s, q) } else { [] }
-    s.palette.rank()
+    s.palette.tips = if q.contains(":") && blud.query.writes(q) { blud.query.hints(s, q) } else { [] }
+    if changed { s.palette.rank() }
 }
 
 pub fn Palette.sift(mut p: Palette, c: Cut) -> Act {

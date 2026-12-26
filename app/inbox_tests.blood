@@ -327,3 +327,217 @@ test "sixty five projects and thirty six hundred sessions lay out without overla
     }
     assert shown(s, .Folder).len() > 20 && shown(s, .More).len() > 0 && s.inbox.ring.len() > 150 && s.inbox.items.len() < 400
 }
+
+priv fn row_of(s: blud.State, key: str) -> Item {
+    let i = s.inbox.items.find_index({ t => t.key == key }) ?? 0
+    s.inbox.items[i].clone()
+}
+
+test "reused earlier rows refresh when any session or environment fact changes" {
+    let now: i64 = 1_798_200_000_000
+    let s = blud.State { look: blud.look.Look.of(.Dark), w: 1600.0, h: 900.0, now }
+    s.projects = [blud.session.Project { id: "p1", title: "harbour api", folder: "/repo/api" }, blud.session.Project { id: "p2", title: "docs site", folder: "/repo/docs" }]
+    s.sessions = [
+        blud.session.Session { id: "s1", project: "p1", title: "Old title", instance: "codex", run: .Completed, created: now - 3 * blud.clock.HOUR, finished: now - 2 * blud.clock.HOUR, visited: now - blud.clock.HOUR, branch: "feat/one", worktree: "/repo/wt" }
+        blud.session.Session { id: "s2", project: "p1", title: "Other", instance: "codex", run: .Completed, created: now - 4 * blud.clock.HOUR, finished: now - 3 * blud.clock.HOUR, visited: now - blud.clock.HOUR }
+    ]
+    s.refresh()
+    assert row_of(s, "s1").title == "Old title" && blud.facts.spoken(row_of(s, "s1").facts).contains("harbour api") && blud.facts.spoken(row_of(s, "s1").facts).contains("feat/one")
+
+    s.sessions[0].title = "New title"
+    s.refresh()
+    assert row_of(s, "s1").title == "New title"
+
+    s.sessions[0].branch = "feat/two"
+    s.refresh()
+    assert blud.facts.spoken(row_of(s, "s1").facts).contains("feat/two")
+
+    s.sessions[0].pulls = [blud.repo.Pull { number: 42, state: "open", checks: "passing" }]
+    s.refresh()
+    assert blud.facts.spoken(row_of(s, "s1").facts).contains("42")
+
+    s.sessions[0].linked = [blud.refs.Work { issue: true, number: "ENG-9" }]
+    s.refresh()
+    assert blud.facts.spoken(row_of(s, "s1").facts).contains("ENG-9")
+
+    s.sessions[0].agents = 2
+    s.refresh()
+    assert blud.facts.spoken(row_of(s, "s1").facts).contains("2 agents")
+
+    s.projects[0].title = "renamed api"
+    s.refresh()
+    assert blud.facts.spoken(row_of(s, "s1").facts).contains("renamed api")
+
+    s.drafts.insert("s1", "hello")
+    s.refresh()
+    assert blud.facts.spoken(row_of(s, "s1").facts).contains("draft")
+    let _ = s.drafts.remove("s1")
+    s.refresh()
+    assert !blud.facts.spoken(row_of(s, "s1").facts).contains("draft")
+
+    s.sessions[0].pulls = []
+    s.sessions[0].linked = []
+    s.sessions[0].agents = 0
+    s.sessions[0].branch = ""
+    s.repos.insert("/repo/wt", blud.repo.Repo { git: true, added: 12, removed: 3 })
+    s.refresh()
+    assert blud.facts.spoken(row_of(s, "s1").facts).contains("+12")
+
+    s.sessions[0].run = .Interrupted
+    s.sessions[0].visited = 0
+    s.sessions[0].finished = now - 2 * blud.clock.DAY
+    s.refresh()
+    assert row_of(s, "s1").mark is .Stopped
+    s.pauses.insert("codex", true)
+    s.refresh()
+    assert row_of(s, "s1").mark is .Paused
+
+    let before_side = row_of(s, "s2").side.clone()
+    s.now += blud.clock.DAY
+    s.refresh()
+    assert row_of(s, "s2").side != before_side
+
+    s.scope = "p1"
+    s.refresh()
+    assert !blud.facts.spoken(row_of(s, "s1").facts).contains("renamed api")
+
+    s.scope = ""
+    s.sessions[0].project = "p2"
+    s.refresh()
+    assert row_of(s, "s1").icon == .Some(.Project("p2")) && blud.facts.spoken(row_of(s, "s1").facts).contains("docs site")
+
+    s.sessions.push(blud.session.Session { id: "s3", project: "p1", title: "Fresh row", instance: "codex", run: .Completed, created: now - 30 * blud.clock.MINUTE, finished: now - 10 * blud.clock.MINUTE, visited: 0 })
+    s.refresh()
+    assert row_of(s, "s3").kind is .New && row_of(s, "s3").said.is_empty()
+
+    s.peeks.results.push(blud.peek.Result { session: "s3", at: s.sessions[2].finished, words: "All checks pass." })
+    s.refresh()
+    assert row_of(s, "s3").said == ["All checks pass."]
+
+    s.sessions[2].run = .Failed
+    s.sessions[2].error = "Registry answered 503."
+    s.refresh()
+    assert row_of(s, "s3").said == ["Registry answered 503."]
+
+    s.sessions[2].error_class = "usage_limit"
+    s.sessions[2].resets_at = now + blud.clock.HOUR
+    s.sessions[2].goes_on = false
+    s.refresh()
+    assert row_of(s, "s3").mark is .Limited && row_of(s, "s3").said[0].starts_with("opens again")
+    s.sessions[2].goes_on = true
+    s.refresh()
+    assert row_of(s, "s3").said == ["goes on by itself then"]
+}
+
+const SCRAPS: [str; 9] = ["", "main", "fix/a", "work/a-longer-branch-name", "WWWW iii", "usage_limit", "codex", "Retry uploads after a server error", "claude"]
+const RUNS: [blud.session.Run; 8] = [.Idle, .Running, .Waiting, .Completed, .Interrupted, .Failed, .Cancelled, .RolledBack]
+
+priv fn posed(s: blud.State, n: u64) -> blud.session.Session {
+    let x = blud.session.Session { id: "posed$n", project: s.projects[0].id.clone(), title: "Posed $n", instance: "codex", run: .Completed, created: s.now - blud.clock.DAY, finished: s.now - blud.clock.HOUR }
+    match n {
+        0 => {}
+        1 => x.visited = s.now
+        2 => x.run = .Failed
+        3 => {
+            x.run = .Failed
+            x.error_class = "usage_limit"
+            x.resets_at = s.now + blud.clock.HOUR
+        }
+        4 => x.run = .Interrupted
+        5 => x.settled = true
+        _ => x.run = .Cancelled
+    }
+    x
+}
+
+priv fn jolt(mut s: blud.State, mut r: std.rand.Rng, i: u64, what: u64) {
+    let w = SCRAPS[r.below(SCRAPS.len())].clone()
+    let at = s.now - r.below(400).to_i64() * blud.clock.HOUR / 7
+    let on = r.below(2) == 0
+    let few = r.below(4)
+    match what {
+        0 => s.sessions[i].title = w
+        1 => s.sessions[i].branch = w
+        2 => s.sessions[i].worktree = w
+        3 => s.sessions[i].instance = w
+        4 => s.sessions[i].model = w
+        5 | 6 | 7 => s.sessions[i].run = RUNS[r.below(RUNS.len())]
+        8 => s.sessions[i].live = if on { .Some(RUNS[r.below(RUNS.len())]) } else { .None }
+        9 => s.sessions[i].created = at
+        10 => s.sessions[i].live_since = at
+        11 | 12 => s.sessions[i].finished = if few == 0 { 0 } else { at }
+        13 | 14 => s.sessions[i].visited = if on { s.now } else { at }
+        15 => s.sessions[i].settled_at = at
+        16 => s.sessions[i].settled = on
+        17 => s.sessions[i].snoozed_until = if on { s.now + blud.clock.HOUR } else { 0 }
+        18 => s.sessions[i].pinned_at = if on { at } else { 0 }
+        19 => s.sessions[i].archived_at = if few == 0 { at } else { 0 }
+        20 => s.sessions[i].resets_at = at
+        21 => s.sessions[i].quiet = on
+        22 => s.sessions[i].blocked = on
+        23 => s.sessions[i].held = on
+        24 => s.sessions[i].acts = few == 0
+        25 => s.sessions[i].plan_mode = on
+        26 => s.sessions[i].plan_ready = on
+        27 => s.sessions[i].guests = if few == 0 { 1 } else { 0 }
+        28 => s.sessions[i].agents = few
+        29 => s.sessions[i].error = w
+        30 => s.sessions[i].error_class = if on { "usage_limit" } else { "" }
+        31 => s.sessions[i].goes_on = on
+        32 => {
+            s.sessions[i].kin = if on { .Agent } else { .Own }
+            s.sessions[i].parent = if on { s.sessions[0].id.clone() } else { "" }
+        }
+        33 => s.sessions[i].linked = if on { [blud.refs.Work { issue: few > 0, number: "$few" }] } else { [] }
+        34 | 35 => s.sessions[i].pulls = [blud.repo.Pull { number: 7 + k, state: ["open", "merged", "closed", ""][few].clone(), checks: ["passing", "failing", "pending", ""][r.below(4)].clone(), draft: on } for k in 0..r.below(3)]
+        36 => s.sessions[i].chores = [blud.session.Chore { kind: if on { "subagent" } else { "command" } } for _ in 0..few]
+        37 => s.sessions[i].project = s.projects[r.below(s.projects.len())].id.clone()
+        38 => s.sessions[i].host = if on { "c1" } else { "" }
+        39 => { let k = r.below(s.projects.len()); s.projects[k].title = w }
+        40 => { let k = r.below(s.projects.len()); s.projects[k].folder = w }
+        41 => s.hosts = if on { [blud.hosts.Host { id: "", name: "here", here: true }, blud.hosts.Host { id: "c1", name: w, machine: if few > 1 { .Laptop } else { .Cloud } }] } else { [] }
+        42 => { if on { s.drafts.insert(s.sessions[i].id.clone(), w) } else { let _ = s.drafts.shift_remove(s.sessions[i].id) } }
+        43 => s.repos.insert(w, blud.repo.Repo { git: true, added: few, removed: r.below(3) })
+        44 => { if !s.offers.providers.is_empty() { let k = r.below(s.offers.providers.len()); s.offers.providers[k].driver = w } }
+        45 => s.pauses.insert(w, on)
+        46 | 47 => s.peeks.results.push(blud.peek.Result { session: s.sessions[i].id.clone(), at: s.sessions[i].finished, words: "It says $few of $w." })
+        48 => { let _ = s.desk.open(s.sessions[i].id) }
+        49 => s.now += few.to_i64() * 9 * blud.clock.HOUR
+        50 => s.offset = few.to_i64() * blud.clock.HOUR
+        51 => s.look.letters = [blud.type.Set.Even, .Inter, .Geist, .Atkinson][few]
+        52 => s.scope = if few == 0 { s.projects[0].id.clone() } else { "" }
+        53 => s.inbox.tab = [Tab.All, .All, .New, .Working][few]
+        54 => s.sidebar.by_project = few == 0
+        55 => toggled(mut s.sidebar.shelves, if on { "settled" } else { "snoozed" })
+        56 => { let x = s.sessions.try_remove(i); if move x is .Some(one) && on { s.sessions.push(move one) } }
+        _ => s.left_at = at
+    }
+}
+
+test "a list that keeps its rows is the list built anew, whatever changes" (seed: u64) {
+    let r = std.rand.seeded(seed + 77)
+    let s = blud.State { look: blud.look.Look.of(.Dark), w: 1500.0, h: 900.0 }
+    if seed % 2 == 1 {
+        s.hand.on = true
+        s.hand.list = 330.0
+    }
+    blud.demo.fill_heavy(mut s, true, 24)
+    for n in 0..58 * 7u64 {
+        if n % 7 == 0 { s.sidebar.shelves = ["settled", "snoozed"]; s.inbox.tab = .All; s.scope = "" }
+        s.sessions.retain { x => !x.id.starts_with("posed") }
+        for k in 0..7u64 { s.sessions.push(posed(s, k)) }
+        s.refresh()
+        jolt(mut s, mut r, s.sessions.len() - 1 - n % 7, n / 7)
+        s.scene.now += 1_000_000_000
+        let (was, ring, turns) = (s.inbox.items.clone(), s.inbox.ring.clone(), s.inbox.turns)
+        s.refresh()
+        let all = s.inbox.items.clone()
+        let moved = all.len() != was.len() || !stands_still(seats_before(all, was)) || ring != s.inbox.ring
+        assert (s.inbox.turns > turns) == moved
+        let (tall, places, order) = (s.inbox.tall, s.inbox.places.clone(), s.inbox.ring.clone())
+        s.inbox.row_sigs = []
+        s.recount()
+        for k in 0..std.num.min(all.len(), s.inbox.items.len()) { assert all[k] == s.inbox.items[k] }
+        assert all.len() == s.inbox.items.len() && tall == s.inbox.tall && places == s.inbox.places && order == s.inbox.ring
+    }
+}

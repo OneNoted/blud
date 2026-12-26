@@ -41,6 +41,7 @@ public final class Newer extends BroadcastReceiver {
     private static final long REST = 4 * 3_600_000L;
     private static final ExecutorService hands = Executors.newSingleThreadExecutor();
     private static volatile boolean busy, waits;
+    private static Intent asks;
 
     private static SharedPreferences kept(Context on) { return on.getSharedPreferences("newer", 0); }
 
@@ -54,6 +55,7 @@ public final class Newer extends BroadcastReceiver {
 
     static void look(Context on, boolean asked) {
         say("mine", String.valueOf(own(on).versionName));
+        if (busy) return;
         SharedPreferences had = kept(on);
         String known = had.getString("said", "");
         if (!known.isEmpty()) tell(on, known, false);
@@ -61,15 +63,19 @@ public final class Newer extends BroadcastReceiver {
         if (asked) say("looking");
         hands.execute(() -> {
             try {
-                String said = new String(read(on.getString(R.string.newer) + "latest.json"), StandardCharsets.UTF_8);
-                new JSONObject(said).getInt("code");
-                had.edit().putString("said", said).putLong("at", System.currentTimeMillis()).apply();
-                tell(on, said, asked);
+                tell(on, news(on), asked);
             } catch (IOException | JSONException | RuntimeException bad) {
                 Report.add("no news of a newer version: " + bad.getClass().getSimpleName());
                 if (asked) say("missed");
             }
         });
+    }
+
+    private static String news(Context on) throws IOException, JSONException {
+        String said = new String(read(on.getString(R.string.newer) + "latest.json"), StandardCharsets.UTF_8);
+        new JSONObject(said).getInt("code");
+        kept(on).edit().putString("said", said).putLong("at", System.currentTimeMillis()).apply();
+        return said;
     }
 
     static void looks(Context on, boolean yes) {
@@ -125,14 +131,23 @@ public final class Newer extends BroadcastReceiver {
         say("got", "0");
         Context all = on.getApplicationContext();
         hands.execute(() -> {
-            try { install(all, fetch(all)); } catch (IOException | JSONException | RuntimeException | NoSuchAlgorithmException bad) {
+            try {
+                tell(all, news(all), false);
+                say("got", "0");
+                install(all, fetch(all));
+            } catch (IOException | JSONException | RuntimeException | NoSuchAlgorithmException bad) {
+                busy = false;
                 Report.add("the update failed: " + bad.getClass().getSimpleName() + " " + String.valueOf(bad.getMessage()).replaceAll("https?://\\S+", "address"));
                 say("failed", bad instanceof SecurityException ? "that file is not a blud signed with the same key, so it was thrown away" : "the download broke off. try again");
-            } finally { busy = false; }
+            }
         });
     }
 
     static void back(MainActivity on) {
+        if (asks != null) {
+            on.startActivity(asks);
+            asks = null;
+        }
         if (!waits) return;
         waits = false;
         if (Build.VERSION.SDK_INT < 26 || on.getPackageManager().canRequestPackageInstalls()) get(on);
@@ -212,10 +227,14 @@ public final class Newer extends BroadcastReceiver {
             return;
         }
         if (!ANSWER.equals(said.getAction())) return;
+        busy = false;
         int how = said.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         if (how == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            Intent asks = said.getParcelableExtra(Intent.EXTRA_INTENT);
-            if (asks != null) on.startActivity(asks.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            Intent ask = said.getParcelableExtra(Intent.EXTRA_INTENT);
+            if (ask != null) {
+                ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (Core.seen) on.startActivity(ask); else asks = ask;
+            }
             say("confirm");
         } else if (how != PackageInstaller.STATUS_SUCCESS) {
             Report.add("the installer said no, " + how);
