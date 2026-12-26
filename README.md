@@ -75,7 +75,7 @@ Just looking? `BLUD_DEMO=1 blud` opens it with made-up sessions and doesn't need
 <details>
 <summary>Build it yourself</summary>
 
-You need [Blood](https://blood-lang.org) 0.0.23, Rust's Cargo, Clang 19 or newer, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig.
+You need the latest [Blood](https://blood-lang.org), Rust's Cargo, Clang 19 or newer, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig.
 
 ```sh
 git clone https://github.com/OneNoted/blud

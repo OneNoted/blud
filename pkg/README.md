@@ -1,8 +1,10 @@
 # Vendored Blood packages
 
-`abi` and `ui` come from [Blood v0.0.22](https://github.com/anomalyco/blood/tree/v0.0.22/pkg) under the MIT license in `LICENSE`. Tests, examples and the hosts blud doesn't use are left out.
+`ui` comes from [Blood v0.0.22](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/ui) under the MIT license in `LICENSE`. Tests, examples, theme banks and the hosts blud doesn't use are left out.
 
-They live here because the compiler turns off inline assembly in fetched packages, and `ui` needs it to link its Linux libraries. Having the source here also lets blud fix gaps in the Linux host.
+It lives here because the compiler turns off inline assembly in fetched packages, and `ui` needs it to link its Linux libraries ([#229](https://github.com/anomalyco/blood/issues/229)). Having the source here also lets blud fix gaps in the Linux host.
+
+`ui/tokens`, `ui/authority`, `ui/doc` and `ui/handoff` are unchanged and come from [v0.0.24](https://github.com/anomalyco/blood/tree/v0.0.24/pkg/ui). They have to stay beside `ui`, because a package that owns `ui.` may not share it with a fetched one.
 
 ## Changes made here
 
@@ -54,4 +56,4 @@ Carry these over when updating to a newer Blood release, unless it already has t
 
 ## Terminal
 
-`vt` comes from [Blood v0.0.23](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/vt) under the same MIT license. Its runtime sources are unchanged. The workspace manifest leaves out tests and uses the local `ui.tokens`. Fetching `vt` directly also fetches `ui.tokens`, whose namespace conflicts with the vendored `ui`.
+`vt` comes from [Blood v0.0.24](https://github.com/anomalyco/blood/tree/v0.0.24/pkg/vt) under the same MIT license. Its runtime sources are unchanged. The manifest here leaves out tests and uses the local `ui.tokens`. Fetching `vt` would also fetch `ui.tokens`, whose names the copied `ui` already owns.

@@ -1,6 +1,6 @@
 # Working on blud
 
-One page on where things are, what an edit costs, and what to run. Times are from a 32-thread machine with Blood 0.0.23.
+One page on where things are, what an edit costs, and what to run. Times are from a 32-thread machine.
 
 ## Run this
 
@@ -17,7 +17,6 @@ One page on where things are, what an edit costs, and what to run. Times are fro
 - Set `BLOOD_CC="$PWD/vendor/wgpu/bin/clang"` once in your shell and leave it alone. A changed value throws away remembered test results.
 - `--slot near` keeps the quick check in a store of its own. It sees the files you name and what they use, not who uses them, so finish with a plain `blood check`.
 - Run the slow ones side by side: `blood check & tools/preview/look.sh SCRIPT OUTDIR && wait $!`. After a new field that takes 34 s instead of 62.
-- Let a `blood check` finish. With Blood 0.0.23, stopping one, also with `timeout`, makes every later test by file refuse with `cannot locate retired K2 definitions` ([#5311](https://github.com/anomalyco/blood/issues/5311)). A plain `blood check` that finishes repairs it.
 - Without `--slot near`, always run plain `blood check`. `blood check app` keeps its own results, and going back and forth between the two costs 5 to 10 seconds each time.
 - Test by file. A new `-k` name builds a test program of its own, which takes longer than all tests of `app` together.
 - One `blood test` for each checkout at a time. A second one cancels the first.
@@ -66,6 +65,10 @@ Read with `blood map 'app/usage.blood'` and `blood show blud.usage.page` before 
 2. One field in `State` and one variant in `Msg` (`app/state.blood`), one arm in `app/act.blood`.
 3. On the phone one variant in `Page` or `Over` (`android/phone.blood`), and its arms in `android/draw.blood` and `android/act.blood`.
 4. An entry in search: `State.entries` in `app/act.blood`, and `ORDERS` in `android/find.blood`.
+
+## Blood's version
+
+No version is fixed anywhere. Builds use the newest Blood, `blood update` gets it, and `blood pkg update` brings its packages along. When a new release refuses something, fix that in a commit of its own.
 
 ## Text and fonts
 
