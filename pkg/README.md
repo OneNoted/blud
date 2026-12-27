@@ -53,6 +53,7 @@ Carry these over when updating to a newer Blood release, unless it already has t
 | `ui/gpu/paint_rect.blood`, `gpu/encode.blood`, `slab/slab.blood` | `View.paint_lights` names the group whose marks `Window.repaint` may replace. Before, it took the last painted group, whatever that was |
 | `ui/linux/shell_linux.c` | A new interface scale keeps the window's size and tells the app how much room is left |
 | `ui/android/editor.blood`, `ui/android/java/.../BloodEditor.java` | Pieces of text can be marked and drawn as one tag, removed with one press, and the field reports its own height |
+| `ui/inspect/said.blood` | `ui.hear` draws a view without a window and gives back every painted word with its place, so tests can find text over text |
 
 ## Terminal
 

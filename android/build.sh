@@ -36,6 +36,8 @@ cp assets/plates/plates.js "$out/work/assets/plates/"
 
 cd "$out/work"
 cp -r "$here/res" res
+mkdir -p res/raw
+cp "$root"/assets/sounds/*.wav res/raw/
 [ -z "${BLUD_NEWER:-}" ] || sed -i "s#https://github.com/OneNoted/blud/releases/latest/download/#$BLUD_NEWER#" res/values/values.xml
 "$tools/aapt2" compile --dir res -o res.zip
 sed "s/io\.github\.onenoted\.blud\.attic/$id.attic/" "$here/AndroidManifest.xml" > AndroidManifest.xml

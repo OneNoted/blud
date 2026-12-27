@@ -1,32 +1,41 @@
 namespace droid.bell
 
-pub const ONE_LINE: u64 = 46
-const MOST_WORDS: u64 = 400
-const MOST_DONE: u64 = 5
-const NOTICED: i64 = 10_000
 const MOST_MISSES: u64 = 3
 
-@derive(Eq, Show)
-pub struct Need {
+@derive(Eq, Show, std.Json)
+pub struct Event {
+    pub key: str
     pub session: str
-    pub request: str = ""
+    pub kind: str
+    pub at: i64
     pub title: str = ""
     pub place: str = ""
+    pub run: str = ""
+    pub request: str = ""
     pub says: str = ""
-    pub words: str = ""
-    pub buttons: bool = false
     pub known: bool = false
-    pub sending: bool = false
-    pub at: i64 = 0
+    pub read: bool = false
+    pub answers: blud.tell.Answers = blud.tell.Answers {}
+    pub guess: str = ""
+    pub command: str = ""
+    pub status: str = ""
+    pub settled: bool = false
 }
 
-@derive(Eq, Show)
-pub struct Done { pub session: str, pub title: str = "", pub place: str = "", pub says: str = "" }
+@derive(Eq, std.Json)
+priv struct Mark {
+    session: str
+    run: str = ""
+    finished: i64 = 0
+    request: str = ""
+    working: bool = false
+    last_need: str = ""
+    last_end: str = ""
+}
 
-@derive(Eq, Show)
-priv struct Text { words: str = "", buttons: bool = false }
+@derive(std.Json)
+priv struct Journal { since: i64, marks: Vec<Mark>, events: Vec<Event> }
 
-@derive(Eq, Show)
 priv struct Given { session: str, yes: bool, over: bool }
 
 pub struct Sight {
@@ -45,23 +54,42 @@ pub struct Sight {
 
 pub struct Bell {
     pub rings: bool = false
-    pub seen: bool = true
+    pub dirty: bool = false
+    pub events: Vec<Event> = []
+    priv since: i64 = 0
+    priv visible: str = ""
+    priv changed: bool = false
     priv sessions: Map<str, blud.session.Session> = Map.new()
     priv projects: Map<str, str> = Map.new()
-    priv texts: Map<str, Text> = Map.new()
+    priv marks: Map<str, Mark> = Map.new()
     priv given: Map<str, Given> = Map.new()
     priv misses: Map<str, u64> = Map.new()
-    priv done: Vec<Done> = []
-    priv known: Set<str> = Set.new()
 }
 
 pub fn Bell.new() -> Bell { Bell {} }
 
-priv fn waits(x: blud.session.Session, now: i64) -> bool { x.listed() && !x.settled && !x.asleep(now) && x.state() is .Needs(_) }
+pub fn Bell.save(b: Bell) -> str {
+    std.json.encode(Journal { since: b.since, marks: [m.clone() for m in b.marks.values_view()], events: b.events.clone() })
+}
 
-priv fn works(x: blud.session.Session, now: i64) -> bool { x.listed() && !x.settled && !x.asleep(now) && x.state() is .Working }
+pub fn Bell.restore(mut b: Bell, text: str) {
+    let .Ok(j) = try std.json.decode<Journal>(text) else { return }
+    b.since = j.since
+    b.events = j.events.clone()
+    for m in j.marks { b.marks.insert(m.session.clone(), m.clone()) }
+}
 
-priv fn goes_on(x: blud.session.Session, now: i64) -> bool { x.listed() && !x.settled && !x.asleep(now) && x.state() is .Working | .Held | .Needs(_) }
+pub fn Bell.start(mut b: Bell, since: i64) {
+    b.rings = since > 0
+    if !b.rings { return }
+    if b.since != since {
+        b.since = since
+        b.marks.clear()
+        b.events.clear()
+        b.dirty = true
+    }
+    b.changed = true
+}
 
 pub fn Bell.updated(b: Bell, id: str) -> i64 { if b.sessions.get_view_str(id) is .Some(x) { x.updated } else { 0 } }
 
@@ -70,139 +98,171 @@ pub fn Bell.request(b: Bell, id: str) -> str { if b.sessions.get_view_str(id) is
 pub fn Bell.place(b: Bell, project: str) -> str { b.projects.get_cloned_str(project) ?? "" }
 
 pub fn Bell.hear(mut b: Bell, reset: bool, sessions: Vec<blud.session.Session>, projects: Vec<blud.session.Project>, gone: Vec<str>, now: i64) {
-    for p in projects { b.projects.insert(p.id.clone(), p.title.clone()) }
     if reset {
-        let fresh: Map<str, blud.session.Session> = Map.new()
-        for x in sessions { fresh.insert(x.id.clone(), x.clone()) }
-        let old = std.mem.replace(mut b.sessions, fresh.clone())
-        for x in old.values_view() { if !b.seen && fresh.get_view_str(x.id) is .Some(y) && goes_on(x, now) { b.ended(y.to_owned(), now) } }
-        return
+        b.sessions.clear()
+        b.projects.clear()
     }
-    for x in sessions {
-        let had = b.sessions.get_view_str(x.id) is .Some(old) && goes_on(old, now)
-        b.sessions.insert(x.id.clone(), x.clone())
-        if had && !b.seen { b.ended(x, now) }
-        if x.state() is .Seen | .Working { b.done.retain { d => d.session != x.id } }
-    }
+    for p in projects { b.projects.insert(p.id.clone(), p.title.clone()) }
+    for x in sessions { b.sessions.insert(x.id.clone(), x.clone()) }
     for id in gone { let _ = b.sessions.remove(id) }
+    b.changed = true
 }
 
-priv fn Bell.ended(mut b: Bell, x: blud.session.Session, now: i64) {
-    if goes_on(x, now) || !x.listed() { return }
-    let says = match x.state() {
-        .Failed => if x.error == "" { "failed" } else { "failed. ${blud.start.first(x.error)}" }
-        .Limited => "stopped at a usage limit"
-        .Fresh => "finished"
-        _ => return
-    }
-    b.tell_of(x.id, says)
-}
-
-priv fn Bell.tell_of(mut b: Bell, id: str, says: str) {
-    let .Some(x) = b.sessions.get_cloned_str(id) else { return }
-    b.done.retain { d => d.session != id }
-    b.done.push(Done { session: id.clone(), title: x.title.clone(), place: b.place(x.project), says: says.clone() })
-    if b.done.len() > MOST_DONE { let _ = b.done.try_remove(0) }
-}
-
-priv fn Need.key(n: Need) -> str { "${n.session} ${n.request}" }
-
-pub fn Bell.look(mut b: Bell, seen: bool, now: i64) {
-    if b.seen && !seen {
-        b.known.clear()
-        for n in b.needs(now) { if n.at + NOTICED <= now { b.known.insert(n.key()) } }
-    }
-    b.seen = seen
-    if seen { b.done.clear() }
+priv fn works(x: blud.session.Session, now: i64) -> bool {
+    x.listed() && !x.settled && !x.asleep(now) && !(x.mine() is .Needs(_)) && (x.busy() || x.agents > 0 || x.blocked)
 }
 
 pub fn Bell.working(b: Bell, now: i64) -> Vec<str> { [x.title.clone() for x in b.sessions.values_view() if works(x, now)] }
 
-pub fn Bell.needs(b: Bell, now: i64) -> Vec<Need> {
-    let out: Vec<Need> = []
+priv fn label(x: blud.session.Session) -> str {
+    if x.own() is .Some(a) {
+        return if a.only { "needs you" } else if a.kind == "user_input" { "asks something" } else { "needs approval" }
+    }
+    match x.mine() {
+        .Failed => if x.error == "" { "failed" } else { "failed. ${blud.peek.first_sentence(blud.plain.fault(x.error))}" }
+        .Limited => "stopped at a usage limit"
+        .Fresh => "finished"
+        _ => "needs you"
+    }
+}
+
+priv fn current(x: blud.session.Session, now: i64) -> Mark {
+    let request = if x.own() is .Some(a) { a.id.clone() } else if x.mine() is .Needs(_) { "at${x.finished} ${x.run_id}" } else { "" }
+    Mark { session: x.id.clone(), run: x.run_id.clone(), finished: x.finished, request, working: works(x, now) }
+}
+
+priv fn event(x: blud.session.Session, m: Mark, old: Mark, since: i64, now: i64) -> Option<Event> {
+    let kind = blud.tell.kind(x, now)
+    if kind == "" { return .None }
+    let need = kind == "needs"
+    let request = if x.own() is .Some(a) { a.id.clone() } else { "" }
+    let at = if need && x.own() is .Some(a) { a.at } else if x.finished > 0 { x.finished } else { x.updated }
+    if need {
+        if old.last_need == m.request || (at > 0 && at < since - 12 * blud.clock.HOUR) { return .None }
+    } else {
+        if old.finished > m.finished || old.last_end == "${m.run} ${m.finished}" { return .None }
+        if at < since && !old.working && old.request == "" { return .None }
+    }
+    let stamp = if need { m.request.clone() } else { "${m.run} ${m.finished}" }
+    .Some(Event { key: "$kind ${x.id} $stamp", kind, session: x.id.clone(), at, title: x.title.clone(), run: x.run_id.clone(), request, says: label(x) })
+}
+
+pub fn Bell.reconcile(mut b: Bell, now: i64) {
+    if !b.rings || !b.changed { return }
+    b.changed = false
+    let next: Map<str, Mark> = Map.new()
+    let before = b.events.len()
+    let previous = std.mem.take(mut b.events)
+    previous.retain { e =>
+        if e.command != "" { return !e.settled || now < e.at + 86_400_000 }
+        let .Some(x) = b.sessions.get_view_str(e.session) else { return false }
+        if !x.listed() || x.settled || x.asleep(now) { return false }
+        if e.kind == "needs" { return blud.tell.kind(x, now) == "needs" && (e.request == "" || x.own() is .Some(a) && a.id == e.request) }
+        x.visited < e.at && (!e.known || (x.run_id == e.run && !works(x, now)))
+    }
+    b.events = move previous
+    if before != b.events.len() { b.dirty = true }
     for x in b.sessions.values_view() {
-        if !waits(x, now) { continue }
-        let n = Need { session: x.id.clone(), title: x.title.clone(), place: b.place(x.project), says: "needs you" }
-        if x.own() is .Some(a) {
-            n.request = a.id.clone()
-            n.at = a.at
-            n.says = if a.only { "needs you" } else if a.kind == "user_input" { "asks something" } else { "needs approval" }
-            if b.given.get_cloned_str(a.id) is .Some(g) {
-                if g.over { continue }
-                n.sending = true
-            } else if b.texts.get_view_str(a.id) is .Some(t) {
-                n.words = t.words.clone()
-                n.buttons = t.buttons
+        if !x.listed() { continue }
+        let m = current(x, now)
+        let old = b.marks.get_cloned_str(x.id) ?? Mark { session: "" }
+        m.last_need = old.last_need.clone()
+        m.last_end = old.last_end.clone()
+        let kind = blud.tell.kind(x, now)
+        if kind == "needs" { m.last_need = m.request.clone() }
+        else if kind != "" && m.finished >= old.finished { m.last_end = "${m.run} ${m.finished}" }
+        if m != old {
+            b.dirty = true
+            if x.id != b.visible && event(x, m, old, b.since, now) is .Some(e) && !b.events.any({ n => n.key == e.key }) {
+                e.place = b.place(x.project)
+                b.events.push(e.clone())
             }
-        } else if x.kid is .Some(a) {
-            n.at = a.at
-            n.says = if x.kid_name == "" { "an agent needs you" } else { "${x.kid_name} needs you" }
         }
-        n.known = b.known.contains(n.key())
-        out.push(n)
+        next.insert(x.id.clone(), move m)
     }
-    for request in b.given.keys_view() {
-        let .Some(g) = b.given.get_cloned_str(request) else { continue }
-        if g.over || out.any({ n => n.request == request }) { continue }
-        let n = Need { session: g.session.clone(), request: request.clone(), says: "needs approval", sending: true }
-        if b.sessions.get_view_str(g.session) is .Some(x) {
-            n.title = x.title.clone()
-            n.place = b.place(x.project)
-        }
-        out.push(n)
+    if next.len() != b.marks.len() { b.dirty = true }
+    b.marks = move next
+}
+
+pub fn Bell.look(mut b: Bell, session: str) {
+    b.visible = session.clone()
+    let n = b.events.len()
+    b.events.retain { e => e.session != session }
+    if n != b.events.len() { b.dirty = true }
+}
+
+pub fn Bell.receipt(mut b: Bell, key: str, dismiss: bool = false) {
+    if dismiss {
+        let n = b.events.len()
+        b.events.retain { e => e.key != key }
+        if n != b.events.len() { b.dirty = true }
+        return
     }
-    out.sort_by { p, q => q.at.cmp(p.at) }
+    for e in mut b.events {
+        if e.key == key && !e.known { e.known = true; b.dirty = true }
+    }
+}
+
+priv fn Bell.waiting(b: Bell, e: Event) -> bool {
+    if e.kind == "needs" || e.command != "" { return false }
+    let .Some(x) = b.sessions.get_view_str(e.session) else { return false }
+    x.run_id == e.run && x.finished == e.at && (x.agents > 0 || x.held || x.blocked)
+}
+
+pub fn Bell.unread(b: Bell) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !b.rings { return out }
+    for e in b.events {
+        if e.read || e.known || e.command != "" || b.given.contains(e.request) || b.waiting(e) { continue }
+        out.push((e.session.clone(), e.key.clone()))
+        if out.len() == 4 { break }
+    }
     out
 }
 
-pub fn Bell.unread(b: Bell, now: i64) -> Vec<(str, str)> {
-    if b.seen || !b.rings { return [] }
-    [(n.session.clone(), n.request.clone()) for n in b.needs(now) if n.request != "" && !n.known && !b.texts.contains(n.request) && !b.given.contains(n.request)]
+pub fn Bell.missed(mut b: Bell, key: str) {
+    let n = (b.misses.get_cloned_str(key) ?? 0) + 1
+    b.misses.insert(key.clone(), n)
+    if n >= MOST_MISSES { b.learn(key, "{}") }
 }
 
-priv fn plain(a: blud.thread.Ask, by: blud.type.Set) -> Text {
-    let (words, hidden) = blud.sheet.open_up(if a.text.trim() == "" { a.reason } else { a.text })
-    let all = words.trim()
-    let line = !all.contains("\n") && blud.type.cells(all, by) <= ONE_LINE
-    let warns = a.choices.any { c => c.warning != "" }
-    let may = a.can is .Live && a.questions.is_empty() && a.hooks.is_empty() && a.choices.any({ c => c.decision == "accept" }) && a.choices.any({ c => c.decision == "decline" })
-    let cut = if all.len() > MOST_WORDS { "${all[..all.floor_char_boundary(MOST_WORDS)]} and more" } else { all.clone() }
-    let why = if a.text.trim() == "" || a.reason.trim() == "" || a.reason == a.text { "" } else { "\n${blud.sheet.open_up(blud.start.first(a.reason)).0}" }
-    Text { words: "$cut$why", buttons: may && line && all != "" && !hidden && !warns }
-}
-
-priv fn asked(a: blud.thread.Ask, by: blud.type.Set) -> Text {
-    if a.questions.is_empty() { return plain(a, by) }
-    let words = a.questions[0].text.clone()
-    if words == "" { words = a.questions[0].head.clone() }
-    Text { words: blud.sheet.open_up(words).0 }
-}
-
-pub fn Bell.missed(mut b: Bell, request: str) {
-    let n = (b.misses.get_cloned_str(request) ?? 0) + 1
-    b.misses.insert(request.clone(), n)
-    if n >= MOST_MISSES { b.texts.insert(request.clone(), Text {}) }
-}
-
-pub fn Bell.learn(mut b: Bell, request: str, value: str) {
-    b.texts.insert(request.clone(), Text {})
+pub fn Bell.learn(mut b: Bell, key: str, value: str) {
+    let .Some(i) = b.events.find_index({ e => e.key == key }) else { return }
+    b.dirty = true
+    b.events[i].read = true
     let read = try blud.thread.decode(std.json.Cursor.new("{\"kind\":\"snapshot\",\"snapshotSequence\":1,\"projection\":$value}"))
     let .Ok(.Some(e)) = move read else { return }
-    let d = blud.thread.Digest.new()
-    d.apply(move e)
-    for a in d.gist().asks { if a.id == request { b.texts.insert(request.clone(), asked(a, .Even)) } }
+    let t = blud.thread.Thread.new(b.events[i].session)
+    let _ = t.apply(move e)
+    let g = t.gist()
+    for id in t.cards {
+        if (b.events[i].request == "" || b.events[i].request == id) && t.find(id) is .Some(r) && !r.card.is_empty() && r.card[0].kind is .Secret && r.card[0].open {
+            b.events[i].says = "needs a secret"
+            b.events[i].answers = blud.tell.Answers { words: "open the session to enter it" }
+            return
+        }
+    }
+    let a = blud.tell.Answers { words: blud.tell.sentence(g.last) }
+    for q in g.asks { if q.id == b.events[i].request { a = blud.tell.answers(q, .Even) } }
+    b.events[i].answers = move a
 }
 
 pub fn Bell.gave(mut b: Bell, request: str, session: str, state: line.outbox.State, yes: bool, name: str) {
-    let sent = b.given.get_view_str(request) is .Some(g) && !g.over
-    match state {
-        .Done => b.given.insert(request.clone(), Given { session: session.clone(), yes, over: true })
-        .Refused(why) => {
-            if sent && !b.seen { b.tell_of(session, too_late(yes, why, name)) }
-            b.given.insert(request.clone(), Given { session: session.clone(), yes, over: true })
+    let over = state is .Done | .Refused(_) | .Held(_)
+    if state is .Refused(why) && b.given.get_view_str(request) is .Some(g) && !g.over && !b.events.any({ e => e.request == request && e.command != "" }) {
+        for e in mut b.events {
+            if e.request == request {
+                e.status = too_late(yes, why, name)
+                e.command = request.clone()
+                e.settled = true
+                e.kind = "failed"
+            }
         }
-        .Held(_) => { let _ = b.given.remove(request) }
-        _ => b.given.insert(request.clone(), Given { session: session.clone(), yes, over: false })
+    }
+    b.given.insert(request.clone(), Given { session: session.clone(), yes, over })
+    if over {
+        b.events.retain { e => e.request != request || e.command != "" }
+        b.dirty = true
     }
 }
 
@@ -216,12 +276,15 @@ priv fn on_its_way(yes: bool, s: Sight) -> str {
     if s.live { "sending your $what" } else { "your $what waits for ${s.name}" }
 }
 
+pub fn Bell.needs(b: Bell, now: i64) -> Vec<str> {
+    [x.title.clone() for x in b.sessions.values_view() if blud.tell.kind(x, now) == "needs"]
+}
+
 pub fn Bell.write(b: Bell, now: i64, s: Sight) -> str {
     let w = std.json.Writer.new()
     let working = b.working(now)
     w.object { mut w =>
         w.field_str("name", s.name)
-        w.field_bool("seen", b.seen)
         w.field_bool("live", s.live)
         w.field_bool("fresh", s.fresh)
         w.field_bool("holds", s.holds)
@@ -234,33 +297,127 @@ pub fn Bell.write(b: Bell, now: i64, s: Sight) -> str {
         w.field_u64("unsent", s.unsent)
         w.field_u64("working", working.len())
         w.field_str("titles", std.text.join(if working.len() > 4 { working.slice(0, 4) } else { working }, ", "))
-        w.field_array("needs") { mut w =>
-            for n in b.needs(now) {
-                let yes = b.given.get_view_str(n.request) is .Some(g) && g.yes
-                w.object { mut w =>
-                    w.field_str("session", n.session)
-                    w.field_str("request", n.request)
-                    w.field_str("title", n.title)
-                    w.field_str("place", n.place)
-                    w.field_str("says", n.says)
-                    w.field_str("words", if n.sending { on_its_way(yes, s) } else { n.words })
-                    w.field_bool("buttons", n.buttons)
-                    w.field_bool("known", n.known)
-                    w.field_bool("sending", n.sending)
-                    w.field_i64("at", n.at)
+        for group in ["needs", "done"] {
+            w.field_array(group) { mut w =>
+                for e in b.events {
+                    if (group == "needs") != (e.kind == "needs") || !b.rings || b.waiting(e) { continue }
+                    if b.given.contains(e.request) && e.command == "" { continue }
+                    let _ = try w.raw(std.json.encode(e))
                 }
-            }
-        }
-        w.field_array("done") { mut w =>
-            for d in b.done {
-                w.object { mut w =>
-                    w.field_str("session", d.session)
-                    w.field_str("title", d.title)
-                    w.field_str("place", d.place)
-                    w.field_str("says", d.says)
+                if group == "needs" {
+                    for request in b.given.keys_view() {
+                        let .Some(g) = b.given.get_cloned_str(request) else { continue }
+                        if g.over || b.events.any({ e => e.request == request && e.command != "" }) { continue }
+                        w.object { mut w =>
+                            w.field_str("session", g.session)
+                            w.field_str("title", if b.sessions.get_view_str(g.session) is .Some(x) { x.title } else { "" })
+                            w.field_str("request", request)
+                            w.field_bool("sending", true)
+                            w.field_str("words", on_its_way(g.yes, s))
+                        }
+                    }
                 }
             }
         }
     }
     w.finish()
+}
+
+pub fn Bell.suggest(mut b: Bell, key: str, item: str) {
+    let c = std.json.Cursor.new(item)
+    let run = c.str_or("runId", "") ?? ""
+    let text = (c.str_or("text", "") ?? "").trim()
+    if run == "" || text == "" { return }
+    for e in mut b.events {
+        if e.key == key && e.run == run && e.kind == "finished" {
+            e.guess = text.clone()
+            b.dirty = true
+        }
+    }
+}
+
+priv fn written(a: blud.tell.Answers, text: str) -> Option<Vec<blud.commands.Answer>> {
+    let lines: Vec<str> = if a.prompts.len() == 1 { [text.clone()] } else { text.split("\n") }
+    if lines.len() != a.prompts.len() { return .None }
+    let out: Vec<blud.commands.Answer> = []
+    for i in 0..lines.len() {
+        let p = a.prompts[i]
+        let q = blud.thread.Question { id: p.id.clone(), many: p.many, custom: p.custom, least: p.least, must: p.must }
+        for c in p.choices { q.picks.push(blud.thread.Pick { label: c.label.clone(), value: c.value.clone() }) }
+        let values: Vec<str> = []
+        let parts: Vec<str> = if p.many { lines[i].split(",") } else { [lines[i].clone()] }
+        for word in parts {
+            let .Some(n) = p.choices.find_index({ c => c.label == word.trim() }) else { values.clear(); break }
+            values.push(p.choices[n].value.clone())
+        }
+        let free = if values.is_empty() { lines[i].clone() } else { "" }
+        match blud.ask.resolve(q, values, free) {
+            .Nothing => return .None
+            .Words(w) => out.push(blud.commands.Answer { question: p.id.clone(), picks: [w.clone()] })
+            .Many(all) => out.push(blud.commands.Answer { question: p.id.clone(), picks: all.clone(), many: true })
+        }
+    }
+    .Some(out)
+}
+
+priv fn Event.answer(e: Event, act: str, text: str) -> Option<blud.commands.Call> needs { std.sys.Random } {
+    let a = e.answers
+    if act == "reply" && text.trim() == "" { return .None }
+    if e.kind == "finished" {
+        let prompt = if act == "reply" { text.clone() } else if act == "guess" { e.guess.clone() } else { "" }
+        if prompt == "" { return .None }
+        let id = (try blud.commands.new_id()).ok()?
+        return (try blud.commands.send(blud.commands.Message { thread: e.session.clone(), id, text: prompt })).ok()
+    }
+    if e.request == "" { return .None }
+    if a.buttons && act is "accept" | "decline" {
+        return (try blud.commands.decide(e.session, e.request, if act == "accept" { .Accept } else { .Decline })).ok()
+    }
+    if a.question == "" { return .None }
+    if act == "reply" && a.reply {
+        let all = written(a, text)?
+        return (try blud.commands.answer(e.session, e.request, all, all[all.len() - 1].question)).ok()
+    }
+    let value = if act.starts_with("pick") {
+        let n = (try std.num.parse_u64(act[4..])).ok()?
+        if n >= a.options.len() { return .None }
+        a.options[n].value.clone()
+    } else { return .None }
+    (try blud.commands.answer(e.session, e.request, [blud.commands.Answer { question: a.question.clone(), picks: [value], many: a.many }], a.question)).ok()
+}
+
+pub fn Bell.pressed(mut b: Bell, said: str) -> Option<line.outbox.Item> needs { std.sys.Random } {
+    let c = std.json.Cursor.new(said)
+    let key = c.str_or("key", "") ?? ""
+    let i = b.events.find_index({ e => e.key == key })?
+    if !b.rings || b.events[i].command != "" { return .None }
+    let act = c.str_or("act", "") ?? ""
+    let text = c.str_or("text", "") ?? ""
+    b.events[i].known = true
+    b.events[i].status = "couldn’t send. open the session"
+    b.dirty = true
+    let call = b.events[i].answer(act, text)?
+    let item = (try line.outbox.Item.of(call.tag, call.payload)).ok()?
+    b.events[i].command = item.id.clone()
+    b.events[i].status = "saving your answer"
+    .Some(item)
+}
+
+pub fn Bell.delivery(mut b: Bell, id: str, state: line.outbox.State, live: bool, name: str) {
+    for e in mut b.events {
+        if e.command != id { continue }
+        e.status = if state is .Done { "sent" } else { line.words.of_item(state, live, name).text }
+        e.settled = state is .Done | .Refused(_) | .Held(_)
+        b.dirty = true
+    }
+}
+
+pub fn Bell.unsaved(mut b: Bell, id: str) {
+    for e in mut b.events {
+        if e.command == id {
+            e.command = ""
+            e.status = "couldn’t save your answer"
+            b.dirty = true
+        }
+    }
 }

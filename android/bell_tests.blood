@@ -1,0 +1,193 @@
+namespace droid.bell
+
+priv fn watch() -> Bell {
+    let b = Bell.new()
+    b.start(100)
+    b
+}
+
+priv fn snapshot(mut b: Bell, rows: Vec<blud.session.Session>) {
+    b.hear(true, rows, [], [], 500)
+    b.reconcile(500)
+}
+
+priv fn restart(b: Bell) -> Bell {
+    let next = Bell.new()
+    next.restore(b.save())
+    next.start(100)
+    next
+}
+
+priv fn working() -> blud.session.Session { blud.session.Session { id: "s", run_id: "r", run: .Running } }
+
+priv fn ended() -> blud.session.Session { blud.session.Session { run: .Completed, finished: 220, ..working() } }
+
+test "a killed process retries an unposted finish but not a posted one" {
+    let b = watch()
+    snapshot(mut b, [working()])
+    let c = restart(b)
+    snapshot(mut c, [ended()])
+    assert c.events.len() == 1 && c.events[0].at == 220
+    let d = restart(c)
+    assert !d.events[0].known
+    d.receipt(d.events[0].key.clone())
+    let e = restart(d)
+    snapshot(mut e, [ended()])
+    assert e.events.len() == 1 && e.events[0].known
+}
+
+test "a whole turn between checks rings once, old history and read turns do not" {
+    let b = watch()
+    snapshot(mut b, [blud.session.Session { finished: 90, run_id: "old", ..ended() }])
+    assert b.events.is_empty()
+    snapshot(mut b, [ended()])
+    let key = b.events[0].key.clone()
+    snapshot(mut b, [ended()])
+    assert b.events.len() == 1
+    snapshot(mut b, [blud.session.Session { run_id: "next", finished: 340, ..ended() }])
+    assert b.events.len() == 2 && b.events[1].key != key
+    snapshot(mut b, [blud.session.Session { visited: 350, ..ended() }])
+    assert b.events.is_empty()
+}
+
+test "a computer coming back after doze, a network change or a missed check still has its question" {
+    let b = watch()
+    let x = blud.session.Session { ask: .Some(blud.session.Ask { id: "q", at: 150, kind: "user_input" }), ..working() }
+    snapshot(mut b, [x.clone()])
+    let c = restart(b)
+    snapshot(mut c, [x.clone()])
+    assert c.events.len() == 1 && c.events[0].request == "q"
+    snapshot(mut c, [working()])
+    assert c.events.is_empty()
+}
+
+test "reading one session does not silence another or a second computer" {
+    let b = watch()
+    let other = watch()
+    b.look("s")
+    snapshot(mut b, [ended(), blud.session.Session { id: "t", ..ended() }])
+    snapshot(mut other, [ended()])
+    assert b.events.len() == 1 && b.events[0].session == "t" && other.events.len() == 1
+    b.look("t")
+    let c = restart(b)
+    snapshot(mut c, [ended(), blud.session.Session { id: "t", ..ended() }])
+    assert c.events.is_empty()
+}
+
+test "helpers never ring and a parent waits for the last helper" {
+    let b = watch()
+    snapshot(mut b, [blud.session.Session { agents: 1, ..ended() }, blud.session.Session { id: "kid", kin: .Agent, ..ended() }])
+    assert b.events.is_empty() && b.working(500).len() == 1
+    snapshot(mut b, [ended()])
+    assert b.events.len() == 1 && b.events[0].session == "s"
+}
+
+test "an update keeps the journal and turning notifications back on skips old work" {
+    let b = watch()
+    snapshot(mut b, [blud.session.Session { run: .Failed, error_class: "usage_limit", ..ended() }])
+    let c = restart(b)
+    assert c.events[0].kind == "failed"
+    c.start(300)
+    snapshot(mut c, [ended()])
+    assert c.events.is_empty()
+}
+
+priv fn press(mut b: Bell, act: str, text: str) -> Option<line.outbox.Item> needs { std.sys.Random } {
+    let said = "{\"key\":${std.json.encode(b.events[0].key)},\"act\":${std.json.encode(act)},\"text\":${std.json.encode(text)}}"
+    b.pressed(said)
+}
+
+test "a button sends the option value, not its label, and a second tap cannot answer again" {
+    provide { std.sys.Host } {
+        let b = watch()
+        let q = blud.thread.Question { id: "color", text: "which?", picks: [blud.thread.Pick { label: "blue", value: "b" }] }
+        let a = blud.tell.answers(blud.thread.Ask { id: "q", kind: "user_input", questions: [q] }, .Even)
+        b.events.push(Event { key: "one", session: "s", request: "q", kind: "needs", at: 120, answers: a })
+        let .Some(item) = press(mut b, "pick0", "") else { assert false; return }
+        assert item.kind is .Answer(r) && r == "q" && item.payload.contains("\"color\":\"b\"")
+        let c = restart(b)
+        assert press(mut c, "pick0", "") is .None
+        c.delivery(item.id, .Refused("is resolved"), true, "acacia")
+        assert c.events[0].status == "it was already answered"
+    }
+}
+
+test "a long list of choices offers a written reply and approvals need the whole command" {
+    let q = blud.thread.Question { id: "q", picks: [blud.thread.Pick { label: "$n", value: "$n" } for n in 0..4u64] }
+    let a = blud.tell.answers(blud.thread.Ask { id: "r", questions: [q] }, .Even)
+    assert a.options.is_empty() && a.reply
+    let ask = blud.thread.Ask { id: "r", text: "build\npublish", choices: [blud.thread.Choice { decision: "accept" }, blud.thread.Choice { decision: "decline" }] }
+    assert !blud.tell.answers(ask, .Even).buttons
+}
+
+test "a suggestion matches its run and a reply keeps newlines through the outbox" {
+    provide { std.sys.Host } {
+        let b = watch()
+        snapshot(mut b, [ended()])
+        let key = b.events[0].key.clone()
+        b.suggest(key, r#"{"runId":"old","text":"old"}"#)
+        assert b.events[0].guess == "" && press(mut b, "guess", "") is .None
+        b.suggest(key, r#"{"runId":"r","text":"go on"}"#)
+        let c = restart(b)
+        let .Some(item) = press(mut b, "guess", "") else { assert false; return }
+        assert item.kind is .Message(_) && item.payload.contains("go on")
+        let .Some(written) = press(mut c, "reply", "one\ntwo") else { assert false; return }
+        assert written.kind is .Message(_) && written.payload.contains("one\\ntwo")
+        c.delivery(written.id, .Written, false, "bamboo")
+        assert c.events[0].status == "waits for bamboo"
+        c.delivery(written.id, .Done, true, "bamboo")
+        assert c.events[0].status == "sent"
+    }
+}
+
+test "dismissing or muting an alert keeps its place across restarts" {
+    let b = watch()
+    snapshot(mut b, [ended()])
+    b.receipt(b.events[0].key.clone(), true)
+    let c = restart(b)
+    snapshot(mut c, [ended()])
+    assert c.events.is_empty()
+}
+
+test "a form accepts typed choices by label, including a required set" {
+    let first = blud.thread.Question { id: "color", text: "which?", picks: [blud.thread.Pick { label: "blue", value: "b" }], custom: false }
+    let second = blud.thread.Question { id: "places", many: true, least: 2, must: .Some(true), picks: [blud.thread.Pick { label: "acacia", value: "a" }, blud.thread.Pick { label: "bamboo", value: "b" }] }
+    let a = blud.tell.answers(blud.thread.Ask { id: "q", kind: "user_input", can: .Message, questions: [first, second] }, .Even)
+    assert a.options.is_empty() && a.reply && a.words.contains("one answer per line")
+    assert written(a, "blue\nacacia") is .None
+    assert written(a, "blue\nacacia, bamboo") is .Some(all) && all[0].picks == ["b"] && all[1].many && all[1].picks == ["a", "b"]
+}
+
+test "a secret request stays inside the session" {
+    let b = watch()
+    snapshot(mut b, [blud.session.Session { acts: true, ..working() }])
+    b.learn(b.events[0].key.clone(), r#"{"thread":{"id":"s"},"visibleTurnItems":[{"visibility":"local","item":{"id":"x","threadId":"s","runId":null,"ordinal":1,"status":"waiting","startedAt":"2026-12-24T10:00:01.000Z","type":"secret_request","label":"API_KEY","reason":"for the tests","secretStatus":"pending"}}],"runtimeRequests":[]}"#)
+    assert b.events[0].says == "needs a secret" && !b.events[0].answers.reply && !b.save().contains("API_KEY")
+}
+
+test "a repeated shell update cannot ring the same turn after helpers settle again" {
+    let b = watch()
+    snapshot(mut b, [ended()])
+    let helpers = blud.session.Session { agents: 1, ..ended() }
+    snapshot(mut b, [helpers.clone()])
+    assert b.unread().is_empty()
+    snapshot(mut b, [ended()])
+    assert b.unread().len() == 1
+    b.receipt(b.events[0].key.clone(), true)
+    let c = restart(b)
+    snapshot(mut c, [helpers])
+    snapshot(mut c, [ended()])
+    assert c.events.is_empty()
+}
+
+test "a question that waited for days does not ring when notifications are switched on, and a new one does" {
+    let now: i64 = 1_800_000_000_000
+    for (age, rings) in [(3 * blud.clock.DAY, false), (blud.clock.HOUR, true)] {
+        let b = Bell {}
+        b.start(now)
+        let x = blud.session.Session { id: "s1", title: "Harbour", run: .Running, run_id: "r1", updated: now, ask: .Some(blud.session.Ask { id: "q1", kind: "user_input", at: now - age }) }
+        b.hear(true, [move x], [], [], now)
+        b.reconcile(now)
+        assert (b.events.len() == 1) == rings
+    }
+}

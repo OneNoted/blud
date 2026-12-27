@@ -187,6 +187,7 @@ pub struct Notice {
     pub level: Level = .Info
     pub detail: str = ""
     pub thread: str = ""
+    pub turn: str = ""
     pub before: u64 = 0
     pub after: u64 = 0
     pub from: str = ""
@@ -491,6 +492,7 @@ pub struct Attempt {
 
 @derive(Eq, Show)
 pub struct Meter {
+    priv ordinal: u64 = 0
     priv id: str = ""
     priv provider: str = ""
     priv attempt: str = ""
@@ -1229,6 +1231,7 @@ priv fn Row.fill_notice(mut r: Row, kind: str, c: std.json.Cursor) fails { std.j
         }
         "compaction" => {
             n.topic = .Compaction
+            n.turn = word(c, "providerTurnId")?
             r.link = word(c, "providerThreadId")?
             n.detail = word(c, "summary")?
             n.before = number(c, "beforeTokenCount")?
@@ -1489,7 +1492,7 @@ priv fn read_usage(c: std.json.Cursor, at: i64) -> Usage fails { std.json.Bad } 
 }
 
 priv fn read_meter(c: std.json.Cursor) -> Meter fails { std.json.Bad } {
-    let m = Meter { id: word(c, "id")?, provider: word(c, "providerThreadId")?, attempt: word(c, "runAttemptId")? }
+    let m = Meter { ordinal: number(c, "ordinal")?, id: word(c, "id")?, provider: word(c, "providerThreadId")?, attempt: word(c, "runAttemptId")? }
     if object(c, "tokenUsage")? is .Some(u) { m.usage = .Some(read_usage(u, time(u, "updatedAt")?)?) }
     if object(c, "turnTokenUsage")? is .Some(u) {
         m.spend = Spend {
@@ -2514,7 +2517,7 @@ priv fn Thread.gauge(mut t: Thread) -> bool {
     if best is .None { best = t.providers.get_cloned(t.setup.provider) }
     if t.squeezed() is .Some(s) {
         let last = best ?? Usage {}
-        if s.1 > last.at { best = if s.0 == 0 { .None } else { .Some(Usage { used: s.0, most: last.most, at: s.1 }) } }
+        if s.1 > last.at { best = if s.0 == 0 { .None } else { .Some(Usage { used: s.0, most: last.most, squeezes: last.squeezes, at: s.1 }) } }
     }
     if best == t.usage { return false }
     t.usage = best
@@ -3019,4 +3022,49 @@ priv fn Thread.fresh(mut t: Thread, sequence: u64) -> bool {
     if !t.loaded || sequence <= t.sequence { return false }
     t.sequence = sequence
     true
+}
+
+@derive(Copy, Eq, Show)
+pub struct Reading {
+    pub turn: u64
+    pub used: u64
+    pub at: i64
+    pub compact: bool = false
+    pub before: u64 = 0
+    pub after: u64 = 0
+}
+
+pub fn Thread.history(t: Thread) -> Vec<Reading> {
+    let points: Vec<Reading> = []
+    let positions: Map<str, u64> = Map.new()
+    for m in t.meters {
+        let .Some(u) = m.usage else { continue }
+        if t.run(m.run) is .Some(r) && r.state is .RolledBack { continue }
+        positions.insert(m.id.clone(), points.len())
+        let turn = if m.ordinal > 0 { m.ordinal } else if t.run(m.run) is .Some(r) { r.ordinal } else { points.len() + 1 }
+        points.push(Reading { turn, used: u.used, at: u.at })
+    }
+    for i in t.squeezes {
+        let row = t.rows[i]
+        if !(row.state is .Completed) || !t.spots[i].placed { continue }
+        let .Notice(n) = row.what else { continue }
+        let at = positions.get_cloned_str(n.turn)
+        if at.is_none() && row.run != "" {
+            for m in t.meters { if m.run == row.run && m.usage.is_some() { at = positions.get_cloned_str(m.id) } }
+        }
+        let .Some(k) = at else { continue }
+        points[k].compact = true
+        points[k].before = n.before
+        points[k].after = n.after
+    }
+    points.sort_by { a, b => if a.at == b.at { a.turn.cmp(b.turn) } else { a.at.cmp(b.at) } }
+    points
+}
+
+pub fn Thread.sample_history(mut t: Thread, used: u64) {
+    let sizes = [19_000u64, 42_000, 61_000, 76_000, 115_000, 151_000, 166_000, 23_000, 36_000, 48_000, 69_000, used]
+    for i in 0..sizes.len() {
+        let _ = t.keep_meter(Meter { id: "sample-$i", ordinal: i + 1, usage: .Some(Usage { used: sizes[i], at: blud.demo.NOW - (11 - i.to_i64()) * 5 * blud.clock.MINUTE }) })
+    }
+    let _ = t.put(Row { id: "sample-compact", state: .Completed, what: .Notice(Notice { topic: .Compaction, turn: "sample-7", before: 166_000, after: 23_000 }) })
 }

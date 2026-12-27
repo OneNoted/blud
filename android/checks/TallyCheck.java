@@ -1,7 +1,6 @@
 package io.github.onenoted.blud;
 
 import java.util.List;
-import java.util.Set;
 
 public final class TallyCheck {
     private static int bad;
@@ -35,19 +34,12 @@ public final class TallyCheck {
         is(Tally.lost(one("c-a", true, "", 1, 0, 0), at -> ""), null);
         is(Tally.lost(new Tally.One("c-a", "acacia", false, true, false, true, true, false, "", 0, 0, 0, 0, ""), at -> ""), new Tally.Said("acacia no longer knows this phone", "connect it again with a new link to hear from your agents"));
 
-        Set<String> keep = Set.of("need c-a s1 q1");
-        Tally.One fresh = one("c-a", true, "", 0, 1, 0), stale = new Tally.One("c-a", "acacia", false, false, true, false, false, false, "", 0, 0, 1, 0, "");
-        is(Tally.over("need c-a s1 q1", fresh, false, keep, Set.of()), false);
-        is(Tally.over("need c-a s1 q0", fresh, false, keep, Set.of()), true);
-        is(Tally.over("need c-a s1 q0", stale, false, keep, Set.of()), false);
-        is(Tally.over("need c-b s1 q1", null, false, keep, Set.of()), false);
-        is(Tally.over("need c-a s1 q0", stale, true, keep, Set.of()), true);
-        is(Tally.over("done c-a s1", fresh, false, keep, Set.of()), false);
-        is(Tally.over("done c-a s1", fresh, false, keep, Set.of("done c-a s1")), true);
-        is(Tally.over("lost c-a silent", fresh, false, keep, Set.of()), true);
-        is(Tally.over("lost c-a silent", quit, false, keep, Set.of()), false);
-        is(Tally.over("need s1", fresh, false, keep, Set.of()), true);
-        is(Tally.core("need c-a s1 q1"), "c-a");
+        is(Tally.clear("event c-a needs s1 q1", false, false, false), false);
+        is(Tally.clear("event c-a needs s1 q1", true, true, false), true);
+        is(Tally.clear("event c-b finished s1", false, false, true), true);
+        is(Tally.clear("lost c-a silent", true, false, false), false);
+        is(Tally.clear("lost c-a silent", true, true, false), true);
+        is(Tally.core("event c-a needs s1 q1"), "c-a");
         System.out.println(bad == 0 ? "the quiet line says what is known" : bad + " failed");
         System.exit(bad == 0 ? 0 : 1);
     }

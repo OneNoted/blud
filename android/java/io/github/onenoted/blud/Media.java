@@ -395,7 +395,7 @@ final class Media {
     }
 
     private static void trim(Context on) {
-        File[] all = Attic.room(on).listFiles((room, name) -> name.startsWith("seen-") || name.startsWith("plate-"));
+        File[] all = Attic.room(on).listFiles((room, name) -> name.startsWith("seen-") || name.startsWith("plate-") || name.startsWith("sheet-"));
         if (all == null) return;
         long sum = 0;
         for (File one : all) sum += one.length();
@@ -410,7 +410,7 @@ final class Media {
     static void count(Context on, boolean clear) {
         if (on == null) return;
         hands.execute(() -> {
-            File[] all = clear ? Attic.room(on).listFiles((room, name) -> name.startsWith("seen-") || name.startsWith("icon-") || name.startsWith("plate-") || name.equals("copied.png") || name.startsWith("file-") || name.equals("picture.png")) : null;
+            File[] all = clear ? Attic.room(on).listFiles((room, name) -> name.startsWith("seen-") || name.startsWith("icon-") || name.startsWith("plate-") || name.startsWith("sheet-") || name.equals("copied.png") || name.startsWith("file-") || name.equals("picture.png")) : null;
             if (all != null) for (File one : all) one.delete();
             if (!clear) trim(on);
             Shell.send(Shell.STORED, String.valueOf(size(Attic.room(on))));

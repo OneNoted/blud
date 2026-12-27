@@ -1,0 +1,204 @@
+namespace blud.things
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Links, Pictures, Pages, Files, Yours }
+
+pub const KINDS: [Kind; 5] = [.Links, .Pictures, .Pages, .Files, .Yours]
+
+pub fn Kind.name(k: Kind) -> str {
+    match k { .Links => "links", .Pictures => "pictures", .Pages => "pages", .Files => "files", .Yours => "yours" }
+}
+
+pub fn Kind.icon(k: Kind) -> str {
+    match k { .Links => "link", .Pictures => "image", .Pages => "panels-top-left", .Files => "file", .Yours => "message-circle" }
+}
+
+pub fn Kind.tiles(k: Kind) -> bool { k is .Pictures | .Pages }
+
+pub struct Item {
+    pub kind: Kind
+    pub row: u64
+    pub title: str
+    pub where: str = ""
+    pub host: str = ""
+    pub words: str = ""
+    pub line: u64 = 0
+    pub times: u64 = 1
+    pub shot: Option<blud.figures.Shot> = .None
+    pub file: Option<blud.thread.Attached> = .None
+    priv lower: str = ""
+    priv earlier: Option<u64> = .None
+    priv latest: bool = true
+}
+
+pub struct Index {
+    pub all: Vec<Item> = []
+    priv marks: Vec<(u64, u64)> = []
+    priv links: Map<str, u64> = Map.new()
+    priv totals: Vec<u64> = [0, 0, 0, 0, 0]
+    priv folder: str = ""
+    pub rev: u64 = 0
+    pub scanned: u64 = 0
+}
+
+pub fn Index.new() -> Index { Index {} }
+
+priv fn slot(k: Kind) -> u64 { match k { .Links => 0, .Pictures => 1, .Pages => 2, .Files => 3, .Yours => 4 } }
+
+pub fn Index.count(x: Index, k: Kind) -> u64 { x.totals[slot(k)] }
+
+priv fn Index.add(mut x: Index, move item: Item) {
+    let a = move item
+    if a.kind is .Links {
+        if !(a.where.starts_with("https://") || a.where.starts_with("http://")) { return }
+        let start = (a.where.find("://") ?? 0) + 3
+        let end = start
+        while end < a.where.len() && !(a.where.byte(end) is '/' | '?' | '#') { end += 1 }
+        a.host = a.where[start..end].clone()
+        a.earlier = x.links.get_cloned_str(a.where)
+        if a.earlier is .Some(i) {
+            x.all[i].latest = false
+            a.times = x.all[i].times + 1
+            if a.title == "" || a.title == a.where { a.title = x.all[i].title.clone() }
+        }
+        x.links.insert(a.where.clone(), x.all.len())
+        if a.title == "" || a.title == a.where { a.title = a.where[start..].clone() }
+    }
+    if a.earlier is .None { x.totals[slot(a.kind)] += 1 }
+    a.lower = std.text.lower("${a.title}\n${a.where}\n${a.words}")
+    x.all.push(move a)
+}
+
+priv fn Index.remove_last(mut x: Index) {
+    let .Some(a) = x.all.try_pop() else { return }
+    if a.earlier is .Some(i) {
+        x.all[i].latest = true
+        x.links.insert(a.where.clone(), i)
+    } else {
+        x.totals[slot(a.kind)] -= 1
+        if a.kind is .Links { let _ = x.links.remove(a.where) }
+    }
+}
+
+pub fn Index.follow(mut x: Index, t: blud.thread.Thread) {
+    if x.rev == t.rev && x.folder == t.folder && x.marks.len() == t.len() { return }
+    let same: u64 = 0
+    if x.folder == t.folder {
+        while same < x.marks.len() && same < t.len() && x.marks[same].0 == t.row(same).rev { same += 1 }
+    }
+    let keep = if same == 0 { 0 } else { x.marks[same - 1].1 }
+    while x.all.len() > keep { x.remove_last() }
+    x.marks.truncate(same)
+    x.folder = t.folder.clone()
+    x.rev = t.rev
+    for i in same..t.len() {
+        x.read(t, i)
+        x.marks.push((t.row(i).rev, x.all.len()))
+        x.scanned += 1
+    }
+}
+
+priv fn Index.read(mut x: Index, t: blud.thread.Thread, i: u64) {
+    let r = t.row(i)
+    let home = if r.source == "" { t.id.clone() } else { r.source.clone() }
+    if r.what is .You(m) && !m.server && m.by != "agent" && m.guest == "" && m.schedule == "" {
+        x.add(Item { kind: .Yours, row: i, title: if r.text.trim() != "" { blud.transcript.one_line(r.text) } else if !r.files.is_empty() { r.files[0].name.clone() } else { "your message" } })
+    }
+    if r.what is .You(_) | .Reply(_) | .Plan | .Thought && (r.text.contains("/") || r.text.contains(".") || r.text.contains("](")) {
+        for a in blud.prose.mentions(r.text) {
+            let words = a.words.clone()
+            if a.picture {
+                x.picture(i, blud.figures.from_address(home, t.folder, a.to), a.to, a.title, words)
+            } else if a.file {
+                x.add(Item { kind: .Files, row: i, where: a.to.clone(), line: a.line, title: if a.title == "" { blud.ways.name_of(a.to) } else { a.title.clone() }, words })
+            } else {
+                x.add(Item { kind: .Links, row: i, where: a.to.clone(), title: a.title.clone(), words })
+            }
+        }
+    }
+    match r.what {
+        .Page(p) => x.add(Item { kind: .Pages, row: i, title: if p.title == "" { "page" } else { p.title.clone() }, where: p.file.clone(), words: r.text.clone() })
+        .Web(web) => for l in web.links { x.add(Item { kind: .Links, row: i, where: l.url.clone(), title: l.title.clone(), words: l.text.clone() }) }
+        .Search(search) => for h in search.hits {
+            if h.path != "" { x.add(Item { kind: .Files, row: i, title: blud.ways.name_of(h.path), where: h.path.clone(), line: h.line, words: blud.transcript.one_line(h.text) }) }
+        }
+        .Edit(edit) => for f in edit.files { if f.path != "" { x.add(Item { kind: .Files, row: i, title: blud.ways.name_of(f.path), where: f.path.clone(), words: if r.title == "" { f.path.clone() } else { r.title.clone() } }) } }
+        .Tool(k) => {
+            if k.image != "" { x.picture(i, .File { thread: home.clone(), path: k.image.clone() }, k.image, "", r.title) }
+            for n in 0..k.pictures { x.picture(i, .Tool { thread: home.clone(), item: r.id.clone(), index: n }, "", "picture ${n + 1}", r.title) }
+        }
+        _ => {}
+    }
+    for f in r.files { x.attached(i, f, r.text) }
+    if r.what is .You(m) {
+        for note in m.notes {
+            if note.file() is .Some(f) && f.id != "" && !r.files.any({ a => a.id == f.id }) { x.attached(i, f, r.text) }
+        }
+    }
+}
+
+priv fn Index.attached(mut x: Index, i: u64, f: blud.thread.Attached, text: str) {
+    if blud.attach.picture(f) { x.picture(i, blud.figures.from_id(f.id), f.name, f.name, around(text, 0, 0)) } else {
+        x.add(Item { kind: .Files, row: i, title: f.name.clone(), file: .Some(f.clone()), words: around(text, 0, 0) })
+    }
+}
+
+priv fn Index.picture(mut x: Index, row: u64, move from: blud.figures.From, path: str, words: str, context: str) {
+    let where = if path.starts_with("data:") { "" } else { path.clone() }
+    let title = if words != "" { words.clone() } else if where != "" { blud.ways.name_of(where) } else { "picture" }
+    let shot = blud.figures.Shot { key: from.key(), from: move from, name: title.clone() }
+    x.add(Item { kind: .Pictures, row, where, title, words: context.clone(), shot: .Some(move shot) })
+}
+
+pub fn around(text: str, at: u64, end: u64) -> str {
+    let a = text.floor_char_boundary(at.saturating_sub(100))
+    let b = text.floor_char_boundary(std.num.min(end + 128, text.len()))
+    let before = text[a..at].trim()
+    let after = text[end..b]
+    if before != "" && after.starts_with("\n") { return blud.transcript.one_line(before) }
+    blud.transcript.one_line("$before ${after.trim()}")
+}
+
+pub fn Index.matches(x: Index, at: u64, query: str) -> bool {
+    if !x.all[at].latest { return false }
+    if query == "" { return true }
+    let i = at
+    while !x.all[i].lower.contains(query) {
+        let .Some(prev) = x.all[i].earlier else { return false }
+        i = prev
+    }
+    true
+}
+
+namespace blud.prose
+
+pub struct Mention { pub to: str, pub title: str = "", pub words: str = "", pub file: bool = false, pub line: u64 = 0, pub picture: bool = false }
+
+pub fn mentions(text: str) -> Vec<Mention> {
+    let ink = Ink { draws: true }
+    let links: Vec<Link> = []
+    let cites = Cites {}
+    ink.read(mut links, mut cites, [], text, true, false)
+    let titles: Vec<str> = ["" for _ in links]
+    let starts: Vec<u64> = [0 for _ in links]
+    let from: u64 = 0
+    for run in ink.runs {
+        if run.style.link is .Some(k) {
+            if titles[k] == "" { starts[k] = from }
+            titles[k].push(ink.flat[from..run.to])
+        }
+        from = run.to
+    }
+    let out: Vec<Mention> = []
+    for i in 0..links.len() {
+        let l = links[i]
+        if titles[i] == "" { continue }
+        if !l.file && !(l.to.starts_with("http://") || l.to.starts_with("https://")) { continue }
+        let title = if titles[i] == l.to || l.raw == "" && l.file { "" } else { titles[i].clone() }
+        out.push(Mention { to: l.to.clone(), title, words: blud.things.around(ink.flat, starts[i], starts[i] + titles[i].len()), file: l.file, line: l.line })
+    }
+    for a in ink.arts {
+        if a.1.what is .Picture { out.push(Mention { to: a.1.to.clone(), title: a.1.words.clone(), words: blud.things.around(ink.flat, a.0, a.0), picture: true }) }
+    }
+    out
+}

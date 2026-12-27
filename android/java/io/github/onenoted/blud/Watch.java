@@ -16,6 +16,17 @@ public final class Watch extends Service {
     private static long told;
     private long began, wakes, in, out;
 
+    static void ensure(Context on) {
+        Check.plan(on);
+        if (!Bell.may(on)) {
+            stop(on);
+            return;
+        }
+        Bell.channels(on);
+        refused = false;
+        start(on);
+    }
+
     static void start(Context on) {
         if (runs) {
             Tally.Said said = Bell.quiet();
@@ -50,6 +61,13 @@ public final class Watch extends Service {
     }
 
     @Override public int onStartCommand(Intent asked, int flags, int id) {
+        Core.ready(this);
+        if (!Bell.may(this)) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        Bell.channels(this);
+        runs = true;
         began = SystemClock.elapsedRealtime();
         wakes = Core.wakes.get();
         in = Pipe.in.get();
@@ -60,14 +78,18 @@ public final class Watch extends Service {
         } catch (RuntimeException refused) {
             Report.add("the quiet line was refused, " + refused.getClass().getName());
             runs = false;
+            Watch.refused = true;
             stopSelf();
+            return START_NOT_STICKY;
         }
-        if (!runs) stopSelf();
-        return START_NOT_STICKY;
+        Core.rung(true);
+        Check.glance();
+        return START_STICKY;
     }
 
     @Override public void onDestroy() {
         runs = false;
+        Core.hold();
         Report.add("watched for " + (SystemClock.elapsedRealtime() - began) / 1000 + " s, woke " + (Core.wakes.get() - wakes) + " times, " + (Pipe.in.get() - in) + " bytes in, " + (Pipe.out.get() - out) + " out");
         super.onDestroy();
     }

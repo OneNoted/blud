@@ -6,11 +6,15 @@ pub fn Pulls.busy(p: Pulls, key: Ref) -> bool {
 
 pub fn queue(mut s: blud.State, move j: Job) {
     let far = j.key.far.clone()
+    if s.hand.on && far != "" { return }
     if !s.up(far) { return }
     if !s.host_at(far).may("orchestration:read") { return }
     if j.action is .Some(a) && !may(s, a, far) { return }
     if j.key.number != 0 && s.projects.any({ p => p.id == j.key.project }) && s.far_by(j.key.project) != far { return }
-    if s.pulls_page.pending.any({ x => x.owner == j.owner && x.key == j.key && x.method == j.method }) { return }
+    if s.pulls_page.pending.any({ x => x.owner == j.owner && x.key == j.key && x.method == j.method && x.part == j.part }) { return }
+    if (j.method == "list" || j.action.is_some()) && s.pulls_page.index(j.owner) is .Some(k) && s.pulls_page.panels[k].key == j.key {
+        s.pulls_page.panels[k].dirty = true
+    }
     s.pulls_page.serial += 1
     j.serial = s.pulls_page.serial
     j.at = s.now
@@ -31,6 +35,10 @@ pub fn refresh(mut s: blud.State, k: u64, how: Fetch = .Cached) {
         return
     }
     let tab = s.pulls_page.panels[k].tab.clone()
+    if !s.pulls_page.panels[k].data.contains("detail") {
+        queue(mut s, Job { owner, key, method: "detail" })
+        return
+    }
     if tab == "files" && !flag(sub(s.pulls_page.panels[k].read("detail"), "capabilities"), "diff") { return s.pulls_page.panels[k].note = "this host does not share file changes. open in the browser" }
     let methods: Vec<str> = match tab {
         "discussion" => ["activity"]
@@ -40,41 +48,13 @@ pub fn refresh(mut s: blud.State, k: u64, how: Fetch = .Cached) {
         "sessions" => ["linkedThreads"]
         _ => ["detail"]
     }
+    if !more && !methods.contains("detail") && s.pulls_page.panels[k].saved > 0 && !s.pulls_page.panels[k].dates.contains("detail") { methods.push("detail") }
     for m in methods {
         let at = s.pulls_page.panels[k].dates.get_cloned_str(m) ?? 0
         if at != 0 && !force && !more && s.now < at + 60_000 { continue }
         let extra = if more { s.pulls_page.panels[k].cursor.clone() } else { "" }
         queue(mut s, Job { owner, key: key.clone(), method: m.clone(), extra })
     }
-}
-
-priv fn receive_list(mut p: Feed, body: str, more: bool, now: i64) {
-    let c = std.json.Cursor.new(body)
-    if !((try sub(c, "entries").kind()) is .Ok(.Array)) { return p.problem = problem(body) }
-    let rows: Vec<Entry> = if more { std.mem.take(mut p.list) } else { [] }
-    let viewers = sub(c, "viewers")
-    for row in items(c, "entries") {
-        let r = std.json.Cursor.new(row)
-        let e = entry(r, "", field(viewers, field(r, "host")))
-        e.key.far = p.far.clone()
-        if e.key.number == 0 || e.key.host == "" || e.key.project == "" || e.key.repo == "" { continue }
-        if rows.find_index({ x => x.key == e.key }) is .Some(i) { rows[i] = move e } else { rows.push(move e) }
-    }
-    p.updated = now
-    p.cursors = if flag(c, "truncated") { std.text.from_utf8_lossy(sub(c, "nextCursors").raw() ?? []) } else { "" }
-    if p.cursors == "{}" || p.cursors == "null" { p.cursors = "" }
-    let errors: Vec<str> = []
-    for row in items(c, "errors") {
-        let r = std.json.Cursor.new(row)
-        errors.push("${field(r, "projectTitle")}: ${problem(row)}")
-    }
-    for row in items(c, "providers") {
-        let r = std.json.Cursor.new(row)
-        if !flag(r, "configured") { errors.push("${field(r, "host")}: ${problem(field(r, "detail"))}") }
-    }
-    p.problem = std.text.join(errors, "\n")
-    if flag(c, "truncated") && p.cursors == "" { p.problem = "only part of the list was available" }
-    if p.problem == "" || !rows.is_empty() { p.list = move rows }
 }
 
 pub fn key_of(parts: Vec<str>) -> str { std.json.encode(parts) }
@@ -92,7 +72,10 @@ priv fn finish(mut s: blud.State, j: Job, a: Action) {
     let name = draft_key(j.key, a)
     if s.pulls_page.drafts.get_cloned_str(name) == .Some(j.body.clone()) { let _ = s.pulls_page.drafts.shift_remove(name) }
     s.due.touch(s.now)
-    for f in mut s.pulls_page.feeds { if f.far == j.key.far { f.updated = 0 } }
+    s.pulls_page.history.retain { p => p.key != j.key }
+    for f in mut s.pulls_page.feeds {
+        if f.far == j.key.far { f.updated = 0; f.details.retain { d => d.key != j.key } }
+    }
     for p in mut s.pulls_page.panels {
         if p.key != j.key { continue }
         if j.method == "setFilesViewed" { let _ = p.dates.shift_remove("filesViewed") }
@@ -113,18 +96,14 @@ priv fn finish(mut s: blud.State, j: Job, a: Action) {
 pub fn heard(mut s: blud.State, j: Job, body: str) {
     if !s.pulls_page.pending.any({ x => x.serial == j.serial }) { return }
     s.pulls_page.pending.retain { x => x.serial != j.serial }
-    if j.method == "list" {
-        let i = feed(mut s.pulls_page, j.key.far)
-        receive_list(mut s.pulls_page.feeds[i], body, j.extra != "", s.now)
-        join_lists(mut s)
-        s.due.touch(s.now)
+    if j.method == "listStats" {
+        stats(mut s, j, body)
+        changed(mut s.pulls_page)
         return
     }
-    if j.method == "invalidate" && j.key.number == 0 {
-        if visible(s, j.owner) { read_list(mut s, j.key.far, .Fresh) }
-        return
-    }
+    if j.method == "list" { return received(mut s, j, body) }
     let k = s.pulls_page.index(j.owner) ?? return
+    if s.pulls_page.panels[k].key == j.key { s.pulls_page.panels[k].dirty = true }
     let c = std.json.Cursor.new(body)
     if j.action is .Some(a) {
         if j.method == "resolvePullRequest" {
@@ -141,6 +120,15 @@ pub fn heard(mut s: blud.State, j: Job, body: str) {
         }
         return finish(mut s, j, a)
     }
+    if j.method == "detail" {
+        s.pulls_page.nearby_at = -1.0
+        let e = entry(c, j.key.host)
+        if e.key.number != j.key.number || e.key.host != j.key.host || e.key.repo != j.key.repo || e.key.project != j.key.project {
+            if s.pulls_page.panels[k].key == j.key { s.pulls_page.panels[k].note = "pull request not found" }
+            return
+        }
+        save_detail(mut s, j.key, body)
+    }
     if s.pulls_page.panels[k].key != j.key { return }
     if j.method == "activity" { s.pulls_page.panels[k].replies = Map.new() }
     if j.method == "threadComments" {
@@ -154,7 +142,7 @@ pub fn heard(mut s: blud.State, j: Job, body: str) {
         let _ = s.pulls_page.panels[k].dates.shift_remove("checks")
         let _ = s.pulls_page.panels[k].data.shift_remove("checks")
         let e = entry(c, j.key.host)
-        if e.key.number != j.key.number || e.key.repo != j.key.repo || e.key.project != j.key.project { return s.pulls_page.panels[k].note = "pull request not found" }
+        s.pulls_page.panels[k].saved = s.now
         if s.pulls_page.panels[k].entry().sha != e.sha {
             s.pulls_page.panels[k].changes = blud.changes.Sheet { tile: 0, session: "" }
             s.pulls_page.panels[k].file = .None
@@ -179,14 +167,28 @@ pub fn heard(mut s: blud.State, j: Job, body: str) {
         if flag(c, "truncated") { s.pulls_page.panels[k].note = "some changes were omitted. see the full patch in your browser" }
     } else { s.pulls_page.panels[k].data.insert(j.method.clone(), body.clone()) }
     s.pulls_page.panels[k].dates.insert(j.method.clone(), s.now)
+    if j.method == "detail" && s.pulls_page.panels[k].tab != "about" && visible(s, j.owner) { refresh(mut s, k) }
 }
 
 pub fn refused(mut s: blud.State, j: Job, tag: str, why: str) {
     if !s.pulls_page.pending.any({ x => x.serial == j.serial }) { return }
     s.pulls_page.pending.retain { x => x.serial != j.serial }
+    if j.method == "listStats" {
+        s.pulls_page.nearby_at = -1.0
+        let i = feed(mut s.pulls_page, j.key.far)
+        if !(tag is "timeout" | "lost" | "offline") { s.pulls_page.feeds[i].stats = false }
+        return
+    }
+    if j.method == "list" { changed(mut s.pulls_page) }
+    else if s.pulls_page.index(j.owner) is .Some(k) && s.pulls_page.panels[k].key == j.key { s.pulls_page.panels[k].dirty = true }
     let said = if tag is "rate-limited" | "unauthenticated" | "missing-tool" { problem(tag) } else { problem(why) }
     if j.key.number == 0 {
         let i = feed(mut s.pulls_page, j.key.far)
+        if j.part.involvement != "" && (tag is "unsupported" | "invalid-input" | "invalid_request" || why.contains("involvement") || why.contains("projectIds")) {
+            s.pulls_page.feeds[i].legacy = true
+            s.pulls_page.pending.retain { x => x.method != "list" || x.key.far != j.key.far }
+            return read_list(mut s, j.key.far, .Fresh)
+        }
         return s.pulls_page.feeds[i].problem = said
     }
     let k = s.pulls_page.index(j.owner) ?? return
@@ -198,7 +200,15 @@ pub fn refused(mut s: blud.State, j: Job, tag: str, why: str) {
 pub fn tend(mut s: blud.State) {
     recall(mut s)
     for j in [x.clone() for x in s.pulls_page.pending if s.now > x.at + 90_000] { refused(mut s, j, "timeout", "t3 code took too long. try again") }
-    if !s.any_up() || !s.active && !s.hand.on { return }
+    if s.hand.aside || !s.any_up() && s.pulls_page.guests.is_empty() || !s.active && !s.hand.on { return }
+    if visible(s, 0) && s.pulls_page.panels[0].list() && !s.pulls_page.panels[0].dirty && s.now >= s.pulls_page.nearby_due {
+        if s.pulls_page.nearby_at != s.pulls_page.at {
+            s.pulls_page.nearby_at = s.pulls_page.at
+            s.pulls_page.nearby_due = s.now + 180
+            let rows = candidates(s.pulls_page, "")
+            nearby(mut s, rows)
+        }
+    }
     let resume = std.mem.replace(mut s.pulls_page.waiting, false)
     for k in 0..s.pulls_page.panels.len() {
         let owner = s.pulls_page.panels[k].owner
@@ -230,7 +240,16 @@ pub fn lost(mut s: blud.State, far: str = "") {
 pub fn recall(mut s: blud.State) {
     if s.pulls_page.held.host != "" && s.host.id != "" {
         if s.host.id == s.pulls_page.held.host {
+            s.pulls_page.filter = s.pulls_page.held.filter.clone()
+            for id in computers(s) {
+                let i = feed(mut s.pulls_page, id)
+                s.pulls_page.feeds[i].details = s.pulls_page.held.details.remove(id) ?? []
+                for item in mut s.pulls_page.feeds[i].details { item.fresh = false }
+                s.pulls_page.feeds[i].viewers = s.pulls_page.held.viewers.remove(id) ?? Map.new()
+                s.pulls_page.feeds[i].saved = s.pulls_page.held.saved.lookup(id) ?? 0
+            }
             for e in std.mem.take(mut s.pulls_page.held.list) {
+                if !includes(s.pulls_page.filter, e) { continue }
                 if e.key.far != "" && s.peer(e.key.far).is_none() { continue }
                 let i = feed(mut s.pulls_page, e.key.far)
                 if s.pulls_page.feeds[i].updated == 0 { s.pulls_page.feeds[i].list.push(e.clone()) }

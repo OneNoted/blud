@@ -32,18 +32,18 @@ final class Web {
     private static WebView page;
     private static Preview preview;
     private static String key = "", own = "", home = "";
-    private static boolean drawn, glimpse, plate, routed, sized;
+    private static boolean drawn, plate, routed, sized;
     private static String target;
 
     @SuppressLint("SetJavaScriptEnabled")
-    static void open(MainActivity on, String asked, int wide, int tall) {
+    static void open(MainActivity on, String asked) {
         shut(on);
         String[] parts = asked.split("\n", 4);
         if (parts.length < 4) return;
         key = parts[0];
         boolean far = parts[1].startsWith("web ");
         String address = far ? parts[1].substring(4) : parts[1];
-        if (parts[3].contains("<video id=\"f\"") && wide == 0) {
+        if (parts[3].contains("<video id=\"f\"")) {
             Film.open(on, address, far, parts[3].contains("<body class=\"sound\""), (int)Long.parseLong(parts[2], 16));
             return;
         }
@@ -79,18 +79,27 @@ final class Web {
                 return true;
             }
 
-            @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest to) { return plate ? Plates.asked(to) : allowed(to.getUrl()) ? null : refused(); }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest to) { return plate ? Plates.asked(to) : allowed(own, to.getUrl()) ? null : refused(); }
 
             @Override public void onPageFinished(WebView view, String url) {
                 if (view != page) return;
                 if (!drawn && !plate) join(view);
                 drawn = true;
-                if (glimpse) view.postDelayed(() -> look(on, view, 0), 900);
                 Shell.send(Shell.WEB_SAYS, "ready");
             }
 
             @Override public void onReceivedError(WebView view, WebResourceRequest to, WebResourceError why) {
-                if (to.isForMainFrame() || own.equals(to.getUrl().getAuthority())) Shell.send(Shell.WEB_SAYS, "why the page could not be loaded");
+                if (to.isForMainFrame() || mine(to)) Shell.send(Shell.WEB_SAYS, "why the page could not be loaded");
+            }
+
+            @Override public void onReceivedHttpError(WebView view, WebResourceRequest to, WebResourceResponse why) {
+                if (mine(to)) Shell.send(Shell.WEB_SAYS, why.getStatusCode() == 404 || why.getStatusCode() == 410 ? "why the page is not there any more" : "why the page could not be loaded, t3 code answered " + why.getStatusCode());
+            }
+
+            private boolean mine(WebResourceRequest to) {
+                int cut = address.indexOf('#');
+                String asked = to.getUrl().toString();
+                return asked.equals(address) || asked.equals(cut < 0 ? address : address.substring(0, cut));
             }
 
             @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
@@ -104,15 +113,8 @@ final class Web {
             return false;
         });
         page.setVisibility(View.INVISIBLE);
-        if (wide > 0) {
-            page.setVisibility(View.VISIBLE);
-            page.setFocusable(false);
-            page.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        }
-        if (wide > 0) on.under(page, wide, Math.max(tall, 1));
-        else on.glass.addView(page, 1, 1);
-        glimpse = wide > 0;
-        page.loadDataWithBaseURL(plate ? "http://" + own + "/" : home + "/", plate ? Plates.whole(on, parts[3], Plates.SAID) : parts[3].replaceFirst("(<!doctype html>)", "$1" + java.util.regex.Matcher.quoteReplacement(LINE)), "text/html", "utf-8", null);
+        on.glass.addView(page, 1, 1);
+        page.loadDataWithBaseURL(plate ? "http://" + own + "/" : home + "/", plate ? Plates.whole(on, parts[3], Plates.SAID) : lined(parts[3]), "text/html", "utf-8", null);
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -135,7 +137,6 @@ final class Web {
             WebView web = new WebView(on);
             page = web;
             drawn = false;
-            glimpse = false;
             plate = false;
             preview = new Preview(computer);
             routed = false;
@@ -224,11 +225,13 @@ final class Web {
 
     static void post(String script) { if (page != null && preview == null) page.evaluateJavascript(script, null); }
 
-    private static WebResourceResponse refused() {
+    static String lined(String html) { return html.replaceFirst("(<!doctype html>)", "$1" + java.util.regex.Matcher.quoteReplacement(LINE)); }
+
+    static WebResourceResponse refused() {
         return new WebResourceResponse("text/plain", "utf-8", 403, "Refused", Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
     }
 
-    private static boolean allowed(Uri to) {
+    static boolean allowed(String own, Uri to) {
         String scheme = String.valueOf(to.getScheme());
         if (scheme.equals("data") || scheme.equals("blob") || scheme.equals("about")) return true;
         if (!scheme.equals("https") && !scheme.equals("http")) return false;
@@ -280,7 +283,6 @@ final class Web {
         WebView old = page;
         page = null;
         if (old == null) return;
-        if (drawn && old.getWidth() > 1 && !plate) snap(old);
         if (old.getParent() != null) ((android.view.ViewGroup)old.getParent()).removeView(old);
         old.stopLoading();
         old.loadUrl("about:blank");
@@ -301,41 +303,5 @@ final class Web {
             seen.recycle();
             Shell.send(Shell.WEB_SAYS, fine ? "copied" : "not copied");
         });
-    }
-
-    private static void look(MainActivity on, WebView view, int tries) {
-        if (view != page || !glimpse) return;
-        view.postVisualStateCallback(tries, new WebView.VisualStateCallback() {
-            @Override public void onComplete(long id) { view.postDelayed(() -> {
-                if (view != page || !glimpse) return;
-                if (tries < 4 && blank(view)) look(on, view, tries + 1);
-                else shut(on);
-            }, tries == 0 ? 60 : 500); }
-        });
-    }
-
-    private static boolean blank(WebView view) {
-        Bitmap small = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888);
-        Canvas on = new Canvas(small);
-        on.scale(48f / view.getWidth(), 48f / view.getHeight());
-        view.draw(on);
-        int first = small.getPixel(1, 1);
-        boolean same = true;
-        for (int n = 0; n < 48 * 48 && same; n++) same = small.getPixel(n % 48, n / 48) == first;
-        small.recycle();
-        return same;
-    }
-
-    private static void snap(WebView old) {
-        float k = Math.min(1f, 1440f / old.getWidth());
-        int w = Math.round(old.getWidth() * k), h = Math.min(Math.round(old.getHeight() * k), 2600);
-        Bitmap seen = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        Canvas on = new Canvas(seen);
-        on.scale(k, k);
-        on.translate(-old.getScrollX(), -old.getScrollY());
-        old.draw(on);
-        Media.tell(seen, "web:" + key, 0, w, h);
-        seen.recycle();
-        if (glimpse) Shell.send(Shell.WEB_SAYS, "seen");
     }
 }

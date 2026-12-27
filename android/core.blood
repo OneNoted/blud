@@ -113,9 +113,11 @@ pub struct Host {
     priv offered: Vec<line.route.Address> = []
     priv saves: bool = true
     pub bell: droid.bell.Bell
+    priv suggestions: Map<u64, (str, i64)> = Map.new()
     priv looks: Map<u64, str> = Map.new()
     priv answers: Map<str, (str, bool, str)> = Map.new()
     priv rung: str = ""
+    priv save_again: i64 = line.NEVER
     priv now: line.Now = line.Now { mono: 0, wall: 0 }
 }
 
@@ -205,7 +207,8 @@ pub fn Host.take(mut h: Host, move e: line.In) {
 priv fn Room.due(r: Room) -> i64 { if r.dirty_at == 0 { line.NEVER } else { r.dirty_at + (if r.kept { SAVE_AFTER } else { SAVE_FIRST }) } }
 
 pub fn Host.due(h: Host) -> i64 {
-    let at = h.alarm
+    let at = std.num.min(h.alarm, h.save_again)
+    for sub in h.suggestions.values_view() { at = std.num.min(at, sub.1) }
     for r in h.rooms { at = std.num.min(at, r.due()) }
     std.num.min(std.num.min(at, h.glances_at()), h.watch_due())
 }
@@ -277,7 +280,7 @@ priv fn Host.sight(h: Host) -> droid.bell.Sight {
         name: h.line.computer.name.clone()
         live: h.live
         fresh: h.met
-        looks: if h.bell.seen { 0 } else { h.looks.len() }
+        looks: h.looks.len()
         unsent: h.line.waiting()
         trouble: h.trouble.clone()
         since: if h.live { 0 } else { h.line.computer.seen }
@@ -295,11 +298,26 @@ priv fn Host.owe(mut h: Host) {
     h.out.push(.Owes(n))
 }
 
+priv fn Host.looking_for(h: Host, key: str) -> bool {
+    for sub in h.suggestions.values_view() { if sub.0 == key { return true } }
+    false
+}
+
 pub fn Host.ring(mut h: Host) {
     h.owe()
-    if h.bell.seen && h.rung == "seen" { return }
-    if h.live && h.presence is .Behind && h.looks.is_empty() {
-        for n in h.bell.unread(h.now.wall) {
+    if h.live { h.bell.reconcile(h.now.wall) }
+    for id in [id for id in h.suggestions.keys_view() if h.suggestions.get_view(id) is .Some(q) && h.now.mono >= q.1] {
+        let _ = h.suggestions.remove(id)
+        h.take(.Order(.Release(id)))
+    }
+    if h.live && !(h.presence is .Away) && h.looks.is_empty() {
+        for n in h.bell.unread() {
+            if h.bell.events.any({ e => e.key == n.1 && e.kind == "finished" && e.run != "" }) && !h.looking_for(n.1) {
+                h.last += 1
+                let call = blud.commands.watch_guess(n.0)
+                h.suggestions.insert(h.last, (n.1.clone(), h.now.mono + 30_000))
+                h.take(.Order(.Hold { id: h.last, tag: call.tag, payload: call.payload, once: true }))
+            }
             if h.unpacked() {
                 h.fetch("GET", page_path(n.0), .Look(n.1.clone()))
                 h.looks.insert(h.last, n.1.clone())
@@ -312,7 +330,7 @@ pub fn Host.ring(mut h: Host) {
     }
     let words = h.bell.write(h.now.wall, h.sight())
     if words == h.rung { return }
-    h.rung = if h.bell.seen { "seen" } else { words.clone() }
+    h.rung = words.clone()
     h.out.push(.Bell(words))
 }
 
@@ -402,12 +420,13 @@ priv fn Host.hear(mut h: Host, n: line.Note) {
             h.note(.ThreadLost { id: id.clone(), why: fault(why).text })
         }
         .Item { id, lane, state } => {
+            h.bell.delivery(id, state, h.live, h.line.computer.name)
             if h.line.item(id) is .Some(i) && i.kind is .Answer(request) { h.answers.insert(id.clone(), (request.clone(), i.payload.contains("\"accept"), i.lane.clone())) }
             if h.answers.get_cloned_str(id) is .Some(a) { h.bell.gave(a.0, a.2, state, a.1, h.line.computer.name) }
             h.tell(.Item { id: id.clone(), lane: lane.clone(), state: state.clone(), item: h.line.item(id) })
         }
         .Dropped(id) => h.tell(.Gone(id.clone()))
-        .Unsaved(id) => h.tell(.Unsaved(id.clone()))
+        .Unsaved(id) => { h.bell.unsaved(id); h.tell(.Unsaved(id.clone())) }
         .Answer { ticket, value } if h.peers.contains(ticket) => {
             if h.peers.remove(ticket) is .Some(q) {
                 let answer = droid.peer_answer(q.1, value, h.now.wall + h.line.computer.ahead) ?? droid.PeerAnswer.Denied("unexpected answer")
@@ -433,6 +452,11 @@ priv fn Host.hear(mut h: Host, n: line.Note) {
             let _ = h.errands.remove(ticket)
         }
         .Unanswered(ticket) => if h.errands.remove(ticket) is .Some(e) { h.fetched(e, 0, "") } else { h.note(.Failure { ticket, tag: if h.live { "lost" } else { "offline" }, why: LOST.clone() }) }
+        .Held { id, items, .. } if h.suggestions.contains(id) => {
+            if h.suggestions.get_cloned(id) is .Some(q) { for one in split(items) { h.bell.suggest(q.0, one) } }
+            h.take(.Order(.Pulled(id)))
+        }
+        .Over { id, .. } if h.suggestions.contains(id) => { let _ = h.suggestions.remove(id) }
         .Held { id, fresh, items } => h.held(id, fresh, items)
         .Over { id, exit } => {
             let f = if exit == "" { blud.commands.Fault { tag: "", text: "" } } else { fault(exit) }
@@ -871,6 +895,8 @@ const STOP: u8 = 14
 const PRESS: u8 = 12
 const RINGS: u8 = 15
 const CLOCK: u8 = 16
+const RECEIPT: u8 = 17
+const VISIBLE: u8 = 18
 
 const NEXT: u32 = 1
 const LOAD: u32 = 2
@@ -911,15 +937,19 @@ pub fn Host.event(mut h: Host, move e: Event) {
                 h.pause()
             }
             h.presence = if e.n == 0 { .Front } else if e.n == 1 { .Behind } else { .Away }
-            h.bell.look(e.n == 0, h.now.wall)
+            if e.n != 0 { h.bell.look("") }
             h.rung = ""
             h.take(.Presence(h.presence))
             h.arrive()
         }
         CLOCK => h.take(.Tick)
         DOOR => h.door(e.n, std.bytes.to_str(e.data) ?? "")
+        RECEIPT => h.bell.receipt(std.bytes.to_str(e.data) ?? "", e.n != 0)
+        VISIBLE => h.bell.look(std.bytes.to_str(e.data) ?? "")
         RINGS => {
-            h.bell.rings = e.n == 1
+            h.line.listen(e.n != 0)
+            h.bell.start(e.n.to_i64())
+            h.take(.Tick)
             h.rung = ""
         }
         _ => {}
@@ -991,7 +1021,12 @@ priv fn begin(room: str) -> Host needs { droid.Java, std.sys.Random } {
     if signs && found is .None { who.login = .Nothing }
     let key = found ?? line.proof.Key { x: [], y: [] }
     let setup = line.Setup { seed: seed(), key, client: client(), computer: who, list: ask(LOAD, 0, std.bytes.of_str("$room/list")), outbox: ask(LOAD, 0, std.bytes.of_str("$room/outbox")) }
-    Host.start(move setup, seed())
+    let h = Host.start(move setup, seed())
+    h.bell.restore(read("$room/journal"))
+    for id in [e.command.clone() for e in h.bell.events if e.command != "" && !e.settled] {
+        if h.line.item(id) is .Some(i) { h.bell.delivery(id, i.state, false, h.line.computer.name) } else { h.bell.unsaved(id) }
+    }
+    h
 }
 
 priv fn Wire.tell(w: Wire, move n: News) needs { droid.Java } {
@@ -1001,6 +1036,14 @@ priv fn Wire.tell(w: Wire, move n: News) needs { droid.Java } {
 
 priv fn Host.perform(mut h: Host, w: Wire, near: Near, id: u32, room: str, mut glass: bool) needs { droid.Java, std.sys.Poll } {
     let own = id.to_u64() << 48
+    if h.bell.dirty && (h.save_again == line.NEVER || h.now.mono >= h.save_again) {
+        if droid.Java.tell(droid.PUT_FILE, 0, std.bytes.of_str("$room/journal\n${h.bell.save()}")) == 1 {
+            h.bell.dirty = false
+            h.save_again = line.NEVER
+        } else {
+            h.save_again = h.now.mono + 5_000
+        }
+    }
     while !h.out.is_empty() {
         for d in move std.mem.take(mut h.out) {
             match move d {
@@ -1022,7 +1065,7 @@ priv fn Host.perform(mut h: Host, w: Wire, near: Near, id: u32, room: str, mut g
                     let proof = if text == "" { "" } else if (try line.proof.Proof.seal(text, ask(KEY, 1, std.bytes.of_str(text)))) is .Ok(p) { "\nDPoP: ${p.spend()}" } else { "" }
                     droid.tell(droid.CORE_DOOR, own | n, "Authorization: $token$proof")
                 }
-                .Bell(words) => droid.tell(droid.CORE_BELL, own, words)
+                .Bell(words) => if h.bell.dirty { h.rung = "" } else { droid.tell(droid.CORE_BELL, own, words) }
                 .Owes(n) => { let _ = droid.Java.tell(droid.CORE_OWES, own | n, []) }
                 .Way(at) => droid.tell(droid.CORE_WAY, own, at)
                 .Load(session) => h.loaded(session, ask(LOAD, 0, std.bytes.of_str("$room/${shelf_name(session)}")))
@@ -1031,11 +1074,8 @@ priv fn Host.perform(mut h: Host, w: Wire, near: Near, id: u32, room: str, mut g
     }
 }
 
-priv fn Host.pressed(mut h: Host, said: str) needs { std.sys.Random } {
-    let parts = said.split("\n")
-    if parts.len() != 3 { return }
-    let made = try blud.commands.decide(parts[0], parts[1], if parts[2] == "accept" { .Accept } else { .Decline })
-    if made is .Ok(c) && (try line.outbox.Item.of(c.tag, c.payload)) is .Ok(item) { h.take(.Order(.Write(item))) }
+pub fn Host.pressed(mut h: Host, said: str) needs { std.sys.Random } {
+    if h.bell.pressed(said) is .Some(item) { h.take(.Order(.Write(item))) }
 }
 
 priv fn save(code: u32, n: u64, name: str, bytes: [u8]) needs { droid.Java } {

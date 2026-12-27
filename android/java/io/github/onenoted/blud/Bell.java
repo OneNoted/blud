@@ -1,6 +1,10 @@
 package io.github.onenoted.blud;
 
+import android.app.AlarmManager;
 import android.app.KeyguardManager;
+import android.app.RemoteInput;
+import android.net.Uri;
+import android.widget.Toast;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -37,16 +41,13 @@ import java.util.Set;
 public final class Bell extends BroadcastReceiver {
     static final String OPEN = "io.github.onenoted.blud.OPEN", PRESS = "io.github.onenoted.blud.PRESS", AWAY = "io.github.onenoted.blud.AWAY";
     static final int WATCH = 1;
-    private static final String NEEDS = "needs", DONE = "done", WORKING = "working", LOCKED = "locked", WHAT = "what";
-    private static final int NEED = 1, ENDED = 2, LOST = 3, SHUT = 4, MOST = 8, TRIES = 4;
+    private static final String WORKING = "working", TEST = "test", WHAT = "what";
+    private static final int EVENT = 2, LOST = 3;
     private static final long CALM = 400, SHOWS_AFTER = 1_200, READS_FOR = 2_500;
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static final Map<String, JSONObject> heard = new LinkedHashMap<>();
-    private static final Set<String> posted = new HashSet<>();
-    private static final Map<String, Integer> tries = new HashMap<>();
-    private static final Map<String, Long> unread = new HashMap<>();
-    private static Set<String> behind = new HashSet<>();
-    private static boolean covered;
+    private static final Set<String> lost = new HashSet<>();
+    private static final Map<String, Long> retry = new HashMap<>(), unread = new HashMap<>();
     private static long due = Long.MAX_VALUE, shown;
 
     static SharedPreferences prefs(Context on) { return on.getSharedPreferences("bell", 0); }
@@ -63,49 +64,60 @@ public final class Bell extends BroadcastReceiver {
 
     static boolean gone(Context on, String core) { return marks(on, "gone").contains(core); }
 
+    static synchronized long since(Context on) {
+        if (!asked(on)) return 0;
+        long at = prefs(on).getLong("since", 0);
+        if (at == 0) {
+            at = System.currentTimeMillis();
+            prefs(on).edit().putLong("since", at).commit();
+        }
+        return at;
+    }
+
     static void begin(Context on) {
         IntentFilter wants = new IntentFilter(Intent.ACTION_SCREEN_OFF);
         wants.addAction(Intent.ACTION_SCREEN_ON);
         wants.addAction(Intent.ACTION_USER_PRESENT);
         wants.addAction(Intent.ACTION_TIME_CHANGED);
+        wants.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
         on.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent said) {
-                if (Intent.ACTION_TIME_CHANGED.equals(said.getAction())) for (Core one : Core.all()) one.post(Core.CLOCK, 0, null);
-                else soon(0);
+                for (Core one : Core.all()) one.post(Core.CLOCK, 0, null);
+                Core.focus();
+                if (asked(on) && !Watch.runs) Check.glance();
             }
         }, wants);
     }
 
     static void choose(Context on, boolean rings, boolean names) {
-        prefs(on).edit().putBoolean("on", rings).putBoolean("names", names).apply();
-        channels(on);
-        Core.rung(may(on));
-        if (!rings) main.post(() -> {
+        SharedPreferences.Editor change = prefs(on).edit().putBoolean("on", rings).putBoolean("names", names);
+        if (!rings) change.remove("since").remove(TEST);
+        else if (!asked(on)) change.putLong("since", System.currentTimeMillis());
+        change.commit();
+        Core.rung(rings);
+        Watch.ensure(on);
+        if (rings) Check.glance();
+        else {
             on.getSystemService(NotificationManager.class).cancelAll();
-            posted.clear();
-            Watch.stop(on);
-        });
+            heard.clear();
+            lost.clear();
+        }
         soon(0);
-        Check.plan(on, false);
     }
 
-    private static void channels(Context on) {
-        NotificationManager desk = on.getSystemService(NotificationManager.class);
-        NotificationChannel needs = new NotificationChannel(NEEDS, "needs you", NotificationManager.IMPORTANCE_HIGH);
-        needs.setDescription("an agent waits for an approval or an answer");
-        NotificationChannel done = new NotificationChannel(DONE, "finished", NotificationManager.IMPORTANCE_LOW);
-        done.setDescription("an agent finished or failed while you were away");
+    static void channels(Context on) {
         NotificationChannel working = new NotificationChannel(WORKING, "working", NotificationManager.IMPORTANCE_MIN);
-        working.setDescription("one quiet line while agents work");
+        working.setDescription("one quiet line while listening");
         working.setShowBadge(false);
-        for (NotificationChannel one : new NotificationChannel[] { needs, done, working }) desk.createNotificationChannel(one);
+        on.getSystemService(NotificationManager.class).createNotificationChannel(working);
+        Tones.refresh(on);
     }
 
-    private static boolean names(Context on) { return prefs(on).getBoolean("names", false); }
+    private static boolean names(Context on) { return prefs(on).getBoolean("names", true); }
 
-    private static boolean shut(Context on) {
+    static boolean shut(Context on) {
         KeyguardManager guard = on.getSystemService(KeyguardManager.class);
-        return guard.isDeviceSecure() && (guard.isKeyguardLocked() || !on.getSystemService(PowerManager.class).isInteractive());
+        return guard.isKeyguardLocked() || !on.getSystemService(PowerManager.class).isInteractive();
     }
 
     private static Notification.Builder plain(Context on, String channel) {
@@ -113,13 +125,18 @@ public final class Bell extends BroadcastReceiver {
     }
 
     private static Notification.Builder base(Context on, String channel) {
-        return plain(on, channel).setVisibility(names(on) ? Notification.VISIBILITY_PUBLIC : Notification.VISIBILITY_SECRET);
+        Notification.Builder made = plain(on, channel);
+        if (names(on)) return made.setVisibility(Notification.VISIBILITY_PUBLIC);
+        return made.setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(plain(on, channel)
+                .setContentTitle("blud").setContentText("unlock to read").setVisibility(Notification.VISIBILITY_PUBLIC).build());
     }
 
-    private static void hush(Notification.Builder made, String tag) { made.setGroup(tag).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY); }
+    private static Uri identity(String core, String key, String act) {
+        return new Uri.Builder().scheme("blud").authority("notification").appendPath(core).appendPath(key).appendPath(act).build();
+    }
 
     private static PendingIntent open(Context on, String core, String session) {
-        Intent to = new Intent(on, MainActivity.class).setAction(OPEN).putExtra("core", core).putExtra("session", session).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        Intent to = new Intent(on, MainActivity.class).setAction(OPEN).setData(identity(core, session, "open")).putExtra("core", core).putExtra("session", session).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         return PendingIntent.getActivity(on, ("open " + core + session).hashCode(), to, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
@@ -128,41 +145,68 @@ public final class Bell extends BroadcastReceiver {
         return PendingIntent.getActivity(on, 0, to, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
-    private static Notification.Action press(Context on, String core, JSONObject need, String decision, String label) {
-        String session = need.optString("session"), request = need.optString("request");
-        Intent to = new Intent(on, Bell.class).setAction(PRESS).putExtra("core", core).putExtra("words", session + "\n" + request + "\n" + decision);
-        PendingIntent does = PendingIntent.getBroadcast(on, (decision + " " + core + request).hashCode(), to, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification.Action.Builder made = new Notification.Action.Builder((Icon)null, label, does);
-        if (Build.VERSION.SDK_INT >= 31 && decision.equals("accept")) made.setAuthenticationRequired(true);
+    private static PendingIntent action(Context on, String core, String key, String act) {
+        Intent to = new Intent(on, Bell.class).setAction(act.equals("away") ? AWAY : PRESS)
+                .setData(identity(core, key, act)).putExtra("core", core).putExtra("key", key).putExtra("act", act);
+        int flags = act.equals("reply") ? PendingIntent.FLAG_MUTABLE : PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(on, 0, to, PendingIntent.FLAG_UPDATE_CURRENT | flags);
+    }
+
+    private static Notification.Action press(Context on, String core, String key, String act, String label) {
+        Notification.Action.Builder made = new Notification.Action.Builder((Icon)null, label, action(on, core, key, act));
+        if (act.equals("reply")) made.addRemoteInput(new RemoteInput.Builder("reply").setLabel("reply").build());
+        if (Build.VERSION.SDK_INT >= 31) made.setAuthenticationRequired(true);
         return made.build();
     }
 
-    private static PendingIntent swiped(Context on, String tag) {
-        Intent to = new Intent(on, Bell.class).setAction(AWAY).putExtra("tag", tag);
-        return PendingIntent.getBroadcast(on, ("away " + tag).hashCode(), to, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    private static void receipt(String core, String key, boolean dismiss) {
+        if (core.isEmpty()) {
+            prefs(Core.on).edit().remove(TEST).commit();
+            return;
+        }
+        Core one = Core.named(core);
+        if (one != null) one.post(Core.RECEIPT, dismiss ? 1 : 0, key.getBytes(StandardCharsets.UTF_8));
     }
 
     @Override public void onReceive(Context context, Intent asked) {
-        if (AWAY.equals(asked.getAction())) {
-            Set<String> all = marks(context, "swiped");
-            all.add(asked.getStringExtra("tag"));
-            mark(context, "swiped", all);
+        if (!asked(context)) return;
+        Core.ready(context);
+        String action = asked.getAction();
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+            Watch.ensure(Core.on);
+            Check.glance();
+            soon(0);
             return;
         }
-        if (!PRESS.equals(asked.getAction())) return;
+        if (TEST.equals(action)) {
+            soon(0);
+            return;
+        }
+        String core = asked.getStringExtra("core"), key = asked.getStringExtra("key");
+        if (core == null || key == null) return;
+        boolean away = AWAY.equals(action);
+        if (core.isEmpty()) { receipt(core, key, true); return; }
+        if (!away && !PRESS.equals(action)) return;
+        String act = asked.getStringExtra("act");
+        Bundle input = RemoteInput.getResultsFromIntent(asked);
+        String text = input == null ? "" : input.getCharSequence("reply", "").toString();
+        if (!away && (act == null || act.equals("reply") && text.trim().isEmpty())) return;
+        String words = new JSONObject(Map.of("key", key, "act", act, "text", text)).toString();
         PendingResult late = goAsync();
-        Core.ready(context);
-        String core = asked.getStringExtra("core"), words = asked.getStringExtra("words");
         new Thread(() -> {
-            if (core != null && words != null && Core.near(core) != 0) {
+            boolean posted = false;
+            try {
+                if (!Vault.inside(core).isDirectory() || Core.near(core) == 0) return;
                 Core one = Core.named(core);
-                if (one != null) {
+                if (one == null) return;
+                if (away) receipt(core, key, true);
+                else {
                     one.post(Core.PRESS, 0, words.getBytes(StandardCharsets.UTF_8));
                     Check.deliver(context, core, true);
-                    try { Thread.sleep(4000); } catch (InterruptedException ignored) { }
                 }
-            }
-            late.finish();
+                main.postDelayed(late::finish, away ? 1200 : 4500);
+                posted = true;
+            } finally { if (!posted) late.finish(); }
         }, "press").start();
     }
 
@@ -175,6 +219,7 @@ public final class Bell extends BroadcastReceiver {
     }
 
     static Tally.Said quiet() {
+        if (!names(Core.on) && shut(Core.on)) return new Tally.Said("blud is listening", "");
         List<Tally.One> all = new ArrayList<>();
         for (Map.Entry<String, JSONObject> each : heard.entrySet()) all.add(one(each.getKey(), each.getValue()));
         return Tally.quiet(all, Bell::clock);
@@ -230,6 +275,48 @@ public final class Bell extends BroadcastReceiver {
         });
     }
 
+    private static void lost(Context on, NotificationManager desk, String core, Tally.One sum, Set<String> keep) {
+        Tally.Said said = Tally.lost(sum, Bell::clock);
+        String tag = "lost " + core + " " + (sum.gone() ? "gone" : "silent");
+        if (said == null) {
+            if (sum.live()) lost.removeIf(one -> one.startsWith("lost " + core + " "));
+            return;
+        }
+        keep.add(tag);
+        if (Core.looked(core) || (sum.gone() && gone(on, core)) || !lost.add(tag)) return;
+        if (sum.gone()) {
+            Set<String> all = marks(on, "gone");
+            all.add(core);
+            mark(on, "gone", all);
+        }
+        if (!names(on)) said = new Tally.Said("blud lost a connection", "open blud to check");
+        desk.notify(tag, LOST, base(on, WORKING).setContentTitle(said.head()).setContentText(said.text()).setStyle(new Notification.BigTextStyle().bigText(said.text())).setAutoCancel(true).setContentIntent(enter(on)).build());
+    }
+
+    static void test(Context on) {
+        if (!may(on)) {
+            Toast.makeText(on, "allow notifications in android first", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (testKind(on).isEmpty()) {
+            Toast.makeText(on, "turn on an alert first", Toast.LENGTH_LONG).show();
+            return;
+        }
+        long at = System.currentTimeMillis() + 10_000;
+        prefs(on).edit().putLong(TEST, at).commit();
+        PendingIntent alarm = PendingIntent.getBroadcast(on, 0, new Intent(on, Bell.class).setAction(TEST), PendingIntent.FLAG_IMMUTABLE);
+        on.getSystemService(AlarmManager.class).setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, alarm);
+        soon(10_000);
+        Toast.makeText(on, "lock your phone. the test rings in 10 seconds", Toast.LENGTH_LONG).show();
+    }
+
+    private static String testKind(Context on) {
+        for (String k : new String[] { "finished", "needs", "failed" }) {
+            if (!Tones.forEvent(on, k, "", "").isEmpty()) return k;
+        }
+        return "";
+    }
+
     private static void show() {
         Context on = Core.on;
         if (on == null) return;
@@ -237,123 +324,124 @@ public final class Bell extends BroadcastReceiver {
             Watch.stop(on);
             return;
         }
-        channels(on);
         NotificationManager desk = on.getSystemService(NotificationManager.class);
         Map<String, StatusBarNotification> up = new HashMap<>();
         for (StatusBarNotification old : desk.getActiveNotifications()) if (old.getTag() != null) up.put(old.getTag(), old);
-        boolean covers = !names(on) && shut(on);
-        Set<String> keep = new HashSet<>(), waits = new HashSet<>(), swiped = marks(on, "swiped"), still = new HashSet<>();
-        String[] last = new String[2];
-        int rung = 0;
-        boolean busy = false, held = false, more = false;
+        Set<String> keep = new HashSet<>();
+        int count = 0;
         for (Map.Entry<String, JSONObject> each : heard.entrySet()) {
             String core = each.getKey();
             JSONObject now = each.getValue();
-            Tally.One sum = one(core, now);
-            JSONArray needs = now.optJSONArray("needs"), done = now.optJSONArray("done");
-            busy |= sum.working() + sum.needs() > 0;
-            held |= sum.holds();
-            for (int i = 0; needs != null && i < needs.length(); i++) {
-                JSONObject one = needs.optJSONObject(i);
-                String request = one.optString("request"), tag = "need " + core + " " + one.optString("session") + " " + (request.isEmpty() ? "at" + one.optLong("at") : request);
-                still.add(tag);
-                keep.add(tag);
-                if (Core.looked(core) || one.optBoolean("known") || (swiped.contains(tag) && !up.containsKey(tag)) || ++rung > MOST) continue;
-                if (!need(on, desk, core, one, tag, up.get(tag), now.optInt("looks") > 0, covers) || one.optBoolean("sending")) continue;
-                waits.add(tag);
-                more |= !up.containsKey(tag) && !behind.contains(tag);
-                if (last[0] == null) {
-                    last[0] = core;
-                    last[1] = one.optString("session");
+            for (String group : new String[] { "needs", "done" }) {
+                JSONArray all = now.optJSONArray(group);
+                for (int i = 0; all != null && i < all.length(); i++) {
+                    JSONObject e = all.optJSONObject(i);
+                    if (e == null || e.optBoolean("sending") || Core.reading(core, e.optString("session"))) continue;
+                    String tag = "event " + core + " " + e.optString("key");
+                    keep.add(tag);
+                    if (count >= 4) { soon(SHOWS_AFTER); continue; }
+                    if (post(on, desk, core, tag, e, up.get(tag))) count++;
                 }
             }
-            for (int i = 0; done != null && !Core.looked(core) && i < done.length(); i++) {
-                JSONObject one = done.optJSONObject(i);
-                String tag = "done " + core + " " + one.optString("session");
-                keep.add(tag);
-                if (!posted.add(tag + " " + one.optString("says"))) continue;
-                posted.add(tag);
-                desk.notify(tag, ENDED, base(on, DONE).setContentTitle(one.optString("title")).setSubText(one.optString("place")).setContentText(one.optString("says"))
-                        .setStyle(new Notification.BigTextStyle().bigText(one.optString("says"))).setAutoCancel(true).setContentIntent(open(on, core, one.optString("session"))).build());
+            lost(on, desk, core, one(core, now), keep);
+        }
+        long test = prefs(on).getLong(TEST, 0);
+        if (test == 0) {
+            for (StatusBarNotification old : up.values()) if (old.getTag().startsWith("test ")) test = old.getNotification().when;
+        }
+        if (test > 0) {
+            long left = test - System.currentTimeMillis();
+            if (left > 0) soon(left);
+            else {
+                String kind = testKind(on);
+                JSONObject e = new JSONObject(Map.of("kind", kind, "key", TEST, "title", "test notification", "says", "blud is listening", "at", test, "read", true));
+                String tag = "test " + test;
+                if (!kind.isEmpty()) post(on, desk, "", tag, e, up.get(tag));
             }
-            lost(on, desk, core, sum, keep);
         }
         for (StatusBarNotification old : up.values()) {
             String tag = old.getTag(), core = Tally.core(tag);
-            if (tag.equals(LOCKED)) continue;
-            JSONObject now = heard.get(core);
-            if (Core.looked(core) || Tally.over(tag, now == null ? null : one(core, now), false, keep, posted)) desk.cancel(tag, old.getId());
-        }
-        if (swiped.removeIf(tag -> heard.containsKey(Tally.core(tag)) && one(Tally.core(tag), heard.get(Tally.core(tag))).fresh() && !still.contains(tag))) mark(on, "swiped", swiped);
-        cover(on, desk, covers ? waits : Set.of(), last, more, up.containsKey(LOCKED));
-        behind = waits;
-        if (Core.seen) Watch.refused = false;
-        if (Core.seen || !held) Watch.stop(on);
-        else Watch.start(on);
-        if (!heard.isEmpty()) Check.plan(on, busy);
-    }
-
-    private static void cover(Context on, NotificationManager desk, Set<String> waits, String[] last, boolean more, boolean up) {
-        if (waits.isEmpty()) {
-            covered = false;
-            if (up) desk.cancel(LOCKED, SHUT);
-            return;
-        }
-        if (covered && !more && behind.equals(waits)) return;
-        covered = true;
-        Notification.Builder made = plain(on, NEEDS).setVisibility(Notification.VISIBILITY_PUBLIC).setContentTitle(waits.size() == 1 ? "a session needs you" : waits.size() + " sessions need you").setCategory(Notification.CATEGORY_MESSAGE)
-                .setAutoCancel(true).setContentIntent(waits.size() == 1 ? open(on, last[0], last[1]) : enter(on));
-        if (!more) hush(made, LOCKED);
-        desk.notify(LOCKED, SHUT, made.build());
-    }
-
-    private static void lost(Context on, NotificationManager desk, String core, Tally.One sum, Set<String> keep) {
-        Tally.Said said = Tally.lost(sum, Bell::clock);
-        String tag = "lost " + core + " " + (sum.gone() ? "gone" : "silent");
-        if (said == null) {
-            if (sum.live()) posted.removeIf(one -> one.startsWith("lost " + core + " "));
-            return;
-        }
-        keep.add(tag);
-        if (Core.looked(core) || (sum.gone() && gone(on, core)) || !posted.add(tag)) return;
-        if (sum.gone()) {
-            Set<String> all = marks(on, "gone");
-            all.add(core);
-            mark(on, "gone", all);
-        }
-        desk.notify(tag, LOST, base(on, DONE).setContentTitle(said.head()).setContentText(said.text()).setStyle(new Notification.BigTextStyle().bigText(said.text())).setAutoCancel(true).setContentIntent(enter(on)).build());
-    }
-
-    private static boolean need(Context on, NotificationManager desk, String core, JSONObject one, String tag, StatusBarNotification old, boolean reads, boolean covered) {
-        String words = one.optString("words"), says = one.optString("says"), title = one.optString("title");
-        boolean buttons = one.optBoolean("buttons"), sending = one.optBoolean("sending");
-        String what = words + "\n" + says + "\n" + title + "\n" + buttons + names(on);
-        if (old == null && sending) return false;
-        if (old != null && what.equals(old.getNotification().extras.getString(WHAT))) {
-            tries.remove(tag + what);
-            unread.remove(tag);
-            return true;
-        }
-        if (words.isEmpty() && reads) {
-            long now = SystemClock.uptimeMillis(), since = unread.computeIfAbsent(tag, first -> now);
-            if (now < since + READS_FOR) {
-                soon(since + READS_FOR - now);
-                return false;
+            if (tag.startsWith("test ")) {
+                if (!tag.equals("test " + test)) desk.cancel(tag, EVENT);
+                continue;
             }
+            if (keep.contains(tag)) continue;
+            JSONObject now = heard.get(core);
+            if (Tally.clear(tag, now != null && now.optBoolean("fresh"), now != null && now.optBoolean("live"), Core.reading(core, old.getNotification().extras.getString("session", "")))) desk.cancel(tag, old.getId());
         }
-        if (tries.merge(tag + what, 1, Integer::sum) > TRIES) return true;
-        if (title.isEmpty() && old != null) title = old.getNotification().extras.getString(Notification.EXTRA_TITLE, "");
-        String text = words.isEmpty() ? says : words, place = one.optString("place");
-        Bundle more = new Bundle();
-        more.putString(WHAT, what);
-        Notification.Builder made = base(on, NEEDS).setContentTitle(title).setSubText(place.isEmpty() ? says : place + ", " + says).setExtras(more)
-                .setContentText(text.split("\n", 2)[0]).setStyle(new Notification.BigTextStyle().bigText(text)).setCategory(Notification.CATEGORY_MESSAGE).setOnlyAlertOnce(true)
-                .setContentIntent(open(on, core, one.optString("session"))).setDeleteIntent(swiped(on, tag));
-        if (covered) hush(made, tag);
-        if (one.optLong("at") > 0) made.setWhen(one.optLong("at")).setShowWhen(true);
-        if (buttons) made.addAction(press(on, core, one, "decline", "decline")).addAction(press(on, core, one, "accept", "approve"));
-        desk.notify(tag, NEED, made.build());
-        soon(SHOWS_AFTER);
-        return true;
+        retry.keySet().retainAll(keep);
+        unread.keySet().retainAll(keep);
+        if (Watch.runs) Watch.start(on);
+    }
+
+    private static boolean post(Context on, NotificationManager desk, String core, String tag, JSONObject e, StatusBarNotification old) {
+        String kind = e.optString("kind"), session = e.optString("session"), key = e.optString("key");
+        boolean known = e.optBoolean("known");
+        if (old == null && known) return false;
+        if (old != null && !known) receipt(core, key, false);
+        String channel = Tones.forEvent(on, kind, core, session);
+        if (channel.isEmpty()) {
+            if (old != null) desk.cancel(tag, EVENT);
+            if (!known) receipt(core, key, true);
+            return false;
+        }
+        NotificationChannel c = desk.getNotificationChannel(channel);
+        if (c == null || c.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
+        long now = SystemClock.uptimeMillis();
+        if (!e.optBoolean("read") && old == null) {
+            long wait = unread.computeIfAbsent(tag, first -> now) + READS_FOR - now;
+            if (wait > 0) { soon(wait); return false; }
+        }
+        JSONObject answers = e.optJSONObject("answers");
+        if (answers == null) answers = new JSONObject();
+        String says = e.optString("says"), words = answers.optString("words"), status = e.optString("status");
+        int cut = says.indexOf(". ");
+        String state = cut < 0 ? says : says.substring(0, cut);
+        String text = !status.isEmpty() ? status : !words.isEmpty() ? words : cut < 0 ? says : says.substring(cut + 2);
+        boolean hide = !names(on) && shut(on);
+        String what = hide ? "locked" : text + "\n" + answers + "\n" + e.optString("guess") + names(on);
+        if (hide) text = "unlock to read";
+        if (old != null && what.equals(old.getNotification().extras.getString(WHAT))) return false;
+        long wait = retry.getOrDefault(tag, 0L) - now;
+        if (wait > 0) { soon(wait); return false; }
+        Bundle extras = new Bundle();
+        extras.putString(WHAT, what);
+        extras.putString("session", session);
+        PendingIntent enter = core.isEmpty() ? enter(on) : open(on, core, session);
+        Notification.Builder made = base(on, channel).setContentTitle(hide ? "blud" : e.optString("title")).setSubText(hide ? "" : state)
+                .setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text)).setExtras(extras)
+                .setCategory(Notification.CATEGORY_MESSAGE).setAutoCancel(true).setOnlyAlertOnce(true)
+                .setContentIntent(enter).setDeleteIntent(action(on, core, key, "away"));
+        if (e.optLong("at") > 0) made.setWhen(e.optLong("at")).setShowWhen(true);
+        if (!hide && !core.isEmpty() && status.isEmpty()) {
+            int count = 0;
+            if (answers.optBoolean("buttons")) {
+                made.addAction(press(on, core, key, "decline", "decline")).addAction(press(on, core, key, "accept", "approve"));
+                count = 2;
+            }
+            JSONArray choices = answers.optJSONArray("options");
+            for (int i = 0; choices != null && i < choices.length() && count < 3; i++, count++)
+                made.addAction(press(on, core, key, "pick" + i, choices.optJSONObject(i).optString("label")));
+            if (!e.optString("guess").isEmpty() && count < 3) {
+                made.addAction(press(on, core, key, "guess", e.optString("guess")));
+                count++;
+            }
+            if ((kind.equals("finished") || answers.optBoolean("reply")) && count < 3) {
+                made.addAction(press(on, core, key, "reply", "reply"));
+                count++;
+            }
+            if (count < 3) made.addAction(new Notification.Action.Builder((Icon)null, "open", enter).build());
+        }
+        try {
+            desk.notify(tag, EVENT, made.build());
+            retry.put(tag, now + SHOWS_AFTER);
+            soon(SHOWS_AFTER);
+            return true;
+        } catch (RuntimeException refused) {
+            Report.add("notification refused, " + refused.getClass().getName());
+            retry.put(tag, now + 30_000);
+            soon(30_000);
+            return false;
+        }
     }
 }

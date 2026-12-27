@@ -144,7 +144,7 @@ public final class MainActivity extends Activity {
         if (asks) rung();
     }
 
-    private void rung() { Shell.send(Shell.RUNG, Bell.may(this) ? "1" : ""); }
+    void rung() { Shell.send(Shell.RUNG, Tones.status(this)); }
 
     @Override public void onRequestPermissionsResult(int code, String[] what, int[] how) {
         super.onRequestPermissionsResult(code, what, how);
@@ -152,7 +152,7 @@ public final class MainActivity extends Activity {
         if (code == Scan.ASKED) Scan.answered(this, may);
         if (code == Media.CAMERA) Media.shoot(this, may);
         if (code != 9) return;
-        Bell.choose(getApplicationContext(), how.length > 0 && how[0] == android.content.pm.PackageManager.PERMISSION_GRANTED, Bell.prefs(this).getBoolean("names", false));
+        Bell.choose(getApplicationContext(), true, Bell.prefs(this).getBoolean("names", true));
         rung();
     }
 
@@ -249,6 +249,7 @@ public final class MainActivity extends Activity {
         view.post(this::saver);
         view.post(() -> Shell.send(Shell.FRONT, new byte[] { 1 }));
         Core.front(true);
+        view.post(this::rung);
         Newer.back(this);
         view.postDelayed(() -> Newer.look(getApplicationContext(), false), 2500);
         Web.rest(false);
@@ -274,7 +275,10 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        if (view != null) Web.shut(this);
+        if (view != null) {
+            Web.shut(this);
+            Sheets.clear();
+        }
         Scan.close();
         Plain.forget();
         Shell.hide(this);

@@ -24,7 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class Check extends JobService {
     private static final int GLANCE = 0, LOOK = 1, SEND = 1000;
-    private static final long OFTEN = 900_000, SELDOM = 3_600_000, PATIENCE = 40_000, GLANCES_FOR = 15_000, SENDS_AFTER = 10_000, AGAIN = 300_000, SETTLES = 1_500;
+    private static final long OFTEN = 900_000, PATIENCE = 40_000, GLANCES_FOR = 15_000, SENDS_AFTER = 10_000, AGAIN = 300_000, SETTLES = 1_500;
     private static final Handler main = new Handler(Looper.getMainLooper());
 
     private record Errand(Check service, JobParameters asked, Set<String> left) { }
@@ -36,13 +36,13 @@ public final class Check extends JobService {
         return false;
     }
 
-    static void plan(Context on, boolean busy) {
+    static void plan(Context on) {
         JobScheduler all = on.getSystemService(JobScheduler.class);
-        if (!Bell.may(on)) {
+        if (!Bell.asked(on)) {
             all.cancel(LOOK);
             return;
         }
-        long every = busy ? OFTEN : SELDOM;
+        long every = OFTEN;
         JobInfo old = all.getPendingJob(LOOK);
         if (old != null && old.getIntervalMillis() == every) return;
         all.schedule(new JobInfo.Builder(LOOK, new ComponentName(on, Check.class)).setPeriodic(every).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).build());
@@ -79,7 +79,7 @@ public final class Check extends JobService {
         JSONArray all = kept().optJSONArray("all");
         for (int i = 0; all != null && i < all.length(); i++) {
             String name = "c-" + all.optJSONObject(i).optString("id");
-            if (Vault.inside(name).isDirectory() && !Bell.gone(on, name)) out.add(name);
+            if (Vault.inside(name).isDirectory()) out.add(name);
         }
         return out;
     }
@@ -97,7 +97,10 @@ public final class Check extends JobService {
     @Override public boolean onStartJob(JobParameters asked) {
         Core.ready(this);
         int id = asked.getJobId();
-        if (id == LOOK && Core.seen) return false;
+        if (id == LOOK) {
+            if (!Bell.asked(this)) return false;
+            Watch.ensure(getApplicationContext());
+        }
         new Thread(() -> {
             String core = id == LOOK ? "" : asked.getExtras().getString("core", "");
             List<String> all = id == LOOK ? places(this) : core.isEmpty() || !Vault.inside(core).isDirectory() ? List.of() : List.of(core);
@@ -118,10 +121,9 @@ public final class Check extends JobService {
         new Thread(() -> {
             for (String name : all) Core.near(name);
             Core.hold();
-            boolean rings = Bell.may(Core.on);
             for (String name : all) {
                 Core one = Core.named(name);
-                if (one != null) one.post(Core.RINGS, rings ? 1 : 0, null);
+                if (one != null) one.listen();
                 else main.post(() -> drop(name));
             }
         }, "check").start();

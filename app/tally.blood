@@ -4,10 +4,10 @@ const AT_ONCE: u64 = 6
 const AGAIN: i64 = 10_000
 const PRICES_FRESH: i64 = 30 * blud.clock.MINUTE
 const PRICES_BACK: i64 = 89
-const FEW: u64 = 6
+pub const FEW: u64 = 3
 
 @derive(Eq)
-pub enum Act { Look(str), Fold, Go(str) }
+pub enum Act { Look(str), Fold, Models, Detail(str), Point(Option<u64>), Roll(f32, f32), Go(str) }
 
 @derive(Eq)
 pub enum Due { Family(str), Turns(str), Prices(str) }
@@ -19,6 +19,9 @@ pub struct Rate { pub plain: Option<f64> = .None, pub cached: Option<f64> = .Non
 pub struct Dose {
     pub model: str = ""
     pub tokens: blud.spend.Tokens = blud.spend.Tokens {}
+    pub driver: str = ""
+    pub turns: u64 = 1
+    pub helped: u64 = 0
     pub loose_in: u64 = 0
     pub loose_out: u64 = 0
 }
@@ -30,6 +33,7 @@ pub struct Part {
     pub turns: u64 = 0
     pub silent: u64 = 0
     pub doses: Vec<Dose> = []
+    pub duration: i64 = 0
     pub last: Option<Dose> = .None
     pub paid: Option<blud.thread.Paid> = .None
 }
@@ -40,6 +44,10 @@ pub struct Tally {
     pub on: str = ""
     pub far: str = ""
     pub unfolded: bool = false
+    pub models: bool = false
+    pub detail: str = ""
+    pub point: Option<u64> = .None
+    pub roll: f32 = 0.0
     pub known: bool = false
     pub why: str = ""
     pub kin: Vec<Kin> = []
@@ -75,7 +83,19 @@ pub fn Bill.words(b: Bill) -> str { if b.priced { blud.spend.usd(b.cost) } else 
 
 pub struct Line { pub id: str, pub name: str, pub bill: Bill, pub live: bool }
 
+pub struct Model {
+    pub name: str
+    pub driver: str
+    pub bill: Bill = Bill {}
+    pub turns: u64 = 0
+    pub helped: u64 = 0
+    pub helpers: u64 = 0
+    pub other_in: u64 = 0
+}
+
 pub struct Sum {
+    pub models: Vec<Model> = []
+    pub duration: i64 = 0
     pub ready: bool = false
     pub main: Bill = Bill {}
     pub helpers: Bill = Bill {}
@@ -156,14 +176,14 @@ pub fn price(d: Dose, rate: Option<Rate>) -> Option<f64> {
 pub fn Tally.bill(t: Tally, doses: [Dose], paid: Option<blud.thread.Paid>, far: str, model: str) -> Bill {
     let b = Bill {}
     for d in doses {
-        let name = if d.model == "" { model.clone() } else { d.model.clone() }
+        let name = if d.model == "" { model } else { d.model }
         b.tokens = plus(b.tokens, d.tokens)
         b.loose += d.loose_in + d.loose_out
         if d.tokens.all() + d.loose_in + d.loose_out == 0 { continue }
         if price(d, t.rate(far, name)) is .Some(c) {
             b.cost += c
             b.priced = true
-        } else if name != "" && !b.bare.contains(tidy(name)) { b.bare.push(tidy(name)) }
+        } else if !b.bare.contains(tidy(name)) { b.bare.push(if name == "" { "unknown model" } else { tidy(name) }) }
     }
     if paid is .Some(p) && std.text.upper(p.coin) == "USD" {
         b.cost = p.amount
@@ -180,7 +200,9 @@ priv fn dose(u: std.json.Cursor, model: str) -> Dose {
     let wrote = number(u, "cacheCreationTokens")
     let d = Dose { model: model.clone(), tokens: blud.spend.Tokens { plain: less(number(u, "inputTokens"), cached + wrote), cached, wrote, out: number(u, "outputTokens"), thought: number(u, "reasoningTokens") } }
     let all = blud.pulls.items(u, "models")
-    if all.len() > 0 { d.model = std.json.Cursor.new(all[0]).as_str() ?? d.model.clone() }
+    if all.len() == 1 { d.model = std.json.Cursor.new(all[0]).as_str() ?? d.model.clone() }
+    if all.len() > 1 { d.model = std.text.join([std.json.Cursor.new(x).as_str() ?? "" for x in all], " + ") }
+    if blud.pulls.flag(u, "hasSubagents") { d.helped = 1 }
     if (try u.opt_field("otherUsage")) is .Ok(.Some(o)) {
         d.loose_in = number(o, "inputTokens")
         d.loose_out = number(o, "outputTokens")
@@ -191,6 +213,15 @@ priv fn dose(u: std.json.Cursor, model: str) -> Dose {
 pub fn read(id: str, body: str) -> Part {
     let c = std.json.Cursor.new(body)
     let p = Part { id: id.clone() }
+    let drivers: Map<str, str> = Map.new()
+    for raw in blud.pulls.items(c, "providerThreads") {
+        let provider = std.json.Cursor.new(raw)
+        drivers.insert(blud.pulls.field(provider, "id"), blud.pulls.field(provider, "driver"))
+        let u = blud.pulls.sub(provider, "contextUsage")
+        let .Ok(.Some(k)) = try u.opt_field("cost") else { continue }
+        let one = blud.thread.Paid { amount: k.f64_or("amount", 0.0) ?? 0.0, coin: blud.pulls.field(k, "currency") }
+        if p.paid is .Some(had) && had.coin == one.coin { p.paid = .Some(blud.thread.Paid { amount: had.amount + one.amount, coin: had.coin.clone() }) } else if p.paid is .None { p.paid = .Some(move one) }
+    }
     let latest: i64 = -1
     for raw in blud.pulls.items(c, "providerTurns") {
         let turn = std.json.Cursor.new(raw)
@@ -201,26 +232,26 @@ pub fn read(id: str, body: str) -> Part {
             if ended > 0 { p.silent += 1 }
             continue
         }
+        if blud.pulls.flag(u, "localCommand") { continue }
         if blud.pulls.field(u, "usageStatus") == "unavailable" {
-            if !blud.pulls.flag(u, "localCommand") { p.silent += 1 }
+            p.silent += 1
             continue
         }
         let d = dose(u, blud.pulls.field(turn, "model"))
-        if ended >= latest && d.tokens.all() > 0 {
+        d.driver = drivers.get_cloned_str(blud.pulls.field(turn, "providerThreadId")) ?? ""
+        if ended > 0 && ended >= latest && d.tokens.all() > 0 {
+            let start = blud.session.millis(blud.pulls.field(turn, "startedAt"))
+            p.duration = if start > 0 && ended > start { ended - start } else { 0 }
             latest = ended
             p.last = .Some(d.clone())
         }
-        if p.doses.find_index({ x => x.model == d.model }) is .Some(i) {
+        if p.doses.find_index({ x => x.model == d.model && x.driver == d.driver }) is .Some(i) {
+            p.doses[i].turns += 1
+            p.doses[i].helped += d.helped
             p.doses[i].tokens = plus(p.doses[i].tokens, d.tokens)
             p.doses[i].loose_in += d.loose_in
             p.doses[i].loose_out += d.loose_out
         } else { p.doses.push(move d) }
-    }
-    for raw in blud.pulls.items(c, "providerThreads") {
-        let u = blud.pulls.sub(std.json.Cursor.new(raw), "contextUsage")
-        let .Ok(.Some(k)) = try u.opt_field("cost") else { continue }
-        let one = blud.thread.Paid { amount: k.f64_or("amount", 0.0) ?? 0.0, coin: blud.pulls.field(k, "currency") }
-        if p.paid is .Some(had) && had.coin == one.coin { p.paid = .Some(blud.thread.Paid { amount: had.amount + one.amount, coin: had.coin.clone() }) } else if p.paid is .None { p.paid = .Some(move one) }
     }
     p
 }
@@ -240,6 +271,52 @@ pub fn below(all: [blud.session.Session], top: str) -> Vec<Kin> {
     out
 }
 
+priv fn row_for(mut z: Sum, name: str, driver: str) -> u64 {
+    if z.models.find_index({ m => m.name == name }) is .Some(i) { return i }
+    z.models.push(Model { name: name.clone(), driver: driver.clone() })
+    z.models.len() - 1
+}
+
+priv fn account(mut z: Sum, t: Tally, p: Part, fallback: str, helper: bool, native: bool) -> Bill {
+    let paid: Option<blud.thread.Paid> = if p.paid is .Some(k) && std.text.upper(k.coin) == "USD" { p.paid.clone() } else { .None }
+    let one = p.doses.len() == 1 && p.doses[0].loose_in + p.doses[0].loose_out == 0
+    let total = Bill {}
+    let direct: Option<blud.thread.Paid> = if one { paid.clone() } else { .None }
+    for d in p.doses {
+        let model = tidy(if d.model == "" { fallback } else { d.model })
+        let b = t.bill([Dose { model: model.clone(), tokens: d.tokens }], direct, t.far, model)
+        if paid.is_some() && !one { b.cost = 0.0; b.priced = false; b.bare = [] }
+        let i = row_for(mut z, if model == "" { "unknown model" } else { model }, d.driver)
+        z.models[i].bill.add(b)
+        z.models[i].turns += d.turns
+        z.models[i].helped += d.helped
+        if helper { z.models[i].helpers += b.all() }
+        total.add(b)
+        if d.loose_in + d.loose_out == 0 { continue }
+        let extra = Bill { loose: d.loose_in + d.loose_out }
+        if paid.is_none() {
+            if price(d, t.rate(t.far, model)) is .Some(c) && b.priced {
+                extra.cost = std.num.max(c - b.cost, 0.0)
+                extra.priced = true
+            } else { extra.bare.push("other usage") }
+        }
+        let j = row_for(mut z, "other usage", "")
+        z.models[j].bill.add(extra)
+        z.models[j].other_in += d.loose_in
+        if helper || native && d.helped > 0 { z.models[j].helpers += extra.all() }
+        if native && d.helped > 0 && !helper { z.helpers.add(extra) } else { total.add(extra) }
+    }
+    if !one && paid is .Some(k) {
+        let charge = Bill { cost: k.amount, priced: true }
+        let j = row_for(mut z, "unsplit cost", "")
+        z.models[j].bill.add(charge)
+        total.add(charge)
+    }
+    total
+}
+
+pub fn Sum.by_cost(z: Sum) -> bool { z.models.all({ m => m.bill.priced && m.bill.bare.is_empty() }) && z.main.cost + z.helpers.cost > 0.0 }
+
 pub fn sum(s: blud.State, session: str) -> Sum {
     let t = s.tally
     let out = Sum {}
@@ -248,36 +325,31 @@ pub fn sum(s: blud.State, session: str) -> Sum {
     let .Some(own) = t.parts.get_view_str(session) else { return out }
     out.ready = true
     out.silent = own.silent
-    out.told = own.paid is .Some(_)
-    out.main = t.bill(own.doses, own.paid, t.far, model)
+    out.told = own.paid is .Some(k) && std.text.upper(k.coin) == "USD"
+    let current = t.on == session
+    let main = account(mut out, t, own, model, false, current && t.kin.any({ k => k.native }))
+    out.main = move main
+    out.duration = own.duration
     if own.last is .Some(d) { out.last = .Some(t.bill([d.clone()], .None, t.far, model)) }
-    if t.on != session { return out }
-    out.count = t.kin.len()
-    if own.paid is .None && out.main.loose > 0 && t.kin.any({ k => k.native }) {
-        let bare = [Dose { model: d.model.clone(), tokens: d.tokens } for d in own.doses]
-        let alone = t.bill(bare, .None, t.far, model)
-        out.helpers.loose = out.main.loose
-        out.helpers.cost = std.num.max(out.main.cost - alone.cost, 0.0)
-        out.helpers.priced = out.main.priced
-        out.main = move alone
-    }
+    if current { out.count = t.kin.len() }
     for k in t.kin {
+        if !current { break }
         let part = t.parts.get_view_str(k.id)
         let .Some(p) = part else {
             out.waiting += 1
             continue
         }
-        let b = t.bill(p.doses, p.paid, t.far, k.model)
+        let b = account(mut out, t, p, k.model, true, false)
         if !(k.native && b.all() == 0) { out.silent += p.silent }
-        if b.all() > 0 && p.paid is .None { out.told = false }
+        if b.all() > 0 && !(p.paid is .Some(cost) && std.text.upper(cost.coin) == "USD") { out.told = false }
         out.helpers.add(b)
         out.lines.push(Line { id: k.id.clone(), name: k.name.clone(), bill: move b, live: k.live })
     }
-    out.lines.sort_by { a, b => if a.bill.cost != b.bill.cost { blud.spend.down(a.bill.cost, b.bill.cost) } else { b.bill.all().cmp(a.bill.all()) } }
+    let money = out.by_cost()
+    out.models.sort_by { a, b => if money && a.bill.cost != b.bill.cost { blud.spend.down(a.bill.cost, b.bill.cost) } else { b.bill.all().cmp(a.bill.all()) } }
+    out.lines.sort_by { a, b => if money && a.bill.cost != b.bill.cost { blud.spend.down(a.bill.cost, b.bill.cost) } else { b.bill.all().cmp(a.bill.all()) } }
     out
 }
-
-pub fn shown(z: Sum, unfolded: bool, low: bool = false) -> u64 { if unfolded { std.num.min(z.lines.len(), if low { 3 } else { FEW }) } else { 0 } }
 
 priv fn ask(mut s: blud.State, far: str, move due: Due, call: blud.commands.Call) {
     let ticket = s.ticket()
@@ -313,6 +385,14 @@ priv fn pump(mut s: blud.State) {
     }
 }
 
+pub fn reset(mut t: Tally) {
+    t.unfolded = false
+    t.models = false
+    t.detail = ""
+    t.point = .None
+    t.roll = 0.0
+}
+
 pub fn look(mut s: blud.State, session: str) {
     let far = s.far_of(session)
     if s.tally.on != session {
@@ -321,7 +401,7 @@ pub fn look(mut s: blud.State, session: str) {
         s.tally.found = []
         s.tally.queue = []
         s.tally.known = false
-        s.tally.unfolded = false
+        reset(mut s.tally)
     }
     s.tally.far = far.clone()
     s.tally.why = ""
@@ -361,6 +441,10 @@ pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
     match move act {
         .Look(id) => look(mut s, id)
         .Fold => s.tally.unfolded = !s.tally.unfolded
+        .Models => s.tally.models = !s.tally.models
+        .Detail(name) => s.tally.detail = if s.tally.detail == name { "" } else { name.clone() }
+        .Point(i) => s.tally.point = i
+        .Roll(by, most) => s.tally.roll = std.num.clamp(s.tally.roll + by, 0.0, most)
         .Go(id) => {
             if !fetch(mut s, id) { return }
             s.work.pop = .None

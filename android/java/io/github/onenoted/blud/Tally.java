@@ -3,7 +3,6 @@ package io.github.onenoted.blud;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.Set;
 import java.util.function.LongFunction;
 
 final class Tally {
@@ -60,14 +59,9 @@ final class Tally {
         return new Said(one.trouble, was(one, false, clock) + ". blud looks again now and then");
     }
 
-    static boolean over(String tag, One one, boolean looked, Set<String> keep, Set<String> posted) {
-        String[] parts = tag.split(" ", 3);
-        if (parts.length < 3) return true;
-        if (keep.contains(tag)) return false;
-        if (looked) return true;
-        if (parts[0].equals("lost")) return one != null && one.live;
-        if (one == null || !one.fresh) return false;
-        return parts[0].equals("need") || posted.contains(tag);
+    static boolean clear(String tag, boolean fresh, boolean live, boolean reading) {
+        if (tag.startsWith("lost ")) return live;
+        return reading || fresh;
     }
 
     static String core(String tag) {

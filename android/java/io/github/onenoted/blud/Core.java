@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicLong;
 final class Core {
     static { System.loadLibrary("blud"); }
 
-    static final int OPENED = 1, CLOSED = 2, SENT = 3, HEARD = 4, KEPT = 5, UNKEPT = 6, SIGNED = 7, NETWORK = 8, PRESENCE = 9, STIR = 10, TICK = 11, PRESS = 12, DOOR = 13, STOP = 14, RINGS = 15, CLOCK = 16;
+    static final int OPENED = 1, CLOSED = 2, SENT = 3, HEARD = 4, KEPT = 5, UNKEPT = 6, SIGNED = 7, NETWORK = 8, PRESENCE = 9, STIR = 10, TICK = 11, PRESS = 12, DOOR = 13, STOP = 14, RINGS = 15, CLOCK = 16, RECEIPT = 17, VISIBLE = 18;
     private static final int NEXT = 1, LOAD = 2, KEY = 3;
     static final int FRONT = 0, BEHIND = 1, AWAY = 2;
     private static final long FULL = 8_388_608, LINGER = 8_000;
@@ -44,7 +44,7 @@ final class Core {
     static volatile boolean seen;
     private static volatile boolean wide;
     private static volatile boolean rings;
-    private static volatile String current = "";
+    private static volatile String current = "", visible = "";
     private static int last;
     private static boolean watched;
     private static long shift;
@@ -111,7 +111,7 @@ final class Core {
             return 0;
         }
         made.post(NETWORK, road, new byte[] { (byte)roadKind });
-        made.post(RINGS, Bell.may(on) ? 1 : 0, null);
+        made.listen();
         made.settle();
         return made.near;
     }
@@ -178,7 +178,8 @@ final class Core {
 
     static void front(boolean now) {
         seen = now;
-        rung(Bell.may(on));
+        rung(Bell.asked(on));
+        if (now) Watch.ensure(on);
         if (!now) {
             for (Core one : all.values()) {
                 if (one.presence != AWAY) one.linger();
@@ -189,11 +190,33 @@ final class Core {
         hold();
         Bell.soon(0);
         if (rings) Check.glance();
+        focus();
     }
 
-    static void rung(boolean may) {
-        if (rings != may) for (Core one : all.values()) one.post(RINGS, may ? 1 : 0, null);
-        rings = may;
+    static void rung(boolean enabled) {
+        rings = enabled;
+        for (Core one : all.values()) one.listen();
+        hold();
+    }
+
+    void listen() { post(RINGS, Bell.since(on), null); }
+
+    static void visible(String key) {
+        visible = key;
+        focus();
+    }
+
+    static boolean reading(String core, String session) {
+        return seen && !session.isEmpty() && visible.equals(core + "\n" + session) && !Bell.shut(on);
+    }
+
+    static void focus() {
+        String[] parts = visible.split("\n", 2);
+        for (Core one : all.values()) {
+            String id = parts.length == 2 && reading(one.name, parts[1]) ? parts[1] : "";
+            one.post(VISIBLE, 0, id.getBytes(StandardCharsets.UTF_8));
+        }
+        Bell.soon(0);
     }
 
     private void linger() { lingers = SystemClock.elapsedRealtime() + LINGER; }
@@ -205,7 +228,7 @@ final class Core {
     }
 
     void settle() {
-        boolean stays = SystemClock.elapsedRealtime() < lingers || Check.holds(name) || (!quit && (Watch.runs || (seen && holds)));
+        boolean stays = SystemClock.elapsedRealtime() < lingers || Check.holds(name) || Watch.runs || (seen && (rings || (!quit && holds)));
         settle(looked(name) ? FRONT : stays ? BEHIND : AWAY);
     }
 
@@ -366,6 +389,7 @@ final class Core {
         Report.add("network " + (kind == 0 ? "at home" : "mobile") + (can.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ? " with vpn" : ""));
         for (Core one : all.values()) one.post(NETWORK, made, new byte[] { (byte)kind });
         Shell.send(Shell.ROAD, "1");
+        if (rings) Bell.soon(0);
     }
 
     private static void lost(Network gone) {

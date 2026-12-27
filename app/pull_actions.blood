@@ -46,6 +46,7 @@ pub const CLIP: u64 = 9_000_000_000
 
 pub fn paste(mut s: blud.State, owner: u64, text: str) {
     let k = s.pulls_page.index(owner) ?? return
+    s.pulls_page.panels[k].dirty = true
     s.due.touch(s.now)
     if s.pulls_page.panels[k].list() { s.pulls_page.query.write(text); s.pulls_page.at = 0.0 }
     else if s.pulls_page.panels[k].editor() { s.pulls_page.panels[k].draft.write(text); remember(mut s.pulls_page, k) }
@@ -67,8 +68,11 @@ pub fn send(mut s: blud.State, k: u64) {
 }
 
 priv fn tab(mut s: blud.State, k: u64, name: str) {
+    let tab = s.pulls_page.panels[k].tab.clone()
+    let at = s.pulls_page.panels[k].at
+    if s.pulls_page.panels[k].file.is_none() { s.pulls_page.panels[k].positions.insert(tab, at) }
     s.pulls_page.panels[k].tab = name.clone()
-    s.pulls_page.panels[k].at = 0.0
+    s.pulls_page.panels[k].at = s.pulls_page.panels[k].positions.lookup(name) ?? 0.0
     s.pulls_page.panels[k].note = ""
     s.pulls_page.panels[k].file = .None
     refresh(mut s, k)
@@ -76,6 +80,7 @@ priv fn tab(mut s: blud.State, k: u64, name: str) {
 
 priv fn open(mut s: blud.State, owner: u64, move key: Ref, mut cmds: ui.Cmds<blud.Msg>) {
     if key.number != 0 && key.far == "" { key.far = s.far_by(key.project) }
+    if key.number != 0 { s.icons.want(.Line { name: "external-link", ink: .None }) }
     recall(mut s)
     if owner > 0 {
         if !(blud.panes.tab(s, owner) is .Pull) { blud.panes.choose(mut s, owner, .Pull) }
@@ -85,13 +90,14 @@ priv fn open(mut s: blud.State, owner: u64, move key: Ref, mut cmds: ui.Cmds<blu
         s.pulls_page.panels.push(Panel { owner })
         s.pulls_page.panels.len() - 1
     }
-    if s.pulls_page.panels[k].key != key { s.pulls_page.panels[k] = Panel { owner, key } }
+    if s.pulls_page.panels[k].key != key { switch_panel(mut s, k, move key) }
     refresh(mut s, k)
     if owner > 0 { s.settle_in(mut cmds) }
     if !s.hand.on { let to = s.pulls_page.panels[k].focus(); blud.work.aim(mut s, to, mut cmds) }
 }
 
 pub fn on(mut s: blud.State, owner: u64, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    if act is .Warm(key) { return warm(mut s, key) }
     if act is .Text(_) | .Edit { .. } { s.due.touch(s.now) }
     if !s.hand.on && owner > 0 && !(act is .Roll { .. }) && s.desk.focused() != .Some(owner) { let _ = s.desk.focus_tile(owner) }
     if act is .Open { return open(mut s, 0, Ref {}, mut cmds) }
@@ -103,9 +109,14 @@ pub fn on(mut s: blud.State, owner: u64, move act: Act, mut cmds: ui.Cmds<blud.M
     let k = s.pulls_page.index(owner) ?? return
     if !s.hand.on && !(act is .Edit { .. } | .Roll { .. }) { s.lands = ui.Id.none() }
     let list = s.pulls_page.panels[k].list()
+    let p = s.pulls_page.panels[k]
+    let back = act is .Back && (p.sure || p.plan.is_some() || p.file.is_some() || p.tab is "labels" | "reviewers" | "sessions")
+    if back || !(act is .Back | .Roll { .. } | .Read(_) | .Visit(_) | .Edit { .. }) { s.pulls_page.panels[k].dirty = true }
     let more = act is .Next
     match move act {
         .Read(key) => open(mut s, owner, move key, mut cmds)
+        .Scope(scope) => change(mut s, Filter { scope, state: s.pulls_page.filter.state.clone() })
+        .State(state) => change(mut s, Filter { scope: s.pulls_page.filter.scope.clone(), state })
         .Tab(name) => tab(mut s, k, name)
         .Shut => {
             s.pulls_page.panels[k].sure = false
@@ -133,6 +144,7 @@ pub fn on(mut s: blud.State, owner: u64, move act: Act, mut cmds: ui.Cmds<blud.M
         .Edit { event, w } => {
             if event.kind is .Key { key, .. } && key is .Escape { return cmds.send(msg(owner, .Back)) }
             let f = frame(w, list, s.look.letters)
+            let query = s.pulls_page.query.text.clone()
             let result = if list { s.pulls_page.query.on(event, f) } else { s.pulls_page.panels[k].draft.on(event, f) }
             match result {
                 .Enter => cmds.focus(focus(owner))
@@ -141,7 +153,12 @@ pub fn on(mut s: blud.State, owner: u64, move act: Act, mut cmds: ui.Cmds<blud.M
                 .Send | .SendOther => if !list { paste(mut s, owner, "\n") }
                 _ => {}
             }
-            if list { s.pulls_page.at = 0.0 } else { remember(mut s.pulls_page, k) }
+            if list {
+                if query != s.pulls_page.query.text { s.pulls_page.at = 0.0; s.pulls_page.panels[k].dirty = true }
+            } else {
+                s.pulls_page.panels[k].dirty = true
+                remember(mut s.pulls_page, k)
+            }
         }
         .Text(words) => {
             if list { s.pulls_page.query = blud.composer.Draft.of(words); s.pulls_page.at = 0.0 }
@@ -153,18 +170,13 @@ pub fn on(mut s: blud.State, owner: u64, move act: Act, mut cmds: ui.Cmds<blud.M
         }
         .Refresh | .Next => {
             s.pulls_page.panels[k].note = ""
-            if more { refresh(mut s, k, .More) }
-            else if list {
-                for far in computers(s) { queue(mut s, Job { owner, key: Ref { far: far.clone() }, method: "invalidate" }) }
-            }
-            else {
-                let key = s.pulls_page.panels[k].key.clone()
-                queue(mut s, Job { owner, key, method: "invalidate" })
-            }
+            refresh(mut s, k, if more { .More } else { .Fresh })
         }
         .File(i) => {
             if i >= s.pulls_page.panels[k].changes.patch.files.len() { return }
             s.pulls_page.panels[k].changes.patch.ink(i)
+            let at = s.pulls_page.panels[k].at
+            s.pulls_page.panels[k].positions.insert("files", at)
             s.pulls_page.panels[k].file = .Some(i)
             s.pulls_page.panels[k].at = 0.0
         }
