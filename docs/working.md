@@ -19,6 +19,7 @@ One page on where things are, what an edit costs, and what to run. Times are fro
 - Run the slow ones side by side: `blood check & tools/preview/look.sh SCRIPT OUTDIR && wait $!`. After a new field that takes 34 s instead of 62.
 - Without `--slot near`, always run plain `blood check`. `blood check app` keeps its own results, and going back and forth between the two costs 5 to 10 seconds each time.
 - Test by file. A new `-k` name builds a test program of its own, which takes longer than all tests of `app` together.
+- One Blood process holds everything it translates until it ends ([upstream bug](https://github.com/anomalyco/blood/issues/3265)). A test of `android` reaches nearly the whole app and needs 4.7 to 5.7 GB, a test of `app` 2 to 2.7. Fewer workers, the interpreter, separate clang processes and `BLOOD_TEST_COHORT=0` were all tried on 27 December and do not lower that. So where a queue gives runs that only name test files less memory, start phone tests as `blood test android -k WORD`.
 - One `blood test` for each checkout at a time. A second one cancels the first.
 - Each program has its own store: the preview tool and the phone build pass `--slot`. Without it, two programs throw out each other's work.
 - Builds are fastest with `BLOOD_JOBS=12 BLOOD_JOBSERVER_SLOTS=12`. Without them Blood allows one worker for each 3 GB of free memory, which is often one to three.

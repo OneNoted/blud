@@ -1027,6 +1027,7 @@ pub struct Under {
     pub fold: Option<(u64, u64)> = .None
     pub reply: bool = false
     pub step: str = ""
+    pub snips: bool = false
 }
 
 priv fn inside(at: ui.Rect, x: f32, y: f32) -> bool { x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h }
@@ -1146,6 +1147,7 @@ pub fn Flow.under(f: Flow, t: blud.thread.Thread, x: f32, y: f32, w: f32, h: f32
     let r = s.rows[row]
     if dy >= r.y + LINE || dy < r.y { return u }
     let run = if r.name && row + 1 < s.rows.len() { row + 1 } else { row }
+    u.snips = r.name && s.rows[run].code
     if s.rows[run].code {
         u.code = .Some(s.runs(run))
     }
@@ -1164,8 +1166,87 @@ pub fn Flow.under(f: Flow, t: blud.thread.Thread, x: f32, y: f32, w: f32, h: f32
     if step != "" {
         u.part = .Step
         u.step = step
-    } else if r.to > r.from && col > -0.6 && col < s.segs[r.to - 1].x + s.segs[r.to - 1].w + 0.6 { u.part = .Text }
+    } else if r.to > r.from && col > -0.6 && col < s.segs[r.to - 1].x + s.segs[r.to - 1].w + 0.6 {
+        u.part = .Text
+        u.snips = u.snips || f.snip_in(t, i, s, row, col) is .Some(q) && !q.line
+    }
     u
+}
+
+priv fn page_in(b: Block, n: u64) -> Option<view blud.prose.Page> {
+    match b.body {
+        .You(page) | .Reply(page) => .Some(page)
+        .Steps { details, .. } => if n > 0 && n <= details.len() && details[n - 1].page is .Some(page) { .Some(page) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn Flow.snip_in(f: Flow, t: blud.thread.Thread, i: u64, s: blud.select.Sheet, row: u64, col: f32) -> Option<blud.snip.Snip> {
+    let b = f.blocks[i]
+    let r = s.rows[row]
+    if r.code || r.name {
+        let first = if r.name { row + 1 } else { row }
+        if first >= s.rows.len() || !s.rows[first].code { return .None }
+        let run = s.runs(first)
+        let all = (s.rows[run.0].at, s.ends(run.1 - 1))
+        if r.name { return .Some(blud.snip.Snip { key: b.key.clone(), from: all.0, to: all.1 }) }
+        let got = blud.snip.in_code(s.text, s.hit(row, col, false), all)?
+        return .Some(blud.snip.Snip { key: b.key.clone(), ..got })
+    }
+    let (n, line) = b.page_at(row)?
+    let page = page_in(b, n)?
+    if line >= page.lines.len() { return .None }
+    let all = page.on(line)
+    let k = all.find_index({ q => q.style.role is .Code && q.style.link is .None && col >= q.x && col < q.x + q.w })?
+    let (a, z) = (k, k + 1)
+    while a > 0 && all[a - 1].style.role is .Code { a -= 1 }
+    while z < all.len() && all[z].style.role is .Code { z += 1 }
+    let from = s.hit(row, all[a].x, true)
+    let to = s.hit(row, all[z - 1].x + all[z - 1].w, true)
+    if n == 0 && t.find(b.key) is .Some(own) {
+        let (up, down) = (from, to)
+        let (l, m) = (line, line)
+        while l > 0 && page.lines[l].more && l + 4 > line {
+            let above = page.on(l - 1)
+            if above.is_empty() || !(above[above.len() - 1].style.role is .Code) || !starts_coded(page, l) { break }
+            l -= 1
+            let c = above.len() - 1
+            while c > 0 && above[c - 1].style.role is .Code { c -= 1 }
+            up = s.hit(row - (line - l), above[c].x, true)
+            if c > 0 { break }
+        }
+        while m + 1 < page.lines.len() && page.lines[m + 1].more && m < line + 4 {
+            let here = page.on(m)
+            if here.is_empty() || !(here[here.len() - 1].style.role is .Code) || !starts_coded(page, m + 1) { break }
+            m += 1
+            let next = page.on(m)
+            let c = next.find_index({ q => q.style.role is .Code }) ?? 0
+            while c + 1 < next.len() && next[c + 1].style.role is .Code { c += 1 }
+            down = s.hit(row + (m - line), next[c].x + next[c].w, true)
+            if c + 1 < next.len() { break }
+        }
+        for (x, y) in [(up, down), (up, to), (from, down)] { if (x < from || y > to) && own.text.contains("`${s.slice(x, y)}`") { return .Some(blud.snip.inline(b.key, s.slice(x, y), x, y)) } }
+    }
+    if to <= from { return .None }
+    .Some(blud.snip.inline(b.key, s.slice(from, to), from, to))
+}
+
+priv fn starts_coded(page: blud.prose.Page, line: u64) -> bool {
+    for q in page.on(line) { if q.style.role is .Code { return true } else if q.to > q.from && page.lines[line].inset < q.col + q.cols { return false } }
+    false
+}
+
+pub fn Flow.snip(f: Flow, t: blud.thread.Thread, x: f32, y: f32, h: f32) -> Option<blud.snip.Snip> {
+    if y < 0.0 || y >= h { return .None }
+    let i = f.block_at(y)?
+    let s = f.sheet(t, i)
+    if s.rows.is_empty() { return .None }
+    let dy = y - f.top(i)
+    let row = s.under(dy)
+    let r = s.rows[row]
+    let tall = if r.name && row + 1 < s.rows.len() { s.rows[row + 1].y - r.y } else { LINE }
+    if dy < r.y || dy >= r.y + tall { return .None }
+    f.snip_in(t, i, s, row, (x - r.x) / r.cell)
 }
 
 pub fn Flow.key_at(f: Flow, y: f32) -> Option<str> {
