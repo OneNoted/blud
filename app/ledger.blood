@@ -1,0 +1,600 @@
+namespace blud.ledger
+
+const AT_ONCE: u64 = 6
+const FRESH: i64 = blud.clock.MINUTE
+const SETTLED: i64 = 10 * blud.clock.MINUTE
+const KEEP: i64 = 92
+const FINE: i64 = 3
+const PAGE: u64 = 50
+const LONG: i64 = 96
+const BOOK: str = "blud costs 1"
+
+@derive(Eq, Show)
+pub enum Due { Older(i64, str), Gone, Family(str), Turns(str) }
+
+@derive(Copy, Eq, Show)
+pub enum Shelf { Shut, Asked, Open }
+
+@derive(Eq, Show)
+pub struct Line {
+    pub at: i64 = 0
+    pub model: str = ""
+    pub tokens: blud.spend.Tokens = blud.spend.Tokens {}
+    pub more_in: u64 = 0
+    pub more_out: u64 = 0
+    pub turns: u64 = 0
+}
+
+pub fn Line.all(k: Line) -> u64 { k.tokens.all() + k.more_in + k.more_out }
+
+@derive(Eq, Show)
+pub struct Page {
+    pub id: str = ""
+    pub far: str = ""
+    pub root: str = ""
+    pub project: str = ""
+    pub kind: str = ""
+    pub model: str = ""
+    pub title: str = ""
+    pub helper: bool = false
+    pub stamp: i64 = 0
+    pub lines: Vec<Line> = []
+}
+
+pub struct Run {
+    pub far: str = ""
+    pub since: i64 = 0
+    pub todo: Vec<Due> = []
+    pub next: u64 = 0
+    pub looking: u64 = 0
+    pub ids: Vec<str> = []
+    pub turn: u64 = 0
+    pub flying: u64 = 0
+    pub roots: Set<str> = Set.new()
+    pub heads: Map<str, Page> = Map.new()
+    pub found: u64 = 0
+    pub read: u64 = 0
+    pub missed: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cover { pub since: i64 = 0, pub at: i64 = 0, pub whole: i64 = 0, pub missed: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Query {
+    pub span: u64 = 30
+    pub from: i64 = 0
+    pub to: i64 = 0
+    pub offset: i64 = 0
+    pub only: str = ""
+    pub hidden: Vec<str> = []
+    pub fars: Vec<str> = []
+    pub home: str = ""
+    pub project: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Part { pub kind: str = "", pub cost: f64 = 0.0, pub tokens: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Share {
+    pub key: str = ""
+    pub name: str = ""
+    pub hosts: Vec<str> = []
+    pub cost: f64 = 0.0
+    pub tokens: u64 = 0
+    pub bare: u64 = 0
+    pub sessions: u64 = 0
+    pub helpers: u64 = 0
+    pub parts: Vec<Part> = []
+}
+
+@derive(Eq, Show)
+pub struct Work {
+    pub id: str = ""
+    pub host: str = ""
+    pub title: str = ""
+    pub cost: f64 = 0.0
+    pub tokens: u64 = 0
+    pub bare: u64 = 0
+    pub helpers: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Pick { pub sheet: blud.spend.Summary = blud.spend.Summary {}, pub works: Vec<Work> = [] }
+
+pub struct Cast { pub query: Query = Query {}, pub rev: u64 = 0, pub at: i64 = 0, pub shares: Vec<Share> = [], pub pick: Option<Pick> = .None }
+
+pub struct Ledger {
+    pub on: bool = false
+    pub live: bool = false
+    pub shelf: Shelf = .Shut
+    pub dirty: bool = false
+    pub rev: u64 = 0
+    pub pages: Map<str, Page> = Map.new()
+    pub heads: Map<str, i64> = Map.new()
+    pub runs: Vec<Run> = []
+    pub covers: Map<str, Cover> = Map.new()
+    pub cast: Option<Cast> = .None
+}
+
+pub fn Ledger.known(l: Ledger, far: str = "") -> bool { l.covers.contains(far) }
+
+pub fn Ledger.busy(l: Ledger) -> bool { !l.runs.is_empty() }
+
+priv fn top_of(x: blud.session.Session) -> str { if x.root == "" { x.id.clone() } else { x.root.clone() } }
+
+priv fn last_of(x: blud.session.Session) -> i64 { if x.updated > 0 { x.updated } else { std.num.max(x.finished, std.num.max(x.started, x.created)) } }
+
+priv fn kind_for(s: blud.State, far: str, instance: str) -> str {
+    let driver = if s.offers_at(far).provider(instance) is .Some(p) { p.driver.clone() } else { instance.clone() }
+    if driver == "claudeAgent" { "claude" } else { driver }
+}
+
+priv fn Run.family(mut r: Run, x: blud.session.Session) {
+    let top = top_of(x)
+    if r.roots.insert(top.clone()) { r.todo.push(.Family(top)) }
+}
+
+priv fn head(s: blud.State, x: blud.session.Session, far: str) -> Page {
+    Page { id: x.id.clone(), far: far.clone(), root: top_of(x), project: x.project.clone(), kind: kind_for(s, far, x.instance), model: x.model.clone(), title: if x.kin is .Agent { "" } else { x.title.clone() }, helper: x.kin is .Agent, stamp: x.updated }
+}
+
+priv fn want(mut s: blud.State, i: u64, x: blud.session.Session) {
+    let far = s.usage.ledger.runs[i].far.clone()
+    if x.updated < s.usage.ledger.runs[i].since || s.usage.ledger.runs[i].heads.contains(x.id) { return }
+    if s.usage.ledger.pages.get_view_str(x.id) is .Some(had) && had.stamp == x.updated { return }
+    let one = head(s, x, far)
+    s.usage.ledger.runs[i].heads.insert(x.id.clone(), one)
+    s.usage.ledger.runs[i].ids.push(x.id.clone())
+    s.usage.ledger.runs[i].found += 1
+}
+
+pub fn begin(mut s: blud.State, far: str, since: i64, whole: bool = true) {
+    if !(s.usage.ledger.shelf is .Open) || !s.up(far) || !s.host_at(far).may("orchestration:read") { return }
+    if s.usage.ledger.runs.any({ r => r.far == far }) { return pump(mut s, far) }
+    let run = Run { far: far.clone(), since }
+    if whole { run.todo = [.Older(s.now, ""), .Gone] }
+    for x in s.sessions {
+        let mine = if s.hand.on { !blud.hosts.lent(x.id) } else { x.host == far }
+        if !mine || x.kin is .Agent || last_of(x) < since { continue }
+        if !(x.live is .Some(_)) && x.agents == 0 && s.usage.ledger.heads.get_cloned_str(x.id) == .Some(x.updated) { continue }
+        run.family(x)
+    }
+    s.usage.ledger.runs.push(move run)
+    pump(mut s, far)
+}
+
+pub fn tend(mut s: blud.State, fars: Vec<str>, since: i64, again: bool) {
+    if !s.usage.ledger.on || !s.usage.ledger.live { return }
+    if s.usage.ledger.shelf is .Shut { s.usage.ledger.shelf = .Asked }
+    for far in fars {
+        if s.usage.ledger.runs.any({ r => r.far == far }) {
+            pump(mut s, far)
+            continue
+        }
+        let had = s.usage.ledger.covers.get_cloned_str(far)
+        if had is .Some(c) && c.since <= since && !(again && s.now - c.at >= FRESH) { continue }
+        begin(mut s, far, since, if had is .Some(c) { c.since > since || s.now - c.whole >= SETTLED } else { true })
+    }
+}
+
+pub fn call(due: Due) -> blud.commands.Call {
+    match due {
+        .Older(before, after) => blud.commands.older_settled(before, after, PAGE)
+        .Gone => blud.commands.archived()
+        .Family(id) => blud.commands.family(id)
+        .Turns(id) => blud.commands.read("orchestration.getThreadProjection") { mut w =>
+            w.field_str("threadId", id)
+            w.field_array("fields") { mut w => w.str("providerTurns") }
+        }
+    }
+}
+
+priv fn pump(mut s: blud.State, far: str) {
+    let i = s.usage.ledger.runs.find_index({ r => r.far == far }) ?? return
+    while s.usage.ledger.live && s.usage.ledger.runs[i].flying < AT_ONCE {
+        let (next, turn) = (s.usage.ledger.runs[i].next, s.usage.ledger.runs[i].turn)
+        let seeks = next < s.usage.ledger.runs[i].todo.len()
+        if !seeks && (s.usage.ledger.runs[i].looking > 0 || turn >= s.usage.ledger.runs[i].ids.len()) { break }
+        let due: Due = if seeks { s.usage.ledger.runs[i].todo[next].clone() } else { .Turns(s.usage.ledger.runs[i].ids[turn].clone()) }
+        if seeks {
+            s.usage.ledger.runs[i].next += 1
+            s.usage.ledger.runs[i].looking += 1
+        } else { s.usage.ledger.runs[i].turn += 1 }
+        s.usage.ledger.runs[i].flying += 1
+        let what = call(due)
+        let ticket = s.ticket()
+        s.asked.insert(ticket, .Ledger(move due))
+        s.toward.insert(ticket, far.clone())
+        s.out.push(.Fly { ticket, tag: what.tag.clone(), payload: what.payload.clone() })
+    }
+    let r = s.usage.ledger.runs[i]
+    if r.flying == 0 && r.next >= r.todo.len() && r.turn >= r.ids.len() { finish(mut s, i) }
+}
+
+priv fn finish(mut s: blud.State, i: u64) {
+    let .Ok(run) = try s.usage.ledger.runs.remove(i) else { return }
+    let had = s.usage.ledger.covers.get_cloned_str(run.far)
+    let whole = if had is .Some(c) && c.since <= run.since && !run.todo.any({ d => d is .Gone }) { c.whole } else { s.now }
+    s.usage.ledger.covers.insert(run.far.clone(), Cover { since: if had is .Some(c) { std.num.min(c.since, run.since) } else { run.since }, at: s.now, whole, missed: run.missed })
+    s.usage.ledger.tidy(s.now, s.offset)
+    s.usage.ledger.dirty = true
+    s.usage.ledger.rev += 1
+    if !s.hand.aside { blud.usage.recast(mut s) }
+}
+
+pub fn lost(mut s: blud.State, far: str) {
+    let i = s.usage.ledger.runs.find_index({ r => r.far == far }) ?? return
+    let read = s.usage.ledger.runs[i].read
+    let _ = try s.usage.ledger.runs.remove(i)
+    if read > 0 { s.usage.ledger.dirty = true }
+}
+
+priv fn all_of(body: str) -> Vec<blud.session.Session> fails { std.json.Bad } {
+    let out: Vec<blud.session.Session> = []
+    let c = std.json.Cursor.new(body)
+    for key in ["threads", "archivedThreads"] {
+        let .Some(list) = c.opt_field(key)? else { continue }
+        let each = list
+        while each.next_elem()? is .Some(k) {
+            let x = blud.session.Session {}
+            if (try x.absorb(k)).is_ok() && x.id != "" { out.push(move x) }
+        }
+    }
+    out
+}
+
+pub fn heard(mut s: blud.State, move due: Due, body: str, why: str, far: str) {
+    let i = s.usage.ledger.runs.find_index({ r => r.far == far }) ?? return
+    s.usage.ledger.runs[i].flying -= std.num.min(s.usage.ledger.runs[i].flying, 1)
+    if !(due is .Turns(_)) { s.usage.ledger.runs[i].looking -= std.num.min(s.usage.ledger.runs[i].looking, 1) }
+    if why != "" {
+        if !s.up(far) { return lost(mut s, far) }
+        if due is .Turns(_) | .Family(_) { s.usage.ledger.runs[i].missed += 1 }
+        return pump(mut s, far)
+    }
+    match move due {
+        .Older(_, _) => {
+            let all = all_of(body) ?? []
+            for x in all { if x.updated >= s.usage.ledger.runs[i].since { s.usage.ledger.runs[i].family(x) } }
+            if all.len() >= PAGE {
+                let last = all[all.len() - 1]
+                if last.settled_at >= s.usage.ledger.runs[i].since { s.usage.ledger.runs[i].todo.push(.Older(last.settled_at, last.id.clone())) }
+            }
+        }
+        .Gone => {
+            for x in all_of(body) ?? [] {
+                want(mut s, i, x)
+                if x.kin is .Agent || x.updated < s.usage.ledger.runs[i].since || s.usage.ledger.heads.get_cloned_str(x.id) == .Some(x.updated) { continue }
+                s.usage.ledger.heads.insert(x.id.clone(), x.updated)
+                s.usage.ledger.runs[i].family(x)
+            }
+        }
+        .Family(_) => {
+            for x in all_of(body) ?? [] {
+                if !(x.kin is .Agent) { s.usage.ledger.heads.insert(x.id.clone(), x.updated) }
+                want(mut s, i, x)
+            }
+        }
+        .Turns(id) => {
+            s.usage.ledger.runs[i].read += 1
+            if s.usage.ledger.runs[i].heads.get_cloned_str(id) is .Some(page) {
+                page.lines = lines(body)
+                s.usage.ledger.pages.insert(id, page)
+            }
+        }
+    }
+    pump(mut s, far)
+}
+
+priv fn slice(n: u64, k: u64, of: u64) -> u64 { n / of + (if k < n % of { 1 } else { 0 }) }
+
+priv fn put(mut out: Vec<Line>, move one: Line) {
+    if out.find_index({ x => x.at == one.at && x.model == one.model }) is .Some(i) {
+        out[i].tokens.add(one.tokens)
+        out[i].more_in += one.more_in
+        out[i].more_out += one.more_out
+        out[i].turns += one.turns
+    } else { out.push(move one) }
+}
+
+pub fn lines(body: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for raw in blud.pulls.items(std.json.Cursor.new(body), "providerTurns") {
+        let turn = std.json.Cursor.new(raw)
+        let start = blud.session.millis(blud.pulls.field(turn, "startedAt"))
+        if start <= 0 { continue }
+        let .Ok(.Some(u)) = try turn.opt_field("turnTokenUsage") else { continue }
+        if blud.pulls.flag(u, "localCommand") || blud.pulls.field(u, "usageStatus") == "unavailable" { continue }
+        let d = blud.tally.dose(u, blud.pulls.field(turn, "model"))
+        if d.tokens.all() + d.loose_in + d.loose_out == 0 { continue }
+        let first = start / blud.clock.HOUR
+        let last = std.num.max(blud.session.millis(blud.pulls.field(turn, "completedAt")) / blud.clock.HOUR, first)
+        first = std.num.max(first, last - LONG + 1)
+        let n = (last - first + 1).to_u64()
+        for k in 0..n {
+            let t = d.tokens
+            put(mut out, Line {
+                at: first + k.to_i64()
+                model: d.model.clone()
+                tokens: blud.spend.Tokens { plain: slice(t.plain, k, n), cached: slice(t.cached, k, n), wrote: slice(t.wrote, k, n), out: slice(t.out, k, n), thought: slice(t.thought, k, n) }
+                more_in: slice(d.loose_in, k, n)
+                more_out: slice(d.loose_out, k, n)
+                turns: if k == n - 1 { 1 } else { 0 }
+            })
+        }
+    }
+    out
+}
+
+priv fn Ledger.tidy(mut l: Ledger, now: i64, offset: i64) {
+    let today = blud.clock.day(now, offset)
+    let gone: Vec<str> = []
+    for id in l.pages.keys() {
+        let .Some(page) = l.pages.get_cloned_str(id) else { continue }
+        let out: Vec<Line> = []
+        for k in page.lines {
+            let day = blud.clock.day(k.at * blud.clock.HOUR, offset)
+            if day < today - KEEP { continue }
+            put(mut out, Line { at: if day < today - FINE { (day * blud.clock.DAY + 12 * blud.clock.HOUR - offset) / blud.clock.HOUR } else { k.at }, ..k.clone() })
+        }
+        if out.is_empty() && page.stamp < now - KEEP * blud.clock.DAY {
+            gone.push(id.clone())
+            continue
+        }
+        if out != page.lines {
+            page.lines = move out
+            l.pages.insert(id.clone(), page)
+        }
+    }
+    for id in gone {
+        let _ = l.pages.remove(id)
+        let _ = l.heads.remove(id)
+    }
+}
+
+priv fn plain(words: str) -> str { words.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+pub fn Ledger.write(l: Ledger) -> str {
+    let out = "$BOOK\n"
+    for e in l.covers.entries() { out.push("c\t${e.0}\t${e.1.since}\t${e.1.at}\t${e.1.whole}\t${e.1.missed}\n") }
+    for e in l.heads.entries() { out.push("h\t${e.0}\t${e.1}\n") }
+    for p in l.pages.values_view() {
+        out.push("p\t${p.id}\t${p.far}\t${p.root}\t${p.project}\t${p.kind}\t${plain(p.model)}\t${if p.helper { "1" } else { "0" }}\t${p.stamp}\t${plain(p.title)}\n")
+        for k in p.lines { out.push("l\t${k.at}\t${plain(k.model)}\t${k.tokens.plain}\t${k.tokens.cached}\t${k.tokens.wrote}\t${k.tokens.out}\t${k.tokens.thought}\t${k.more_in}\t${k.more_out}\t${k.turns}\n") }
+    }
+    out
+}
+
+priv fn num(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+priv fn whole(s: str) -> i64 { std.num.parse_i64(s) ?? 0 }
+
+pub fn Ledger.load(mut l: Ledger, text: str) {
+    let on = false
+    let page: Option<Page> = .None
+    for row in text.lines() {
+        if !on {
+            if row != BOOK { return }
+            on = true
+            continue
+        }
+        let w = row.split("\t")
+        if w[0] == "l" && w.len() == 11 {
+            if page is .Some(p) {
+                let q = p.clone()
+                q.lines.push(Line { at: whole(w[1]), model: w[2].clone(), tokens: blud.spend.Tokens { plain: num(w[3]), cached: num(w[4]), wrote: num(w[5]), out: num(w[6]), thought: num(w[7]) }, more_in: num(w[8]), more_out: num(w[9]), turns: num(w[10]) })
+                page = .Some(q)
+            }
+            continue
+        }
+        if std.mem.replace(mut page, .None) is .Some(p) { l.pages.insert(p.id.clone(), p.clone()) }
+        if w[0] == "p" && w.len() == 10 { page = .Some(Page { id: w[1].clone(), far: w[2].clone(), root: w[3].clone(), project: w[4].clone(), kind: w[5].clone(), model: w[6].clone(), helper: w[7] == "1", stamp: whole(w[8]), title: w[9].clone() }) }
+        else if w[0] == "c" && w.len() == 6 { l.covers.insert(w[1].clone(), Cover { since: whole(w[2]), at: whole(w[3]), whole: whole(w[4]), missed: num(w[5]) }) }
+        else if w[0] == "h" && w.len() == 3 { l.heads.insert(w[1].clone(), whole(w[2])) }
+    }
+    if page is .Some(p) { l.pages.insert(p.id.clone(), p.clone()) }
+}
+
+pub fn open(mut s: blud.State, text: str) {
+    s.usage.ledger.load(text)
+    s.usage.ledger.shelf = .Open
+    s.usage.ledger.rev += 1
+}
+
+pub fn forget(mut s: blud.State, fars: Vec<str>) {
+    let gone = [k.clone() for k in s.usage.ledger.covers.keys() if k != "" && !fars.contains(k)]
+    if gone.is_empty() { return }
+    for far in gone { let _ = s.usage.ledger.covers.remove(far) }
+    for id in [p.id.clone() for p in s.usage.ledger.pages.values_view() if p.far != "" && !fars.contains(p.far)] { let _ = s.usage.ledger.pages.remove(id) }
+    s.usage.ledger.runs.retain { r => r.far == "" || fars.contains(r.far) }
+    s.usage.ledger.dirty = true
+    s.usage.ledger.rev += 1
+}
+
+@derive(Copy)
+priv struct Fare { rate: Option<blud.tally.Rate> = .None, mean: f64 = 0.0, kind: u64 = 99 }
+
+priv fn means(all: [blud.spend.Bucket]) -> Map<str, f64> {
+    let sums: Map<str, (f64, u64)> = Map.new()
+    for b in all {
+        if b.cost <= 0.0 || b.bare > 0 { continue }
+        let key = blud.tally.tidy(b.model)
+        let had = sums.get_cloned_str(key) ?? (0.0, 0)
+        sums.insert(key, (had.0 + b.cost, had.1 + b.tokens.all()))
+    }
+    let out: Map<str, f64> = Map.new()
+    for e in sums.entries() { if e.1.1 > 0 { out.insert(e.0.clone(), e.1.0 / e.1.1.to_f64()) } }
+    out
+}
+
+priv fn fare(model: str, rates: Map<str, blud.tally.Rate>, usual: Map<str, f64>, sheet: [blud.spend.Bucket]) -> Fare {
+    let f = Fare {}
+    for name in blud.tally.names(model) {
+        if f.rate is .None { f.rate = rates.get_cloned_str(name) }
+        if f.mean == 0.0 { f.mean = usual.get_cloned_str(name) ?? 0.0 }
+        if f.kind == 99 { for b in sheet { if blud.tally.tidy(b.model) == name { f.kind = blud.spend.place(b.kind); break } } }
+    }
+    f
+}
+
+priv fn charge(k: Line, f: Fare) -> Option<(f64, Option<blud.spend.Split>)> {
+    let d = blud.tally.Dose { tokens: k.tokens, loose_in: k.more_in, loose_out: k.more_out }
+    if blud.tally.price(d, f.rate) is .Some(all) && f.rate is .Some(r) {
+        let t = k.tokens
+        let split = blud.spend.Split {
+            input: t.plain.to_f64() * (r.plain ?? 0.0)
+            cached: t.cached.to_f64() * (r.cached ?? 0.0)
+            wrote: t.wrote.to_f64() * (r.wrote ?? r.plain ?? 0.0)
+            out: t.out.to_f64() * (r.out ?? 0.0)
+        }
+        return .Some((all, .Some(split)))
+    }
+    if f.mean > 0.0 { .Some((f.mean * k.all().to_f64(), .None)) } else { .None }
+}
+
+priv fn group_of(s: blud.State, page: Page, home: str) -> (str, str) {
+    let i = s.projects.find_index({ p => p.id == page.project && (s.hand.on || p.host == page.far) }) ?? return ("p ${blud.hosts.key(if home == "" { page.far } else { home }, page.project)}", "")
+    let p = s.projects[i]
+    (if p.repository != "" { "r ${std.text.lower(p.repository)}" } else { "p ${blud.hosts.key(if home == "" { page.far } else { home }, page.project)}" }, p.title.clone())
+}
+
+priv fn Share.take(mut h: Share, kind: str, cost: f64, tokens: u64, bare: u64) {
+    h.cost += cost
+    h.tokens += tokens
+    h.bare += bare
+    let i = h.parts.find_index({ p => p.kind == kind }) ?? {
+        h.parts.push(Part { kind: kind.clone() })
+        h.parts.len() - 1
+    }
+    h.parts[i].cost += cost
+    h.parts[i].tokens += tokens
+}
+
+pub fn cast(mut s: blud.State, q: Query) {
+    let at: i64 = 0
+    for far in q.fars { if s.usage.summary(far, q.span) is .Some(h) { at += h.at } }
+    if s.usage.ledger.cast is .Some(c) && c.rev == s.usage.ledger.rev && c.at == at && c.query == q { return }
+    let made = Cast { query: q.clone(), rev: s.usage.ledger.rev, at }
+    let pick = Pick { sheet: blud.spend.Summary { host: q.home.clone(), span: q.span, contract: blud.spend.CONTRACT, at: s.now } }
+    let index: Map<str, u64> = Map.new()
+    let groups: Map<str, (str, str)> = Map.new()
+    let seen: Set<str> = Set.new()
+    let ran: Set<str> = Set.new()
+    let cells: Map<str, u64> = Map.new()
+    let works: Map<str, u64> = Map.new()
+    for far in q.fars {
+        let sheet: Vec<blud.spend.Bucket> = if s.usage.summary(far, q.span) is .Some(h) { h.buckets.clone() } else { [] }
+        let rates = blud.tally.prices_of(sheet)
+        let usual = means(sheet)
+        let fares: Map<str, Fare> = Map.new()
+        for page in s.usage.ledger.pages.values_view() {
+            if page.far != far { continue }
+            let kind = if blud.spend.place(page.kind) < blud.spend.KINDS.len() { page.kind.clone() } else {
+                let k = fare(if page.lines.is_empty() || page.lines[0].model == "" { page.model } else { page.lines[0].model }, rates, usual, sheet).kind
+                if k < blud.spend.KINDS.len() { blud.spend.KINDS[k].0.clone() } else { "other" }
+            }
+            if (q.only != "" && kind != q.only) || q.hidden.contains(kind) { continue }
+            let (cost, tokens, bare) = (0.0f64, 0u64, 0u64)
+            let group = groups.get_cloned_str(page.project) ?? {
+                let g = group_of(s, page, q.home)
+                groups.insert(page.project.clone(), g.clone())
+                g
+            }
+            let chosen = q.project != "" && group.0 == q.project
+            for k in page.lines {
+                let ms = k.at * blud.clock.HOUR
+                if ms < q.from || ms >= q.to { continue }
+                let model = blud.tally.tidy(if k.model == "" { page.model } else { k.model })
+                let f = fares.get_cloned_str(model) ?? {
+                    let one = fare(model, rates, usual, sheet)
+                    fares.insert(model.clone(), one)
+                    one
+                }
+                let paid = charge(k, f)
+                let price = if paid is .Some(x) { x.0 } else { 0.0 }
+                let count = k.all()
+                cost += price
+                tokens += count
+                if paid is .None { bare += count }
+                if !chosen { continue }
+                let day = if q.span == 1 { 0 } else { blud.clock.day(ms, q.offset) }
+                let hour = if q.span == 1 { q.from + (ms - q.from) / blud.clock.HOUR * blud.clock.HOUR } else { 0 }
+                let cell = "$day $hour $kind $model"
+                let n = cells.get_cloned_str(cell) ?? {
+                    pick.sheet.buckets.push(blud.spend.Bucket { day, hour, kind: kind.clone(), model: if model == "" { "unknown model" } else { model.clone() }, loose: .Some(0), priced: .Some(0) })
+                    cells.insert(cell, pick.sheet.buckets.len() - 1)
+                    pick.sheet.buckets.len() - 1
+                }
+                let turns = std.num.max(k.turns, 1)
+                pick.sheet.buckets[n].tokens.add(k.tokens)
+                pick.sheet.buckets[n].tokens.add(blud.spend.Tokens { plain: k.more_in, out: k.more_out })
+                pick.sheet.buckets[n].cost += price
+                if f.rate is .Some(r) && r.plain is .Some(full) && r.cached is .Some(low) {
+                    pick.sheet.buckets[n].saved += k.tokens.cached.to_f64() * (full - low)
+                    pick.sheet.buckets[n].priced = .Some((pick.sheet.buckets[n].priced ?? 0) + k.tokens.cached)
+                }
+                pick.sheet.buckets[n].records += turns
+                if paid is .None {
+                    pick.sheet.buckets[n].bare += turns
+                    pick.sheet.buckets[n].loose = .Some((pick.sheet.buckets[n].loose ?? 0) + count)
+                }
+                if paid is .Some(x) && x.1 is .Some(split) {
+                    let had = pick.sheet.buckets[n].split ?? blud.spend.Split {}
+                    pick.sheet.buckets[n].split = .Some(blud.spend.Split { input: had.input + split.input, cached: had.cached + split.cached, wrote: had.wrote + split.wrote, out: had.out + split.out })
+                }
+            }
+            if tokens == 0 { continue }
+            let host = if q.home == "" { far.clone() } else { q.home.clone() }
+            let i = index.get_cloned_str(group.0) ?? {
+                made.shares.push(Share { key: group.0.clone(), name: group.1.clone(), hosts: [host.clone()] })
+                index.insert(group.0.clone(), made.shares.len() - 1)
+                made.shares.len() - 1
+            }
+            if !made.shares[i].hosts.contains(host) { made.shares[i].hosts.push(host.clone()) }
+            made.shares[i].take(kind, cost, tokens, bare)
+            if page.helper { made.shares[i].helpers += 1 }
+            if seen.insert("${group.0} ${page.root}") { made.shares[i].sessions += 1 }
+            if !chosen { continue }
+            let w = works.get_cloned_str(page.root) ?? {
+                let title = if s.usage.ledger.pages.get_view_str(page.root) is .Some(top) { top.title.clone() } else { "" }
+                pick.works.push(Work { id: blud.hosts.key(q.home, page.root), host: host.clone(), title })
+                works.insert(page.root.clone(), pick.works.len() - 1)
+                pick.works.len() - 1
+            }
+            pick.works[w].cost += cost
+            pick.works[w].tokens += tokens
+            pick.works[w].bare += bare
+            if page.helper { pick.works[w].helpers += 1 }
+            if ran.insert("$kind ${page.root}") {
+                let n = pick.sheet.sources.find_index({ x => x.kind == kind }) ?? {
+                    pick.sheet.sources.push(blud.spend.Source { kind: kind.clone(), key: "sessions $kind $host", state: "ok" })
+                    pick.sheet.sources.len() - 1
+                }
+                pick.sheet.sources[n].sessions += 1
+            }
+        }
+    }
+    if q.project != "" { made.pick = .Some(pick) }
+    s.usage.ledger.cast = .Some(made)
+}
+
+pub fn merge(all: Vec<Share>, tokens: bool) -> Vec<Share> {
+    let out: Vec<Share> = []
+    for x in all {
+        let i = out.find_index({ o => o.key == x.key }) ?? {
+            out.push(Share { key: x.key.clone(), name: x.name.clone() })
+            out.len() - 1
+        }
+        if out[i].name == "" { out[i].name = x.name.clone() }
+        for h in x.hosts { if !out[i].hosts.contains(h) { out[i].hosts.push(h.clone()) } }
+        out[i].sessions += x.sessions
+        out[i].helpers += x.helpers
+        out[i].bare += x.bare
+        for p in x.parts { out[i].take(p.kind, p.cost, p.tokens, 0) }
+    }
+    out.sort_by { a, b => if tokens || a.cost == b.cost { b.tokens.cmp(a.tokens) } else { blud.spend.down(a.cost, b.cost) } }
+    for s in mut out { s.parts.sort_by { a, b => blud.spend.place(a.kind).cmp(blud.spend.place(b.kind)) } }
+    out
+}

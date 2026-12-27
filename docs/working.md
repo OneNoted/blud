@@ -21,7 +21,8 @@ One page on where things are, what an edit costs, and what to run. Times are fro
 - Test by file. A new `-k` name builds a test program of its own, which takes longer than all tests of `app` together.
 - One `blood test` for each checkout at a time. A second one cancels the first.
 - Each program has its own store: the preview tool and the phone build pass `--slot`. Without it, two programs throw out each other's work.
-- A clean release build is fastest with `BLOOD_JOBS=12 BLOOD_JOBSERVER_SLOTS=12`.
+- Builds are fastest with `BLOOD_JOBS=12 BLOOD_JOBSERVER_SLOTS=12`. Without them Blood allows one worker for each 3 GB of free memory, which is often one to three.
+- `tools/clang` has to answer `-v` without linking anything. When it failed there, Blood stopped trusting the compiler and compiled all 294 parts again in every build: 18 s instead of 7 after changing one line. After changing it, copy it to `vendor/wgpu/bin/clang`. `--self-profile-json` on a build shows `obj_local_hits`.
 - For a second checkout use `tools/tree.sh add NAME`, and `tools/tree.sh drop NAME` when you are done. If an idle checkout has exactly the same Blood code and a finished check, it copies the stores of that one: the first check takes 0.1 s instead of 19, and the first preview 4 s instead of 31. In a checkout that something else made, run `tools/tree.sh warm` before the first Blood command.
 - Stores of a checkout with other code are not copied. With those, the first check took 34 to 38 s, which is slower than starting cold.
 - Blood trims the compiled code that all checkouts share to 10 GB. Several checkouts fill that within an hour, and then each one compiles again what another pushed out. Set `BLOOD_CACHE_MAX_GB=40` for every Blood command on the machine, not only here.
@@ -31,6 +32,8 @@ One page on where things are, what an edit costs, and what to run. Times are fro
 ## What an edit costs
 
 Changing what a function does rebuilds in 3 to 9 seconds. Adding a field or a variant to a type that `State` holds rebuilds nearly everything, about 40 seconds, and so does switching to a branch that did. So add all the fields and variants of a change in one go, first, and then write the functions.
+
+Measured on 27 December with `blood check app`: nothing changed 0.5 s, one line in a function 1.8 s, a new parameter 1.6 s, one new field in `State` 24 s, because 2,933 of 10,743 definitions are checked again.
 
 ## What the compiler refuses most
 
