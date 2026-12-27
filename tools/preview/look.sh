@@ -11,7 +11,7 @@ changed() {
 }
 if [ -z "${LOOK_KEEP:-}" ] && changed; then
     : > "$stamp.new"
-    BLOOD_CC="$root/vendor/wgpu/bin/clang" blood --slot preview build --dev preview.main -o dist/look
+    BLOOD_CC="${BLOOD_CC:-$root/vendor/wgpu/bin/clang}" blood --slot preview build --dev preview.main -o dist/look
     mv "$stamp.new" "$stamp"
 fi
 cp "$1" "$out/script"

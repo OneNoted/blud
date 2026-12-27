@@ -207,7 +207,7 @@ final class BloodEditor extends EditText {
 
     void hideKeyboard() { ime.hideSoftInputFromWindow(getWindowToken(), 0); }
 
-    boolean password() { return kind == 2 || kind == 5; }
+    boolean password() { return kind == 2 || kind == 5 || kind == 6; }
 
     private void publish() {
         if (kind == 5 || field == 0 || updating || getSelectionStart() < 0 || getSelectionEnd() < 0) return;
@@ -277,6 +277,7 @@ final class BloodEditor extends EditText {
         int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
         if (kind == 1) type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;
         if (password()) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
+        if (kind == 6) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
         if (kind == 3) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI;
         if (kind == 4) type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL;
         setSingleLine(kind != 1);

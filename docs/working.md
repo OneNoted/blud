@@ -62,6 +62,22 @@ Names that don't explain themselves: `hunt` and `palette` are search, `peek` kee
 
 Read with `blood map 'app/usage.blood'` and `blood show blud.usage.page` before opening whole files. Several have more than 1,500 lines.
 
+## Where to start
+
+Three real changes were checked on 27 December: the parts that mattered were 9 to 17 % of the lines in the files they are in. So find the function first, then read around it.
+
+| Task | Start in | Then |
+|---|---|---|
+| Usage, costs, limits | `app/usage.blood`, `app/usage_page.blood` (phone), `app/usage_paint.blood` (desktop, and the drawing helpers) | `app/usage_table.blood`, `app/usage_camps.blood` (limits by agent), `app/ledger.blood` (cost per project), `app/spend.blood`, `app/limits.blood`; one session: `app/tally.blood` |
+| Pull requests, issues | `app/pulls.blood`, `app/pull_page.blood`, `app/issue_page.blood` | `app/pull_paint.blood`, `app/prose.blood` (Markdown) |
+| The list of sessions | `app/inbox.blood`, `app/inbox_paint.blood` | `android/home.blood`, `android/sides.blood` (several computers) |
+| A conversation | `app/thread.blood` (data), `app/transcript.blood` (rows) | `app/prose.blood`, `app/figures.blood`, `android/talk.blood` |
+| Touch on the phone | `android/touch.blood`, `android/act.blood` | `android/phone.blood`, `android/draw.blood`, tests in `android/scroll_tests.blood`, `android/hold_tests.blood` |
+| Several computers | desktop: `app/afar.blood`, `app/hosts.blood` | phone: `android/sides.blood`, one whole `State` for each computer |
+| Settings, agents, rules | `app/settings.blood`, `app/setup.blood` | `android/settings.blood`, `android/setup.blood` |
+
+Names that do not explain themselves: `seek` is search inside a session, `hunt` and `palette` search everywhere, `sift` is a filter, `things` are links, pictures, pages and files, `tend` is the regular tick, `lent` is something from another computer, `far` is that computer, `sides` are the other computers on the phone, `brow` is the phone's top bar, `camp` is one agent's accounts, `Paper` is a drawn page.
+
 ## Adding a page
 
 1. The rules in `app/NAME.blood`, the desktop's drawing in `app/NAME_paint.blood`, the phone's in `android/NAME.blood`, the tests in `app/NAME_tests.blood`.
