@@ -178,13 +178,23 @@ static bool shelf_alloc(BloodAndroidTextAtlas *a, uint32_t w, uint32_t h,
     a->cursor_x = (w < limit - cur_x) ? (cur_x + w + 1u) : limit;
     a->shelf_y = row_y;
     a->shelf_h = (h > row_h) ? h : row_h;
-    if (row_y < a->dirty_top) a->dirty_top = row_y;
-    // Upload one transparent row under color runs for bilinear filtering.
-    uint32_t bottom = row_y + h + (a->stride == 4u);
+    if (row_y - 1u < a->dirty_top) a->dirty_top = row_y - 1u;
+    uint32_t bottom = row_y + h + 1u;
     if (bottom > a->dirty_bot) a->dirty_bot = bottom;
     *out_x = cur_x;
     *out_y = row_y;
     return true;
+}
+
+static void clear_edge(BloodAndroidTextAtlas *a, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    size_t row = (size_t)a->dim * a->stride, from = (size_t)(x - 1u) * a->stride, wide = (size_t)(w + 2u) * a->stride;
+    memset(a->pixels + (size_t)(y - 1u) * row + from, 0, wide);
+    memset(a->pixels + (size_t)(y + h) * row + from, 0, wide);
+    for (uint32_t k = 0u; k < h; ++k) {
+        uint8_t *line = a->pixels + (size_t)(y + k) * row + from;
+        memset(line, 0, a->stride);
+        memset(line + (size_t)(w + 1u) * a->stride, 0, a->stride);
+    }
 }
 
 static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
@@ -281,6 +291,7 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
         return LOOKUP_FULL;
     }
 
+    clear_edge(a, ax, ay, bmp.width, bmp.height);
     for (uint32_t row = 0u; row < bmp.height; ++row) {
         uint8_t *dst = a->pixels + a->stride * ((size_t)(ay + row) * a->dim + ax);
         if (!color) {
@@ -547,9 +558,13 @@ static int by_place(const void *left, const void *right) {
 static bool take_strip(BloodAndroidTextAtlas *a) {
     a->strip_at = (a->strip_at + 1u) % a->strips;
     uint32_t top = strip_top(a), bot = top + a->strip_h;
-    size_t tail = a->src.encoded ? sizeof(uint32_t) : 0u, area = (size_t)a->strip_h * a->dim;
+    size_t tail = a->src.encoded ? sizeof(uint32_t) : 0u, area = 0u;
+    for (uint32_t i = 0u; i < BLOOD_ATLAS_HASH_CAP; ++i) {
+        const AtlasEntry *e = &a->entries[i];
+        if (e->used && e->y >= top && e->y < bot && e->seen + 1u >= a->frame) area += (size_t)e->w * e->h;
+    }
     AtlasEntry *all = malloc((a->entry_count + 1u) * sizeof(*all));
-    uint8_t *keys = malloc(a->key_used + 1u), *old = malloc(area);
+    uint8_t *keys = malloc(a->key_used + 1u), *old = malloc(area + 1u);
     if (all == NULL || keys == NULL || old == NULL) {
         free(all);
         free(keys);
@@ -565,15 +580,22 @@ static bool take_strip(BloodAndroidTextAtlas *a) {
         else if (e->seen + 1u >= a->frame) all[--live] = *e;
     }
     qsort(all + live, a->entry_count - live, sizeof(*all), by_place);
-    memcpy(old, a->pixels + (size_t)top * a->dim, area);
-    memset(a->pixels + (size_t)top * a->dim, 0, area);
+    size_t at_old = 0u;
+    for (uint32_t i = live; i < a->entry_count; ++i) {
+        for (uint32_t row = 0u; row < all[i].h; ++row, at_old += all[i].w)
+            memcpy(old + at_old, a->pixels + (size_t)(all[i].y + row) * a->dim + all[i].x, all[i].w);
+    }
+    at_old = 0u;
     start_strip(a);
     for (uint32_t i = live; i < a->entry_count; ++i) {
         AtlasEntry e = all[i];
+        const uint8_t *kept = old + at_old;
+        at_old += (size_t)e.w * e.h;
         uint32_t x = 0u, y = 0u;
         if (!shelf_alloc(a, e.w, e.h, &x, &y)) continue;
+        clear_edge(a, x, y, e.w, e.h);
         for (uint32_t row = 0u; row < e.h; ++row)
-            memcpy(a->pixels + (size_t)(y + row) * a->dim + x, old + (size_t)(e.y - top + row) * a->dim + e.x, e.w);
+            memcpy(a->pixels + (size_t)(y + row) * a->dim + x, kept + (size_t)row * e.w, e.w);
         e.x = (uint16_t)x;
         e.y = (uint16_t)y;
         all[stay++] = e;
@@ -594,8 +616,6 @@ static bool take_strip(BloodAndroidTextAtlas *a) {
     free(all);
     free(keys);
     free(old);
-    if (top < a->dirty_top) a->dirty_top = top;
-    if (bot > a->dirty_bot) a->dirty_bot = bot;
     bool stale = a->strip_pass[a->strip_at] == a->pass;
     a->strip_pass[a->strip_at] = 0u;
     if (a->generation < UINT64_MAX) a->generation++;

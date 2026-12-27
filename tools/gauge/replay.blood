@@ -22,6 +22,8 @@ pub struct Replay {
     jumps: u64 = 0
     loud: bool = false
     worst: u64 = 0
+    surface: ui.android.Surface<droid.Msg> = ui.android.Surface.new<droid.Msg>(4096, .Dark)
+    spent: Vec<(u64, u64, u64, str)> = []
 }
 
 priv fn read_sizes(text: str) -> Map<str, (u32, u32)> {
@@ -64,7 +66,7 @@ pub fn Replay.new(dir: str) -> Replay needs { std.sys.Fs, std.sys.Stdio } {
 
 priv fn Replay.shape(r: Replay, key: str) -> Option<(u32, u32)> { r.sizes.get_cloned_str(key.split("\n")[key.split("\n").len() - 1]) }
 
-priv fn Replay.serve(mut r: Replay) {
+priv fn Replay.serve(mut r: Replay) needs { std.sys.Clock } {
     for e in std.mem.take(mut r.p.s.out) {
         match e {
             .Older { .. } => {
@@ -91,9 +93,11 @@ priv fn Replay.serve(mut r: Replay) {
             .Page(n) => {
                 if n >= r.pages.len() { continue }
                 let cursor = if r.p.tile() is .Some(i) { r.p.s.tiles[i].thread.cursor.clone() } else { "" }
+                let from = std.sys.Clock.now()
                 let read = try blud.thread.read_page(std.json.Cursor.new(r.pages[n]), cursor)
+                let took = std.sys.Clock.now() - from
                 if move read is .Ok(page) { r.p.hear([.Thread { id: TALK.clone(), items: [move page] }]) }
-                r.said.push("older page ${n + 1} arrives")
+                r.said.push("older page ${n + 1} arrives, read in ${took / 1000} us")
             }
             .Told(ticket, body) => {
                 r.p.hear([.Reply { ticket, body }])
@@ -127,7 +131,7 @@ priv fn Replay.look(r: Replay) -> Vec<Seen> {
     out
 }
 
-pub fn Replay.step(mut r: Replay, by: f32, hand: (mut droid.Phone) -> ()) needs { std.sys.Clock, std.sys.Stdio } {
+pub fn Replay.step(mut r: Replay, by: f32, hand: (mut droid.Phone) -> ()) needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
     let was = r.look()
     r.said = []
     let before = if r.p.tile() is .Some(i) { r.p.s.tiles[i].flow.offset } else { 0.0 }
@@ -137,11 +141,19 @@ pub fn Replay.step(mut r: Replay, by: f32, hand: (mut droid.Phone) -> ()) needs 
     r.p.s.scene.now = r.clock
     r.p.s.ink.now = r.clock / 1_000_000
     hand(mut r.p)
+    let moved_by = std.sys.Clock.now()
     r.serve()
+    let served = std.sys.Clock.now()
     let _ = r.p.tend(wall(r.clock))
     r.p.settled(r.p.clock)
     let _ = r.p.kindle()
     let _ = r.p.stand()
+    let tended = std.sys.Clock.now()
+    ui.android.route(mut r.surface.inner.window, mut r.p, ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: r.clock })
+    r.surface.inner.window.invalidate()
+    r.surface.step(r.p, 0)
+    r.surface.show(0)
+    r.spent.push((moved_by - begun + (tended - served), served - moved_by, std.sys.Clock.now() - tended, std.text.join(r.said, ", ")))
     let took = (std.sys.Clock.now() - begun) / 1_000_000
     r.worst = std.num.max(r.worst, took)
     let now = r.look()
@@ -166,7 +178,7 @@ pub fn Replay.step(mut r: Replay, by: f32, hand: (mut droid.Phone) -> ()) needs 
     if took > 30 { std.sys.Stdio.eprintln("${(r.clock - 1_000_000_000) / 1_000_000} ms: this frame took $took ms. ${std.text.join(r.said, ", ")}") }
 }
 
-pub fn Replay.fling(mut r: Replay, far: f32, speed: f32) needs { std.sys.Clock, std.sys.Stdio } {
+pub fn Replay.fling(mut r: Replay, far: f32, speed: f32) needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
     r.step(0.0) { mut p => p.down(180.0, 300.0) }
     let by = far / 12.0
     r.step(by) { mut p => { let _ = p.drag(droid.BEGAN, 0, 0.0, by, 0.0, speed) } }
@@ -181,7 +193,20 @@ pub fn Replay.fling(mut r: Replay, far: f32, speed: f32) needs { std.sys.Clock, 
     r.step(0.0) { mut p => { let _ = p.drag(0, droid.ENDED, 0.0, 0.0, 0.0, 0.0) } }
 }
 
-pub fn replay(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn us(all: Vec<u64>, k: u64) -> str {
+    let sorted = all.clone()
+    sorted.sort()
+    "${sorted[(sorted.len() - 1) * k / 1000] / 1000}"
+}
+
+priv fn Replay.sums(r: Replay) needs { std.sys.Stdio } {
+    for (name, all) in [("state", [q.0 for q in r.spent]), ("news", [q.1 for q in r.spent]), ("draw", [q.2 for q in r.spent])] { std.sys.Stdio.eprintln("$name, us: half ${us(all, 500)}, 95% ${us(all, 950)}, 99% ${us(all, 990)}, worst ${us(all, 1000)}") }
+    let slow: Vec<u64> = [n for n in 0..r.spent.len()]
+    slow.sort_by { a, b => (r.spent[b].0 + r.spent[b].1 + r.spent[b].2).cmp(r.spent[a].0 + r.spent[a].1 + r.spent[a].2) }
+    for n in slow[..std.num.min(slow.len(), 14)] { std.sys.Stdio.eprintln("frame $n: state ${r.spent[n].0 / 1000}, news ${r.spent[n].1 / 1000}, draw ${r.spent[n].2 / 1000}  ${r.spent[n].3}") }
+}
+
+pub fn replay(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
     let r = Replay.new(dir)
     for _ in 0..120u64 { r.step(0.0) { mut _p => {} } }
     r.jumps = 0
@@ -192,5 +217,6 @@ pub fn replay(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     std.sys.Stdio.eprintln("scrolling down")
     for _ in 0..8u64 { r.fling(-420.0, -3200.0) }
     for _ in 0..60u64 { r.step(0.0) { mut _p => {} } }
+    r.sums()
     std.sys.Stdio.eprintln("${r.jumps} jumps, ${r.asked} pages asked for, ${r.prints} pictures loaded, slowest frame ${r.worst} ms, now at ${if r.p.tile() is .Some(i) { r.p.s.tiles[i].flow.offset.round() } else { 0.0 }}")
 }

@@ -79,6 +79,14 @@ Three real changes were checked on 27 December: the parts that mattered were 9 t
 
 Names that do not explain themselves: `seek` is search inside a session, `hunt` and `palette` search everywhere, `sift` is a filter, `things` are links, pictures, pages and files, `tend` is the regular tick, `lent` is something from another computer, `far` is that computer, `sides` are the other computers on the phone, `brow` is the phone's top bar, `camp` is one agent's accounts, `Paper` is a drawn page.
 
+## How fast it runs
+
+- `blood --slot gauge build tools/gauge --symbols -o dist/gauge-sym`, then `dist/gauge-sym replay DIR` flings through a saved conversation (`snapshot.json`, `page-N.json`, `sizes.tsv`) and lists the slowest frames and what arrived in them. It knows nothing about the graphics card.
+- On a phone or an emulator the app writes to the log by itself: `adb logcat | grep blud`. Every 240 frames it says how long they took and why they were drawn (`drawn for`), and each frame over 24 ms says which step took the time (`slow frame`).
+- `drawn for` must stop when nothing moves. If it goes on, something asks for frames that nobody needs.
+- The first flings after an install are slow on an emulator, because it translates the app's code. Fling three times before you measure.
+- `simpleperf record --app io.github.onenoted.blud` works with every build.
+
 ## Adding a page
 
 1. The rules in `app/NAME.blood`, the desktop's drawing in `app/NAME_paint.blood`, the phone's in `android/NAME.blood`, the tests in `app/NAME_tests.blood`.

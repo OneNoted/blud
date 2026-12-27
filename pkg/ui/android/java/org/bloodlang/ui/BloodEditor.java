@@ -39,7 +39,7 @@ final class BloodEditor extends EditText {
     private int lastHeight;
     private int lastFace;
     private float lastSize, lastLine;
-    private int lastLength;
+    private int most;
     private byte[] lastMarks = new byte[0];
     private String marked = "";
 
@@ -222,11 +222,13 @@ final class BloodEditor extends EditText {
         super.onLayout(changed, l, t, r, b);
         if (field == 0 || kind != 1 || getLayout() == null) return;
         int height = Math.round(16 * getLayout().getHeight() / density) + 128;
-        int length = getText().toString().getBytes(StandardCharsets.UTF_8).length;
-        if (height == lastHeight && length == lastLength) return;
+        if (height == lastHeight) return;
         lastHeight = height;
-        lastLength = length;
-        owner.editorEvent(262, height, length, header(0).array());
+        owner.editorEvent(262, height, 0, header(0).array());
+    }
+
+    @Override public void scrollTo(int x, int y) {
+        super.scrollTo(x, kind == 1 && getLayout() != null && getLayout().getHeight() <= most ? 0 : y);
     }
 
     /** A piece that lost a letter goes as a whole, as one deletion. */
@@ -246,7 +248,7 @@ final class BloodEditor extends EditText {
     private static int place(byte[] all, int at) { return new String(all, 0, Math.max(0, Math.min(at, all.length)), StandardCharsets.UTF_8).length(); }
 
     private void mark(byte[] bytes, int length, int count, int ink, int plate) {
-        byte[] marks = java.util.Arrays.copyOfRange(bytes, 84, bytes.length);
+        byte[] marks = java.util.Arrays.copyOfRange(bytes, 84, 96 + length + 12 * count);
         if (count == 0 && marked.isEmpty()) return;
         String now = getText().toString();
         if (java.util.Arrays.equals(marks, lastMarks) && now.equals(marked)) return;
@@ -326,12 +328,21 @@ final class BloodEditor extends EditText {
         float size = data.getFloat() * scale, line = data.getFloat() * scale;
         int color = data.getInt() | 0xff000000, face = data.getInt();
         int keyboard = data.getInt(), enter = data.getInt();
+        most = Math.round((keyboard >>> 8) * scale) + 1;
+        keyboard &= 255;
         if (getCurrentTextColor() != color) setTextColor(color);
         boolean changed = field != id || keyboard != kind || action != enter;
         // An echo, even one several frames old, must never reset the live Editable.
         int length = ByteBuffer.wrap(bytes, 80, 16).order(ByteOrder.LITTLE_ENDIAN).getInt();
         ByteBuffer more = ByteBuffer.wrap(bytes, 84, 12).order(ByteOrder.LITTLE_ENDIAN);
         int count = more.getInt(), ink = more.getInt() | 0xff000000, plate = more.getInt() | 0xff000000;
+        int told = 96 + length + 12 * count;
+        if (bytes.length >= told + 4) {
+            int faint = ByteBuffer.wrap(bytes, told, 4).order(ByteOrder.LITTLE_ENDIAN).getInt() | 0xff000000;
+            String words = new String(bytes, told + 4, bytes.length - told - 4, StandardCharsets.UTF_8);
+            if (getCurrentHintTextColor() != faint) setHintTextColor(faint);
+            if (getHint() == null || !words.contentEquals(getHint())) setHint(words);
+        }
         if (!changed && revision == version) {
             mark(bytes, length, count, ink, plate);
             if (face != lastFace || size != lastSize || line != lastLine || font != null && font != getTypeface()) {

@@ -53,6 +53,10 @@ Carry these over when updating to a newer Blood release, unless it already has t
 | `ui/gpu/paint_rect.blood`, `gpu/encode.blood`, `slab/slab.blood` | `View.paint_lights` names the group whose marks `Window.repaint` may replace. Before, it took the last painted group, whatever that was |
 | `ui/linux/shell_linux.c` | A new interface scale keeps the window's size and tells the app how much room is left |
 | `ui/android/editor.blood`, `ui/android/java/.../BloodEditor.java` | Pieces of text can be marked and drawn as one tag, removed with one press, and the field reports its own height |
+| `ui/android/host/vulkan_android.c`, `image_store.h` | Pictures share one buffer and keep their place in it, so a new one copies only itself. Before, every new picture copied all of them, up to 40 MB, once for each of the two frames |
+| `ui/android/host/text_android.c` | Text is drawn on one sheet that stays, and its pixels are read in place, instead of a new bitmap and an array for each piece. The paint keeps its settings while size and face stay the same |
+| `ui/android/host/text_atlas_android.c` | Each drawn piece clears its own edge, so taking the oldest strip again no longer wipes and uploads all of it |
+| `ui/android/editor.blood`, `ui/android/java/.../BloodEditor.java` | The field never scrolls its text while all of it still fits, and it draws the hint itself, so letters and hint never overlap |
 | `ui/inspect/said.blood` | `ui.hear` draws a view without a window and gives back every painted word with its place, so tests can find text over text |
 
 ## Terminal

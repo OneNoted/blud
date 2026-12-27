@@ -20,6 +20,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
+#include <android/bitmap.h>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -33,7 +35,9 @@
 #define BLOOD_TEXT_MAX_PX_DIM          4096
 #define BLOOD_TEXT_MAX_PX_SIZE         4096.0
 #define BLOOD_TEXT_MAX_PIXELS          (4096uLL * 1024uLL)
-#define BLOOD_TEXT_PIXEL_CHUNK         4096
+#define BLOOD_TEXT_SHEET_W             1536
+#define BLOOD_TEXT_SHEET_H             128
+#define BLOOD_TEXT_SHEET_EDGE          4
 #define BLOOD_PAINT_ANTI_ALIAS_FLAG    1
 #define BLOOD_PAINT_LINEAR_TEXT_FLAG   64
 #define BLOOD_PAINT_SUBPIXEL_TEXT_FLAG 128
@@ -67,11 +71,21 @@ struct BloodAndroidText {
     BloodAndroidFonts *fonts;
     uint64_t fonts_seen;
 
+    jobject sheet, sheet_canvas;
+    int32_t sheet_w, sheet_h;
+    int (*sheet_info)(JNIEnv *, jobject, AndroidBitmapInfo *);
+    int (*sheet_lock)(JNIEnv *, jobject, void **);
+    int (*sheet_unlock)(JNIEnv *, jobject);
+    bool worn, worn_metrics, worn_inked;
+    float worn_size, worn_ascent, worn_descent;
+    uint32_t worn_face, worn_ink;
+    uint64_t worn_fonts;
+
     // Cached method and field IDs (not object references; never freed).
     jmethodID paint_init, paint_set_color, paint_set_text_size, paint_set_spacing, paint_set_typeface;
     jmethodID paint_set_features, paint_measure_text, paint_get_fm, paint_get_text_bounds;
     jmethodID fm_init, tf_create_weight, tf_create_family, rect_init;
-    jmethodID bmp_create, bmp_get_pixels, bmp_recycle, canvas_init, canvas_draw_text;
+    jmethodID bmp_create, bmp_recycle, canvas_init, canvas_draw_text;
     jfieldID fm_ascent, fm_descent, fm_leading, tf_default, tf_sans_serif, tf_monospace;
     jfieldID rect_left, rect_top, rect_right, rect_bottom, cfg_argb_8888;
 };
@@ -265,7 +279,7 @@ static float size_milli_quantize(float size_pt) {
 
 static void text_release_refs(BloodAndroidText *t, JNIEnv *env) {
     jobject *slots[] = {
-        &t->cap_h_str, &t->tnum_str, &t->default_tf, &t->argb_8888, &t->rect, &t->fm, &t->paint,
+        &t->sheet_canvas, &t->sheet, &t->cap_h_str, &t->tnum_str, &t->default_tf, &t->argb_8888, &t->rect, &t->fm, &t->paint,
         &t->cls_canvas, &t->cls_config, &t->cls_bitmap, &t->cls_rect,
         &t->cls_typeface, &t->cls_fm, &t->cls_paint,
     };
@@ -279,7 +293,18 @@ static void text_release_refs(BloodAndroidText *t, JNIEnv *env) {
     }
 }
 
+static bool text_resolve_sheet(BloodAndroidText *t) {
+    void *lib = dlopen("libjnigraphics.so", RTLD_NOW | RTLD_LOCAL);
+    if (lib == NULL) return false;
+    void *info = dlsym(lib, "AndroidBitmap_getInfo"), *lock = dlsym(lib, "AndroidBitmap_lockPixels"), *unlock = dlsym(lib, "AndroidBitmap_unlockPixels");
+    memcpy(&t->sheet_info, &info, sizeof(info));
+    memcpy(&t->sheet_lock, &lock, sizeof(lock));
+    memcpy(&t->sheet_unlock, &unlock, sizeof(unlock));
+    return info != NULL && lock != NULL && unlock != NULL;
+}
+
 static bool text_resolve_ids(BloodAndroidText *t, JNIEnv *env) {
+    if (!text_resolve_sheet(t)) return false;
     static const char *const k_names[] = {
         "android/graphics/Paint", "android/graphics/Paint$FontMetrics",
         "android/graphics/Typeface", "android/graphics/Rect",
@@ -324,7 +349,6 @@ static bool text_resolve_ids(BloodAndroidText *t, JNIEnv *env) {
         && jni_fid(env, t->cls_rect, "bottom", "I", &t->rect_bottom)
         && jni_smid(env, t->cls_bitmap, "createBitmap",
             "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;", &t->bmp_create)
-        && jni_mid(env, t->cls_bitmap, "getPixels", "([IIIIIII)V", &t->bmp_get_pixels)
         && jni_mid(env, t->cls_bitmap, "recycle", "()V", &t->bmp_recycle)
         && jni_sfid(env, t->cls_config, "ARGB_8888",
             "Landroid/graphics/Bitmap$Config;", &t->cfg_argb_8888)
@@ -449,6 +473,10 @@ jobject blood_android_typeface(JNIEnv *env, BloodAndroidFonts *fonts, uint32_t f
 static bool apply_paint(
     BloodAndroidText *t, JNIEnv *env, float size, uint32_t face,
     const uint8_t *family, uint64_t family_len) {
+    uint64_t fonts = blood_android_text_fonts_version(t);
+    if (family_len == 0u && t->worn && t->worn_size == size && t->worn_face == face && t->worn_fonts == fonts) return true;
+    uint32_t wanted = face;
+    t->worn = t->worn_metrics = false;
     // Paint shapes the full string, including joining scripts and emoji sequences.
     uint32_t spacing = face >> 8;
     face &= 255u;
@@ -494,7 +522,73 @@ static bool apply_paint(
     if (jni_clear_exc(env)) return false;
 
     (*env)->CallVoidMethod(env, t->paint, t->paint_set_features, (slot == 6u || (spacing & 512u)) ? t->tnum_str : NULL);
-    return !jni_clear_exc(env);
+    if (jni_clear_exc(env)) return false;
+    t->worn = family_len == 0u;
+    t->worn_size = size;
+    t->worn_face = wanted;
+    t->worn_fonts = fonts;
+    return true;
+}
+
+static bool text_sheet(BloodAndroidText *t, JNIEnv *env, int32_t w, int32_t h) {
+    if (t->sheet != NULL && t->sheet_w >= w && t->sheet_h >= h) return true;
+    int32_t wide = t->sheet_w > w ? t->sheet_w : w, high = t->sheet_h > h ? t->sheet_h : h;
+    if (wide < BLOOD_TEXT_SHEET_W) wide = BLOOD_TEXT_SHEET_W;
+    if (high < BLOOD_TEXT_SHEET_H) high = BLOOD_TEXT_SHEET_H;
+    if (t->sheet != NULL) {
+        (*env)->CallVoidMethod(env, t->sheet, t->bmp_recycle);
+        (void)jni_clear_exc(env);
+    }
+    jni_unref_global(env, t->sheet_canvas);
+    jni_unref_global(env, t->sheet);
+    t->sheet_canvas = t->sheet = NULL;
+    t->sheet_w = t->sheet_h = 0;
+    t->sheet = jni_take_global(env, (*env)->CallStaticObjectMethod(
+        env, t->cls_bitmap, t->bmp_create, (jint)wide, (jint)high, t->argb_8888));
+    if (t->sheet == NULL) return false;
+    t->sheet_canvas = jni_take_global(env, (*env)->NewObject(env, t->cls_canvas, t->canvas_init, t->sheet));
+    if (t->sheet_canvas == NULL) {
+        jni_unref_global(env, t->sheet);
+        t->sheet = NULL;
+        return false;
+    }
+    t->sheet_w = wide;
+    t->sheet_h = high;
+    return true;
+}
+
+static bool take_plain(const uint8_t *restrict src, uint8_t *restrict dst, size_t n) {
+    uint32_t odd = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        uint32_t a = src[i * 4u + 3u];
+        dst[i] = (uint8_t)a;
+        odd |= (src[i * 4u] ^ a) | (src[i * 4u + 1u] ^ a) | (src[i * 4u + 2u] ^ a);
+    }
+    return odd == 0u;
+}
+
+static bool take_inked(const uint8_t *restrict src, uint8_t *restrict dst, size_t n, uint32_t ink) {
+    int32_t r = (int32_t)((ink >> 16) & 255u), g = (int32_t)((ink >> 8) & 255u), b = (int32_t)(ink & 255u);
+    uint32_t odd = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        int32_t a = src[i * 4u + 3u];
+        dst[i] = (uint8_t)a;
+        odd |= (uint32_t)(src[i * 4u] * 255 - r * a + 384) > 768u;
+        odd |= (uint32_t)(src[i * 4u + 1u] * 255 - g * a + 384) > 768u;
+        odd |= (uint32_t)(src[i * 4u + 2u] * 255 - b * a + 384) > 768u;
+    }
+    return odd == 0u;
+}
+
+static uint32_t take_color(const uint8_t *src) {
+    uint32_t a = src[3];
+    if (a == 0u) return 0u;
+    uint32_t out = a << 24;
+    for (unsigned k = 0u; k < 3u; ++k) {
+        uint32_t c = (src[k] * 255u + a / 2u) / a;
+        out |= (c > 255u ? 255u : c) << (16u - 8u * k);
+    }
+    return out;
 }
 
 static bool valid_text_args(
@@ -671,8 +765,6 @@ bool blood_android_text_rasterize(
 
     bool ok = false;
     jstring jstr = NULL;
-    jobject bitmap = NULL, canvas = NULL;
-    jintArray arr = NULL;
     uint32_t *argb = NULL;
     uint8_t *alpha = NULL;
 
@@ -686,11 +778,15 @@ bool blood_android_text_rasterize(
     float adv_dp = (adv_px == 0.0f) ? 0.0f : (adv_px / scale);
     if (!isfinite(adv_dp) || adv_dp < 0.0f) goto cleanup;
 
-    (void)(*env)->CallFloatMethod(env, t->paint, t->paint_get_fm, t->fm);
-    if (jni_clear_exc(env)) goto cleanup;
-    jfloat raw_asc = (*env)->GetFloatField(env, t->fm, t->fm_ascent);
-    jfloat raw_desc = (*env)->GetFloatField(env, t->fm, t->fm_descent);
-    if (jni_clear_exc(env) || !isfinite(raw_asc) || !isfinite(raw_desc)) goto cleanup;
+    if (!t->worn_metrics) {
+        (void)(*env)->CallFloatMethod(env, t->paint, t->paint_get_fm, t->fm);
+        if (jni_clear_exc(env)) goto cleanup;
+        t->worn_ascent = (*env)->GetFloatField(env, t->fm, t->fm_ascent);
+        t->worn_descent = (*env)->GetFloatField(env, t->fm, t->fm_descent);
+        if (jni_clear_exc(env) || !isfinite(t->worn_ascent) || !isfinite(t->worn_descent)) goto cleanup;
+        t->worn_metrics = true;
+    }
+    float raw_asc = t->worn_ascent, raw_desc = t->worn_descent;
     double asc_d = ceil(fmax(-(double)raw_asc, 0.0));
     double desc_d = ceil(fmax((double)raw_desc, 0.0));
     if (!isfinite(asc_d) || !isfinite(desc_d) || asc_d > 65536.0 || desc_d > 65536.0) goto cleanup;
@@ -717,63 +813,46 @@ bool blood_android_text_rasterize(
     if (total_px > BLOOD_TEXT_MAX_PIXELS) goto cleanup;
     int64_t baseline_y = -top_y;
 
-    (*env)->CallVoidMethod(env, t->paint, t->paint_set_color, (jint)ink);
-    if (jni_clear_exc(env)) goto cleanup;
-
-    jobject bmp_local = (*env)->CallStaticObjectMethod(
-        env, t->cls_bitmap, t->bmp_create, (jint)w_px, (jint)h_px, t->argb_8888);
-    if (jni_clear_exc(env) || bmp_local == NULL) { jni_unref_local(env, bmp_local); goto cleanup; }
-    bitmap = bmp_local;
-
-    canvas = (*env)->NewObject(env, t->cls_canvas, t->canvas_init, bitmap);
-    if (jni_clear_exc(env) || canvas == NULL) goto cleanup;
-    (*env)->CallVoidMethod(
-        env, canvas, t->canvas_draw_text, jstr, (jfloat)(-min_x), (jfloat)baseline_y, t->paint);
-    if (jni_clear_exc(env)) goto cleanup;
-
-    arr = (*env)->NewIntArray(env, (jsize)total_px);
-    if (jni_clear_exc(env) || arr == NULL) goto cleanup;
-    (*env)->CallVoidMethod(
-        env, bitmap, t->bmp_get_pixels,
-        arr, (jint)0, (jint)w_px, (jint)0, (jint)0, (jint)w_px, (jint)h_px);
-    if (jni_clear_exc(env)) goto cleanup;
-
-    // Compare premultiplied channels: getPixels rounds when undoing premultiplication.
-    bool color = !t->encoded && ink != UINT32_MAX;
-    if (!color) {
-        alpha = malloc((size_t)total_px);
-        if (!alpha) goto cleanup;
-        jint chunk[BLOOD_TEXT_PIXEL_CHUNK];
-        for (size_t off = 0; off < total_px && !color;) {
-            jsize n = (jsize)(total_px - off);
-            if (n > BLOOD_TEXT_PIXEL_CHUNK) n = BLOOD_TEXT_PIXEL_CHUNK;
-            (*env)->GetIntArrayRegion(env, arr, (jsize)off, n, chunk);
-            if (jni_clear_exc(env)) goto cleanup;
-            for (jsize k = 0; k < n; ++k) {
-                uint32_t p = (uint32_t)chunk[k];
-                alpha[off + k] = (uint8_t)(p >> 24);
-                if (!(p >> 24) || (p & 0xffffffu) == (ink & 0xffffffu)) continue;
-                if (!t->encoded) {
-                    color = true;
-                    break;
-                }
-                for (unsigned shift = 0; shift < 24; shift += 8) {
-                    int delta = (int)((p >> shift) & 255) - (int)((ink >> shift) & 255);
-                    if (abs(delta) * (int)(p >> 24) > 255) color = true;
-                }
-                if (color) break;
-            }
-            off += (size_t)n;
-        }
+    if (!t->worn_inked || t->worn_ink != ink) {
+        (*env)->CallVoidMethod(env, t->paint, t->paint_set_color, (jint)ink);
+        t->worn_inked = !jni_clear_exc(env);
+        if (!t->worn_inked) goto cleanup;
+        t->worn_ink = ink;
     }
-    if (color) {
+    if (!text_sheet(t, env, (int32_t)w_px, (int32_t)h_px)) goto cleanup;
+    (*env)->CallVoidMethod(
+        env, t->sheet_canvas, t->canvas_draw_text, jstr, (jfloat)(-min_x), (jfloat)baseline_y, t->paint);
+    if (jni_clear_exc(env)) goto cleanup;
+
+    AndroidBitmapInfo info = {0};
+    void *base = NULL;
+    if (t->sheet_info(env, t->sheet, &info) != 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888
+        || t->sheet_lock(env, t->sheet, &base) != 0 || base == NULL) {
+        (void)jni_clear_exc(env);
+        goto cleanup;
+    }
+    alpha = malloc((size_t)total_px);
+    bool color = !t->encoded && ink != UINT32_MAX;
+    for (int64_t y = 0; y < h_px && alpha != NULL && !color; ++y) {
+        const uint8_t *src = (const uint8_t *)base + (size_t)y * info.stride;
+        uint8_t *dst = alpha + (size_t)(y * w_px);
+        color = !(t->encoded ? take_inked(src, dst, (size_t)w_px, ink) : take_plain(src, dst, (size_t)w_px));
+    }
+    if (color && alpha != NULL) {
         free(alpha);
         alpha = NULL;
         argb = malloc((size_t)total_px * sizeof(*argb));
-        if (!argb) goto cleanup;
-        (*env)->GetIntArrayRegion(env, arr, 0, (jsize)total_px, (jint *)argb);
-        if (jni_clear_exc(env)) goto cleanup;
+        for (int64_t y = 0; y < h_px && argb != NULL; ++y) {
+            const uint8_t *src = (const uint8_t *)base + (size_t)y * info.stride;
+            for (int64_t x = 0; x < w_px; ++x) argb[y * w_px + x] = take_color(src + x * 4);
+        }
     }
+    int64_t wipe_w = w_px + BLOOD_TEXT_SHEET_EDGE < t->sheet_w ? w_px + BLOOD_TEXT_SHEET_EDGE : t->sheet_w;
+    int64_t wipe_h = h_px + BLOOD_TEXT_SHEET_EDGE < t->sheet_h ? h_px + BLOOD_TEXT_SHEET_EDGE : t->sheet_h;
+    for (int64_t y = 0; y < wipe_h; ++y) memset((uint8_t *)base + (size_t)y * info.stride, 0, (size_t)wipe_w * 4u);
+    (void)t->sheet_unlock(env, t->sheet);
+    (void)jni_clear_exc(env);
+    if (alpha == NULL && argb == NULL) goto cleanup;
 
     out->width = (uint32_t)w_px;
     out->height = (uint32_t)h_px;
@@ -787,13 +866,6 @@ bool blood_android_text_rasterize(
     ok = true;
 
 cleanup:
-    if (bitmap != NULL) {
-        (*env)->CallVoidMethod(env, bitmap, t->bmp_recycle);
-        (void)jni_clear_exc(env);
-    }
-    jni_unref_local(env, arr);
-    jni_unref_local(env, canvas);
-    jni_unref_local(env, bitmap);
     jni_unref_local(env, jstr);
     free(alpha);
     free(argb);
