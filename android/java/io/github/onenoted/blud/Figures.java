@@ -55,7 +55,7 @@ final class Figures {
         } catch (NoSuchAlgorithmException never) { throw new IllegalStateException(never); }
     }
 
-    private static final String ICON = "words\nicon\n";
+    private static final String ICON = "words\nicon\n", KEPT = "words\nkept\n";
     private static final long FRESH = 600_000;
     private static final ConcurrentHashMap<String, Object> locks = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Integer> turns = new ConcurrentHashMap<>();
@@ -110,8 +110,8 @@ final class Figures {
         String room = parts[0].substring(2), key = parts[1], from = key.replace('\u0001', '\n'), at = parts[4], mark = at.isEmpty() ? "" : parts[3], was = at.isEmpty() ? parts[3] : "";
         boolean words = from.startsWith("words\n"), take = from.startsWith("take\n"), own = at.startsWith("/");
         String url = own ? parts[2] + at : at;
-        if (from.startsWith(ICON)) {
-            Media.looks.execute(() -> icon(on, room, key, from, at, url));
+        if (from.startsWith(ICON) || from.startsWith(KEPT)) {
+            Media.looks.execute(() -> icon(on, room, key, from.replace(KEPT, ICON), at, url));
             return;
         }
         Watch watch = big || quiet || words || take ? null : new Watch(key, w, h);
@@ -169,6 +169,7 @@ final class Figures {
                 told(key, had);
                 if (System.currentTimeMillis() < here.lastModified() + FRESH) return;
             }
+            if (at.isEmpty()) return;
             File fresh = new File(here.getPath() + ".new");
             load(url, at.startsWith("/"), false, fresh, "", System.currentTimeMillis(), null);
             byte[] all = Files.readAllBytes(fresh.toPath());
