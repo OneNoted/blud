@@ -534,6 +534,12 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+    uint32_t mods = xkb_mods(s->xkb_st);
+    if ((mods & MOD_PRIMARY) != 0 && (mods & MOD_SHIFT) != 0) {
+        const xkb_keysym_t *plain = NULL;
+        int n = xkb_keymap_key_get_syms_by_level(xkb_state_get_keymap(s->xkb_st), key, xkb_state_key_get_layout(s->xkb_st, key), 0u, &plain);
+        if (n == 1 && (plain[0] == XKB_KEY_plus || plain[0] == XKB_KEY_minus || plain[0] == XKB_KEY_equal || plain[0] == XKB_KEY_0)) sym = plain[0];
+    }
     key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
