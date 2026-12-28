@@ -6,6 +6,7 @@ const BIG_CELL: f32 = 10.6
 const SMALL_CELL: f32 = 7.4
 const WIDE: f32 = 1100.0
 const MIN: f32 = 300.0
+const STRIP: f32 = 36.0
 
 @derive(Copy, Eq, Show)
 pub enum Tab { Talk, Changes, Agents, File, Files, Pull, Issue, Servers, Terminal }
@@ -19,6 +20,9 @@ pub enum Act {
     Grab { id: u64, inside: bool }
     Pull(f32)
     Drop
+    Shut(u64)
+    Back(u64)
+    Large(u64)
 }
 
 pub struct Pane {
@@ -26,6 +30,7 @@ pub struct Pane {
     pub at: blud.world.Spot
     pub body: blud.world.Spot
     pub detail: blud.world.Spot = blud.world.Spot {}
+    pub strip: blud.world.Spot = blud.world.Spot {}
     pub files: u64 = 0
     pub agents: u64 = 0
     pub working: u64 = 0
@@ -44,6 +49,8 @@ pub struct Panes {
     pub beside: bool = false
     pub pages: Map<u64, str> = Map.new()
     pub viewers: Vec<blud.viewer.Viewer> = []
+    pub trail: Vec<(u64, Tab)> = []
+    pub large: Vec<u64> = []
 }
 
 pub fn ids(s: blud.State) -> Vec<u64> {
@@ -79,6 +86,10 @@ pub fn covered(s: blud.State) -> bool {
 pub fn choose(mut s: blud.State, id: u64, to: Tab) {
     if !s.desk.focus_tile(id) { return }
     let before = tab(s, id)
+    if to is .Talk || to == before { s.panes.trail.retain { t => t.0 != id } } else if !(before is .Talk) {
+        s.panes.trail.retain { t => t.0 != id || t.1 != to && t.1 != before }
+        s.panes.trail.push((id, before))
+    }
     if before is .Agents || to is .Agents { blud.lanes.toggle(mut s) }
     s.ports.shown.retain { t => t != id }
     if before == .Servers { s.ports.check = .None }
@@ -102,6 +113,30 @@ pub fn choose(mut s: blud.State, id: u64, to: Tab) {
     if to is .Changes { s.panes.changes.push(id) }
     if to is .Files { s.panes.trees.push(id) }
     if to is .File { s.panes.file.push(id) }
+}
+
+pub fn before(s: blud.State, id: u64) -> Option<Tab> {
+    let last: Option<Tab> = .None
+    for t in s.panes.trail { if t.0 == id { last = .Some(t.1) } }
+    last
+}
+
+pub fn shut(mut s: blud.State, id: u64) {
+    let on = tab(s, id)
+    if on is .Talk { return }
+    choose(mut s, id, on)
+    if on is .File {
+        s.panes.viewers.retain { x => x.owner != id }
+        let _ = s.panes.pages.remove(id)
+    }
+}
+
+pub fn back(mut s: blud.State, id: u64) {
+    let .Some(to) = before(s, id) else { return shut(mut s, id) }
+    let on = tab(s, id)
+    if to is .Files { let session = s.desk.session(id).to_owned(); blud.files.open(mut s, session) }
+    choose(mut s, id, to)
+    s.panes.trail.retain { t => t.0 != id || t.1 != on && t.1 != to }
 }
 
 pub fn file(mut s: blud.State, id: u64) {
@@ -131,6 +166,12 @@ pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
         }
         .Grab { id, inside } => return s.panes.drag = .Some((id, inside))
         .Drop => return s.panes.drag = .None
+        .Shut(id) => shut(mut s, id)
+        .Back(id) => back(mut s, id)
+        .Large(id) => {
+            if s.panes.large.contains(id) { s.panes.large.retain { t => t != id } } else { s.panes.large.push(id) }
+            let _ = s.desk.focus_tile(id)
+        }
         .Pull(x) => {
             let .Some((id, inside)) = s.panes.drag else { return }
             let n = s.panes.visible.find_index({ p => p.id == id }) ?? return
@@ -183,13 +224,16 @@ priv fn pane(s: blud.State, id: u64, at: blud.world.Spot) -> Pane {
     p.body.h = std.num.max(at.h - header - 12.0, 0.0)
     if which != .Talk {
         p.detail = p.body
-        p.body.w = if at.w >= WIDE { std.num.clamp(at.w - (s.panes.widths.get_cloned(id) ?? at.w * 0.44), 560.0, at.w - MIN).round() } else { 0.0 }
+        p.body.w = if at.w >= WIDE && !s.panes.large.contains(id) { std.num.clamp(at.w - (s.panes.widths.get_cloned(id) ?? at.w * 0.44), 560.0, at.w - MIN).round() } else { 0.0 }
         if p.body.w > 0.0 && which is .Changes && s.work.review.split && !s.panes.widths.contains(id) && blud.changes.at(s, id + blud.changes.SHEET) is .Some(k) {
             let left = (at.w - blud.changes.needs(s.work.changes[k])).floor()
             p.body.w = if left >= 560.0 { std.num.min(left, p.body.w) } else { 0.0 }
         }
         p.detail.x += p.body.w
         p.detail.w -= p.body.w
+        p.strip = blud.world.Spot { h: STRIP, ..p.detail }
+        p.detail.y += STRIP
+        p.detail.h = std.num.max(p.detail.h - STRIP, 0.0)
     }
     p
 }
@@ -225,9 +269,8 @@ pub fn layout(mut s: blud.State, w: f32, h: f32) -> Vec<blud.world.Want> {
             std.num.clamp(w * s.desk.cuts[n], x + least, w - (count - n - 1).to_f32() * least).round()
         } else { (w * (n + 1).to_f32() / count.to_f32()).round() }
         let at = if s.desk.free { s.canvas.visible[n].at } else { blud.world.Spot { x, w: end - x, h } }
-        if s.desk.free && blud.canvas.compact(at) { continue }
         let p = pane(s, id, at)
-        let ink: f32 = if active { 1.0 } else { 0.74 }
+        let ink: f32 = if active || blud.canvas.filled(s) is .Some(_) { 1.0 } else if s.desk.free { 0.86 } else { 0.74 }
         let which = tab(s, id)
         if p.body.w > 0.0 && !(which is .Agents) { conversation(mut s, mut out, id, p.body, ink) }
         if which is .Agents {
@@ -299,6 +342,13 @@ priv fn choice(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, which: Tab, lab
             v.spacer("between", .Fixed(5.0), .Fixed(1.0))
             v.text("removed", "-${n.1}", v.style(blud.look.ink(blud.look.SIDE, 13.0, s.look.red)))
         }
+        if !(which is .Talk) && (lit || which is .File && v.hover_within(v.last_id())) {
+            v.spacer("before x", .Fixed(4.0), .Fixed(1.0))
+            v.stack("x", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: v.style(ui.Style { hover_bg: .Some(s.look.line), radius: 5.0 }) }) { mut v =>
+                v.on_click(.Pane(.Shut(p.id)))
+                blud.icons.draw(mut v, s, .Line { name: "x", ink: .None }, 2.5, 2.5, 13.0, if v.is_hovered(v.last_id()) { s.look.text } else { s.look.quiet })
+            }
+        }
     }
     blud.tip.on(mut v, s, label, key)
 }
@@ -321,6 +371,50 @@ priv fn divider(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane, inside: bool) 
     }
 }
 
+pub fn named(s: blud.State, p: Pane, which: Tab) -> str {
+    match which {
+        .Talk => "conversation"
+        .Agents => crowd(p)
+        .Changes => "changes"
+        .Terminal => "terminal"
+        .Files => "files"
+        .Servers => "servers"
+        .File => blud.ways.name_of(p.path)
+        .Pull => if s.pulls_page.index(p.id) is .Some(k) { "#${s.pulls_page.panels[k].key.number}" } else { "pull request" }
+        .Issue => if s.issues.index(p.id) is .Some(k) { blud.issues.caption(s.issues.panels[k]) } else { "issue" }
+    }
+}
+
+priv fn strip(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane) {
+    let (a, id) = (p.strip, p.id)
+    if a.w <= 0.0 { return }
+    let which = tab(s, id)
+    let alone = p.body.w == 0.0
+    let large = s.panes.large.contains(id)
+    v.col_at("strip", id, blud.sidebar.at(a.x, a.y, a.w, a.h)) { mut v =>
+        v.row("in", ui.Box { w: .Fixed(a.w), h: .Fixed(a.h), align: .Center, gap: 2.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: a.w, h: a.h }, fill: s.look.desk })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: a.h - 1.0, w: a.w, h: 1.0 }, fill: s.look.line.with_alpha(0.7) })
+            let to: Option<Tab> = if before(s, id) is .Some(t) { .Some(t) } else if alone { .Some(.Talk) } else { .None }
+            if to is .Some(t) {
+                let words = blud.type.fit(named(s, p, t), 18, .Right, s.look.letters)
+                v.row("back", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 5.0, pad: ui.Insets { left: 5.0, right: 9.0, top: 0.0, bottom: 0.0 }, style: v.style(ui.Style { hover_bg: .Some(s.look.selected), radius: 6.0 }) }) { mut v =>
+                    v.on_click(.Pane(.Back(id)))
+                    v.stack("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => blud.icons.draw(mut v, s, .Line { name: "arrow-left", ink: .None }, 0.0, 0.0, 16.0, s.look.quiet) }
+                    v.text("to", words, v.style(blud.look.bright(blud.look.SIDE, 13.0, s.look.quiet, s.look.text)))
+                }
+                blud.tip.on(mut v, s, "back to $words", "")
+                v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+            } else { v.spacer("gap", .Fixed(6.0), .Fixed(1.0)) }
+            let room = std.num.max((a.w - 110.0 - (if to is .Some(_) { 170.0 } else { 0.0 })) / SMALL_CELL, 6.0).floor().to_u64()
+            v.text("name", blud.type.fit(named(s, p, which), room, .Middle, s.look.letters), v.style(blud.look.ink(blud.look.STRONG, 13.5, s.look.text)))
+            v.space()
+            if !alone || large { button(mut v, s, if large { "minimize-2" } else { "maximize-2" }, if large { "beside the conversation" } else { "use the whole width" }, "", .Pane(.Large(id))) }
+            button(mut v, s, "x", "back to the conversation", "esc", .Pane(.Shut(id)))
+        }
+    }
+}
+
 pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
     for p in s.panes.visible { header(mut v, s, p) }
 }
@@ -332,14 +426,15 @@ pub fn header(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane) {
         let on = s.desk.focused() == .Some(id)
         let (w, h) = (p.at.w, p.body.y - p.at.y)
         v.col_at("header", id, blud.sidebar.at(p.at.x, p.at.y, w, h)) { mut v =>
-            v.stack("in", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true, opacity: if on { 1.0 } else { 0.76 } }) }) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true, opacity: if on { 1.0 } else if s.desk.free { 0.88 } else { 0.76 } }) }) { mut v =>
                 if !s.desk.free { v.on_click(.Focus(id)) }
-                if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 2.0 }, fill: s.look.red }) }
-                let hidden = !s.desk.free && s.inbox_shut() && p.at.x == 0.0
+                if on && !s.desk.free { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 2.0 }, fill: s.look.red }) }
+                let full = blud.canvas.filled(s) == .Some(id)
+                let hidden = (!s.desk.free || full) && s.inbox_shut() && p.at.x == 0.0
                 let left: f32 = if hidden { 50.0 } else { blud.look.PAD }
                 let n = s.session(key)
                 let title = if n is .Some(i) { s.sessions[i].title.clone() } else { s.names.get_cloned_str(s.desk.session(id)) ?? "new session" }
-                let room = std.num.max(w - left - 110.0, 12.0)
+                let room = std.num.max(w - left - (if s.desk.free { 142.0 } else { 110.0 }), 12.0)
                 let words = if n is .Some(i) { blud.mark.words(s, s.sessions[i]).line() } else { "" }
                 let said = blud.type.wide(words, s.look.letters) * SMALL_CELL + 14.0
                 let tells = words != "" && room - said >= std.num.min(blud.type.wide(title, s.look.letters) * BIG_CELL, 150.0)
@@ -350,10 +445,12 @@ pub fn header(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane) {
                 }
                 let _ = v.paint_text(named, ui.PaintText { at: ui.Rect { x: left + 26.0, y: 10.0, w: room, h: 24.0 }, color: s.look.text, font: ui.Font.sized(17.0, blud.look.SIDE) })
                 if hidden { v.col("show", blud.sidebar.at(8.0, 7.0, 30.0, 30.0)) { mut v => button(mut v, s, "panel-left", "show list", "ctrl b", .Side(.Toggle)) } }
-                v.row("buttons", blud.sidebar.at(w - 76.0, 7.0, 60.0, 30.0)) { mut v =>
+                let wide: f32 = if s.desk.free { 96.0 } else { 60.0 }
+                v.row("buttons", blud.sidebar.at(w - wide - 12.0, 7.0, wide, 30.0)) { mut v =>
                     if !many { button(mut v, s, "columns-2", "open beside", "ctrl enter in list", .Pane(.Split)) }
                     button(mut v, s, "ellipsis", "more", "alt m", .Menu(.Show { about: blud.menu.about_key(s, key), spot: .Header, x: (blud.menu.button_at(s, id) ?? (0.0, 0.0)).0, y: (blud.menu.button_at(s, id) ?? (0.0, 0.0)).1 }))
-                    if many { button(mut v, s, "x", "close pane", "alt q", .Close(id)) }
+                    if s.desk.free { button(mut v, s, if full { "minimize-2" } else { "maximize-2" }, if full { "back to the canvas" } else { "full view" }, "alt enter", .Canvas(.Full(id))) }
+                    if many && !full { button(mut v, s, "x", if s.desk.free { "take off the canvas" } else { "close pane" }, "alt q", .Close(id)) }
                 }
                 if h > TITLE {
                     v.col("tabs", blud.sidebar.at(blud.look.PAD - 6.0, TITLE, w - blud.look.PAD, TABS)) { mut v =>
@@ -373,7 +470,8 @@ pub fn header(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane) {
             }
             v.on_input() { move e => match e.kind {
                 .Down { button, .. } if button is .Right => .Send(blud.menu.show_at(s, key, .Header, e))
-                .Down { button, .. } if button is .Left && s.desk.free => .Send(.Canvas(.Start { id, grip: blud.canvas.Grip {}, x: e.rect.x + e.x - s.side(), y: e.rect.y + e.y - s.h + s.frame().h }))
+                .Down { button: .Left, clicks } if s.desk.free && clicks >= 2 => .Send(.Canvas(.Full(id)))
+                .Down { button, .. } if button is .Left && s.desk.free && blud.canvas.filled(s) is .None => .Send(.Canvas(.Start { id, grip: blud.canvas.Grip {}, x: e.rect.x + e.x - s.side(), y: e.rect.y + e.y - s.h + s.frame().h }))
                 .Down { button, .. } if button is .Middle && many => .Send(.Close(id))
                 _ => blud.carry.input(s, e, key, id)
             } }
@@ -381,5 +479,6 @@ pub fn header(mut v: ui.View<blud.Msg>, s: blud.State, p: Pane) {
         if tab(s, id) == .Servers { blud.ports.detail(mut v, s, p) }
         if tab(s, id) == .Terminal { blud.terminal.draw(mut v, s, p) }
         if !s.desk.free && p.at.right() < s.scene.world.w { divider(mut v, s, p, false) }
+        strip(mut v, s, p)
         if p.body.w > 0.0 && p.detail.w > 0.0 { divider(mut v, s, p, true) }
 }

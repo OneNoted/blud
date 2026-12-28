@@ -17,7 +17,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **You can follow the work.** A light shows what the agent does right now, in words: thinking, running a command, paused, waiting for a limit to end. Its thinking can be read in full, and nothing jumps while you read further up. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
 - **A session keeps everything in its own pane.** Its conversation, terminal, files, changes, agents and pull request are tabs in it, and a picture grows out of its message over the view. Nothing you open moves or covers the session next to it.
 - **You drag things where you want them.** Take a row from the list and drop it left, right or on top of a session: the place lights up and says what will happen. Move a session by its title, or drop it on the list to put it away while it keeps running.
-- **Or you spread out.** `Alt V` turns the room into a free canvas. Sessions lie where you put them, complete with their tabs, and open nothing that moves or zooms the rest. Zoomed out, each becomes a card you can still read and answer.
+- **Or you spread out.** `Alt V` turns the room into a free canvas. Sessions lie where you put them, framed by project, and stay whole at any zoom: you can read, press and type at 60%. From far away each shows its name and the answers it waits for. One press gives a session the whole view, another puts it back in its place.
 - **It has a real terminal.** `Ctrl J` opens it in the session's folder, with every terminal T3 Code already has there, also the ones an agent or a project script started. fish, vim and top work as they should, and lines you select go into your reply.
 - **You look through the project.** `Alt F` shows its files as a tree, finds them by name or by what is in them, and quotes the lines you choose.
 - **Pull requests, issues and schedules share a page.** `Ctrl Shift P` opens it. Pull requests and issues of all your projects are listed with yours first. Read, comment, review and merge, or start a session on an issue, and the list says that one is on it.
@@ -110,7 +110,9 @@ Download the `.apk` from the [latest release](https://github.com/OneNoted/blud/r
 | `Alt Y`, `Alt N` | Approve or decline, also from the changes beside the conversation. With agents open that is the one you read. `Alt 1` to `Alt 9` pick an answer, `Page Up` and `Page Down` read a long command. A question never takes the reply box while you write: `Enter` still sends your message, and `Alt Y` gives the box to the question |
 | `Alt E` | What changed. `1` to `5` pick what is compared, `S` puts it side by side, `N` and `P` go through the files, `Ctrl Enter` commits from the commit card |
 | `Alt G` | Sub-agents. `Down` and `Up` go through them while the reply box is empty. A click on an agent's name in the messages opens it as well |
-| `Ctrl J` | Terminal. In it every key belongs to the program, `Ctrl J` leaves it again |
+| `Ctrl J` | Terminal. In it the keys belong to the program, except the ones that get you around. `Ctrl J` leaves it again |
+| `Alt H` `J` `K` `L`, or `Alt` and an arrow | Go to the session on that side. With `Shift` it moves there. Hold `Alt` for a moment and blud shows where each key leads |
+| `Ctrl Tab` | The next tab of a session: conversation, terminal, files, changes |
 | `Alt F` | Files of the session's folder |
 | `Ctrl Shift P` | Pull requests, issues and scheduled tasks |
 | `Alt V` | One session, or the free canvas |
@@ -123,10 +125,10 @@ Download the `.apk` from the [latest release](https://github.com/OneNoted/blud/r
 | | |
 |---|---|
 | `Ctrl Shift K` | Search messages, projects and actions |
-| `Ctrl 1` to `Ctrl 3`, `Alt Left`, `Alt Right` | Go to a pane. `Alt H` and `Alt L` do the same |
+| `Ctrl 1` to `Ctrl 3` | Go to a pane |
 | `Alt Q` | Close the pane and leave the session running |
-| `Alt S`, `Alt Z` | Settle the session, or undo |
-| On the canvas | Drag a title to move, an edge to resize. `Space` and drag, or the middle button, moves around. `Ctrl` and the wheel, or a pinch, zooms. `Alt 0` shows everything and goes back |
+| `Alt S`, `Alt Shift S`, `Alt Z` | Settle the session, snooze it, or undo. A row in the list has the same buttons when you point at it |
+| On the canvas | Drag the background to move around, a title to move a session, the name of a project to move all of its sessions, an edge to resize. `Ctrl` and the wheel, or a pinch, zooms. `Alt Enter` gives a session the whole view and takes it back, `Alt W` shows everything, `Alt 0` is 100% |
 | `Alt B` | Back to where you were |
 | `Alt M`, or right click | Everything you can do with a session, such as fork it or ask in a side chat |
 | `Ctrl Shift N` | Start a session and pick the project first. In the new session box `Ctrl Shift` with `M` `O` `A` `W` picks the model, its options, the access and the folder |
