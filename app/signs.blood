@@ -69,109 +69,41 @@ const CELLS: u64 = SHAPES.len() + STAGES * 3
 @derive(Copy)
 struct Stroke { x0: f32, y0: f32, x1: f32, y1: f32, open0: bool, open1: bool }
 
-struct Reader { at: u64 = 0, words: str }
-
-priv fn Reader.letter(mut r: Reader) -> Option<u8> {
-    while r.at < r.words.len() && (r.words.byte(r.at) == ' ' || r.words.byte(r.at) == ',') { r.at += 1 }
-    if r.at >= r.words.len() { return .None }
-    let b = r.words.byte(r.at)
-    if !std.text.is_ascii_upper(b) { return .None }
-    r.at += 1
-    .Some(b)
-}
-
-priv fn Reader.number(mut r: Reader) -> f32 {
-    while r.at < r.words.len() && (r.words.byte(r.at) == ' ' || r.words.byte(r.at) == ',') { r.at += 1 }
-    let from = r.at
-    while r.at < r.words.len() {
-        let b = r.words.byte(r.at)
-        if !((b >= '0' && b <= '9') || b == '.' || (b == '-' && r.at == from)) { break }
-        r.at += 1
-    }
-    (std.num.parse_f64(r.words[from..r.at]) ?? 0.0).to_f32()
-}
-
-priv fn lined(mut out: Vec<Vec<(f32, f32)>>, x: f32, y: f32) { if !out.is_empty() { out[out.len() - 1].push((x, y)) } }
-
-/// The centre of an arc follows https://www.w3.org/TR/SVG11/implnote.html#ArcConversionEndpointToCenter
-priv fn arc(mut out: Vec<Vec<(f32, f32)>>, x0: f32, y0: f32, r: f32, large: bool, sweep: bool, x1: f32, y1: f32) {
-    let (hx, hy) = ((x0 - x1) * 0.5, (y0 - y1) * 0.5)
-    let half = hx * hx + hy * hy
-    let k = std.num.max(r * r - half, 0.0).sqrt() / std.num.max(half.sqrt(), 0.0001) * (if large == sweep { -1.0 } else { 1.0 })
-    let (cx, cy) = ((x0 + x1) * 0.5 + k * hy, (y0 + y1) * 0.5 - k * hx)
-    let a = (y0 - cy).atan2(x0 - cx)
-    let by = (y1 - cy).atan2(x1 - cx) - a
-    if sweep && by < 0.0 { by += ui.motion.TAU }
-    if !sweep && by > 0.0 { by -= ui.motion.TAU }
-    for n in 1..=24u64 {
-        let t = a + by * n.to_f32() / 24.0
-        lined(mut out, cx + t.cos() * r, cy + t.sin() * r)
-    }
-}
-
 priv fn paths(d: str) -> Vec<(Vec<(f32, f32)>, bool)> {
-    let r = Reader { words: d.clone() }
-    let all: Vec<Vec<(f32, f32)>> = []
-    let shut: Vec<bool> = []
-    let (x, y): (f32, f32) = (0.0, 0.0)
-    let verb: u8 = 'M'
-    while r.at < r.words.len() {
-        if r.letter() is .Some(b) { verb = b }
-        match verb {
-            'M' => {
-                x = r.number()
-                y = r.number()
-                all.push([(x, y)])
-                shut.push(false)
-                verb = 'L'
+    let drawn = svg.path_buf_new(32)
+    svg.parse_path_d(std.bytes.of_str(d), svg.Span { start: 0, end: d.len() }, mut drawn)
+    let all: Vec<(Vec<(f32, f32)>, bool)> = []
+    let (x, y): (f64, f64) = (0.0, 0.0)
+    for c in drawn.cmds {
+        let n = all.len()
+        match c {
+            .Move { x: tx, y: ty } => all.push(([(tx.to_f32(), ty.to_f32())], false))
+            .Line { x: tx, y: ty } => all[n - 1].0.push((tx.to_f32(), ty.to_f32()))
+            .Quad { cx, cy, x: tx, y: ty } => for k in 1..=8u64 {
+                let t = k.to_f64() / 8.0
+                let u = 1.0 - t
+                all[n - 1].0.push(((u * u * x + 2.0 * u * t * cx + t * t * tx).to_f32(), (u * u * y + 2.0 * u * t * cy + t * t * ty).to_f32()))
             }
-            'L' => {
-                x = r.number()
-                y = r.number()
-                lined(mut all, x, y)
+            .Cubic { c1x, c1y, c2x, c2y, x: tx, y: ty } => for k in 1..=8u64 {
+                let t = k.to_f64() / 8.0
+                let u = 1.0 - t
+                all[n - 1].0.push(((u * u * u * x + 3.0 * u * u * t * c1x + 3.0 * u * t * t * c2x + t * t * t * tx).to_f32(), (u * u * u * y + 3.0 * u * u * t * c1y + 3.0 * u * t * t * c2y + t * t * t * ty).to_f32()))
             }
-            'H' => {
-                x = r.number()
-                lined(mut all, x, y)
+            .Close => {
+                all[n - 1].1 = true
+                let first = all[n - 1].0[0]
+                all[n - 1].0.push(first)
             }
-            'V' => {
-                y = r.number()
-                lined(mut all, x, y)
+        }
+        match c {
+            .Move { x: tx, y: ty } | .Line { x: tx, y: ty } | .Quad { x: tx, y: ty, .. } | .Cubic { x: tx, y: ty, .. } => {
+                x = tx
+                y = ty
             }
-            'Q' => {
-                let (cx, cy) = (r.number(), r.number())
-                let (ex, ey) = (r.number(), r.number())
-                for n in 1..=8u64 {
-                    let t = n.to_f32() / 8.0
-                    let u = 1.0 - t
-                    lined(mut all, u * u * x + 2.0 * u * t * cx + t * t * ex, u * u * y + 2.0 * u * t * cy + t * t * ey)
-                }
-                x = ex
-                y = ey
-            }
-            'A' => {
-                let wide = r.number()
-                let _ = r.number()
-                let _ = r.number()
-                let large = r.number() > 0.5
-                let sweep = r.number() > 0.5
-                let (ex, ey) = (r.number(), r.number())
-                arc(mut all, x, y, wide, large, sweep, ex, ey)
-                x = ex
-                y = ey
-            }
-            'Z' => {
-                if !all.is_empty() {
-                    shut[shut.len() - 1] = true
-                    let first = all[all.len() - 1][0]
-                    lined(mut all, first.0, first.1)
-                }
-                if r.at < r.words.len() && !std.text.is_ascii_upper(r.words.byte(r.at)) && r.words.byte(r.at) != ' ' { return [] }
-            }
-            _ => return []
+            .Close => {}
         }
     }
-    [(all[i].clone(), shut[i]) for i in 0..all.len()]
+    all
 }
 
 priv fn strokes(all: Vec<(Vec<(f32, f32)>, bool)>, part: f32) -> Vec<Stroke> {

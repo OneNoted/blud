@@ -577,10 +577,6 @@ static bool valid_text_args(
         && (family_len == 0u || family != NULL);
 }
 
-BloodAndroidText *blood_android_text_create(JavaVM *vm) {
-    return blood_android_text_create_for_target(vm, false);
-}
-
 BloodAndroidText *blood_android_text_create_for_target(JavaVM *vm, bool encoded) {
     if (vm == NULL) return NULL;
     BloodAndroidText *t = (BloodAndroidText *)calloc(1u, sizeof(*t));

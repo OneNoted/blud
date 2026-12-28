@@ -163,18 +163,6 @@ static pthread_mutex_t      g_slot_mu = PTHREAD_MUTEX_INITIALIZER;
 static BloodAndroidHostSlot g_host_slots[UI_MAX_WINDOWS];
 static uint32_t             g_host_next_gen = 1u;
 
-BLOOD_ANDROID_EXPORT void blood_android_set_renderer_ops(const BloodAndroidRendererOps *ops) {
-    pthread_mutex_lock(&g_ops_mu);
-    if (ops != NULL) {
-        g_renderer_ops = *ops;
-        g_has_renderer_ops = true;
-    } else {
-        memset(&g_renderer_ops, 0, sizeof(g_renderer_ops));
-        g_has_renderer_ops = false;
-    }
-    pthread_mutex_unlock(&g_ops_mu);
-}
-
 static bool blood_android_copy_renderer_ops(BloodAndroidRendererOps *out) {
     pthread_mutex_lock(&g_ops_mu);
     bool has = g_has_renderer_ops;
@@ -1222,11 +1210,6 @@ BLOOD_ANDROID_EXPORT float blood_ui_scale(uint64_t host) {
     return scale;
 }
 
-BLOOD_ANDROID_EXPORT uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
-    (void)host;
-    return 0uLL;
-}
-
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
     uint64_t host,
     const QuadInst *quads_ptr,
@@ -1312,28 +1295,6 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
 done:
     (void)blood_android_unpin(s);
     return us;
-}
-
-BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_update(
-    uint64_t host,
-    const A11yNode *nodes_ptr,
-    uint64_t nodes_len,
-    const uint64_t *removed_ptr,
-    uint64_t removed_len,
-    const uint8_t *text_bytes_ptr,
-    uint64_t text_bytes_len,
-    uint64_t focus_id,
-    uint64_t focus_changed) {
-    (void)host;
-    (void)nodes_ptr;
-    (void)nodes_len;
-    (void)removed_ptr;
-    (void)removed_len;
-    (void)text_bytes_ptr;
-    (void)text_bytes_len;
-    (void)focus_id;
-    (void)focus_changed;
-    return 0uLL;
 }
 
 static bool blood_android_find_pointer(

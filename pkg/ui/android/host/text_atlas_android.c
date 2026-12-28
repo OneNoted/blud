@@ -846,7 +846,4 @@ const uint8_t *blood_android_text_atlas_pixels(const BloodAndroidTextAtlas *a, u
     return (a != NULL) ? a->pixels : NULL;
 }
 
-uint64_t blood_android_text_atlas_generation(const BloodAndroidTextAtlas *a) {
-    return (a != NULL) ? a->generation : 0uLL;
-}
 #endif
