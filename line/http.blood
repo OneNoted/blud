@@ -17,7 +17,7 @@ pub struct Reply {
 priv enum Body { Sized(u64), Chunked, Upgraded }
 
 @derive(Copy)
-priv enum Step { Head, Body(u64), Size, Part(u64), Trailers(u64) }
+priv enum Step { Head, Body(u64), Size, Part(u64), Trailers(u64), Rest }
 
 pub struct Reader {
     priv held: std.bytes.Bytes
@@ -26,6 +26,9 @@ pub struct Reader {
     priv step: Step = .Head
     priv reply: Reply = Reply {}
     priv framing: u64 = 0
+    priv passed: u64 = 0
+    pub skims: bool = false
+    pub loose: bool = false
 }
 
 pub fn Reply.header(r: Reply, name: str) -> Option<str> {
@@ -129,28 +132,34 @@ priv fn Reader.line(mut r: Reader, most: u64) -> Option<(u64, u64)> fails { Garb
     let from = r.at
     r.at = end + 2
     r.framing += r.at - from
-    if r.framing > FREE_FRAMING + r.reply.body.len() { fail Garbled { why: "the answer is mostly wrapping" } }
+    if r.framing > FREE_FRAMING + r.passed { fail Garbled { why: "the answer is mostly wrapping" } }
     .Some((from, end))
 }
 
-priv fn Reader.fill(mut r: Reader, size: u64, tail: u64) -> bool {
-    if r.left() < size + tail { return false }
-    r.reply.body.push_bytes(r.held.view_range(r.at, r.at + size))
-    r.at += size + tail
-    true
+priv fn Reader.fill(mut r: Reader, size: u64) -> u64 {
+    let some = std.num.min(r.left(), size)
+    if !r.skims { r.reply.body.push_bytes(r.held.view_range(r.at, r.at + some)) }
+    r.at += some
+    r.passed += some
+    size - some
 }
 
 priv fn Reader.done(mut r: Reader) -> Option<Reply> {
     r.step = .Head
     r.framing = 0
+    r.passed = 0
     .Some(std.mem.replace(mut r.reply, Reply {}))
 }
+
+pub fn Reader.ended(mut r: Reader) -> Option<Reply> { if r.step is .Rest { r.done() } else { .None } }
 
 pub fn Reader.next(mut r: Reader) -> Option<Reply> fails { Garbled } {
     loop {
         match r.step {
             .Head => {
                 let .Some(reply) = r.head()? else { return .None }
+                let endless = r.loose && reply.status >= 200 && reply.header("content-length").is_none() && reply.header("transfer-encoding").is_none() && !(reply.status is 204 | 304)
+                if endless { r.reply = reply; r.step = .Rest; continue }
                 let shape = read_shape(reply)?
                 r.reply = reply
                 match shape {
@@ -160,15 +169,28 @@ pub fn Reader.next(mut r: Reader) -> Option<Reply> fails { Garbled } {
                     .Chunked => r.step = .Size
                 }
             }
-            .Body(n) => return if r.fill(n, 0) { r.done() } else { .None }
+            .Body(n) => {
+                let missing = r.fill(n)
+                if missing == 0 { return r.done() }
+                r.step = .Body(missing)
+                return .None
+            }
+            .Rest => {
+                if r.passed + r.left() > r.most { fail Garbled { why: "the answer is too large" } }
+                let _ = r.fill(r.left())
+                return .None
+            }
             .Size => {
                 let .Some(place) = r.line(LONGEST_SIZE)? else { return .None }
                 let size = read_size(r.held.view_range(place.0, place.1))?
-                if size > r.most - r.reply.body.len() { fail Garbled { why: "the answer is too large" } }
+                if size > r.most - r.passed { fail Garbled { why: "the answer is too large" } }
                 r.step = if size == 0 { .Trailers(LONGEST_HEAD) } else { .Part(size) }
             }
             .Part(n) => {
-                if !r.fill(n, 2) { return .None }
+                let missing = r.fill(n)
+                r.step = .Part(missing)
+                if missing > 0 || r.left() < 2 { return .None }
+                r.at += 2
                 r.step = .Size
             }
             .Trailers(left) => {

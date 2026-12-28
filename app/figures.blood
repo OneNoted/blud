@@ -1260,7 +1260,8 @@ priv fn png_of(bytes: [u8]) -> Vec<u8> fails { Bad } {
     image.png_encode(seen) ?? { fail Bad { why: "it could not be made into a png" } }
 }
 
-priv fn load(places: blud.auth.Places, home: str, j: Job) -> Option<blud.attach.Pixels> needs { std.sys.Fs, http.Client } fails { Bad } {
+priv fn load(places: blud.auth.Places, home: str, j: Job) -> Option<blud.attach.Pixels>
+    needs { std.sys.Fs, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, blud.seal.Native, std.sys.ProcSys } fails { Bad } {
     if j.was != "" { blud.album.same(home, j.key, j.was) }
     let had = blud.album.get(home, j.key)
     if j.at == "" { return if had is .Some(h) { .Some(see(j, h.1)?) } else { .None } }
@@ -1272,7 +1273,8 @@ priv fn load(places: blud.auth.Places, home: str, j: Job) -> Option<blud.attach.
     .Some(seen)
 }
 
-priv fn bytes_of(places: blud.auth.Places, j: Job) -> Vec<u8> needs { std.sys.Fs, http.Client } fails { Bad } {
+priv fn bytes_of(places: blud.auth.Places, j: Job) -> Vec<u8>
+    needs { std.sys.Fs, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, blud.seal.Native, std.sys.ProcSys } fails { Bad } {
     if j.at.starts_with("data:") {
         let comma = j.at.find(",") ?? { fail Bad { why: "this picture is damaged" } }
         let words = j.at[comma + 1..].clone()
@@ -1282,23 +1284,41 @@ priv fn bytes_of(places: blud.auth.Places, j: Job) -> Vec<u8> needs { std.sys.Fs
     get(places, j)?
 }
 
-priv fn get(places: blud.auth.Places, j: Job) -> Vec<u8> needs { std.sys.Fs, http.Client } fails { Bad } {
-    let address = if j.at.starts_with("/") {
+priv fn get(places: blud.auth.Places, j: Job) -> Vec<u8>
+    needs { std.sys.Fs, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, blud.seal.Native, std.sys.ProcSys } fails { Bad } {
+    let accept = "image/png,image/jpeg,image/webp,image/gif,image/*;q=0.5"
+    let ours = j.at.starts_with("/")
+    let (status, body) = if ours {
         let port = try { blud.auth.port(places.of_far(j.far))? } catch { blud.auth.Trouble { why } => fail Bad { why: why.clone() } }
-        "http://127.0.0.1:$port${j.at}"
+        let options = http.RequestOptions { headers: [("Accept", accept)], max_response_bytes: .Some(RAW) }
+        let r = try { http.Client.get("http://127.0.0.1:$port${j.at}", options)? } catch { _ => fail Bad { passing: true, why: "t3 code did not send it" } }
+        (r.status.to_u64(), r.body)
     } else {
-        j.at.clone()
+        let r = try { blud.door.outside(j.at, accept, RAW)? } catch { blud.door.Broken { status } => fail Bad { passing: true, why: if status == blud.door.NO_SEAL { "install openssl to load it from the web" } else { "the web address did not answer" } } }
+        (r.status, r.body)
     }
-    let options = http.RequestOptions { headers: [("Accept", "image/png,image/jpeg,image/webp,image/gif,image/*;q=0.5")], max_response_bytes: .Some(RAW) }
-    let r = try { http.Client.get(address, options)? } catch { _ => fail Bad { passing: true, why: if j.at.starts_with("/") { "t3 code did not send it" } else { "the web address did not answer" } } }
-    if r.status == 404 || r.status == 410 { fail Bad { why: if j.at.starts_with("/") { GONE.clone() } else { "there is nothing at its address" } } }
-    if r.status != 200 { fail Bad { why: "it was refused (${r.status})", passing: r.status == 401 || r.status == 403 || r.status == 429 || r.status >= 500 } }
-    r.body
+    if status == 404 || status == 410 { fail Bad { why: if ours { GONE.clone() } else { "there is nothing at its address" } } }
+    if status != 200 { fail Bad { why: "it was refused ($status)", passing: status == 401 || status == 403 || status == 429 || status >= 500 } }
+    body
 }
 
+const WORKERS: u64 = 6
+
 pub fn serve(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.auth.Places, home: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, blud.link.UiWake, std.sys.Dns } {
-    provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, blud.seal.Native, std.sys.ProcSys, std.tasks.Tasks, blud.link.UiWake } {
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..WORKERS {
+            let one = fork { work(link, jobs, places, home) }
+            all.push(move one)
+        }
+        all.drain_with { move one => std.tasks.Task.join_ok(move one) }
+    }
+}
+
+priv fn work(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.auth.Places, home: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, blud.seal.Native, std.sys.ProcSys, std.tasks.Tasks, blud.link.UiWake } {
+    provide { http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         while (try jobs.recv()).ok() is .Some(j) {
             if j.key.starts_with(WORDS) {
                 let got = try get(places, j)

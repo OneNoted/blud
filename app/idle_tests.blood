@@ -1,0 +1,96 @@
+namespace blud.door
+
+priv fn play(listener: std.os.Fd, met: std.sync.Channel<str>) needs { std.sys.Net } fails { std.sys.IoError } {
+    for turn in 0..2u64 {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        for seen in 0..9u64 {
+            let got = std.bytes.Bytes.new()
+            if std.sys.Net.recv_upto(fd, mut got, CHUNK)? == 0 { break }
+            let _ = met.try_send("$turn ${std.text.from_utf8_lossy(got).split(" ")[1]}")
+            if turn == 0 && seen == 3 { break }
+            let say = if seen == 0 { "{\"environmentId\":\"bamboo\",\"orchestrationProtocolVersion\":2}" } else { "picture" }
+            let size = if seen == 0 { "3b" } else { "7" }
+            std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=95\r\nTransfer-Encoding: chunked\r\n\r\n$size\r\n$say\r\n0\r\n\r\n")?
+        }
+    }
+}
+
+priv fn ask(i: u64, access: blud.computers.Access, device: blud.computers.Device, ways: std.sync.Channel<Way>, idle: std.sync.Channel<Idle>) -> str
+    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, blud.seal.Native } fails { std.sys.IoError } {
+    let stop: Atomic<u32> = Atomic.new(0)
+    let (theirs, ours) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move theirs)
+    defer std.sys.Net.close_quiet(move ours)
+    std.sys.Net.set_nonblocking(theirs, true)?
+    std.sys.Net.send(ours, "GET /api/assets/a.b/$i.png HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n")?
+    serve(theirs, "local", 8080, .Some(access.clone()), device, stop, ways, idle, 1)
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(ours, mut got, CHUNK)?
+    std.text.from_utf8_lossy(got)
+}
+
+test "pictures share one connection, and one that died is replaced without anyone noticing" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, blud.seal.Native } {
+        let dir = std.test.TempDir.with_prefix("blud-idle")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let device = blud.computers.device(blud.auth.Places.of(dir.path(), dir.path()))?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let pass = line.pass.Pass { token: "sample", bound: true, plain: true, renew_at: 0, until: 0, ends: 0 }
+        let access = blud.computers.Access { host: blud.far.Computer { id: "bamboo", name: "bamboo", ways: [at.clone()], way: at }, pass }
+        let met: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let ways: std.sync.Channel<Way> = std.sync.Channel.unbounded()
+        let idle: std.sync.Channel<Idle> = std.sync.Channel.new(SPARE)
+        let answers: Vec<str> = []
+        scope {
+            let server = fork { let _ = try play(listener, met) }
+            for i in 1..4u64 {
+                answers.push(ask(i, access, device, ways, idle) ?? "")
+            }
+            tidy(idle, "bamboo")
+            std.tasks.Task.join_ok(move server)
+        }
+        let seen: Vec<str> = []
+        while met.try_recv() is .Ok(line) { seen.push(line.clone()) }
+        assert seen == ["0 $ENVIRONMENT", "0 /api/assets/a.b/1.png", "0 /api/assets/a.b/2.png", "0 /api/assets/a.b/3.png", "1 $ENVIRONMENT", "1 /api/assets/a.b/3.png"]
+        for a in answers { assert a == "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\npicture\r\n0\r\n\r\n" }
+        idle.close_drain { move i => i.close() }
+        std.sync.Channel.release(move met)
+        std.sync.Channel.release(move ways)
+    }
+}
+
+test "only the right certificate from a known issuer is let in" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host, std.sys.ProcSys, blud.seal.Native } {
+        if !std.sys.Fs.exists("/usr/bin/openssl")? { return }
+        let dir = std.test.TempDir.with_prefix("blud-seal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cmd = std.sys.command("/bin/sh")
+        let make = "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=blud -addext subjectAltName=DNS:bamboo.test -keyout key -out crt 2>said"
+        let play = "timeout 20 openssl s_server -accept 127.0.0.1:0 -cert crt -key key -www -naccept 3 >said 2>&1 </dev/null &"
+        let script = "cd '${dir.path()}'\n$make\n$play\nuntil grep -q '^ACCEPT' said; do sleep 0.05; done\nsed -n 's/^ACCEPT .*://p' said"
+        for arg in ["-c", script.clone()] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 10 * SECOND
+        let port = std.num.parse_u64(std.sys.Process.run(cmd)?.stdout.trim())?.to_u16()
+        let stop: Atomic<u32> = Atomic.new(0)
+        let w = Watch { poll: std.sys.Poll.open()? }
+        defer { let _ = try std.sys.Poll.close(mut w.poll) }
+        let roots = "${dir.path()}/crt"
+        for (name, known, right) in [("acacia.test", roots.clone(), false), ("bamboo.test", "", false), ("bamboo.test", roots.clone(), true)] {
+            let a = line.route.Address { host: name.clone(), port, tls: true }
+            let until = std.sys.Clock.now() + 5 * SECOND
+            let ask = line.http.request("GET", name, "/", [], [])?
+            let made = try open(mut w, stop, a, std.sys.SocketAddr.localhost(port), until, known)
+            assert made.is_ok() == right
+            let .Ok(wire) = move made else { continue }
+            let rest: Vec<u8> = []
+            let got = try wire.call(mut w, stop, ask, until, mut rest, 1_000_000, true)
+            disconnect(move wire)
+            assert got is .Ok(r) && r.status == 200 && r.text().contains("Cipher")
+        }
+    }
+}

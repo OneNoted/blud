@@ -142,6 +142,7 @@ priv struct Queue {
     jobs: std.sync.Channel<Job>
     done: std.sync.Channel<Done>
     ways: std.sync.Channel<blud.door.Way>
+    idle: std.sync.Channel<blud.door.Idle>
     stop: Atomic<u32>
 }
 
@@ -171,7 +172,7 @@ priv fn enqueue(q: Queue, move job: Job) needs { std.sys.Poll, std.sys.Net } {
 
 priv fn work(q: Queue, device: blud.computers.Device, local: blud.auth.Places, hub: Hub)
     needs {
-        std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
+        std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, blud.seal.Native, std.sys.Fs, std.sys.Process,
         std.tasks.Tasks, blud.link.UiWake, blud.road.Road
     } {
     loop {
@@ -195,7 +196,7 @@ priv fn work(q: Queue, device: blud.computers.Device, local: blud.auth.Places, h
                 .Free
             }
             .Forward { run, fd, token, port, access, generation } => {
-                run.with { r => blud.door.serve(fd, token, port, access, device, r.stop, q.ways, generation) }
+                run.with { r => blud.door.serve(fd, token, port, access, device, r.stop, q.ways, q.idle, generation) }
                 std.sys.Net.close_quiet(move fd)
                 release(move run)
                 .Free
@@ -319,7 +320,7 @@ priv fn Fleet.add(mut f: Fleet, hub: Hub, serial: u64, move input: Result<line.p
 }
 
 priv fn Fleet.orders(mut f: Fleet, hub: Hub, places: blud.auth.Places, q: Queue) -> bool
-    needs { blud.link.UiWake, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    needs { blud.link.UiWake, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, blud.seal.Native } {
     while !hub.orders.is_closed() {
         let .Ok(order) = hub.next() else { return true }
         match move order {
@@ -340,6 +341,7 @@ priv fn Fleet.orders(mut f: Fleet, hub: Hub, places: blud.auth.Places, q: Queue)
                 }
                 while f.listeners.find_index({ l => l.target.far == id }) is .Some(k) { close_port(mut f, k) }
                 f.remove(id, places)
+                blud.door.tidy(q.idle, id)
                 f.all.retain { h => h.id != id }
                 blud.computers.forget(places, id)
                 changed(hub, places, f.all, id)
@@ -447,43 +449,51 @@ priv fn Fleet.close(move f: Fleet, places: blud.auth.Places) needs { std.sys.Net
 
 pub fn serve(hub: Hub, places: blud.auth.Places)
     needs {
-        std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process,
+        std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, blud.seal.Native, std.sys.Fs, std.sys.Process,
         std.tasks.Tasks, blud.link.UiWake, blud.road.Road
     } {
     let all = blud.computers.known(places)
     hub.tell(.Known(all.clone()))
     blud.door.sweep(places)
     let .Some(poll) = hub.poller() else { return }
-    let device = blud.computers.device(places) ?? {
+    let made = try blud.computers.device(places)
+    if made is .Err(e) {
+        let why = e.why.clone()
         let _ = try std.sys.Poll.close(mut poll)
-        for h in all { hub.tell(.Note { host: h.id.clone(), note: .Refused { why: "check that blud can read its device key" } }) }
+        for h in all { hub.tell(.Note { host: h.id.clone(), note: .Refused { why: why.clone() } }) }
         while (try hub.orders.recv()) is .Ok(order) {
             match order {
                 .Near { job, .. } => blud.near.unavailable(hub, job)
                 .Port(_) => {}
-                .Join { serial, .. } | .Take { serial, .. } => hub.tell(.Barred { serial, why: "check that blud can read its device key" })
+                .Join { serial, .. } | .Take { serial, .. } => hub.tell(.Barred { serial, why: why.clone() })
                 .Forget(id) => {
                     all.retain { h => h.id != id }
                     blud.computers.forget(places, id)
                     changed(hub, places, all, id)
                 }
-                .Ask { host, .. } => hub.tell(.Note { host: host.clone(), note: .Refused { why: "check that blud can read its device key" } })
+                .Ask { host, .. } => hub.tell(.Note { host: host.clone(), note: .Refused { why: why.clone() } })
             }
         }
         return
     }
-    let q = Queue { jobs: std.sync.Channel.unbounded(), done: std.sync.Channel.unbounded(), ways: std.sync.Channel.unbounded(), stop: Atomic.new(0) }
+    let .Ok(device) = made else { return }
+    let q = Queue { jobs: std.sync.Channel.unbounded(), done: std.sync.Channel.unbounded(), ways: std.sync.Channel.unbounded(), idle: std.sync.Channel.new(blud.door.SPARE), stop: Atomic.new(0) }
     let limit = std.num.min(128u64, std.tasks.Tasks.carrier_limit() / 2)
     let f = Fleet { all, peers: [], poll, limit }
     for h in f.all.clone() {
         if (try f.start(h.id, places)) is .Err(e) { hub.tell(.Note { host: h.id.clone(), note: .Refused { why: e.why.clone() } }) }
     }
+    let tidied: u64 = 0
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         let ready: Vec<std.sys.PollEvent> = []
         while f.orders(hub, places, q) {
             f.finish(hub, places, q)
             f.tick(hub, places, q)
+            if std.sys.Clock.now() > tidied + 5_000_000_000 {
+                tidied = std.sys.Clock.now()
+                blud.door.tidy(q.idle)
+            }
             for e in ready { if e.token != WAKE { f.accept(e.token.raw, q) } }
             while workers.len() < f.busy {
                 let worker = fork { work(q, device, places, hub) }
@@ -498,7 +508,8 @@ pub fn serve(hub: Hub, places: blud.auth.Places)
         f.close(places)
         workers.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
     }
-    let Queue { jobs, done, ways, .. } = move q
+    let Queue { jobs, done, ways, idle, .. } = move q
+    idle.close_drain { move i => i.close() }
     jobs.close_drain { move job => discard(move job) }
     std.sync.Channel.release(move done)
     std.sync.Channel.release(move ways)

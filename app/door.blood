@@ -4,6 +4,8 @@ const CHUNK: u64 = 65_536
 const MAX_HEAD: u64 = 32_768
 const SECOND: u64 = 1_000_000_000
 const POLL: u64 = 100_000_000
+const RECORD: u64 = 16_384
+pub const NO_SEAL: u64 = 495
 const ENVIRONMENT: str = "/.well-known/t3/environment"
 
 pub struct Door {
@@ -110,23 +112,23 @@ priv fn parse(head: str, token: str, port: u16) -> Request fails { Broken } {
     if !host || (!r.signed && (r.upgrade || !signed_path(r.method, r.target))) { fail bad }
     if r.upgrade && (r.method != "GET" || r.length != 0) { fail bad }
     if sized { r.headers.push("Content-Length: ${r.length}\r\n") }
-    r.headers.push(if r.upgrade { "Connection: Upgrade\r\nUpgrade: websocket\r\n" } else { "Connection: close\r\n" })
+    if r.upgrade { r.headers.push("Connection: Upgrade\r\nUpgrade: websocket\r\n") } else if r.method == "HEAD" { r.headers.push("Connection: close\r\n") }
     r
 }
 
 pub fn wall() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
-priv fn proof(device: blud.computers.Device, method: str, url: str, token: str, now: i64) -> str needs { std.sys.Random } fails { Broken } {
+priv fn proof(device: blud.computers.Device, method: str, url: str, token: str, now: i64) -> str needs { std.sys.Random, blud.seal.Native } fails { Broken } {
     let claim = line.proof.Claim { method: method.clone(), url: url[..url.find("?") ?? url.len()].clone() }
     let signed = if token.is_empty() { claim } else { claim.carrying(token) }
     let jti = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail Broken {})
     let text = signed.text(device.key, jti, now)
-    let der = tls.ecdsa_p256_sign(device.secret, std.crypto.sha256(text))
+    let der = blud.seal.signature(device.secret, std.crypto.sha256(text)) ?? fail Broken {}
     let sealed = line.proof.Proof.seal(text, der) ?? fail Broken {}
     sealed.spend()
 }
 
-priv fn outgoing(r: Request, a: line.route.Address, device: blud.computers.Device, token: str, now: i64) -> str needs { std.sys.Random } fails { Broken } {
+priv fn outgoing(r: Request, a: line.route.Address, device: blud.computers.Device, token: str, now: i64) -> str needs { std.sys.Random, blud.seal.Native } fails { Broken } {
     let text = "${r.method} ${r.target} HTTP/1.1\r\nHost: ${a.authority()}\r\n${r.headers}"
     if r.signed {
         let dpop = proof(device, r.method, "${a.origin()}${r.target}", token, now)?
@@ -139,8 +141,9 @@ priv fn outgoing(r: Request, a: line.route.Address, device: blud.computers.Devic
 pub struct Wire {
     ssh: i32 = 0
     raw: i32
-    plain: Option<std.os.Fd> = .None
-    tls: Option<tls.io.Stream> = .None
+    fd: std.os.Fd
+    seal: u64 = 0
+    scrap: Vec<u8> = []
 }
 
 pub struct Watch {
@@ -165,19 +168,19 @@ pub fn Watch.wait(mut w: Watch, stop: Atomic<u32>, until: u64, raw: i32, read: b
     if up || down { let _ = try std.sys.Poll.deregister(mut w.poll, near) }
 }
 
-priv fn disconnect(move wire: Wire) needs { std.sys.ProcSys, std.sys.Net } {
-    let Wire { plain, tls, ssh, .. } = move wire
+priv fn disconnect(move wire: Wire) needs { std.sys.ProcSys, std.sys.Net, blud.seal.Native } {
+    let Wire { fd, seal, ssh, .. } = move wire
+    if seal != 0 { blud.seal.Native.close(seal, 1) }
     if ssh > 0 { reap(ssh) }
-    if move plain is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-    if move tls is .Some(s) { s.close() }
+    std.sys.Net.close_quiet(move fd)
 }
 
-priv fn addresses(a: line.route.Address) -> Vec<std.sys.SocketAddr> needs { std.sys.Process } {
+priv fn addresses(a: line.route.Address, patience: u64 = 600_000_000) -> Vec<std.sys.SocketAddr> needs { std.sys.Process } {
     let host = a.host.replace("[", "").replace("]", "")
     if (try std.sys.SocketAddr.parse_ip(host, a.port)) is .Ok(addr) { return [addr] }
     let cmd = std.sys.command("/usr/bin/getent")
     for arg in ["ahosts", "--", host.clone()] { std.sys.arg(mut cmd, arg) }
-    cmd.timeout_ns = 600_000_000
+    cmd.timeout_ns = patience
     let out = std.sys.Process.run_status(cmd) ?? return []
     let all: Vec<std.sys.SocketAddr> = []
     for row in out.stdout.lines() {
@@ -187,8 +190,8 @@ priv fn addresses(a: line.route.Address) -> Vec<std.sys.SocketAddr> needs { std.
     all
 }
 
-priv fn open(mut w: Watch, stop: Atomic<u32>, a: line.route.Address, addr: std.sys.SocketAddr, until: u64)
-    -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+priv fn open(mut w: Watch, stop: Atomic<u32>, a: line.route.Address, addr: std.sys.SocketAddr, until: u64, roots: str = "")
+    -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, blud.seal.Native } fails { Broken } {
     let start = std.sys.Net.connect_start(addr) ?? fail Broken {}
     let fd = match move start {
         .Connected { fd } => move fd
@@ -203,26 +206,24 @@ priv fn open(mut w: Watch, stop: Atomic<u32>, a: line.route.Address, addr: std.s
         }
     }
     let raw = fd.borrow().raw_fd()
-    if !a.tls { return Wire { raw, plain: .Some(move fd) } }
-    let hs = try {
-        errdefer std.sys.Net.close_quiet(move fd)
-        let roots = tls.TrustStore.system() ?? fail Broken {}
-        let name = tls.ServerName.parse(a.host.replace("[", "").replace("]", "")) ?? fail Broken {}
-        let seed: [u8; 32] = [0; 32]
-        let bytes = std.sys.Random.bytes(32) ?? fail Broken {}
-        for i in 0..32u64 { seed[i] = bytes[i] }
-        let cfg = tls.ClientConfig { roots, server_name: name, alpn: ["http/1.1"] }
-        tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())
-    } catch { _ => ? }
-    loop (next: tls.io.Handshake = hs) {
-        let step = next.advance() ?? fail Broken {}
-        match move step {
-            .Open { stream } => return Wire { raw, tls: .Some(move stream) }
-            .Waiting { hs } => {
-                if (try w.wait(stop, until, raw, true, hs.wants_write())).is_err() { hs.close(); fail Broken {} }
-                continue(hs)
-            }
-        }
+    if !a.tls { return Wire { raw, fd } }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let seal = sealed(mut w, stop, raw, a.host, until, roots)?
+    Wire { raw, fd, seal, scrap: [0u8 for _ in 0..RECORD] }
+}
+
+priv fn sealed(mut w: Watch, stop: Atomic<u32>, raw: i32, host: str, until: u64, roots: str) -> u64 needs { std.sys.Poll, std.sys.Clock, blud.seal.Native } fails { Broken } {
+    if blud.seal.Native.ready() == 0 { fail Broken { status: NO_SEAL } }
+    let name = host.replace("[", "").replace("]", "")
+    let is_ip = (try std.sys.SocketAddr.parse_ip(name, 443)).is_ok()
+    let seal = blud.seal.Native.open(raw, std.bytes.of_str(name), if is_ip { 1 } else { 0 }, std.bytes.of_str(roots))
+    if seal == 0 { fail Broken {} }
+    errdefer blud.seal.Native.close(seal, 0)
+    loop {
+        let how = blud.seal.Native.shake(seal)
+        if how == 1 { return seal }
+        if how < 0 { fail Broken {} }
+        w.wait(stop, until, raw, true, blud.seal.Native.wants_write(seal) == 1)?
     }
 }
 
@@ -243,39 +244,36 @@ priv fn write(fd: std.os.Fd, buf: [u8]) -> u64 needs { std.sys.Net } fails { Bro
     }
 }
 
-pub fn Wire.pull(mut wire: Wire, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { Broken } {
-    if wire.plain is .Some(fd) { return read(fd, mut buf, CHUNK)? }
-    let .Some(s) = wire.tls.take() else { fail Broken {} }
-    let (stream, flow) = s.read(mut buf)
-    if move std.mem.replace(mut wire.tls, .Some(move stream)) is .Some(old) { old.close() }
-    match flow { .Moved { n } => n, .Blocked => 0, _ => fail Broken {} }
+pub fn Wire.pull(mut wire: Wire, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Net, blud.seal.Native } fails { Broken } {
+    if wire.seal == 0 { return read(wire.fd, mut buf, CHUNK)? }
+    let n = blud.seal.Native.read(wire.seal, mut wire.scrap)
+    if n < 0 { fail Broken {} }
+    buf.push_bytes(wire.scrap[0..n.to_u64()])
+    n.to_u64()
 }
 
-pub fn Wire.push(mut wire: Wire, buf: [u8]) -> u64 needs { std.sys.Net } fails { Broken } {
-    if wire.plain is .Some(fd) { return if buf.is_empty() { 0 } else { write(fd, buf)? } }
-    let .Some(s) = wire.tls.take() else { fail Broken {} }
-    if buf.is_empty() {
-        let done = s.flush()
-        if move std.mem.replace(mut wire.tls, .Some(move s)) is .Some(old) { old.close() }
-        if done is .Failed { .. } { fail Broken {} }
-        return 0
-    }
-    let (stream, flow) = s.write(buf)
-    if move std.mem.replace(mut wire.tls, .Some(move stream)) is .Some(old) { old.close() }
-    match flow { .Moved { n } => n, .Blocked => 0, _ => fail Broken {} }
+pub fn Wire.push(wire: Wire, buf: [u8]) -> u64 needs { std.sys.Net, blud.seal.Native } fails { Broken } {
+    if buf.is_empty() { return 0 }
+    if wire.seal == 0 { return write(wire.fd, buf)? }
+    let n = blud.seal.Native.write(wire.seal, buf)
+    if n < 0 { fail Broken {} }
+    n.to_u64()
 }
 
-pub fn Wire.pending(wire: Wire) -> bool { wire.tls is .Some(s) && s.wants_write() }
+pub fn Wire.pending(wire: Wire) -> bool needs { blud.seal.Native } { wire.seal != 0 && blud.seal.Native.wants_write(wire.seal) == 1 }
 
-pub fn Wire.call(mut wire: Wire, mut w: Watch, stop: Atomic<u32>, req: [u8], until: u64, mut rest: Vec<u8>)
-    -> line.http.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
-    let reader = line.http.Reader.new(131_072)
+pub fn Wire.call(mut wire: Wire, mut w: Watch, stop: Atomic<u32>, req: [u8], until: u64, mut rest: Vec<u8>, most: u64 = 131_072, loose: bool = false)
+    -> line.http.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, blud.seal.Native } fails { Broken } {
+    let reader = line.http.Reader.new(most)
+    reader.loose = loose
     let buf = std.bytes.Bytes.new()
     let at: u64 = 0
     loop {
         if stop.load(.SeqCst) != 0 || std.sys.Clock.now() >= until { fail Broken {} }
         at += wire.push(req[at..])?
-        if wire.pull(mut buf)? > 0 {
+        let got = try wire.pull(mut buf)
+        if got is .Err(_) { return reader.ended() ?? fail Broken {} }
+        if got is .Ok(n) && n > 0 {
             reader.take(buf)
             buf.clear()
             if (reader.next() ?? fail Broken {}) is .Some(r) { rest = reader.rest(); return r.clone() }
@@ -301,7 +299,7 @@ priv fn adjustment(a: line.route.Address, date: str, now: i64) -> i64 {
 }
 
 priv fn check(mut wire: Wire, mut w: Watch, stop: Atomic<u32>, a: line.route.Address, id: str, until: u64)
-    -> (str, str, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    -> (str, str, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, blud.seal.Native } fails { Broken } {
     let probe = line.http.request("GET", a.authority(), ENVIRONMENT, [], []) ?? fail Broken {}
     let rest: Vec<u8> = []
     let r = wire.call(mut w, stop, probe, until, mut rest)?
@@ -315,7 +313,7 @@ priv fn check(mut wire: Wire, mut w: Watch, stop: Atomic<u32>, a: line.route.Add
 }
 
 priv fn contact(mut w: Watch, stop: Atomic<u32>, id: str, routes: line.route.Routes, plain: bool, ssh: Option<blud.near.Tunnel> = .None, checking: bool = false)
-    -> Contact needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+    -> Contact needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, blud.seal.Native } fails { Broken } {
     let reason = Broken {}
     let deadline = std.sys.Clock.now() + 10 * SECOND
     for i in routes.order(.Local) {
@@ -326,7 +324,10 @@ priv fn contact(mut w: Watch, stop: Atomic<u32>, id: str, routes: line.route.Rou
             if (ssh.is_some() || checking) && mesh(a) && !tailnet(addr) { continue }
             if stop.load(.SeqCst) != 0 || std.sys.Clock.now() >= deadline { break }
             let until = std.num.min(deadline, std.sys.Clock.now() + 3 * SECOND)
-            let wire = open(mut w, stop, a, addr, until) ?? continue
+            let wire = match move (try open(mut w, stop, a, addr, until)) {
+                .Ok(wire) => wire
+                .Err(e) => { if e.status == NO_SEAL { reason = e }; continue }
+            }
             let got = try check(mut wire, mut w, stop, a, id, until)
             if got is .Ok(info) { return Contact { wire, at: a.clone(), id: info.0.clone(), label: info.1.clone(), offset: info.2 } }
             if got is .Err(err) && err.status != 502 { reason = err }
@@ -337,7 +338,7 @@ priv fn contact(mut w: Watch, stop: Atomic<u32>, id: str, routes: line.route.Rou
     fail reason
 }
 
-pub fn Contact.close(move c: Contact) needs { std.sys.ProcSys, std.sys.Net } {
+pub fn Contact.close(move c: Contact) needs { std.sys.ProcSys, std.sys.Net, blud.seal.Native } {
     let Contact { wire, .. } = move c
     disconnect(move wire)
 }
@@ -349,7 +350,7 @@ priv fn routes(h: blud.far.Computer) -> line.route.Routes {
 }
 
 priv fn exchange(mut c: Contact, mut w: Watch, stop: Atomic<u32>, device: blud.computers.Device, move form: str)
-    -> line.pass.Pass needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Broken } {
+    -> line.pass.Pass needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, blud.seal.Native } fails { Broken } {
     defer form.zeroize()
     let now = wall() + c.offset
     let dpop = proof(device, "POST", "${c.at.origin()}${line.pass.PATH}", "", now)?
@@ -406,7 +407,7 @@ pub fn take(id: str, name: str, urls: Vec<str>, credential: str) -> line.pairing
 }
 
 pub fn pair(i: line.pairing.Invite, home: str, device: blud.computers.Device, stop: Atomic<u32>, ssh: Option<blud.near.Tunnel> = .None) -> blud.computers.Access
-    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { blud.computers.Trouble } {
+    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, blud.seal.Native } fails { blud.computers.Trouble } {
     let offline = blud.computers.Trouble { why: "check that t3 code is running at this address and try again" }
     let w = Watch { poll: std.sys.Poll.open() ?? fail offline.clone() }
     defer { let _ = try std.sys.Poll.close(mut w.poll) }
@@ -414,6 +415,7 @@ pub fn pair(i: line.pairing.Invite, home: str, device: blud.computers.Device, st
         Broken { status } => fail match status {
             409 => blud.computers.Trouble { why: "a different computer answered, so get a new link from the one you want" }
             426 => blud.computers.Trouble { why: "update t3 code on the other computer and try again" }
+            NO_SEAL => blud.computers.Trouble { why: blud.seal.MISSING }
             _ if ssh.is_some() => blud.computers.Trouble { why: "ssh couldn’t forward the connection. allow forwarding or paste a pairing link" }
             _ => offline.clone()
         }
@@ -432,7 +434,7 @@ pub fn pair(i: line.pairing.Invite, home: str, device: blud.computers.Device, st
 }
 
 pub fn renew(old: blud.computers.Access, device: blud.computers.Device, stop: Atomic<u32>) -> blud.computers.Access
-    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, blud.seal.Native } fails { Broken } {
     let w = Watch { poll: std.sys.Poll.open() ?? fail Broken {} }
     defer { let _ = try std.sys.Poll.close(mut w.poll) }
     let c = contact(mut w, stop, old.host.id, routes(old.host), old.pass.plain, old.host.ssh)?
@@ -458,14 +460,24 @@ priv fn request(fd: std.os.Fd, mut w: Watch, stop: Atomic<u32>, port: u16, token
     }
 }
 
-priv fn carry(fd: std.os.Fd, mut w: Watch, stop: Atomic<u32>, mut wire: Wire, mut up: std.bytes.Bytes, left: u64, upgrade: bool, mut answered: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+priv fn alone(head: str) -> str {
+    let rows = [row.clone() for row in head.split("\r\n") if !std.text.ascii_lower_str(row).starts_with("connection:") && !std.text.ascii_lower_str(row).starts_with("keep-alive:")]
+    "${std.text.join(rows, "\r\n")}\r\nConnection: close"
+}
+
+priv fn carry(fd: std.os.Fd, mut w: Watch, stop: Atomic<u32>, mut wire: Wire, mut up: std.bytes.Bytes, left: u64, r: Request, patience: u64, mut answered: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, blud.seal.Native } fails { Broken } {
     let down = std.bytes.Bytes.with_capacity(CHUNK)
     let remains = left
     let duplex = false
-    let until = std.sys.Clock.now() + 60 * SECOND
+    let headed = r.upgrade || r.method == "HEAD"
+    let reader = line.http.Reader.new(std.u64.MAX)
+    reader.skims = true
+    let ends = !headed
+    let kept: Option<bool> = .None
+    let until = std.sys.Clock.now() + patience
     loop {
-        if stop.load(.SeqCst) != 0 { return }
+        if stop.load(.SeqCst) != 0 { return false }
         let busy = false
         if up.len() < CHUNK && (duplex || remains != 0) {
             let got = read(fd, mut up, if duplex { CHUNK } else { std.num.min(CHUNK, remains) })?
@@ -474,10 +486,29 @@ priv fn carry(fd: std.os.Fd, mut w: Watch, stop: Atomic<u32>, mut wire: Wire, mu
         }
         let sent = wire.push(up)?
         if sent > 0 { up.consume(sent); busy = true }
-        if down.is_empty() || (!answered && upgrade) {
+        if kept is .None && (down.is_empty() || !headed || (!answered && r.upgrade)) {
+            let had = down.len()
             if wire.pull(mut down)? > 0 {
                 busy = true
-                if !answered && upgrade {
+                if ends {
+                    reader.take(down.view_range(had, down.len()))
+                    match try reader.next() {
+                        .Ok(.Some(reply)) => kept = .Some(reply.goes_on() && reader.rest().is_empty())
+                        .Ok(.None) => {}
+                        .Err(_) => ends = false
+                    }
+                }
+                if !headed {
+                    let at = std.bytes.find(down, 0, down.len(), "\r\n\r\n")
+                    if at == down.len() { if at > MAX_HEAD { fail Broken {} }; continue }
+                    let head = alone(std.bytes.to_str_ascii(down.view_range(0, at)) ?? fail Broken {})
+                    let body = down.view_range(at, down.len()).to_vec()
+                    down.clear()
+                    down.push_str(head)
+                    down.push_bytes(body)
+                    headed = true
+                }
+                if !answered && r.upgrade {
                     if down.len() < 13 { continue }
                     duplex = (std.bytes.to_str_ascii(down.view_range(0, 13)) ?? "") == "HTTP/1.1 101 "
                 }
@@ -488,31 +519,42 @@ priv fn carry(fd: std.os.Fd, mut w: Watch, stop: Atomic<u32>, mut wire: Wire, mu
             let n = write(fd, down)?
             if n > 0 { down.consume(n); busy = true }
         }
-        if busy { until = if duplex { std.u64.MAX } else { std.sys.Clock.now() + 120 * SECOND }; continue }
+        if kept is .Some(goes_on) && down.is_empty() { return goes_on && remains == 0 && up.is_empty() }
+        if busy { until = if duplex { std.u64.MAX } else { std.sys.Clock.now() + (if answered { 120 * SECOND } else { patience }) }; continue }
         let more = up.len() < CHUNK && (duplex || remains != 0)
-        w.wait(stop, until, wire.raw, !answered || down.is_empty(), !up.is_empty() || wire.pending(), fd.borrow().raw_fd(), more, answered && !down.is_empty())?
+        w.wait(stop, until, wire.raw, kept is .None && (!answered || down.is_empty()), !up.is_empty() || wire.pending(), fd.borrow().raw_fd(), more, answered && !down.is_empty())?
     }
 }
 
 pub struct Way { pub address: str, pub offset: i64, pub generation: u64 }
 
-priv fn forward(fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, device: blud.computers.Device, stop: Atomic<u32>, ways: std.sync.Channel<Way>, generation: u64, mut answered: bool)
-    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+priv fn forward(fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, device: blud.computers.Device, stop: Atomic<u32>, ways: std.sync.Channel<Way>, idle: std.sync.Channel<Idle>, generation: u64, mut answered: bool)
+    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, blud.seal.Native } fails { Broken } {
     let w = Watch { poll: std.sys.Poll.open() ?? fail Broken {} }
     defer { let _ = try std.sys.Poll.close(mut w.poll) }
     let body = std.bytes.Bytes.new()
     let r = request(fd, mut w, stop, port, token, mut body)?
     let .Some(login) = access else { fail Broken { status: 401 } }
-    let c = contact(mut w, stop, login.host.id, routes(login.host), login.pass.plain, login.host.ssh)?
-    defer c.close()
-    let _ = ways.try_send(Way { address: way(c), offset: c.offset, generation })
-    let now = wall() + c.offset
-    if r.signed && login.pass.expired(now) { fail Broken {} }
-    let head = outgoing(r, c.at, device, login.pass.token, now)?
-    let up = std.bytes.Bytes.with_capacity(CHUNK)
-    up.push_str(head)
-    up.push_bytes(body)
-    carry(fd, mut w, stop, mut c.wire, mut up, r.length - body.len(), r.upgrade, mut answered)?
+    let used = r.method == "GET" && !r.upgrade
+    loop {
+        let old = if used { rested(idle, login.host.id) } else { Option<Contact>.None }
+        used = old is .Some(_)
+        let c = move old ?? contact(mut w, stop, login.host.id, routes(login.host), login.pass.plain, login.host.ssh)?
+        let done = try {
+            let _ = ways.try_send(Way { address: way(c), offset: c.offset, generation })
+            let now = wall() + c.offset
+            if r.signed && login.pass.expired(now) { fail Broken {} }
+            let up = std.bytes.Bytes.with_capacity(CHUNK)
+            up.push_str(outgoing(r, c.at, device, login.pass.token, now)?)
+            up.push_bytes(body)
+            carry(fd, mut w, stop, mut c.wire, mut up, r.length - body.len(), r, if used { QUICK } else { 60 * SECOND }, mut answered)?
+        }
+        if done is .Ok(true) { return rest(idle, login.host.id, move c) }
+        c.close()
+        let .Err(e) = done else { return }
+        if !used || answered { fail e }
+        tidy(idle, login.host.id)
+    }
 }
 
 pub fn answer(fd: std.os.Fd, status: u64) needs { std.sys.Net } {
@@ -524,10 +566,10 @@ pub fn answer(fd: std.os.Fd, status: u64) needs { std.sys.Net } {
     let _ = try std.sys.Net.send(fd, "HTTP/1.1 $reason\r\nContent-Type: text/plain\r\nContent-Length: ${reason.len()}\r\nConnection: close\r\n\r\n$reason")
 }
 
-pub fn serve(fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, device: blud.computers.Device, stop: Atomic<u32>, ways: std.sync.Channel<Way>, generation: u64)
-    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn serve(fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, device: blud.computers.Device, stop: Atomic<u32>, ways: std.sync.Channel<Way>, idle: std.sync.Channel<Idle>, generation: u64)
+    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, blud.seal.Native } {
     let answered = false
-    let result = try forward(fd, token, port, access, device, stop, ways, generation, mut answered)
+    let result = try forward(fd, token, port, access, device, stop, ways, idle, generation, mut answered)
     if !answered && result is .Err(err) { answer(fd, err.status) }
 }
 
@@ -543,7 +585,7 @@ priv fn thumbprint(key: line.proof.Key) -> str {
 }
 
 pub fn forget(old: blud.computers.Access, device: blud.computers.Device, stop: Atomic<u32>)
-    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, blud.seal.Native } {
     let w = Watch { poll: std.sys.Poll.open() ?? return }
     defer { let _ = try std.sys.Poll.close(mut w.poll) }
     let c = contact(mut w, stop, old.host.id, routes(old.host), old.pass.plain, old.host.ssh) ?? return
