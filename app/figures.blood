@@ -3,8 +3,8 @@ namespace blud.figures
 const LINE: f32 = blud.select.LINE
 const RAW: u64 = 67_108_864
 const PIXELS: u64 = 120_000_000
-const BUDGET: u64 = 201_326_592
-const SMALL: u64 = 67_108_864
+const BUDGET: u64 = 67_108_864
+const SMALL: u64 = 33_554_432
 const NEAR: f32 = 600.0
 const FAR: f32 = 2400.0
 const WAITS: [i64; 5] = [1_000, 2_000, 4_000, 8_000, 15_000]
@@ -1244,15 +1244,22 @@ priv fn see(j: Job, bytes: [u8]) -> blud.attach.Pixels fails { Bad } {
         let src = image.decode(bytes, image.Caps { max_pixels: PIXELS })?
         let full = blud.attach.Fit { w: src.w, h: src.h }
         let to = within(src.w, src.h, j.fit)
-        if to == full { return blud.attach.Pixels { key: j.key.clone(), big: j.big, w: src.w, h: src.h, full, rgba: src.pixels.clone() } }
+        if to == full { return blud.attach.Pixels { key: j.key.clone(), big: j.big, w: src.w, h: src.h, full, rgba: std.mem.take(mut src.pixels) } }
         let near = if src.w >= to.w * 3 && src.h >= to.h * 3 { image.resample(src, to.w * 2, to.h * 2, .Box)? } else { src }
         let small = image.resample(near, to.w, to.h, .Lanczos)?
-        blud.attach.Pixels { key: j.key.clone(), big: j.big, w: small.w, h: small.h, full, rgba: small.pixels.clone() }
+        blud.attach.Pixels { key: j.key.clone(), big: j.big, w: small.w, h: small.h, full, rgba: std.mem.take(mut small.pixels) }
     } catch {
         image.Error.PixelLimit { .. } => fail Bad { why: "this picture is too large to show" }
         image.Error.Malformed => fail Bad { why: "this picture is damaged", odd: true }
         _ => fail Bad { why: "blud can't read this kind of picture", odd: true }
     }
+}
+
+priv fn in_turn(gate: std.sync.Semaphore, j: Job, bytes: [u8]) -> blud.attach.Pixels fails { Bad } {
+    gate.acquire(1)
+    let seen = try see(j, bytes)
+    gate.release(1)
+    (move seen)?
 }
 
 priv fn png_of(bytes: [u8]) -> Vec<u8> fails { Bad } {
@@ -1261,15 +1268,15 @@ priv fn png_of(bytes: [u8]) -> Vec<u8> fails { Bad } {
     image.png_encode(seen) ?? { fail Bad { why: "it could not be made into a png" } }
 }
 
-priv fn load(places: blud.auth.Places, home: str, j: Job) -> Option<blud.attach.Pixels>
+priv fn load(places: blud.auth.Places, home: str, gate: std.sync.Semaphore, j: Job) -> Option<blud.attach.Pixels>
     needs { std.sys.Fs, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, blud.seal.Native, std.sys.ProcSys } fails { Bad } {
     if j.was != "" { blud.album.same(home, j.key, j.was) }
     let had = blud.album.get(home, j.key)
-    if j.at == "" { return if had is .Some(h) { .Some(see(j, h.1)?) } else { .None } }
+    if j.at == "" { return if had is .Some(h) { .Some(in_turn(gate, j, h.1)?) } else { .None } }
     let known = had is .Some(h) && (h.0 == j.mark && (j.mark != "" || !j.key.starts_with("file\n")))
-    if known && had is .Some(h) { return if j.quiet { .None } else { .Some(see(j, h.1)?) } }
+    if known && had is .Some(h) { return if j.quiet { .None } else { .Some(in_turn(gate, j, h.1)?) } }
     let all = bytes_of(places, j)?
-    let seen = see(j, all)?
+    let seen = in_turn(gate, j, all)?
     blud.album.put(home, j.key, j.mark, all)
     .Some(seen)
 }
@@ -1304,20 +1311,22 @@ priv fn get(places: blud.auth.Places, j: Job) -> Vec<u8>
 }
 
 const WORKERS: u64 = 6
+const AT_ONCE: u64 = 2
 
 pub fn serve(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.auth.Places, home: str)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, blud.seal.Native, std.sys.ProcSys, std.tasks.Tasks, blud.link.UiWake } {
+    let gate = std.sync.Semaphore.new(AT_ONCE)
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0..WORKERS {
-            let one = fork { work(link, jobs, places, home) }
+            let one = fork { work(link, jobs, places, home, gate) }
             all.push(move one)
         }
         all.drain_with { move one => std.tasks.Task.join_ok(move one) }
     }
 }
 
-priv fn work(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.auth.Places, home: str)
+priv fn work(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.auth.Places, home: str, gate: std.sync.Semaphore)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, blud.seal.Native, std.sys.ProcSys, std.tasks.Tasks, blud.link.UiWake } {
     provide { http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         while (try jobs.recv()).ok() is .Some(j) {
@@ -1356,7 +1365,7 @@ priv fn work(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.aut
                 }
                 continue
             }
-            let seen = try load(places, home, j)
+            let seen = try load(places, home, gate, j)
             match move seen {
                 .Ok(.Some(p)) => link.tell(.Figure(.Print(move p)))
                 .Ok(.None) => if j.at == "" { link.tell(.Figure(.Absent { key: j.key.clone(), big: j.big })) }

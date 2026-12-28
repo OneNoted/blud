@@ -1,4 +1,6 @@
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#include <malloc.h>
 #include "ui_linux.h"
 #include "../ui_utf8.h"
 #include "../ui_inbox.h"
@@ -740,6 +742,8 @@ static uint64_t flow_due_ns(const LinuxShell *s) {
     return s->frame_cb ? s->flow_next_ns + WL_FRAME_WAIT_NS : s->flow_next_ns;
 }
 
+static uint64_t calm_pace(const LinuxShell *s) { return s->calm_ns ? s->calm_ns : CALM_TICK_NS; }
+
 static uint64_t tick_due_ns(const LinuxShell *s) {
     bool shown = s->calm || s->kind != UI_SURFACE_WAYLAND || !s->frame_cb;
     return shown ? s->next_tick_ns : s->next_tick_ns + WL_FRAME_WAIT_NS;
@@ -809,7 +813,7 @@ static uint64_t poll_once(LinuxShell *s, uint64_t wait_ms, HostEvent *ev_buf, ui
     if (!s->dead && flow_busy(&s->flow) && now >= flow_due_ns(s)) step_scroll(s, now);
     if (drive_ticks && now >= tick_due_ns(s)) {
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
-        s->next_tick_ns = now + (s->calm ? CALM_TICK_NS : TICK_NS);
+        s->next_tick_ns = now + (s->calm ? calm_pace(s) : TICK_NS);
     }
     pthread_mutex_lock(&s->mu);
     bool waits = between_frames(s, now) && pointer_only_locked(s) && !s->quit_pending && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
@@ -852,7 +856,7 @@ uint64_t blood_ui_present_frame(
     if (!s || !s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0;
     bool active = (flags & 1uLL) != 0;
     s->calm = active && (flags & UI_PRESENT_CALM) != 0uLL;
-    if (s->calm) s->next_tick_ns = mono_ns() + CALM_TICK_NS;
+    if (s->calm) s->next_tick_ns = mono_ns() + calm_pace(s);
     else if (active && !s->animating) s->next_tick_ns = mono_ns() + TICK_NS;
     s->animating = active;
     if (s->kind == UI_SURFACE_WAYLAND) {
@@ -1006,6 +1010,22 @@ uint64_t blood_ui_scroll_at_once(uint64_t host, uint64_t on) {
     if (!s) return 0uLL;
     s->flow.at_once = on != 0uLL;
     return 1uLL;
+}
+
+uint64_t blood_ui_calm_pace(uint64_t host, uint64_t ms) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    s->calm_ns = ms * 1000000uLL;
+    return 1uLL;
+}
+
+uint64_t blood_ui_spent_ns(void) {
+    struct timespec t;
+    return clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0 ? (uint64_t)t.tv_sec * 1000000000uLL + (uint64_t)t.tv_nsec : 0uLL;
+}
+
+uint64_t blood_ui_lean(void) {
+    return (uint64_t)(mallopt(M_ARENA_MAX, 2) & mallopt(M_MMAP_THRESHOLD, 256 * 1024) & mallopt(M_TRIM_THRESHOLD, 1024 * 1024));
 }
 
 uint64_t blood_ui_frame_busy(uint64_t host) {

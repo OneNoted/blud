@@ -83,6 +83,7 @@ typedef struct LinuxShell {
     atomic_bool   dead;
     bool          focused;
     uint64_t      next_tick_ns;
+    uint64_t      calm_ns;
     char          title[256];
 
     struct wl_display    *wl_dpy;
