@@ -107,7 +107,7 @@ final class Figures {
         String[] parts = asked.split("\n", 5);
         if (on == null || parts.length < 5) return;
         boolean big = parts[0].charAt(0) == '1', quiet = parts[0].charAt(1) == '1';
-        String room = parts[0].substring(2), key = parts[1], from = key.replace('\u0001', '\n'), mark = parts[3], at = parts[4];
+        String room = parts[0].substring(2), key = parts[1], from = key.replace('\u0001', '\n'), at = parts[4], mark = at.isEmpty() ? "" : parts[3], was = at.isEmpty() ? parts[3] : "";
         boolean words = from.startsWith("words\n"), take = from.startsWith("take\n"), own = at.startsWith("/");
         String url = own ? parts[2] + at : at;
         if (from.startsWith(ICON)) {
@@ -119,7 +119,8 @@ final class Figures {
         (words || take ? Media.hands : Media.looks).execute(() -> {
             try {
                 if (watch != null) watch.stands();
-                File here = place(on, room, strip(from));
+                File here = place(on, room, strip(from)), mine = was.isEmpty() ? null : place(on, room, was);
+                if (mine != null && here.length() == 0 && mine.length() > 0) Files.move(mine.toPath(), here.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 boolean kept = here.length() > 0, same = kept && (mark.isEmpty() ? !strip(from).startsWith("file\n") : mark.equals(said(marked(here))));
                 if (at.isEmpty() && !kept) {
                     lost(key, big, false, false, "");

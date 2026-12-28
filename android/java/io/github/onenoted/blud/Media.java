@@ -40,11 +40,11 @@ import java.util.concurrent.TimeUnit;
 
 final class Media {
     static final int CAMERA = 1;
-    private static final int PHOTOS = 2, FILES = 3, PAGE = 4, EDGE = 2000, PATIENCE = 20_000;
-    private static final long LARGEST = 10_485_760, RAW = 134_217_728, PARCEL = 104_857_600, SAVED = 1_073_741_824, SEEN = 268_435_456;
+    private static final int PHOTOS = 2, FILES = 3, PAGE = 4, EDGE = 2000, PATIENCE = 20_000, REACH = 6_000;
+    private static final long LARGEST = 10_485_760, ENOUGH = 1_048_576, RAW = 134_217_728, PARCEL = 104_857_600, SAVED = 1_073_741_824, SEEN = 268_435_456;
     private static final List<String> KEPT = Arrays.asList("image/png", "image/jpeg", "image/webp", "image/gif");
-    static final ThreadPoolExecutor hands = pool(3, new LinkedBlockingQueue<>());
-    static final ThreadPoolExecutor looks = pool(5, new LinkedBlockingDeque<Runnable>() {
+    static final ThreadPoolExecutor hands = pool(3, new LinkedBlockingQueue<>()), ups = pool(3, new LinkedBlockingQueue<>());
+    static final ThreadPoolExecutor looks = pool(8, new LinkedBlockingDeque<Runnable>() {
         @Override public boolean offer(Runnable next) { return offerFirst(next); }
     });
     private static final ArrayDeque<Uri> picked = new ArrayDeque<>();
@@ -221,12 +221,10 @@ final class Media {
                 String name = name(on, from), kind = String.valueOf(on.getContentResolver().getType(from));
                 File to = shot(on, id);
                 if (kind.startsWith("image/")) {
-                    boolean plain = kind.equals("image/png") || kind.equals("image/gif") || kind.equals("image/webp");
-                    if (plain) copy(on, from, to);
-                    if (!plain || to.length() > LARGEST) {
-                        kind = "image/jpeg";
-                        shrink(on, from, to);
-                        name = name.replaceAll("\\.[A-Za-z0-9]{1,5}$", "") + ".jpg";
+                    if (KEPT.contains(kind)) copy(on, from, to);
+                    if (!KEPT.contains(kind) || !fine(to, kind)) {
+                        kind = shrink(on, from, to);
+                        name = name.replaceAll("\\.[A-Za-z0-9]{1,5}$", "") + "." + kind.substring(6).replace("jpeg", "jpg");
                     }
                     pixels(ImageDecoder.createSource(to), "shot:" + id, false, Integer.parseInt(fit.split(" ")[0]), Integer.parseInt(fit.split(" ")[1]));
                 } else copy(on, from, to);
@@ -256,15 +254,26 @@ final class Media {
         try (InputStream in = on.getContentResolver().openInputStream(from); OutputStream out = new FileOutputStream(to)) { pour(in, out, RAW); }
     }
 
-    private static void shrink(Context on, Uri from, File to) throws IOException {
+    private static boolean fine(File here, String kind) {
+        boolean moves = kind.equals("image/gif") || kind.equals("image/webp");
+        if (here.length() > (moves ? LARGEST : ENOUGH)) return false;
+        android.graphics.BitmapFactory.Options said = new android.graphics.BitmapFactory.Options();
+        said.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeFile(here.getPath(), said);
+        return moves || Math.max(said.outWidth, said.outHeight) <= EDGE;
+    }
+
+    private static String shrink(Context on, Uri from, File to) throws IOException {
         Bitmap all = ImageDecoder.decodeBitmap(ImageDecoder.createSource(on.getContentResolver(), from), (decoder, info, source) -> {
             decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
             Size size = info.getSize();
             float k = Math.min(1f, EDGE / (float)Math.max(size.getWidth(), size.getHeight()));
             decoder.setTargetSize(Math.max(1, Math.round(size.getWidth() * k)), Math.max(1, Math.round(size.getHeight() * k)));
         });
-        try (OutputStream out = new FileOutputStream(to)) { all.compress(Bitmap.CompressFormat.JPEG, 88, out); }
+        boolean webp = Build.VERSION.SDK_INT >= 30;
+        try (OutputStream out = new FileOutputStream(to)) { all.compress(webp ? Bitmap.CompressFormat.WEBP_LOSSY : Bitmap.CompressFormat.JPEG, 88, out); }
         all.recycle();
+        return webp ? "image/webp" : "image/jpeg";
     }
 
     private static Bitmap scaled(ImageDecoder.Source from, int[] whole, int w, int h, boolean partly) throws IOException {
@@ -348,15 +357,17 @@ final class Media {
         });
     }
 
-    static void upload(Context on, long id, String url) {
+    static void upload(Context on, long id, String asked) {
         if (on == null) return;
-        hands.execute(() -> {
+        String[] said = asked.split("\n", 3);
+        ups.execute(() -> {
             String why = "t3 code could not be reached to upload it";
+            boolean passing = true;
             try {
                 File from = shot(on, id);
-                HttpURLConnection c = (HttpURLConnection)new URL(url).openConnection();
-                c.setConnectTimeout(PATIENCE);
-                c.setReadTimeout(PATIENCE * 3);
+                HttpURLConnection c = (HttpURLConnection)new URL(said[0]).openConnection();
+                c.setConnectTimeout(REACH);
+                c.setReadTimeout(PATIENCE);
                 c.setInstanceFollowRedirects(false);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
@@ -364,10 +375,13 @@ final class Media {
                 c.setRequestProperty("Content-Type", kinds.getOrDefault(id, "application/octet-stream"));
                 try (OutputStream out = c.getOutputStream()) { Files.copy(from.toPath(), out); }
                 int status = c.getResponseCode();
-                c.disconnect();
+                InputStream rest = status < 400 ? c.getInputStream() : c.getErrorStream();
+                if (rest != null) rest.close();
                 why = status / 100 == 2 ? "" : "t3 code would not take it (" + status + ")";
-            } catch (IOException | RuntimeException ignored) { }
-            Shell.send(Shell.PUT, id + "\n" + why);
+                passing = status == 404 || status == 408 || status == 429 || status >= 500;
+                if (why.isEmpty() && KEPT.contains(kinds.getOrDefault(id, ""))) Files.copy(from.toPath(), Figures.place(on, said[1], said[2]).toPath(), StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException | RuntimeException bad) { Report.add("picture not uploaded: " + bad.getClass().getSimpleName()); }
+            Shell.send(Shell.PUT, id + "\n" + why + "\n" + (passing ? "1" : "0"));
         });
     }
 
