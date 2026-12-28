@@ -23,7 +23,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **Pull requests, issues and schedules share a page.** `Ctrl Shift P` opens it. Pull requests and issues of all your projects are listed with yours first. Read, comment, review and merge, or start a session on an issue, and the list says that one is on it.
 - **You can say "later".** Write what an agent should do and when, as you would say it: tomorrow morning, friday at 9, every weekday, or when a web address is called. The list reads like a day plan. Right click the send button, or hold it on the phone, to schedule what you just typed.
 - **You read what changed beside the conversation.** `Alt E` shows this session's changes, the last turn's, everything uncommitted, the whole branch or one commit, in one column or side by side. Click a line and what you say about it goes into your reply with its file and line. Commit, push, pull and open a pull request from the same place. A commit takes only what this session changed, unless you tick more, and says what it will do first.
-- **You see the whole crew.** `Alt G` opens a session's sub-agents beside the conversation, one lane each over time, starting with the one that waits for you. The one you pick is right below, to read, to answer and to talk to.
+- **You see the whole crew.** `Alt G` lists a session's sub-agents beside the conversation: the ones that need you, the ones at work with what they do right now, and the finished ones with what they said. Press one to read it, answer it and talk to it. `Esc` goes back to the list.
 - **You see what a session used.** A small bar under each session shows how full its context is. Press it for the tokens and the cost so far, with the main agent and its helpers apart, and one more press shows which helper used what.
 - **You know what you have left.** `Ctrl U` shows what your agents used and cost over a day, a week, a month or a quarter, by model, provider or day, sorted by any column, and the limits of every account, when they reset and whether they run out before that. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
 - **You set up your agents here too.** Sign in to Claude, Codex and the others, install and update them, turn them on or off, or add a second account. Next to it are T3 Code's own settings, in plain words: permissions, worktrees, branches, limits. For every computer you connected, on the desktop and on the phone.
@@ -32,7 +32,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **It keeps itself current.** When a new version is out, blud says so and tells you what changed. On the phone one press installs it.
 - **It's a real desktop app.** One small program, drawn on your GPU. A browser runs only while a page is on screen, shut off from your files, cookies and home network.
 
-<img src="docs/agents.webp" alt="A session with its six agents beside the conversation, each with a lane, one of them waiting for an approval">
+<img src="docs/agents.webp" alt="A session with its agents beside the conversation, one of them waiting for an approval, the others at work or finished">
 
 <img src="docs/terminal.webp" alt="A session with its terminal beside the conversation, after a test run">
 
