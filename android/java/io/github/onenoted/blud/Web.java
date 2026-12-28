@@ -44,7 +44,7 @@ final class Web {
         boolean far = parts[1].startsWith("web ");
         String address = far ? parts[1].substring(4) : parts[1];
         if (parts[3].contains("<video id=\"f\"")) {
-            Film.open(on, address, far, parts[3].contains("<body class=\"sound\""), (int)Long.parseLong(parts[2], 16));
+            Film.open(on, key, address, far, parts[3], (int)Long.parseLong(parts[2], 16));
             return;
         }
         own = far ? "" : String.valueOf(Uri.parse(address).getAuthority());

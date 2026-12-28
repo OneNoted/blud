@@ -4,7 +4,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 version=v29.0.1.1
 sum=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
 source_sum=6008651e1d10022d4ded15b69405b4ba88577be5d623938ba98ad241b2cbf818
-small="$version small"
+small="$version small blocks"
 dest="$root/vendor/wgpu"
 have=$(cat "$dest/version" 2>/dev/null || true)
 cargo=$(command -v cargo || true)
@@ -28,8 +28,8 @@ build_small() {
     tar -xzf "$tmp/source.tar.gz" -C "$tmp/source" --strip-components=1 || return 1
     cp "$tmp/out/include/webgpu/webgpu.h" "$tmp/source/ffi/webgpu-headers/" || return 1
     rm "$tmp/source/rust-toolchain.toml" || return 1
-    sed -i 's/memory_hints: Default::default(),/memory_hints: wgt::MemoryHints::MemoryUsage,/' "$tmp/source/src/conv.rs" || return 1
-    grep -q 'MemoryHints::MemoryUsage' "$tmp/source/src/conv.rs" || return 1
+    sed -i 's/memory_hints: Default::default(),/memory_hints: wgt::MemoryHints::Manual { suballocated_device_memory_block_size: 4 << 20..8 << 20 },/' "$tmp/source/src/conv.rs" || return 1
+    grep -q 'MemoryHints::Manual' "$tmp/source/src/conv.rs" || return 1
     (cd "$tmp/source" && CARGO_TARGET_DIR="$tmp/target" CARGO_PROFILE_RELEASE_STRIP=symbols RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$tmp=/build" \
         "$cargo" rustc --quiet --release --locked --lib --no-default-features --features wgsl,vulkan -- -Awarnings) || return 1
     cp "$tmp/target/release/libwgpu_native.so" "$tmp/out/lib/libwgpu_native.so"

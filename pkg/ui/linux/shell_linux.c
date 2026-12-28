@@ -1143,6 +1143,13 @@ uint64_t blood_ui_spent_ns(void) {
     return clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0 ? (uint64_t)t.tv_sec * 1000000000uLL + (uint64_t)t.tv_nsec : 0uLL;
 }
 
+__asm__(".symver fmodf_before, fmodf@GLIBC_2.2.5");
+__asm__(".symver hypot_before, hypot@GLIBC_2.2.5");
+extern float fmodf_before(float a, float b);
+extern double hypot_before(double a, double b);
+float __wrap_fmodf(float a, float b) { return fmodf_before(a, b); }
+double __wrap_hypot(double a, double b) { return hypot_before(a, b); }
+
 uint64_t blood_ui_lean(void) {
     return (uint64_t)(mallopt(M_ARENA_MAX, 2) & mallopt(M_MMAP_THRESHOLD, 256 * 1024) & mallopt(M_TRIM_THRESHOLD, 1024 * 1024));
 }

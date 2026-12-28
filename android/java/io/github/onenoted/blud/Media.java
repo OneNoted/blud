@@ -202,7 +202,10 @@ final class Media {
     }
 
     static void take(Uri from) {
-        if (!"content".equals(from.getScheme()) || Attic.name(Core.on).equals(from.getAuthority())) return;
+        if ("content".equals(from.getScheme()) && !Attic.name(Core.on).equals(from.getAuthority())) add(from);
+    }
+
+    static void add(Uri from) {
         synchronized (picked) { picked.add(from); }
         Shell.send(Shell.CHOSEN, "1");
     }

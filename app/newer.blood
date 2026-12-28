@@ -4,12 +4,13 @@ pub const PLACE: str = "https://github.com/OneNoted/blud/releases/latest"
 pub const KEY: str = "words\nnewer\n"
 pub const STRIP: f32 = 38.0
 const REST: i64 = 14_400_000
+const SLOW: i64 = 600_000
 
 @derive(Copy, Eq, Show)
-pub enum State { None, Looking, Latest, Missed, Here }
+pub enum State { None, Looking, Latest, Missed, Here, Fetching, Ready }
 
 @derive(Eq, Show)
-pub struct Newer { pub version: str = "", pub notes: Vec<str> = [], pub state: State = .None, pub at: i64 = 0, pub shut: str = "", pub looks: bool = true }
+pub struct Newer { pub version: str = "", pub notes: Vec<str> = [], pub state: State = .None, pub at: i64 = 0, pub shut: str = "", pub looks: bool = true, pub since: i64 = 0, pub checked: i64 = 0, pub leaves: bool = false }
 
 pub fn above(one: str, other: str) -> bool {
     let (a, b) = (one.split("."), other.split("."))
@@ -23,11 +24,12 @@ pub fn above(one: str, other: str) -> bool {
 
 pub fn look(mut s: blud.State) {
     s.newer.at = s.now
+    if s.newer.state is .Fetching | .Ready { return }
     if !(s.newer.state is .Here) { s.newer.state = .Looking }
     s.out.push(.Figure(blud.figures.Job { key: KEY, at: "$PLACE/download/latest.json", fit: blud.attach.Fit { w: 1, h: 1 }, big: true }))
 }
 
-pub fn tend(mut s: blud.State) { if s.saves && s.sized && s.newer.looks && s.now >= s.newer.at + REST { look(mut s) } }
+pub fn tend(mut s: blud.State) { if s.saves && s.sized && s.newer.looks && s.now >= s.newer.at + REST && !(s.newer.state is .Fetching | .Ready) { look(mut s) } }
 
 pub fn hear(mut s: blud.State, text: str) {
     let _ = try s.newer.read(text)
@@ -49,13 +51,15 @@ priv fn Newer.read(mut n: Newer, text: str) fails { std.json.Bad } {
     while each.next_elem()? is .Some(one) { if n.notes.len() < 12 { n.notes.push(one.as_str()?) } }
 }
 
-pub fn Newer.strip(n: Newer) -> bool { n.state is .Here && n.shut != n.version }
+pub fn Newer.strip(n: Newer) -> bool { n.state is .Fetching | .Ready || (n.state is .Here && n.shut != n.version) }
 
 pub fn room(s: blud.State) -> f32 { if s.newer.strip() { STRIP } else { 0.0 } }
 
 pub fn says(s: blud.State) -> str {
     match s.newer.state {
         .Here => "${s.newer.version} is here"
+        .Fetching => "fetching blud ${s.newer.version}"
+        .Ready => "${if s.newer.version == "" { "the new version" } else { s.newer.version.clone() }} is ready"
         .Latest => "this is the newest"
         .Looking => "looking"
         .Missed => "could not look just now"
@@ -63,15 +67,49 @@ pub fn says(s: blud.State) -> str {
     }
 }
 
-pub fn renew() -> str needs { std.sys.Process, std.sys.Fs } {
-    let me = std.sys.Fs.read_link("/proc/self/exe") ?? ""
+const GONE: str = " (deleted)"
+
+pub fn home(exe: str) -> str { (std.path.parent(exe.replace(GONE, "")) ?? "").replace("/blud.old", "/blud") }
+
+priv fn report() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp", "blud-update") }
+
+pub fn renew(mut s: blud.State) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let me = home(std.sys.Fs.read_link("/proc/self/exe") ?? "")
     if me.starts_with("/usr/") {
         for helper in ["yay", "paru"] {
             if (try std.sys.Fs.stat("/usr/bin/$helper")).is_err() { continue }
             if (try blud.open.run(["xdg-terminal-exec", helper.clone(), "-S", "blud-bin"])).is_ok() { return "" }
         }
+        return blud.open.browse(PLACE)
     }
-    blud.open.browse(PLACE)
+    let how = std.path.join(me, "install.sh")
+    if !me.ends_with("/lib/blud") || (try std.sys.Fs.stat(how)).is_err() { return blud.open.browse(PLACE) }
+    if (try blud.open.run(["sh", "-c", r#"sh "$0" --quiet > "$1" 2>&1 || echo failed >> "$1""#, how, report()])).is_err() { return "the update would not start" }
+    s.newer.state = .Fetching
+    s.newer.since = s.now
+    s.newer.checked = s.now
+    ""
+}
+
+pub fn check(mut s: blud.State) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !(s.newer.state is .Here | .Fetching) || s.now < s.newer.checked + 2_000 { return "" }
+    s.newer.checked = s.now
+    if (std.sys.Fs.read_link("/proc/self/exe") ?? "").ends_with(GONE) {
+        s.newer.state = .Ready
+        s.scene.moved = true
+        return ""
+    }
+    if s.newer.state is .Here { return "" }
+    let said = [l.clone() for l in (std.sys.Fs.read_text(report()) ?? "").split("\n") if l != ""]
+    if (said.is_empty() || said[said.len() - 1] != "failed") && s.now < s.newer.since + SLOW { return "" }
+    s.newer.state = .Here
+    s.scene.moved = true
+    if said.len() < 2 { "the update did not work, try again" } else { said[said.len() - 2].clone() }
+}
+
+pub fn again() -> str needs { std.sys.Process, std.sys.Fs } {
+    let to = std.path.join(home(std.sys.Fs.read_link("/proc/self/exe") ?? ""), "blud")
+    if (try blud.open.run(["sh", "-c", r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec "$0""#, to, "${std.sys.Process.pid()}"])).is_err() { "it would not start again, do it yourself" } else { "" }
 }
 
 test "a version is newer by its numbers, not by its letters" {
@@ -88,4 +126,8 @@ test "a version is newer by its numbers, not by its letters" {
     look(mut s)
     miss(mut s)
     assert s.newer.state is .Missed
+    s.newer.state = .Fetching
+    look(mut s)
+    assert s.newer.state is .Fetching && s.newer.strip()
+    assert home("/home/you/.local/lib/blud.old/blud (deleted)") == "/home/you/.local/lib/blud" && home("/usr/lib/blud/blud") == "/usr/lib/blud"
 }

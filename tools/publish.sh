@@ -5,7 +5,7 @@ version=$1
 tag=v$version
 cd "$(dirname "$0")/../dist"
 gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --verify-tag --title "blud $version" --generate-notes
-gh release upload "$tag" ./*.tar.gz ./*.sha256 --clobber
+gh release upload "$tag" ./*.tar.gz ./*.sha256 ./*.deb ./*.rpm --clobber
 rm -f latest.json
 gh release download "$tag" -p latest.json || echo "{\"version\":\"$version\",\"code\":0,\"notes\":[]}" > latest.json
 python3 - ./*.sha256 <<'PY'

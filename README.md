@@ -54,13 +54,17 @@ T3 Code still runs the agents, so you can close blud whenever you like and nothi
 
 You need Linux on x86-64 with a Vulkan driver, and T3 Code running on the same machine. Pages, films, diagrams and typeset maths are drawn by the headless Chromium T3 Code downloads, or by an installed Chromium or Chrome. Without one you get a link, the source or plain symbols instead.
 
-On Arch, install [`blud-bin`](https://aur.archlinux.org/packages/blud-bin):
+```sh
+curl -fsSL https://raw.githubusercontent.com/OneNoted/blud/main/get.sh | sh
+```
+
+This puts blud in `~/.local`, without root, on Ubuntu 22.04, Debian 12, Fedora, openSUSE and anything newer. If a library is missing it names it and asks before it installs it. Later, blud updates itself with one press. The [latest release](https://github.com/OneNoted/blud/releases/latest) also has a `.deb`, an `.rpm` and a plain archive with an `install.sh`.
+
+On Arch, take [`blud-bin`](https://aur.archlinux.org/packages/blud-bin) from the AUR:
 
 ```sh
 yay -S blud-bin
 ```
-
-Anywhere else, unpack the [latest release](https://github.com/OneNoted/blud/releases/latest) and run `./install.sh`, which puts blud in `~/.local`.
 
 Then connect it once, and open it:
 
