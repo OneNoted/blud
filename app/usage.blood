@@ -2,7 +2,9 @@ namespace blud.usage
 
 const FRESH: i64 = 2 * blud.clock.MINUTE
 const STALE: u64 = 60_000
-const LIMITS_FRESH: i64 = 5 * blud.clock.MINUTE
+const LIMITS_FRESH: i64 = 10 * blud.clock.MINUTE
+const LIMITS_APART: i64 = 2 * blud.clock.MINUTE
+const LIMITS_AGAIN: i64 = 20_000
 const TRIES: u64 = 4
 const KEPT: u64 = 400
 const CLOSE: f64 = 79.0
@@ -28,7 +30,7 @@ pub enum Job {
     Compare(Window)
     Rates(Window)
     Price(str)
-    Limits(bool)
+    Limits { fresh: bool, only: Vec<str> }
     Allow { instance: str, config: str, rest: Vec<(str, str)> }
     Credit { instance: str, account: str, hub: str, credit: str }
 }
@@ -332,14 +334,32 @@ priv fn request(mut s: blud.State, far: str, win: Window, step: Step, tries: u64
     blud.work.ask(mut s, .Usage(.Sum { window: win.clone(), step, tries, revision }), far)
 }
 
-pub fn limits(mut s: blud.State, fresh: bool, far: str = "") {
+/// A request without an instance makes the server read every account of a proxy anew: https://github.com/pingdotgg/t3code/blob/main/apps/server/src/usage/UsageLimitSources.ts
+pub fn limits(mut s: blud.State, fresh: bool, far: str, mut proxies: Vec<str>) {
     if !s.up(far) || !s.host_at(far).may("orchestration:read") { return }
+    let mine: Vec<str> = []
+    for a in s.usage.hubs { if a.host == far && a.endpoint != "" && !mine.contains(a.endpoint) { mine.push(a.endpoint.clone()) } }
+    let shared = !mine.is_empty() && s.usage.hubs.all({ a => a.host != far || proxies.contains(a.endpoint) })
+    for e in mine { if !proxies.contains(e) { proxies.push(e.clone()) } }
+    let checked: i64 = 0
+    for a in s.usage.hubs { if a.host == far || mine.contains(a.endpoint) { checked = std.num.max(checked, a.checked) } }
+    if checked == 0 || shared { for a in s.host_at(far).limits { checked = std.num.max(checked, a.checked) } }
     let i = s.usage.slot(far)
-    if s.usage.readings[i].limits_busy || (!fresh && s.now - s.usage.readings[i].limits_at < LIMITS_FRESH) { return }
+    let asked = s.now - s.usage.readings[i].limits_at
+    if s.usage.readings[i].limits_busy || s.now - checked < (if fresh { LIMITS_APART } else { LIMITS_FRESH }) || asked < (if fresh { LIMITS_AGAIN } else { LIMITS_FRESH }) { return }
+    let only = if shared { [a.instance.clone() for a in s.host_at(far).limits if a.on && a.told] } else { [] }
+    if shared && only.is_empty() { return }
     s.usage.readings[i].limits_at = s.now
     s.usage.readings[i].limits_busy = true
     s.usage.readings[i].failure = ""
-    blud.work.ask(mut s, .Usage(.Limits(fresh)), far)
+    blud.work.ask(mut s, .Usage(.Limits { fresh, only }), far)
+}
+
+priv fn reread(mut s: blud.State, instance: str, far: str) { if s.up(far) && s.host_at(far).may("orchestration:read") { blud.work.ask(mut s, .Usage(.Limits { fresh: true, only: [instance.clone()] }), far) } }
+
+pub fn all_limits(mut s: blud.State, fresh: bool) {
+    let proxies: Vec<str> = []
+    for far in selected(s) { limits(mut s, fresh, far, mut proxies) }
 }
 
 pub fn call(j: Job) -> blud.commands.Call {
@@ -366,7 +386,8 @@ pub fn call(j: Job) -> blud.commands.Call {
         .Compare(win) => call(.Sum { window: win.clone(), step: .Whole, tries: 0, revision: "" })
         .Price(body) => blud.commands.Call { tag: "server.updateSettings", payload: body.clone() }
         .Rates(_) => blud.commands.read("server.refreshUsageRates") { mut w => { let _ = w.len() } }
-        .Limits(fresh) => blud.commands.read("server.refreshProviders") { mut w =>
+        .Limits { fresh, only } => blud.commands.read("server.refreshProviders") { mut w =>
+            if !only.is_empty() { w.field_str("instanceId", only[0]) }
             w.field_bool("limitsOnly", true)
             w.field_bool("omitProviders", true)
             w.field_bool("workspaceSnapshotsOnDemand", true)
@@ -431,8 +452,12 @@ pub fn heard(mut s: blud.State, j: Job, body: str, far: str = "") {
             s.usage.comparing = .None
             invalidate(mut s, far, .Forced)
         }
-        .Limits(_) => s.usage.readings[i].limits_busy = false
-        .Allow { rest, .. } => {
+        .Limits { fresh, only } => {
+            if only.len() > 1 { return blud.work.ask(mut s, .Usage(.Limits { fresh, only: only.slice(1, only.len()) }), far) }
+            s.usage.readings[i].limits_busy = false
+        }
+        .Allow { instance, rest, .. } => {
+            reread(mut s, instance, far)
             if !rest.is_empty() { return allow(mut s, rest.clone(), far) }
             s.usage.readings[i].answers = false
             s.usage.comparing = .None
@@ -440,12 +465,11 @@ pub fn heard(mut s: blud.State, j: Job, body: str, far: str = "") {
             s.usage.before = .None
             s.usage.off.retain { key => blud.hosts.parts(key).0 != far }
             invalidate(mut s, far, .Quick)
-            limits(mut s, true, far)
         }
-        .Credit { .. } => {
+        .Credit { instance, hub, .. } => {
             s.usage.spends = false
             s.usage.said = outcome(body)
-            limits(mut s, true, far)
+            if hub == "" { reread(mut s, instance, far) }
         }
     }
 }
@@ -484,8 +508,9 @@ pub fn refused(mut s: blud.State, j: Job, tag: str, why: str, far: str = "") {
         .Price(_) => {
             if s.usage.price is .Some(p) && p.far == far && p.busy { s.usage.price = .Some(Price { busy: false, error: blud.start.first(why), ..p.clone() }) } else { s.usage.readings[i].trouble = blud.start.first(why) }
         }
-        .Limits(_) => {
+        .Limits { .. } => {
             s.usage.readings[i].limits_busy = false
+            if tag is "lost" | "offline" { return }
             s.usage.readings[i].failure = "could not refresh limits. try again"
             if far == "" { s.usage.said = s.usage.readings[i].failure.clone() }
         }
@@ -554,7 +579,7 @@ pub fn show(mut s: blud.State) {
     renew(mut s)
     compare(mut s)
     work(mut s, true)
-    for far in selected(s) { limits(mut s, false, far) }
+    all_limits(mut s, false)
 }
 
 pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
@@ -796,6 +821,54 @@ test "an answer about usage access keeps everything else an agent was set up wit
     let had = "{\"settings\":{\"providerInstances\":{\"work\":{\"driver\":\"codex\",\"usageAccess\":\"denied\",\"config\":{\"binaryPath\":\"/x\"}}}}}"
     assert allowed(had, p, true)? == "{\"driver\":\"codex\",\"config\":{\"binaryPath\":\"/x\"},\"usageAccess\":\"allowed\"}"
     assert allowed("{\"settings\":{}}", p, false)? == "{\"driver\":\"codex\",\"usageAccess\":\"denied\"}"
+}
+
+priv fn asked(mut s: blud.State) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in std.mem.take(mut s.out) { if e is .Work { job, .. } && job is .Usage(j) && j is .Limits { fresh, only } { out.push("${if fresh { "anew" } else { "if old" }} ${if only.is_empty() { "all" } else { std.text.join(only, " ") }}") } }
+    out
+}
+
+test "providers and proxies are asked for limits as seldom as it can be" {
+    let s = blud.State { look: blud.look.Look.of(.Dark), now: T0, net: .Open }
+    let hub = "{\"usageLimitSources\":[{\"id\":\"h\",\"label\":\"proxy\",\"endpoint\":\"https://proxy.example\",\"accounts\":[{\"id\":\"a\",\"driver\":\"codex\",\"email\":\"a@b.c\",\"usageLimits\":{\"checkedAt\":\"${blud.spend.instant(T0 - 3 * blud.clock.MINUTE)}\",\"windows\":[]}}]}]}"
+    hear(mut s, hub)
+    show(mut s)
+    assert asked(mut s).is_empty()
+    on_refresh(mut s)
+    assert asked(mut s) == ["anew all"] && s.usage.readings[0].limits_busy
+    refused(mut s, .Limits { fresh: true, only: [] }, "timeout", "too slow")
+    on_refresh(mut s)
+    assert asked(mut s).is_empty()
+    s.now += 30_000
+    on_refresh(mut s)
+    assert asked(mut s) == ["anew all"]
+    heard(mut s, .Limits { fresh: true, only: [] }, "{}")
+    hear(mut s, hub.replace(blud.spend.instant(T0 - 3 * blud.clock.MINUTE), blud.spend.instant(s.now)))
+    s.now += blud.clock.MINUTE
+    on_refresh(mut s)
+    assert asked(mut s).is_empty() && s.usage.said.contains("not asked again")
+    s.now += 5 * blud.clock.MINUTE
+    show(mut s)
+    assert asked(mut s).is_empty()
+    s.now += 5 * blud.clock.MINUTE
+    show(mut s)
+    assert asked(mut s) == ["if old all"]
+    s.usage.readings[0].limits_busy = false
+    s.usage.readings[0].limits_at = 0
+    s.host.limits = [blud.limits.Account { instance: "claude", on: true, told: true }, blud.limits.Account { instance: "work", on: true, told: true }]
+    let proxies: Vec<str> = ["https://proxy.example"]
+    limits(mut s, true, "", mut proxies)
+    assert asked(mut s) == ["anew claude work"]
+    heard(mut s, .Limits { fresh: true, only: ["claude", "work"] }, "{}")
+    assert asked(mut s) == ["anew work"] && s.usage.readings[0].limits_busy
+    heard(mut s, .Credit { instance: "claude", account: "a", hub: "h", credit: "" }, "{}")
+    assert asked(mut s).is_empty()
+}
+
+priv fn on_refresh(mut s: blud.State) {
+    refresh(mut s)
+    for r in mut s.usage.readings { r.asked = [] }
 }
 
 test "a quick answer that is still counting is followed by the whole one" {
