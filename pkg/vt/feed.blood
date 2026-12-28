@@ -1,7 +1,6 @@
 namespace vt
 
 priv const REPLACEMENT_CHAR: u32 = 0xFFFDu32
-priv const GLYPH_MAX_APC_BYTES: u64 = 131_072u64
 
 @derive(Copy, Eq)
 priv enum StrCapture {
@@ -14,18 +13,7 @@ priv enum StrCapture {
 priv fn feed_dcs_capture(kind: DcsKind) -> StrCapture {
     match kind {
         .Ignore => .Ignore,
-        .Sixel => .Capture(MAX_SIXEL_DCS_BYTES),
-        .Xtgettcap | .Decrqss | .TmuxControl => .Capture(DCS_MAX_BYTES),
-    }
-}
-
-@inline(always)
-priv fn feed_apc_capture(str_kind: u8) -> StrCapture {
-    match str_kind {
-        2 => .Capture(KITTY_MAX_CHUNK_BYTES),
-        7 => .Capture(GLYPH_MAX_APC_BYTES),
-        0 => .Ignore,
-        _ => .StepOne,
+        .Xtgettcap | .Decrqss => .Capture(DCS_MAX_BYTES),
     }
 }
 
@@ -34,7 +22,7 @@ priv fn feed_str_capture(p: Parser) -> StrCapture {
     match p.state {
         .DcsIgnore => .Ignore,
         .DcsPassthrough => feed_dcs_capture(p.dcs_kind),
-        .SosPmApcString => feed_apc_capture(p.str_kind),
+        .SosPmApcString => .Ignore,
         _ => .StepOne,
     }
 }
@@ -91,7 +79,6 @@ priv fn step_escape(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
     }
     if b == '_' {
         p.str_clear()
-        p.str_kind = 1u8
         p.state = .SosPmApcString
         return
     }
@@ -195,25 +182,6 @@ priv fn feed_dcs_hook(mut p: Parser, mut sink: TermSink, final_b: u8) {
             p.str_overflow = false
             p.state = .DcsPassthrough
         },
-        .TmuxControl => {
-            p.dcs_kind = .TmuxControl
-            p.str_buf.clear()
-            p.str_overflow = false
-            p.tmux_exited = false
-            sink.push_event(.TmuxControl(.Enter))
-            p.state = .DcsPassthrough
-        },
-        .Sixel => {
-            if sink.kitty.max_bytes == 0u64 {
-                p.dcs_kind = .Ignore
-                p.state = .DcsIgnore
-            } else {
-                p.dcs_kind = .Sixel
-                p.str_buf.clear()
-                p.str_overflow = false
-                p.state = .DcsPassthrough
-            }
-        },
     }
 }
 
@@ -223,29 +191,17 @@ priv fn feed_dcs_passthrough(mut p: Parser, mut sink: TermSink, b: u8) {
         p.state = .DcsEsc
         return
     }
-    let is_tmux = p.dcs_kind is .TmuxControl
-    if is_tmux && b == 0x0A {
-        if !p.str_overflow {
-            let ev = tmux_cc_parse_line(p.str_buf.view_of())
-            if ev is .Exit(_) { p.tmux_exited = true }
-            sink.push_event(.TmuxControl(move ev))
-        }
-        parser_reset_str_buf(mut p)
-        p.str_overflow = false
-        return
-    }
-    if (b >= 0x20 && b != 0x7F) || (is_tmux && (b == 0x09 || b == 0x0D)) {
+    if b >= 0x20 && b != 0x7F {
         if feed_dcs_capture(p.dcs_kind) is .Capture(limit) { p.str_push(b, limit) }
     }
 }
 
 @cold
 priv fn feed_dcs_esc_active(
-    mut s: Screen,
+    s: Screen,
     modes: Modes,
     mut p: Parser,
     mut sink: TermSink,
-    pixel_size: Option<PixelSize>,
     terminated: bool,
 ) {
     if terminated && !p.str_overflow {
@@ -274,260 +230,10 @@ priv fn feed_dcs_esc_active(
                     sink.push_event(.Reply(move rep))
                 }
             },
-            .TmuxControl => {
-                if p.str_buf.len() > 0u64 {
-                    let ev: TmuxCcEvent = tmux_cc_parse_line(p.str_buf.view_of())
-                    if ev is .Exit(_) { p.tmux_exited = true }
-                    sink.push_event(.TmuxControl(move ev))
-                }
-                if !p.tmux_exited {
-                    sink.push_event(.TmuxControl(.Exit("")))
-                }
-            },
-            .Sixel => {
-                feed_dispatch_sixel_dcs(mut s, modes, p.csi, mut sink, pixel_size, p.str_buf.view_of())
-            },
         }
-    } else if (p.dcs_kind is .TmuxControl) && !p.tmux_exited {
-        sink.push_event(.TmuxControl(.Exit("")))
     }
     p.str_clear()
     p.csi.clear()
-}
-
-@cold
-priv fn feed_apply_kitty_result(
-    mut s: Screen,
-    modes: Modes,
-    mut sink: TermSink,
-    move res: KittyExecResult,
-) {
-    let KittyExecResult { reply, cursor_dx, cursor_dy, dirty } = move res
-    match move reply {
-        .Some(rep) => {
-            if rep.len() > 0u64 {
-                sink.push_event(.Reply(move rep))
-            }
-        },
-        .None => {},
-    }
-    if cursor_dy > 1u32 || cursor_dx > 0u32 {
-        if cursor_dy > 1u32 {
-            let raw_down: u64 = (cursor_dy - 1u32).to_u64()
-            let max_down: u64 = if s.rows > 0u64 { s.rows } else { 1u64 }
-            let down: u64 = if raw_down > max_down { max_down } else { raw_down }
-            let k: u64 = 0u64
-            while k < down {
-                screen_index(mut s, modes)
-                k += 1u64
-            }
-        }
-        if cursor_dx > 0u32 && s.cols > 0u64 {
-            let dx: u64 = cursor_dx.to_u64()
-            let limit: u64 = s.cols - 1u64
-            s.cursor.col = if s.cursor.col < limit && limit - s.cursor.col > dx {
-                s.cursor.col + dx
-            } else {
-                limit
-            }
-        }
-        if s.has_double_width {
-            s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
-        }
-        s.cursor.pending_wrap = false
-    }
-    if dirty {
-        s.generation = wrap_add_u64(s.generation, 1u64)
-    }
-}
-
-@cold
-priv fn feed_graphics_anchor(
-    s: Screen,
-    modes: Modes,
-    mut sink: TermSink,
-    anchor_row: u64,
-) -> (bool, u64, RowId, GridSize) {
-    let alt_screen: bool = modes.screen is .Alternate
-    if !alt_screen && sink.kitty.placement_count() > 0u64 && s.evicted_rows != sink.kitty_last_pruned {
-        sink.kitty.prune_before_abs_row(s.evicted_rows)
-        sink.kitty_last_pruned = s.evicted_rows
-    }
-    let live_row = s.live_abs_row(anchor_row)
-    let abs_row: u64 = if alt_screen {
-        anchor_row
-    } else {
-        wrap_add_u64(s.evicted_rows, live_row)
-    }
-    let row_id = s.row_meta(live_row).row_id()
-    (alt_screen, abs_row, row_id, GridSize { rows: s.rows, cols: s.cols })
-}
-
-@cold
-priv fn feed_dispatch_sixel_dcs(
-    mut s: Screen,
-    modes: Modes,
-    csi: CsiParams,
-    mut sink: TermSink,
-    pixel_size: Option<PixelSize>,
-    payload: [u8],
-) {
-    if payload.len() == 0u64 || sink.kitty.max_bytes == 0u64 { return }
-    let bg_mode: SixelBgMode = if csi.len >= 2u8 {
-        sixel_bg_mode_from_p2(csi.params[1u64])
-    } else {
-        .Opaque
-    }
-    let opts: SixelOptions = SixelOptions { bg_mode, max_bytes: sink.kitty.max_bytes, ..SixelOptions {} }
-    let img: SixelImage = try {
-        sixel_decode(payload, opts)?
-    } catch {
-        SixelTooLarge { .. } => return,
-    }
-    if img.width == 0u32 || img.height == 0u32 { return }
-    let (anchor_row, anchor_col) = if modes.sixel_display {
-        (0u64, 0u32)
-    } else {
-        (s.cursor.row, s.cursor.col.to_u32())
-    }
-    let (alt_screen, abs_row, row_id, grid) = feed_graphics_anchor(s, modes, mut sink, anchor_row)
-    let SixelImage { width, height, aspect_num: _, aspect_den: _, rgba } = move img
-    let res: KittyExecResult = sink.kitty.place_rgba(
-        width,
-        height,
-        move rgba,
-        anchor_col,
-        abs_row,
-        row_id,
-        alt_screen,
-        grid,
-        pixel_size,
-    )
-    let KittyExecResult { reply: _, cursor_dx: _, cursor_dy, dirty } = move res
-    if !modes.sixel_display && cursor_dy > 0u32 && s.rows > 0u64 {
-        let max_down: u64 = MAX_SIXEL_DIM.to_u64()
-        let down: u64 = if cursor_dy.to_u64() > max_down { max_down } else { cursor_dy.to_u64() }
-        let k: u64 = 0u64
-        while k < down {
-            screen_index(mut s, modes)
-            k += 1u64
-        }
-        if s.has_double_width {
-            s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
-        }
-        s.cursor.pending_wrap = false
-    }
-    if dirty {
-        s.generation = wrap_add_u64(s.generation, 1u64)
-    }
-}
-
-@cold
-priv fn feed_dispatch_kitty_apc(
-    mut s: Screen,
-    modes: Modes,
-    mut sink: TermSink,
-    pixel_size: Option<PixelSize>,
-    payload: [u8],
-) {
-    let (alt_screen, abs_row, row_id, grid) = feed_graphics_anchor(s, modes, mut sink, s.cursor.row)
-    if sink.kitty_allow_external_pause {
-        let prep: KgExternalPrep = kg_try_prepare_external(
-            sink.kitty,
-            payload,
-            s.cursor.col.to_u32(),
-            abs_row,
-            row_id,
-            alt_screen,
-            grid,
-            pixel_size,
-        )
-        match move prep {
-            .PassThrough => {},
-            .Immediate(res) => {
-                feed_apply_kitty_result(mut s, modes, mut sink, move res)
-                return
-            },
-            .Pending { pending, request } => {
-                sink.kitty_pending_transfer = .Some(pending)
-                sink.kitty_pending_request = .Some(move request)
-                sink.action = .PauseForKittyTransfer
-                return
-            },
-        }
-    }
-    let res: KittyExecResult = sink.kitty.execute(
-        payload,
-        s.cursor.row.to_u32(),
-        s.cursor.col.to_u32(),
-        abs_row,
-        row_id,
-        alt_screen,
-        grid,
-        pixel_size,
-    )
-    feed_apply_kitty_result(mut s, modes, mut sink, move res)
-}
-
-@cold
-priv fn feed_dispatch_glyph_apc(mut sink: TermSink, payload: [u8]) {
-    if glyph_parse_request(payload) is .Some(req) {
-        if glyph_execute(mut sink.glyphs, req, false) is .Some(resp) {
-            let rep: std.bytes.Bytes = glyph_format_response(resp)
-            if rep.len() > 0u64 {
-                sink.push_event(.Reply(move rep))
-            }
-        }
-    }
-}
-
-@cold
-priv fn feed_apc_byte(mut p: Parser, b: u8) {
-    match feed_apc_capture(p.str_kind) {
-        .Capture(limit) => {
-            if b >= 0x20 && b != 0x7F { p.str_push(b, limit) }
-        },
-        .Ignore => {},
-        .StepOne => {
-            match p.str_kind {
-                1 => {
-                    if b == 'G' { p.str_kind = 2 }
-                    else if b == '2' { p.str_kind = 3 }
-                    else { p.str_kind = 0 }
-                },
-                3 => { p.str_kind = if b == '5' { 4 } else { 0 } },
-                4 => { p.str_kind = if b == 'a' { 5 } else { 0 } },
-                5 => { p.str_kind = if b == '1' { 6 } else { 0 } },
-                6 => { p.str_kind = if b == ';' { 7 } else { 0 } },
-                _ => { p.str_kind = 0 },
-            }
-        },
-    }
-}
-
-@cold
-priv fn feed_apc_esc_active(
-    mut s: Screen,
-    modes: Modes,
-    mut p: Parser,
-    mut sink: TermSink,
-    pixel_size: Option<PixelSize>,
-    terminated: bool,
-) {
-    if terminated && !p.str_overflow {
-        if p.str_kind == 2u8 {
-            feed_dispatch_kitty_apc(mut s, modes, mut sink, pixel_size, p.str_buf.view_of())
-        } else if p.str_kind == 7u8 {
-            feed_dispatch_glyph_apc(mut sink, p.str_buf.view_of())
-        }
-    }
-    p.str_clear()
-}
-
-@cold
-priv fn feed_put_utf8_glyph(mut s: Screen, modes: Modes, glyphs: GlyphGlossary, cp: u32) {
-    let ov: u64 = if glyphs.width_override(cp) is .Some(gw) { gw.to_u64() } else { 0u64 }
-    screen_put_scalar_width(mut s, modes, cp, ov)
 }
 
 priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, pixel_size: Option<PixelSize>, b: u8) {
@@ -540,11 +246,7 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
                 p.utf8_hi = 0xBFu8
                 if p.utf8_need == 0u8 {
                     let cp: u32 = p.utf8_cp
-                    if sink.glyphs.len() > 0u64 && glyph_is_pua(cp) {
-                        feed_put_utf8_glyph(mut s, modes, sink.glyphs, cp)
-                    } else {
-                        screen_put_scalar(mut s, modes, cp)
-                    }
+                    screen_put_scalar(mut s, modes, cp)
                 }
                 return
             }
@@ -557,9 +259,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
         return
     }
     if b == 0x18u8 || b == 0x1Au8 {
-        if (p.dcs_kind is .TmuxControl) && !p.tmux_exited {
-            sink.push_event(.TmuxControl(.Exit("")))
-        }
         p.csi.clear()
         p.osc_buf.clear()
         p.osc_overflow = false
@@ -773,7 +472,7 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
         },
         .DcsEsc => {
             if !(p.dcs_kind is .Ignore) {
-                feed_dcs_esc_active(mut s, modes, mut p, mut sink, pixel_size, b == '\\')
+                feed_dcs_esc_active(s, modes, mut p, mut sink, b == '\\')
             }
             if b == '\\' {
                 p.state = .Ground
@@ -784,16 +483,9 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
             }
         },
         .SosPmApcString => {
-            if b == 0x1B {
-                p.state = .SosPmApcEsc
-            } else {
-                feed_apc_byte(mut p, b)
-            }
+            if b == 0x1B { p.state = .SosPmApcEsc }
         },
         .SosPmApcEsc => {
-            if p.str_kind != 0u8 {
-                feed_apc_esc_active(mut s, modes, mut p, mut sink, pixel_size, b == '\\')
-            }
             if b == '\\' {
                 p.state = .Ground
             } else {
@@ -1110,7 +802,6 @@ priv fn scan_string_payload(data: [u8], start: u64, n: u64) -> u64 {
 priv fn feed_advance_str_payload(mut p: Parser, data: [u8], start: u64, n: u64) -> u64 {
     let capture = feed_str_capture(p)
     if capture is .StepOne { return start }
-    let is_tmux = (p.state is .DcsPassthrough) && (p.dcs_kind is .TmuxControl)
     let i = start
     while i < n {
         let e = scan_string_payload(data, i, n)
@@ -1122,7 +813,6 @@ priv fn feed_advance_str_payload(mut p: Parser, data: [u8], start: u64, n: u64) 
         if e >= n { return n }
         let stop = data[e]
         if stop == 0x1B || stop == 0x18 || stop == 0x1A { return e }
-        if is_tmux && (stop == 0x0A || stop == 0x09 || stop == 0x0D) { return e }
         i = e + 1
     }
     n
@@ -2031,7 +1721,7 @@ priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
     let n: u64 = data.len()
     let i: u64 = start
     while i < n {
-        if !(p.state is .Ground) || p.utf8_need != 0u8 || modes.insert_mode || modes.left_right_margin || s.has_single_shift() || s.active_is_dec_graphics() || s.has_double_width || sink.glyphs.len() > 0u64 {
+        if !(p.state is .Ground) || p.utf8_need != 0u8 || modes.insert_mode || modes.left_right_margin || s.has_single_shift() || s.active_is_dec_graphics() || s.has_double_width {
             i = feed_advance_str_payload(mut p, data, i, n)
             if i >= n { return n }
             feed_one_byte(mut s, mut modes, mut p, mut sink, mut palette, pixel_size, data[i])
@@ -2184,22 +1874,7 @@ priv fn advance_osc_string(mut s: Screen, modes: Modes, mut p: Parser, mut sink:
     i
 }
 
-priv fn term_prune_kitty_evicted(mut t: Terminal) {
-    if t.sink.kitty.placement_count() > 0u64 && t.primary.evicted_rows != t.sink.kitty_last_pruned {
-        t.sink.kitty.prune_before_abs_row(t.primary.evicted_rows)
-        t.sink.kitty_last_pruned = t.primary.evicted_rows
-    }
-}
-
-priv fn term_fail_pending_kitty_unsupported(mut t: Terminal) {
-    let unsupported: Result<Vec<u8>, KittyTransferError> = .Err(.Unsupported)
-    term_complete_kitty_transfer(mut t, move unsupported)
-}
-
 priv fn term_feed(mut t: Terminal, data: [u8]) {
-    if t.sink.kitty_pending_transfer is .Some(_) {
-        term_fail_pending_kitty_unsupported(mut t)
-    }
     let n: u64 = data.len()
     let i: u64 = 0u64
     while i < n {
@@ -2227,27 +1902,4 @@ priv fn term_feed(mut t: Terminal, data: [u8]) {
             term_flush_action(mut t)
         }
     }
-    term_prune_kitty_evicted(mut t)
-}
-
-priv fn term_complete_kitty_transfer(mut t: Terminal, move payload: Result<Vec<u8>, KittyTransferError>) {
-    t.sink.kitty_pending_request = .None
-    let pending: KgPendingTransfer = match std.mem.replace<Option<KgPendingTransfer>>(mut t.sink.kitty_pending_transfer, .None) {
-        .Some(p) => p,
-        .None => return,
-    }
-    let res: KittyExecResult = kg_complete_external(mut t.sink.kitty, pending, move payload)
-    match t.modes.screen {
-        .Alternate => {
-            let before: u64 = t.alt.generation
-            feed_apply_kitty_result(mut t.alt, t.modes, mut t.sink, move res)
-            t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.alt.generation, before))
-        },
-        .Primary => {
-            let before: u64 = t.primary.generation
-            feed_apply_kitty_result(mut t.primary, t.modes, mut t.sink, move res)
-            t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.primary.generation, before))
-        },
-    }
-    term_prune_kitty_evicted(mut t)
 }
