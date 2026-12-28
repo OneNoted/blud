@@ -7,7 +7,6 @@ pub enum Event {
     Lift
     Out
     Wheel { dx: f32, dy: f32, x: f32, y: f32, precise: bool, zoom: bool, aside: bool }
-    Rest(u64)
     Back
     Wake
     Writes(bool)
@@ -53,7 +52,12 @@ struct Card {
 struct Sample { t: u64, x: f32, y: f32 }
 
 @derive(Copy)
-struct Roll { sheet: u64, at: ui.motion.Track, slack: bool = false, was: Option<f32> = .None }
+struct Roll { sheet: u64, at: ui.motion.Track, slack: bool = false, was: Option<f32> = .None, down: bool = true }
+
+fn Roll.sits(r: Roll, now: u64) -> f32 {
+    let x = r.at.sample(now).x
+    if r.down { std.num.min(x, r.at.target()) } else { std.num.max(x, r.at.target()) }
+}
 
 @derive(Copy, Eq)
 enum Hand { None, Tap, Hot(u64) }
@@ -88,8 +92,6 @@ pub struct Scene {
     pub framed: bool = false
     pub behind: bool = false
     pub misses: u64 = 0
-    pub lull: u64 = 0
-    pub count: u64 = 0
     pub hushed: bool = false
     pub keeps: ui.Id = ui.Id.none()
     pub last: u64 = 0
@@ -110,6 +112,7 @@ pub struct Scene {
     hand: Hand = .None
     path: Vec<Sample> = []
     wheel_on: u64 = 0
+    wheel_at: u64 = 0
     trace: ui.Picture = ui.Picture.new()
     paper: ui.Picture = ui.Picture.new()
     struck: Vec<Struck> = []
@@ -119,8 +122,6 @@ pub struct Scene {
     told: str = ""
 }
 
-const RECENT: u64 = 70_000_000
-const COAST: ui.motion.Spring = ui.motion.Spring { duration: 1.508, bounce: 0.0 }
 const FOLLOW: ui.motion.Spring = ui.motion.Spring { duration: 0.22, bounce: 0.0 }
 
 pub fn Scene.time(c: Scene, ns: u64) -> u64 { ns / std.num.max(c.slow, 1) }
@@ -128,22 +129,6 @@ pub fn Scene.time(c: Scene, ns: u64) -> u64 { ns / std.num.max(c.slow, 1) }
 priv fn Scene.track(mut c: Scene, x: f32, y: f32) {
     if c.path.len() >= 24 { let _ = c.path.try_remove(0) }
     c.path.push(Sample { t: c.now, x, y })
-}
-
-priv fn Scene.speed(c: Scene) -> (f32, f32) {
-    if c.path.len() < 2 { return (0.0, 0.0) }
-    let end = c.path[c.path.len() - 1]
-    if c.now > end.t + RECENT { return (0.0, 0.0) }
-    let first = end
-    for p in c.path {
-        if p.t + RECENT >= end.t {
-            first = p
-            break
-        }
-    }
-    let span = (end.t - first.t).to_f32() / 1_000_000_000.0
-    if span < 0.004 { return (0.0, 0.0) }
-    ((end.x - first.x) / span, (end.y - first.y) / span)
 }
 
 fn Scene.roll(c: Scene, sheet: u64) -> Option<u64> { c.rolls.find_index { r => r.sheet == sheet } }
@@ -262,16 +247,9 @@ pub fn State.scene_event(mut s: State, e: blud.scene.Event) {
             s.scene.point = .None
             if s.scene.hand is .None { s.hover(-1.0, -1.0) }
         }
-        .Wheel { dx, dy, x, y, precise, zoom, aside } => {
+        .Wheel { dx, dy, x, y, zoom, aside, .. } => {
             if s.desk.free && blud.canvas.wheel(mut s, e) { return }
-            s.wheel(dx, dy, x, y, precise, zoom, aside)
-        }
-        .Rest(n) => {
-            s.scene.lull = 0
-            if n != s.scene.count || !(s.scene.hand is .None) { return }
-            let v = s.scene.speed()
-            s.scene.path = []
-            if s.scene.wheel_on != 0 { s.fling(s.scene.wheel_on, 0.0 - v.1) }
+            if !zoom && !aside { s.wheel(dx, dy, x, y) }
         }
         .Back => s.calls.push(.Back)
         .Wake => {}
@@ -319,38 +297,25 @@ priv fn State.lift(mut s: State) {
     }
 }
 
-priv fn State.wheel(mut s: State, dx: f32, dy: f32, x: f32, y: f32, precise: bool, zoom: bool, aside: bool) {
+priv fn State.wheel(mut s: State, dx: f32, dy: f32, x: f32, y: f32) {
     let now = s.scene.now
-    if zoom || aside || dy.abs() <= dx.abs() { return }
-    if blud.lanes.wheel(mut s, x, y, dy, precise) { return }
+    if dy.abs() <= dx.abs() { return }
+    if blud.lanes.wheel(mut s, x, y, dy) { return }
     let .Some(h) = s.scene.world.hit(x, y, now) else { return }
     if !(h.part is .Body) { return }
-    if s.scene.wheel_on != h.id || s.scene.path.is_empty() || s.scene.path[s.scene.path.len() - 1].t + RECENT_WHEEL < now {
-        s.scene.path = []
-        s.scene.wheel_on = h.id
-    }
-    let last = if s.scene.path.is_empty() { (0.0f32, 0.0f32) } else { (s.scene.path[s.scene.path.len() - 1].x, s.scene.path[s.scene.path.len() - 1].y) }
-    let hands_off = s.scene.hand is .None
-    if hands_off { s.scene.track(last.0 - dx, last.1 - dy) }
-    s.scroll_sheet(s.scene.wheel_on, dy, precise)
-    if !precise {
-        if hands_off { s.scene.path = [] }
-        return
-    }
-    s.scene.count += 1
-    s.scene.lull = now + LULL_WHEEL
+    if !s.rolling_sheet() || s.scene.world.find(s.scene.wheel_on) is .None { s.scene.wheel_on = h.id }
+    s.scene.wheel_at = now
+    s.scroll_sheet(s.scene.wheel_on, dy)
 }
 
-const NOTCH: f32 = 3.5
+const STEP: f32 = 0.4
 const RECENT_WHEEL: u64 = 140_000_000
-const LULL_WHEEL: u64 = 46_000_000
-const GLIDE_DECAY: f32 = 0.24
+const BETWEEN: u64 = 50_000_000
 
 pub fn State.sheets_move(s: State) -> bool { s.panes.drag is .Some(_) || s.slips() }
 
 pub fn State.rolling_sheet(s: State) -> bool {
-    if s.scene.path.is_empty() || s.scene.wheel_on == 0 { return false }
-    s.scene.path[s.scene.path.len() - 1].t + RECENT_WHEEL >= s.scene.now
+    s.scene.wheel_on != 0 && s.scene.wheel_at > 0 && s.scene.wheel_at + RECENT_WHEEL >= s.scene.now
 }
 
 pub fn State.shown_at(s: State, i: u64) -> f32 {
@@ -360,7 +325,7 @@ pub fn State.shown_at(s: State, i: u64) -> f32 {
 
 priv fn State.rolled_to(s: State, i: u64) -> f32 {
     let f = s.tiles[i].flow
-    if s.scene.roll(s.tiles[i].id) is .Some(r) && s.scene.rolls[r].at.is_active(s.scene.now) { return s.scene.rolls[r].at.sample(s.scene.now).x + (if s.scene.rolls[r].slack { f.offset } else { 0.0 }) }
+    if s.scene.roll(s.tiles[i].id) is .Some(r) && s.scene.rolls[r].at.is_active(s.scene.now) { return s.scene.rolls[r].sits(s.scene.now) + (if s.scene.rolls[r].slack { f.offset } else { 0.0 }) }
     f.offset
 }
 
@@ -373,7 +338,7 @@ pub fn State.carry_place(mut s: State, i: u64) {
     if s.scene.rolls[r].slack || !s.scene.rolls[r].at.is_active(s.scene.now) { return }
     let at = s.scene.rolls[r].at.sample(s.scene.now)
     let to = s.scene.rolls[r].at.target() + by
-    s.scene.rolls[r].at.start_from(ui.motion.Pose { x: at.x + by, v: at.v }, to, .Spring(blud.scene.COAST), s.scene.now, 0.05)
+    s.scene.rolls[r].at.start_from(ui.motion.Pose { x: at.x + by, v: at.v }, to, .Spring(blud.world.GLIDE), s.scene.now, STEP)
 }
 
 pub fn State.halt(mut s: State, i: u64) {
@@ -399,8 +364,8 @@ pub fn State.roll_to(mut s: State, i: u64, to: f32, by: ui.motion.Spring) {
     s.carry_place(i)
     if s.scene.world.calm || (s.tiles[i].flow.offset - from).abs() > room * 2.5 { return }
     let t = ui.motion.Track.rest(from)
-    t.start_from(ui.motion.Pose { x: from, v }, s.tiles[i].flow.offset, .Spring(by), s.scene.now, 0.05)
-    s.scene.rolls.push(blud.scene.Roll { sheet: id, at: t })
+    t.start_from(ui.motion.Pose { x: from, v }, s.tiles[i].flow.offset, .Spring(by), s.scene.now, STEP)
+    s.scene.rolls.push(blud.scene.Roll { sheet: id, at: t, down: from <= s.tiles[i].flow.offset })
 }
 
 pub fn State.rise(mut s: State, i: u64, from: f32, to: f32) {
@@ -431,8 +396,8 @@ pub fn State.follow_down(mut s: State, i: u64, from: f32, to: f32) {
     let v: f32 = if s.scene.roll(id) is .Some(r) { s.scene.rolls[r].at.sample(s.scene.now).v } else { 0.0 }
     if s.scene.roll(id) is .Some(r) { let _ = s.scene.rolls.try_remove(r) }
     let t = ui.motion.Track.rest(from)
-    t.start_from(ui.motion.Pose { x: from - to, v }, 0.0, .Spring(blud.scene.FOLLOW), s.scene.now, 0.05)
-    s.scene.rolls.push(blud.scene.Roll { sheet: id, at: t, slack: true, was: .Some(from) })
+    t.start_from(ui.motion.Pose { x: from - to, v }, 0.0, .Spring(blud.scene.FOLLOW), s.scene.now, STEP)
+    s.scene.rolls.push(blud.scene.Roll { sheet: id, at: t, slack: true, was: .Some(from), down: from <= to })
 }
 
 pub fn State.aimed_from(s: State, i: u64) -> Option<f32> { if s.scene.roll(s.tiles[i].id) is .Some(r) { s.scene.rolls[r].was } else { .None } }
@@ -442,39 +407,17 @@ pub fn State.take_aim(mut s: State, i: u64) {
     let .Some(was) = s.scene.rolls[r].was else { return }
     s.scene.rolls[r].was = .None
     let v = s.scene.rolls[r].at.sample(s.scene.now).v
-    s.scene.rolls[r].at.start_from(ui.motion.Pose { x: was - s.tiles[i].flow.offset, v }, 0.0, .Spring(blud.scene.FOLLOW), s.scene.now, 0.05)
+    s.scene.rolls[r].down = was <= s.tiles[i].flow.offset
+    s.scene.rolls[r].at.start_from(ui.motion.Pose { x: was - s.tiles[i].flow.offset, v }, 0.0, .Spring(blud.scene.FOLLOW), s.scene.now, STEP)
 }
 
-priv fn State.scroll_sheet(mut s: State, id: u64, by: f32, precise: bool) {
-    if blud.changes.at(s, id) is .Some(k) { return s.slide_changes(k, by, precise) }
+priv fn State.scroll_sheet(mut s: State, id: u64, by: f32) {
+    if blud.changes.at(s, id) is .Some(k) { return s.slide_changes(k, by) }
     let i = s.tile_at(id) ?? return
-    if !precise {
-        s.roll_to(i, s.tiles[i].flow.offset + by * NOTCH, blud.world.GLIDE)
-        s.rolled(id)
-        return s.reach_back(i)
-    }
     s.halt(i)
     s.tiles[i].roll(by, true)
     s.rolled(id)
     s.reach_back(i)
-}
-
-priv fn State.fling(mut s: State, id: u64, v: f32) {
-    if blud.changes.at(s, id) is .Some(k) { return s.fling_changes(k, v) }
-    let i = s.tile_at(id) ?? return
-    let speed = v + (if s.scene.roll(id) is .Some(r) { s.scene.rolls[r].at.sample(s.scene.now).v } else { 0.0 })
-    s.halt(i)
-    s.carry_place(i)
-    let from = s.tiles[i].flow.offset
-    s.tiles[i].roll((from + speed * GLIDE_DECAY).round() - from, true)
-    from += s.tiles[i].flow.slip
-    s.carry_place(i)
-    s.rolled(id)
-    s.reach_back(i)
-    if s.scene.world.calm { return }
-    let t = ui.motion.Track.rest(from)
-    t.start_from(ui.motion.Pose { x: from, v: speed }, s.tiles[i].flow.offset, .Spring(blud.scene.COAST), s.scene.now, 0.05)
-    s.scene.rolls.push(blud.scene.Roll { sheet: id, at: t })
 }
 
 pub fn State.sheets_until(s: State) -> u64 {
@@ -483,7 +426,7 @@ pub fn State.sheets_until(s: State) -> u64 {
 }
 
 pub fn State.until(s: State) -> u64 {
-    let end = s.scene.slip.end_ns()
+    let end = std.num.max(s.scene.slip.end_ns(), if s.scene.wheel_at > 0 { s.scene.wheel_at + BETWEEN } else { 0 })
     for r in s.scene.rolls { end = std.num.max(end, r.at.end_ns() + 60_000_000) }
     for t in [s.alive_until(), s.bars_until(), s.sheets_until(), blud.lanes.until(s), blud.shared.until(s), s.scene.plays_until(), if s.scene.page.end_ns() == 0 { 0 } else { s.scene.page.end_ns() + 30_000_000 }] { end = std.num.max(end, t) }
     end

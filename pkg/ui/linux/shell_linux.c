@@ -491,6 +491,28 @@ UI_LINUX_INTERNAL void ui_linux_push(LinuxShell *s, HostEvent ev) {
     push(s, ev);
 }
 
+static void push_scroll(LinuxShell *s, uint32_t mods, int32_t a, int32_t b) {
+    uint64_t now = mono_ns();
+    if (a != 0) push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods, .a = a, .t_ns = now });
+    if (b != 0) push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods, .b = b, .t_ns = now });
+}
+
+UI_LINUX_INTERNAL void step_scroll(LinuxShell *s, uint64_t now) {
+    int32_t a, b;
+    uint32_t mods = s->flow.mods | UI_WHEEL_PRECISE;
+    if (flow_step(&s->flow, now, &a, &b)) push_scroll(s, mods, a, b);
+    s->flow_next_ns = now + TICK_NS;
+}
+
+UI_LINUX_INTERNAL void turn_wheel(LinuxShell *s, uint32_t mods, double dx, double dy) {
+    if ((mods & MOD_PRIMARY) != 0u) {
+        flow_stop(&s->flow);
+        push_scroll(s, mods, clamp_fp16(dx * 36.0), clamp_fp16(dy * 36.0));
+    } else {
+        flow_turn(&s->flow, mono_ns(), dx * 15.0 * FLOW_NOTCH, dy * 15.0 * FLOW_NOTCH, mods);
+    }
+}
+
 UI_LINUX_INTERNAL void ui_linux_request_repaint(LinuxShell *s) {
     if (!s) return;
     bool wake = false;
@@ -1053,6 +1075,7 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
     }
 
     int ready = poll(fds, n, timeout);
+    for (nfds_t i = 1; ready > 0 && i < n; i++) if (fds[i].revents) s->stirred = true;
     if (host) {
         pthread_mutex_lock(&g_fd_mu);
         s->fd_waiting = false;
@@ -1193,26 +1216,35 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
     return ok ? 1u : 0u;
 }
 
+static uint64_t frame_time(LinuxShell *s, uint64_t now) {
+    uint64_t since = now - s->shown_ns, at = now;
+    if (s->beat_ns != 0uLL && since < s->beat_ns * 4u) at = s->shown_ns + (s->frame_cb ? s->beat_ns : since / s->beat_ns * s->beat_ns);
+    if (at > s->frame_ns || s->frame_ns > now + 50000000uLL) s->frame_ns = at;
+    return s->frame_ns;
+}
+
+static bool pointer_only_locked(const LinuxShell *s) {
+    uint32_t n = 0u;
+    for (uint32_t i = s->head; i != s->tail; i = (i + 1u) % INBOX_CAP, n++) if (s->inbox[i].kind != EV_MOVE && s->inbox[i].kind != EV_SCROLL) return false;
+    return n > 0u && n < INBOX_CAP / 4u;
+}
+
+static bool between_frames(const LinuxShell *s, uint64_t now) {
+    return s->kind == UI_SURFACE_WAYLAND && s->frame_cb && !s->frame_skipped && now < s->sent_ns + WL_FRAME_WAIT_NS;
+}
+
+static uint64_t flow_due_ns(const LinuxShell *s) {
+    return s->frame_cb ? s->flow_next_ns + WL_FRAME_WAIT_NS : s->flow_next_ns;
+}
+
 static uint64_t tick_due_ns(const LinuxShell *s) {
     bool shown = s->calm || s->kind != UI_SURFACE_WAYLAND || !s->frame_cb;
     return shown ? s->next_tick_ns : s->next_tick_ns + WL_FRAME_WAIT_NS;
 }
 
-uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
-    BORROW_SHELL(s, host);
-    if (!s || !ev_buf || ev_cap == 0) return 0;
-    if (s->kind == UI_SURFACE_HEADLESS) {
-        pthread_mutex_lock(&s->mu);
-        bool custom = s->custom_headless;
-        bool empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
-        pthread_mutex_unlock(&s->mu);
-        if (!custom) return headless_next_event(s, ev_buf);
-        if (ui_shell_core_is_closing(&s->core)) return 0;
-        int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
-        (void)ui_linux_poll_fds(s, host, NULL, empty ? timeout : 0);
-        return drain_events(s, host, ev_buf, ev_cap);
-    }
-    if (ui_shell_core_is_closing(&s->core)) return 0;
+static uint64_t poll_once(LinuxShell *s, uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
+    s->heard = s->hushed = 0u;
+    s->stirred = false;
     if (!s->dead && s->kind == UI_SURFACE_XCB) {
         pump_x11(s);
         if (xcb_connection_has_error(s->xcb)) shell_die(s);
@@ -1221,7 +1253,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     uint64_t now = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
-    bool inbox_empty = s->head == s->tail && !s->quit_pending;
+    bool inbox_empty = (s->head == s->tail || (between_frames(s, now) && pointer_only_locked(s))) && !s->quit_pending;
     bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
@@ -1237,6 +1269,14 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         }
         if (s->rep_active) {
             int t = ms_until(s->rep_next_ns, now);
+            if (t < timeout) timeout = t;
+        }
+        if (flow_busy(&s->flow)) {
+            int t = ms_until(flow_due_ns(s), now);
+            if (t < timeout) timeout = t;
+        }
+        if (s->awaited) {
+            int t = ms_until(s->sent_ns + WL_FRAME_WAIT_NS, now);
             if (t < timeout) timeout = t;
         }
         if (s->dead) {
@@ -1268,11 +1308,39 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
             s->rep_next_ns = now + 1000000000uLL / (uint64_t)s->rep_rate;
         }
     }
+    if (!s->dead && flow_busy(&s->flow) && now >= flow_due_ns(s)) step_scroll(s, now);
     if (drive_ticks && now >= tick_due_ns(s)) {
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + (s->calm ? CALM_TICK_NS : TICK_NS);
     }
+    pthread_mutex_lock(&s->mu);
+    bool waits = between_frames(s, now) && pointer_only_locked(s) && !s->quit_pending && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
+    pthread_mutex_unlock(&s->mu);
+    if (waits && !s->stirred) return 0;
     return drain_events(s, host, ev_buf, ev_cap);
+}
+
+uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
+    BORROW_SHELL(s, host);
+    if (!s || !ev_buf || ev_cap == 0) return 0;
+    if (s->kind == UI_SURFACE_HEADLESS) {
+        pthread_mutex_lock(&s->mu);
+        bool custom = s->custom_headless;
+        bool empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
+        pthread_mutex_unlock(&s->mu);
+        if (!custom) return headless_next_event(s, ev_buf);
+        if (ui_shell_core_is_closing(&s->core)) return 0;
+        int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
+        (void)ui_linux_poll_fds(s, host, NULL, empty ? timeout : 0);
+        return drain_events(s, host, ev_buf, ev_cap);
+    }
+    uint64_t until = mono_ns() + (wait_ms > 2000u ? 2000u : wait_ms) * 1000000uLL, n = 0;
+    for (;;) {
+        if (ui_shell_core_is_closing(&s->core)) return 0;
+        uint64_t now = mono_ns();
+        n = poll_once(s, host, until > now ? (until - now + 999999uLL) / 1000000uLL : 0u, ev_buf, ev_cap);
+        if (n > 0u || s->kind != UI_SURFACE_WAYLAND || s->dead || s->stirred || s->heard != s->hushed || mono_ns() >= until) return n;
+    }
 }
 
 // Lower `IconRun` entries into centered `TextRun`s (face 0) reusing per-shell scratch buffers.
@@ -2305,6 +2373,26 @@ uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len
 uint64_t blood_ui_haptic(uint64_t host, uint64_t kind) { (void)host; (void)kind; return 0u; }
 uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (void)host; (void)hidden; return 0u; }
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 0u; }
+uint64_t blood_ui_scroll_at_once(uint64_t host, uint64_t on) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    s->flow.at_once = on != 0uLL;
+    return 1uLL;
+}
+
+uint64_t blood_ui_frame_busy(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead) return 0uLL;
+    s->awaited = between_frames(s, mono_ns());
+    return s->awaited ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_frame_ns(uint64_t host) {
+    uint64_t now = mono_ns();
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? frame_time(s, now) : now;
+}
+
 uint64_t blood_ui_suspended(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0;
@@ -2607,6 +2695,9 @@ uint64_t blood_linux_close(uint64_t host) {
 uint64_t blood_ui_capabilities(void) { return 0uLL; }
 uint64_t blood_ui_clipboard_beside(uint64_t host, uint64_t kind, const uint8_t *bytes, uint64_t len) { (void)host; (void)kind; (void)bytes; (void)len; return 0uLL; }
 uint64_t blood_ui_suspended(uint64_t host) { (void)host; return 0uLL; }
+uint64_t blood_ui_frame_ns(uint64_t host) { (void)host; return 0uLL; }
+uint64_t blood_ui_frame_busy(uint64_t host) { (void)host; return 0uLL; }
+uint64_t blood_ui_scroll_at_once(uint64_t host, uint64_t on) { (void)host; (void)on; return 0uLL; }
 uint64_t blood_ui_now_ns(void) { return 0uLL; }
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
     return blood_linux_open_kind(w, h, title, title_len, kind);

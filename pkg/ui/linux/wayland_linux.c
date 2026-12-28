@@ -597,6 +597,7 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_sur
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
+    push_point(s, EV_MOVE, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
 }
 // Nothing is under a pointer that has left: the scene sees it move outside the window. As on macOS,
 // not while the button is down, when the move would drag what it holds there.
@@ -604,6 +605,9 @@ static void pointer_left(LinuxShell *s) {
     bool dragging = s->ptr_down;
     s->ptr_inside = false;
     s->ptr_down = false;
+    s->axis_x = s->axis_y = 0.0;
+    s->axis_fine = s->axis_lift = s->axis_any = false;
+    flow_stop(&s->flow);
     if (!dragging) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), -1.0, -1.0);
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
@@ -616,8 +620,14 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
     (void)p; (void)t;
     LinuxShell *s = d;
     double us = (double)ui_scale_of(s);
-    s->ptr_x = wl_fixed_to_double(x) / us;
-    s->ptr_y = wl_fixed_to_double(y) / us;
+    double nx = wl_fixed_to_double(x) / us, ny = wl_fixed_to_double(y) / us;
+    s->hushed++;
+    if (s->flow.coasting) {
+        s->flow_moved += hypot(nx - s->ptr_x, ny - s->ptr_y);
+        if (s->flow_moved > 12.0) flow_stop(&s->flow);
+    }
+    s->ptr_x = nx;
+    s->ptr_y = ny;
     push_point(s, EV_MOVE, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
 }
 // A press and a release carry the point they happened at, so the host can tell a click from a drag.
@@ -626,26 +636,53 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     LinuxShell *s = d;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
     bool down = state == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (down) flow_stop(&s->flow);
     if (button == 0x110u) s->ptr_down = down;
     if (button >= 0x110u && button <= 0x112u) {
         push_point(s, down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | ((button - 0x110u) << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
     }
 }
-// Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
-static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
-    (void)p; (void)t;
+static void ptr_frame(void *d, struct wl_pointer *p) {
+    (void)p;
     LinuxShell *s = d;
-    int32_t delta = clamp_fp16(-wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4));
-    bool side = axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
-    uint32_t mods = xkb_mods(s->xkb_st) | (s->axis_fine ? UI_WHEEL_PRECISE : 0u);
-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods, .a = side ? delta : 0, .b = side ? 0 : delta, .t_ns = mono_ns() });
+    s->hushed++;
+    double dx = -s->axis_x, dy = -s->axis_y;
+    bool fine = s->axis_fine, any = s->axis_any, lift = s->axis_lift;
+    s->axis_x = s->axis_y = 0.0;
+    s->axis_fine = s->axis_any = s->axis_lift = false;
+    if (!any && !lift) return;
+    uint32_t mods = xkb_mods(s->xkb_st);
+    if (any && !fine) {
+        turn_wheel(s, mods, dx / 15.0, dy / 15.0);
+        return;
+    }
+    uint64_t now = mono_ns();
+    if (dx != 0.0 || dy != 0.0) flow_feed(&s->flow, s->axis_ms, now, dx, dy, mods);
+    if (!lift) return;
+    flow_lift(&s->flow, s->axis_ms, now, (s->flow.mods & MOD_PRIMARY) == 0u);
+    s->flow_moved = 0.0;
 }
-static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
+    LinuxShell *s = d;
+    s->hushed++;
+    s->axis_ms = t;
+    s->axis_any = true;
+    if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) s->axis_x += wl_fixed_to_double(v);
+    else s->axis_y += wl_fixed_to_double(v);
+    if (s->wl_seat_ver < 5u) ptr_frame(d, p);
+}
 static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
     (void)p;
+    ((LinuxShell *)d)->hushed++;
     ((LinuxShell *)d)->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
 }
-static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) { (void)d; (void)p; (void)t; (void)axis; }
+static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) {
+    (void)p; (void)axis;
+    LinuxShell *s = d;
+    s->hushed++;
+    s->axis_ms = t;
+    s->axis_lift = true;
+}
 static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)d; (void)p; (void)axis; (void)v; }
 static const struct wl_pointer_listener ptr_l = {
     .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,
@@ -668,7 +705,19 @@ static void pinch_update(void *d, struct zwp_pointer_gesture_pinch_v1 *g, uint32
 static void pinch_end(void *d, struct zwp_pointer_gesture_pinch_v1 *g, uint32_t ser, uint32_t t, int32_t off) { (void)d; (void)g; (void)ser; (void)t; (void)off; }
 static const struct zwp_pointer_gesture_pinch_v1_listener pinch_l = { .begin = pinch_begin, .update = pinch_update, .end = pinch_end };
 
+static void hold_begin(void *d, struct zwp_pointer_gesture_hold_v1 *g, uint32_t ser, uint32_t t, struct wl_surface *sf, uint32_t fingers) {
+    (void)g; (void)ser; (void)t; (void)sf; (void)fingers;
+    LinuxShell *s = d;
+    if (s->flow.coasting) flow_stop(&s->flow);
+}
+static void hold_end(void *d, struct zwp_pointer_gesture_hold_v1 *g, uint32_t ser, uint32_t t, int32_t off) { (void)d; (void)g; (void)ser; (void)t; (void)off; }
+static const struct zwp_pointer_gesture_hold_v1_listener hold_l = { .begin = hold_begin, .end = hold_end };
+
 static void hear_pinch(LinuxShell *s) {
+    if (s->gestures && s->wl_ptr && !s->hold && zwp_pointer_gestures_v1_get_version(s->gestures) >= 3u) {
+        s->hold = zwp_pointer_gestures_v1_get_hold_gesture(s->gestures, s->wl_ptr);
+        if (s->hold) zwp_pointer_gesture_hold_v1_add_listener(s->hold, &hold_l, s);
+    }
     if (!s->gestures || !s->wl_ptr || s->pinch) return;
     s->pinch = zwp_pointer_gestures_v1_get_pinch_gesture(s->gestures, s->wl_ptr);
     if (s->pinch) zwp_pointer_gesture_pinch_v1_add_listener(s->pinch, &pinch_l, s);
@@ -687,6 +736,7 @@ static void release_wl_pointer(LinuxShell *s) {
     if (s->ptr_inside) pointer_left(s);
     if (s->cur_dev) { wp_cursor_shape_device_v1_destroy(s->cur_dev); s->cur_dev = NULL; }
     if (s->pinch) { zwp_pointer_gesture_pinch_v1_destroy(s->pinch); s->pinch = NULL; }
+    if (s->hold) { zwp_pointer_gesture_hold_v1_destroy(s->hold); s->hold = NULL; }
     if (!s->wl_ptr) return;
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
     else wl_pointer_destroy(s->wl_ptr);
@@ -992,7 +1042,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cur_mgr) {
         s->cur_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
     } else if (strcmp(iface, zwp_pointer_gestures_v1_interface.name) == 0 && !s->gestures) {
-        s->gestures = wl_registry_bind(reg, name, &zwp_pointer_gestures_v1_interface, 1);
+        s->gestures = wl_registry_bind(reg, name, &zwp_pointer_gestures_v1_interface, ver < 3u ? ver : 3u);
         hear_pinch(s);
 #if UI_LINUX_HAS_TEXT_INPUT
     } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
@@ -1249,7 +1299,9 @@ UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, uint64_t host, int timeout) {
     // Read through prepare_read so no other reader of this display can lose an event.
     int spins = 0;
     while (wl_display_prepare_read(s->wl_dpy) != 0) {
-        if (wl_display_dispatch_pending(s->wl_dpy) < 0) return false;
+        int n = wl_display_dispatch_pending(s->wl_dpy);
+        if (n < 0) return false;
+        s->heard += (uint32_t)n;
         if (++spins > 32) return true;
     }
     short wl_events = POLLIN;
@@ -1273,7 +1325,9 @@ UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, uint64_t host, int timeout) {
 }
 
 UI_LINUX_INTERNAL void wayland_dispatch_pending(LinuxShell *s) {
-    if (wl_display_dispatch_pending(s->wl_dpy) < 0 || wl_display_get_error(s->wl_dpy) != 0) shell_die(s);
+    int n = wl_display_dispatch_pending(s->wl_dpy);
+    if (n > 0) s->heard += (uint32_t)n;
+    if (n < 0 || wl_display_get_error(s->wl_dpy) != 0) shell_die(s);
     else if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
 }
 
@@ -1282,7 +1336,16 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
     LinuxShell *s = d;
     wl_callback_destroy(cb);
     if (s->frame_cb == cb) s->frame_cb = NULL;
-    if (!s->calm) s->next_tick_ns = mono_ns();
+    uint64_t now = mono_ns();
+    uint64_t gap = now - s->shown_ns;
+    if (gap > 3000000uLL && gap < 50000000uLL) s->beat_ns = s->beat_ns == 0uLL || gap < s->beat_ns * 3u / 4u ? gap : gap > s->beat_ns * 5u / 4u ? s->beat_ns : (s->beat_ns * 7u + gap) / 8u;
+    s->shown_ns = now;
+    s->hushed++;
+    s->stirred = s->stirred || s->awaited;
+    s->awaited = false;
+    s->flow_next_ns = now;
+    if (flow_busy(&s->flow)) step_scroll(s, now);
+    if (!s->calm) s->next_tick_ns = now;
     if (!s->frame_skipped) return;
     s->frame_skipped = false;
     // The host counts a skipped frame as shown; only a resize makes it paint again.
@@ -1296,6 +1359,7 @@ UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
         WaylandRegistry *reg = wayland_registry(s);
         if (reg && reg->surface) layer_size(s, reg, false);
     }
+    s->sent_ns = mono_ns();
     s->frame_cb = wl_surface_frame(s->wl_surf);
     if (s->frame_cb) wl_callback_add_listener(s->frame_cb, &frame_l, s);
 }

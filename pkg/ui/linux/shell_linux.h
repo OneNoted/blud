@@ -17,6 +17,7 @@
 #endif
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
+#include "scroll_flow.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -195,6 +196,17 @@ typedef struct LinuxShell {
     bool                  acked_full; // the last acked configure was fullscreen
     double                ptr_x, ptr_y;
     bool                  axis_fine;
+    double                axis_x, axis_y;
+    uint32_t              axis_ms;
+    bool                  axis_lift, axis_any;
+    ScrollFlow            flow;
+    uint64_t              flow_next_ns;
+    double                flow_moved;
+    uint32_t              heard, hushed;
+    bool                  stirred;
+    uint64_t              sent_ns, shown_ns, beat_ns, frame_ns;
+    bool                  awaited;
+    struct zwp_pointer_gesture_hold_v1 *hold;
 
     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
     struct xkb_context   *xkb_ctx;
@@ -332,6 +344,8 @@ UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
 UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
+UI_LINUX_INTERNAL void     step_scroll(LinuxShell *s, uint64_t now);
+UI_LINUX_INTERNAL void     turn_wheel(LinuxShell *s, uint32_t mods, double dx, double dy);
 UI_LINUX_INTERNAL bool     wayland_unseen(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);

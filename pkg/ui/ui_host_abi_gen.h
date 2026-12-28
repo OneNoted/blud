@@ -114,6 +114,7 @@ _Static_assert(sizeof(size_t) == sizeof(uint64_t), "WindowHost slice lengths req
 
 extern uint64_t blood_ui_capabilities(void);
 extern uint64_t blood_ui_now_ns(void);
+extern uint64_t blood_ui_frame_busy(uint64_t host);
 extern uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title_ptr, uint64_t title_len, uint64_t kind);
 extern uint64_t blood_ui_close(uint64_t host);
 extern uint64_t blood_ui_adopt(uint64_t host);
