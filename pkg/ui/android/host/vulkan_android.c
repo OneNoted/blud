@@ -1,30 +1,4 @@
 #ifdef __ANDROID__
-// C23 Vulkan 1.1 `VK_KHR_android_surface` renderer for `ui.android`.
-//
-// Loads `libvulkan.so` lazily on `create` (no link-time `-lvulkan` or Vulkan prototypes),
-// unpacks geometry records via portable IEEE-754 binary16 decoding (avoiding
-// soft-float `__gnu_h2f_ieee` on API 28 and GPU float16 extensions) into 144-byte
-// per-instance `VkQuadGpu` vertices, and draws them with embedded Vulkan 1.1 SPIR-V.
-//
-// Synchronisation contract:
-// - `BLOOD_VK_FRAMES` (2) frame slots each own a command pool, primary command buffer,
-//   `image_available` semaphore, signaled-on-create `in_flight` fence, unsignaled
-//   `acquire_fence` (paired with `vkAcquireNextImageKHR` so recovery/teardown never
-//   destroy `image_available` while an async acquire signal is pending), and persistently
-//   mapped host-visible/coherent vertex buffer.
-// - Scratch partitioning, vertex buffer growth, and scene upload happen after
-//   `vkWaitForFences(in_flight)` and before `vkAcquireNextImageKHR`, so OOM never strands
-//   an acquired image or semaphore.
-// - `in_flight` is reset only immediately before `vkQueueSubmit`, after command recording
-//   succeeds; `OUT_OF_DATE` or timeout on acquire leaves the fence signaled.
-// - Every `vkCreate*` / `vkAllocate*` writes into a local temporary handle and publishes
-//   into renderer state only on `VK_SUCCESS`, because Vulkan leaves out-handles undefined
-//   on error.
-// - `VK_ERROR_DEVICE_LOST` (or a failed `vkDeviceWaitIdle` during mid-flight recovery) is
-//   latched terminally so subsequent `present` calls return 0 without incrementing
-//   `dropped_frames` or rescheduling vsync retries.
-// - `BLOOD_VK_MAX_TEXT_PREPARE_FAILS` (3) consecutive non-`DEVICE_LOST` `blood_vk_text_prepare` failures latch `text_disabled` and fall through to geometry-only rendering without incrementing `dropped_frames` on or after the degrading frame; any successful `blood_vk_text_prepare` emitting `total_quads > 0` resets the counter.
-// - `window` is retained by the host across `create..destroy` per `android_renderer.h`.
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -228,8 +202,6 @@ static JavaVM *vk_copy_jvm(void) {
     return vm;
 }
 
-// Always assigns every resolving entry (no early return) so destroy pointers stay
-// populated even if an unrelated entrypoint fails to resolve.
 #define BLOOD_VK_LOAD_ONE(s)                                                    \
     do {                                                                        \
         _Static_assert(sizeof(r->vk.s) == sizeof(PFN_vkVoidFunction), "pfn");   \
@@ -254,8 +226,6 @@ static void vk_note_err(BloodAndroidRenderer *r, VkResult rc) {
     }
 }
 
-// Waits for every frame slot's pending acquire fence without resetting it (callers reset
-// before re-acquiring). Returns false and latches device_lost if any wait fails unexpectedly.
 static bool vk_wait_all_acquire_fences(BloodAndroidRenderer *r) {
     for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
         const BloodVkFrame *f = &r->frames[i];
@@ -299,8 +269,6 @@ static bool vk_pick_pre_transform(
     return false;
 }
 
-// Match the window size used for layout, even if currentExtent still reports the
-// previous size. A quarter-turn pre-transform swaps the buffer axes.
 static VkExtent2D vk_pick_extent(
     const VkSurfaceCapabilitiesKHR *caps, VkSurfaceTransformFlagBitsKHR transform,
     uint32_t width_px, uint32_t height_px) {
@@ -328,7 +296,6 @@ static uint64_t vk_elapsed_us(struct timespec t0, struct timespec t1) {
     return us == 0uLL ? 1uLL : us;
 }
 
-// Portable IEEE-754 binary16 -> binary32 bit unpack (no soft-float `__gnu_h2f_ieee`).
 static float blood_vk_f16_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16u;
     uint32_t exp = (uint32_t)(h >> 10u) & 0x1Fu;
@@ -375,7 +342,6 @@ static uint32_t vk_unpack_quads(
         memcpy(clip_radii, k_zero_radii, sizeof(clip_radii));
         if ((flags & UI_FLAG_CLIP_INDEX) != 0u) {
             uint32_t ci = flags >> 16u;
-            // Matches pkg/ui/gpu/abi.blood: all-zero means unclipped; (-1, -1, 0, 0) hides.
             if (clips != NULL && ci < fb_cn) {
                 memcpy(clip, &clips[ci].rect, sizeof(clip));
                 bool all_zero = (clip[0] == 0.0f && clip[1] == 0.0f && clip[2] == 0.0f && clip[3] == 0.0f);
@@ -403,8 +369,6 @@ static uint32_t vk_unpack_quads(
         vk_unpack_f16x4(g->fill, &q[i].fill);
         vk_unpack_f16x4(g->second_ink, &q[i].second_ink);
         vk_unpack_f16x4(g->shadow, &q[i].shadow);
-        // Custom desktop materials (kind >= 64) fall back to a solid quad.
-        // They must never select an internal geometry or pixel-buffer operation.
         g->meta[0] = q[i].kind < 64 ? q[i].kind : 0;
         g->meta[1] = flags;
         g->pad[0] = 0u;
@@ -430,7 +394,6 @@ static bool vk_load_global(BloodAndroidRenderer *r) {
     void *sym = dlsym(r->vk_lib, "vkGetInstanceProcAddr");
     if (sym == NULL) return false;
     memcpy(&r->vk.GetInstanceProcAddr, &sym, sizeof(sym));
-    // Per Vulkan 1.1 spec, a NULL `vkEnumerateInstanceVersion` indicates Vulkan 1.0.
     bool ok_ = true;
     PFN_vkGetInstanceProcAddr loader_ = r->vk.GetInstanceProcAddr;
     VkInstance handle_ = VK_NULL_HANDLE;
@@ -717,7 +680,6 @@ static bool vk_choose_alpha(VkCompositeAlphaFlagsKHR sup, VkCompositeAlphaFlagBi
     return false;
 }
 
-// Caller must ensure the device is idle (or lost) before calling.
 static void vk_destroy_swapchain(BloodAndroidRenderer *r) {
     for (uint32_t i = 0u; i < r->image_count; i++) {
         if (r->framebuffers && r->framebuffers[i] != VK_NULL_HANDLE) r->vk.DestroyFramebuffer(r->device, r->framebuffers[i], NULL);
@@ -755,7 +717,6 @@ static bool vk_ensure_pipeline(BloodAndroidRenderer *r, VkFormat view_fmt) {
     return true;
 }
 
-// Caller must destroy the swapchain first while the device is idle.
 static bool vk_recreate_surface(BloodAndroidRenderer *r) {
     if (r->surface != VK_NULL_HANDLE) {
         r->vk.DestroySurfaceKHR(r->instance, r->surface, NULL);
@@ -995,7 +956,6 @@ static bool vk_create_frames(BloodAndroidRenderer *r) {
     return true;
 }
 
-// The stable partitions reuse this allocation one geometry type at a time.
 static_assert(sizeof(TriInst) <= sizeof(QuadInst) && _Alignof(TriInst) <= _Alignof(QuadInst));
 static_assert(sizeof(ImageInst) <= sizeof(QuadInst) && _Alignof(ImageInst) <= _Alignof(QuadInst));
 static_assert(sizeof(StrokeInst) <= sizeof(QuadInst) && _Alignof(StrokeInst) <= _Alignof(QuadInst));
@@ -1187,8 +1147,6 @@ typedef struct VkDraws {
     uint32_t counts[DRAW_TYPES][BLOOD_VK_TEXT_BUCKETS];
 } VkDraws;
 
-// Additional kinds use the existing instance layout. Only the vertex shader
-// interprets rect as two vertices for triangles, or control points for strokes.
 enum { VK_TRI = 100, VK_IMAGE = 101, VK_STROKE = 102 };
 
 static void vk_set_clip(VkQuadGpu *g, const ClipRect *clips, uint32_t ix) {
@@ -1314,7 +1272,6 @@ static bool vk_record_frame(
     return true;
 }
 
-// Caller must have already observed f->acquire_fence signaled (WaitForFences == VK_SUCCESS).
 static bool vk_reset_acquire_fence(BloodAndroidRenderer *r, BloodVkFrame *f) {
     VkResult rc = r->vk.ResetFences(r->device, 1u, &f->acquire_fence);
     if (rc == VK_SUCCESS) return true;
@@ -1343,14 +1300,12 @@ static bool vk_recover_sync(BloodAndroidRenderer *r, BloodVkFrame *f, bool reset
             f->acquire_fence_pending = false;
             r->device_lost = true;
         } else {
-            // Async acquire signal may still be pending; leave image_available and acquire_fence intact.
             r->device_lost = true;
             return false;
         }
     }
     VkResult wait_rc = r->vk.DeviceWaitIdle(r->device);
     if (wait_rc != VK_SUCCESS && wait_rc != VK_ERROR_DEVICE_LOST) {
-        // In-flight sync objects may still be referenced by the device; leave them for teardown.
         r->device_lost = true;
         return false;
     }
@@ -1519,8 +1474,6 @@ static void blood_vk_resize(BloodAndroidRenderer *r, uint32_t w_px, uint32_t h_p
     if (r->text_pass != NULL && !r->text_disabled) blood_vk_text_set_scale(r->text_pass, scale);
 }
 
-// Use the same Unicode fallback as Linux. Rasterize at the current display scale
-// through Paint, so a density change invalidates symbols along with regular text.
 static bool vk_icon_run(BloodAndroidRenderer *r, const IconRun *ic, const uint8_t *bytes,
     uint64_t nb, uint32_t nc, TextRun *tr, const char **glyph) {
     uint8_t kind = ic->kind & UI_ICON_KIND_MASK;
@@ -1562,7 +1515,6 @@ static bool vk_icon_run(BloodAndroidRenderer *r, const IconRun *ic, const uint8_
 static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint32_t ni,
     const TextRun *runs, uint32_t nr, const uint8_t *bytes, uint64_t nb, const ClipRect *clips,
     uint32_t nc, BloodVkTextFramePrep *prep) {
-    // Leave caller text intact when there is no room for the icon prefix.
     if (!icons || !ni || !bytes || nb > 16u * 1024u * 1024u || (nr && !runs) ||
         nr >= BLOOD_ANDROID_ATLAS_MAX_RUNS) {
         return blood_vk_text_prepare(r->text_pass, r->frame_index, runs, nr, bytes, nb, clips, nc, prep);
@@ -1645,7 +1597,6 @@ static uint64_t blood_vk_present(
     if ((r->surface_lost || r->surface == VK_NULL_HANDLE || r->swapchain == VK_NULL_HANDLE || r->swapchain_dirty) &&
         !vk_recreate_swapchain(r)) goto drop;
 
-    // Partition, grow, and upload before acquiring so OOM never strands an acquired image or semaphore.
     uint32_t fb_cn = (clips == NULL) ? 0u : (nc > UI_CLIP_CAP ? UI_CLIP_CAP : nc);
     VkDraws draws = {0};
     nq = dst_cap;

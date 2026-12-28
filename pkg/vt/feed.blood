@@ -1,31 +1,15 @@
-// Kernel: emit_ascii_run scans printable-ASCII ground runs with u8x32 SIMD (non_print_mask32), alongside inline LF/CR/CSI fast paths in feed_active and a byte-at-a-time VT500/UTF-8 fallback.
-// Reference: pkg/vt/vt_tests.blood#vt_feed_slow_bytes
-// Test: pkg/vt/vt_tests.blood#chunk boundaries preserve parsed screen, styles, events, and SIMD equivalence
-/// Two-speed VT byte-stream ingestion: `u8x32` SIMD printable-ASCII ground scanner
-/// plus inline fast paths for `LF`/`CR` and simple `ESC [ ... m/H/K` sequences,
-/// falling back to the exact Paul Williams VT500 + RFC 3629 UTF-8 state machine.
-///
-/// Every fast path is strictly equivalent to feeding one byte at a time through
-/// `feed_one_byte` for all visible state, modes, styles, events, and scrollback.
 namespace vt
 
 priv const REPLACEMENT_CHAR: u32 = 0xFFFDu32
 priv const GLYPH_MAX_APC_BYTES: u64 = 131_072u64
 
-/// Payload-handling policy for DCS and SOS/PM/APC string states.
 @derive(Copy, Eq)
 priv enum StrCapture {
-    /// Handle one byte via `feed_one_byte` (awaiting an APC prefix byte, or a non-string state).
     StepOne,
-    /// Discard payload bytes until a terminator or cancel byte.
     Ignore,
-    /// Append payload bytes into `Parser.str_buf` up to the given byte cap.
     Capture(u64),
 }
 
-/// Classify how a `DcsKind` handles payload bytes.
-/// `feed_dcs_hook` routes `DcsKind.Ignore` directly to `.DcsIgnore`, so `.Ignore` is a fallback
-/// that does not occur under `.DcsPassthrough` during normal parsing.
 @inline(always)
 priv fn feed_dcs_capture(kind: DcsKind) -> StrCapture {
     match kind {
@@ -35,7 +19,6 @@ priv fn feed_dcs_capture(kind: DcsKind) -> StrCapture {
     }
 }
 
-/// Classify how an APC `str_kind` handles payload bytes (`2` Kitty, `7` Glyph, `0` ignore).
 @inline(always)
 priv fn feed_apc_capture(str_kind: u8) -> StrCapture {
     match str_kind {
@@ -46,7 +29,6 @@ priv fn feed_apc_capture(str_kind: u8) -> StrCapture {
     }
 }
 
-/// Classify how `p`'s current parser state handles payload bytes.
 @inline(always)
 priv fn feed_str_capture(p: Parser) -> StrCapture {
     match p.state {
@@ -57,7 +39,6 @@ priv fn feed_str_capture(p: Parser) -> StrCapture {
     }
 }
 
-/// 32-lane mask of bytes outside printable ASCII (`0x20..=0x7E`).
 @inline(always)
 @overflow(wrap)
 priv fn non_print_mask32(v: simd<u8, 32>) -> u32 {
@@ -70,7 +51,6 @@ priv fn is_print_ascii(b: u8) -> bool {
     (b - 0x20u8) < 0x5Fu8
 }
 
-/// Process a byte `b` in `Escape` state.
 priv fn step_escape(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, b: u8) {
     if b == 0x1Bu8 {
         p.csi.clear()
@@ -127,7 +107,6 @@ priv fn step_escape(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
     p.state = .Ground
 }
 
-/// Process a byte `b` in `Ground` state with `p.utf8_need == 0`.
 priv fn step_ground_fresh(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermSink, b: u8) {
     if is_print_ascii(b) {
         screen_put_scalar(mut s, modes, b.to_u32())
@@ -384,13 +363,6 @@ priv fn feed_graphics_anchor(
     (alt_screen, abs_row, row_id, GridSize { rows: s.rows, cols: s.cols })
 }
 
-/// Decode a terminated DEC Sixel DCS body and store/place it via `KittyGraphicsStore.place_rgba`.
-/// When `modes.sixel_display` (`DECSDM`, `CSI ? 80 h`) is set, anchors at the active screen's
-/// top-left `(0, 0)` without scrolling or moving the text cursor. Otherwise applies sixel-scrolling
-/// cursor placement: when `pixel_size` is known, advances down to the text row below the image at
-/// the starting column (scrolling past the full image height, defensively capped at `MAX_SIXEL_DIM`
-/// rows; xterm leaves the cursor on the image's last row); when `pixel_size` is `.None`, the cursor
-/// stays put. `P1` and raster aspect ratios are currently ignored (1:1 pixel ratio).
 @cold
 priv fn feed_dispatch_sixel_dcs(
     mut s: Screen,
@@ -558,7 +530,6 @@ priv fn feed_put_utf8_glyph(mut s: Screen, modes: Modes, glyphs: GlyphGlossary, 
     screen_put_scalar_width(mut s, modes, cp, ov)
 }
 
-/// Process a single byte through the canonical Paul Williams + UTF-8 state machine.
 priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, pixel_size: Option<PixelSize>, b: u8) {
     if p.state is .Ground {
         if p.utf8_need > 0u8 {
@@ -577,7 +548,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
                 }
                 return
             }
-            // Ill-formed continuation: emit U+FFFD and re-process `b` as a fresh byte.
             p.utf8_need = 0u8
             p.utf8_lo = 0x80u8
             p.utf8_hi = 0xBFu8
@@ -586,7 +556,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
         step_ground_fresh(mut s, modes, mut p, mut sink, b)
         return
     }
-    // Global `CAN`/`SUB` cancel from every non-ground state.
     if b == 0x18u8 || b == 0x1Au8 {
         if (p.dcs_kind is .TmuxControl) && !p.tmux_exited {
             sink.push_event(.TmuxControl(.Exit("")))
@@ -608,7 +577,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
             } else if b < 0x20u8 {
                 screen_execute_c0(mut s, modes, mut sink, b)
             } else if b == 0x7Fu8 {
-                // ignore
             } else if b >= 0x20u8 && b <= 0x2Fu8 {
                 p.csi.push_intermediate(b)
             } else if b <= 0x7Eu8 {
@@ -627,7 +595,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
             } else if b < 0x20u8 {
                 screen_execute_c0(mut s, modes, mut sink, b)
             } else if b == 0x7Fu8 {
-                // ignore
             } else if b >= 0x30u8 && b <= 0x39u8 {
                 p.csi.push_digit(b - 0x30u8)
                 p.state = .CsiParam
@@ -658,7 +625,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
             } else if b < 0x20u8 {
                 screen_execute_c0(mut s, modes, mut sink, b)
             } else if b == 0x7Fu8 {
-                // ignore
             } else if b >= 0x30u8 && b <= 0x39u8 {
                 p.csi.push_digit(b - 0x30u8)
             } else if b == ';' {
@@ -685,7 +651,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
             } else if b < 0x20u8 {
                 screen_execute_c0(mut s, modes, mut sink, b)
             } else if b == 0x7Fu8 {
-                // ignore
             } else if b >= 0x20u8 && b <= 0x2Fu8 {
                 p.csi.push_intermediate(b)
             } else if b >= 0x30u8 && b <= 0x3Fu8 {
@@ -735,7 +700,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
                 p.str_clear()
                 p.state = .Escape
             } else if b < 0x20u8 || b == 0x7Fu8 {
-                // ignore C0/DEL
             } else if b >= 0x3Cu8 && b <= 0x3Fu8 {
                 p.csi.private_prefix = b
                 p.state = .DcsParam
@@ -766,7 +730,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
                 p.str_clear()
                 p.state = .Escape
             } else if b < 0x20u8 || b == 0x7Fu8 {
-                // ignore C0/DEL
             } else if b >= 0x30u8 && b <= 0x39u8 {
                 p.csi.push_digit(b - 0x30u8)
             } else if b == ';' {
@@ -790,7 +753,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
                 p.str_clear()
                 p.state = .Escape
             } else if b < 0x20u8 || b == 0x7Fu8 {
-                // ignore C0/DEL
             } else if b >= 0x20u8 && b <= 0x2Fu8 {
                 if p.csi.inter_len.to_u64() >= MAX_INTERMEDIATES {
                     p.state = .DcsIgnore
@@ -843,8 +805,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
     }
 }
 
-/// Fast parser for CSI sequences containing `:` subparameters, accumulating parameters in locals
-/// (matching `CsiParams.push_digit` / `push_sep` exactly) and committing once on dispatch.
 @overflow(wrap)
 priv fn try_fast_csi_colon(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, pixel_size: Option<PixelSize>, data: [u8], start: u64, n: u64) -> u64 {
     let dn: u64 = if n < data.len() { n } else { data.len() }
@@ -920,8 +880,6 @@ priv fn try_fast_csi_colon(mut s: Screen, mut modes: Modes, mut p: Parser, mut s
     0u64
 }
 
-/// Fast parser for `;`-chained `38;2;r;g;b` / `48;2;r;g;b` SGR parameters ending at `'m'`.
-/// Returns the byte index immediately after `'m'`, or `0` to fall back to the general CSI loop.
 @inline(always)
 @overflow(wrap)
 priv fn try_fast_sgr_rgb_chain(mut s: Screen, data: [u8], start: u64, n: u64) -> u64 {
@@ -999,8 +957,6 @@ priv fn try_fast_sgr_rgb_chain(mut s: Screen, data: [u8], start: u64, n: u64) ->
     0u64
 }
 
-/// Fast parser for simple `;`-separated (and `:`-subparameter) CSI sequences starting right at `ESC`
-/// (`data[at] == 0x1B && data[at + 1] == '['`). Returns next index on success, or `0` to fall back.
 @overflow(wrap)
 priv fn try_fast_csi(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, pixel_size: Option<PixelSize>, data: [u8], at: u64, n: u64) -> u64 {
     if modes.left_right_margin { return 0u64 }
@@ -1122,7 +1078,6 @@ priv fn try_fast_csi(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: T
     0u64
 }
 
-/// Scan `data[start..n]` for the first C0 (`< 0x20`) or DEL (`0x7F`) byte using 2x-unrolled `u8x32`.
 @inline(always)
 @overflow(wrap)
 priv fn scan_string_payload(data: [u8], start: u64, n: u64) -> u64 {
@@ -1151,10 +1106,6 @@ priv fn scan_string_payload(data: [u8], start: u64, n: u64) -> u64 {
     e
 }
 
-/// Bulk-advance `.DcsIgnore`, `.DcsPassthrough`, or `.SosPmApcString` across `data[start..n]`
-/// using `scan_string_payload`. Skips ignored C0/DEL bytes inline and stops at `ESC`/`CAN`/`SUB`
-/// (plus `TAB`/`LF`/`CR` for tmux control mode). Returns `start` for states requiring single-byte
-/// handling (awaiting an APC prefix byte, or any non-string state).
 @inline(always)
 priv fn feed_advance_str_payload(mut p: Parser, data: [u8], start: u64, n: u64) -> u64 {
     let capture = feed_str_capture(p)
@@ -1177,8 +1128,6 @@ priv fn feed_advance_str_payload(mut p: Parser, data: [u8], start: u64, n: u64) 
     n
 }
 
-/// Bulk-append `chunk` into `p.osc_buf`, matching `Parser.osc_push` overflow semantics
-/// (the `(MAX_OSC_BYTES + 1)`-th byte sets `osc_overflow` and clears the buffer).
 @inline(always)
 priv fn osc_bulk_push(mut p: Parser, chunk: [u8]) {
     if p.osc_overflow { return }
@@ -1191,8 +1140,6 @@ priv fn osc_bulk_push(mut p: Parser, chunk: [u8]) {
     p.osc_buf.push_bytes(chunk)
 }
 
-/// Fast SIMD scan and zero-copy dispatch for OSC sequences ending in BEL/ST/CAN/SUB,
-/// plus bulk buffering across chunk boundaries and SIMD skipping for oversized payloads.
 @overflow(wrap)
 priv fn try_fast_osc(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, data: [u8], at: u64, n: u64) -> u64 {
     let start: u64 = at + 2u64
@@ -1254,9 +1201,6 @@ priv fn try_fast_osc(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermS
     0u64
 }
 
-/// Widen printable ASCII bytes from `src` into `cells` OR'd with `base`.
-/// Left as a simple counted loop over matching slice bounds so LLVM drops bounds checks
-/// and emits `vpmovzxbq` + `vpor` auto-vectorization.
 @inline(always)
 @overflow(wrap)
 priv fn widen_ascii_cells(mut cells: [u64], src: [u8], base: u64) {
@@ -1268,7 +1212,6 @@ priv fn widen_ascii_cells(mut cells: [u64], src: [u8], base: u64) {
     }
 }
 
-/// Write a batch of printable ASCII bytes onto the active row (when no insert/margin/DEC-graphics).
 @inline(always)
 @overflow(wrap)
 priv fn emit_ascii_run(mut s: Screen, modes: Modes, data: [u8], i: u64, n: u64, has_link: bool) -> u64 {
@@ -1352,8 +1295,6 @@ priv fn emit_linked_ascii(mut s: Screen, modes: Modes, data: [u8], i: u64, n: u6
     emit_ascii_run(mut s, modes, data, i, n, true)
 }
 
-/// Fast inline UTF-8 decoding for valid 2/3/4-byte scalars (`data[i]` in `0xC2..=0xF4`).
-/// Returns `(0, 0)` on truncation or ill-formed bytes so callers fall back to RFC 3629 handling.
 @inline(always)
 @overflow(wrap)
 priv fn decode_utf8_fast(data: [u8], i: u64, n: u64) -> (u32, u64) {
@@ -1381,9 +1322,6 @@ priv fn decode_utf8_fast(data: [u8], i: u64, n: u64) -> (u32, u64) {
     (((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3Fu8).to_u32() << 12u32) | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32(), 4u64)
 }
 
-/// Return the RFC 3629 maximal ill-formed subpart length (`1..=3`) starting at `data[i]`
-/// (matching `step_ground_fresh` + `feed_one_byte`), or `0` when `data[i..n]` is a valid
-/// complete sequence or a valid truncated prefix ending at `n`.
 @inline(always)
 @overflow(wrap)
 priv fn utf8_bad_subpart_len(data: [u8], i: u64, n: u64, b0: u8) -> u64 {
@@ -1403,8 +1341,6 @@ priv fn utf8_bad_subpart_len(data: [u8], i: u64, n: u64, b0: u8) -> u64 {
     if (b3 & 0xC0u8) != 0x80u8 { 3u64 } else { 0u64 }
 }
 
-/// Return true when `cp` falls in a verified `Extended_Pictographic` width-2 range
-/// (all scalars `w == 2`, `cls == 16`; no regional indicators, Fitzpatrick modifiers, or joiners).
 @inline(always)
 @overflow(wrap)
 priv fn utf8_is_fast_emoji_wide(cp: u32) -> bool {
@@ -1423,9 +1359,6 @@ priv fn utf8_is_fast_emoji_wide(cp: u32) -> bool {
         || (cp >= 0x1FA80u32 && cp <= 0x1FAC6u32)
 }
 
-/// Return `1` (narrow) or `2` (wide) when valid scalar `cp` (`>= 0x80`) is safe to place directly
-/// without joining a safe preceding cell or introducing a joiner/linker under `grapheme_cluster`,
-/// or `0` to fall back to `screen_put_scalar`.
 @cold
 @overflow(wrap)
 priv fn utf8_fast_width_general(cp: u32, grapheme_cluster: bool) -> u64 {
@@ -1471,8 +1404,6 @@ priv fn utf8_fast_width_general(cp: u32, grapheme_cluster: bool) -> u64 {
     if w == 0u64 { 0u64 } else if w >= 2u64 { 2u64 } else { 1u64 }
 }
 
-/// Return true when the cell at `cell_off + target_col` cannot be extended by any scalar
-/// accepted by `utf8_fast_width_general(..., true)` (matches `op_attach_to_prev` / `op_is_join_candidate`).
 @cold
 @overflow(wrap)
 priv fn utf8_is_prev_cell_safe(s: Screen, pid: u64, cell_off: u64, target_col: u64) -> bool {
@@ -1502,8 +1433,6 @@ priv fn utf8_is_prev_safe_inline(s: Screen, pid: u64, cell_off: u64, target_col:
     utf8_is_prev_cell_safe(s, pid, cell_off, target_col)
 }
 
-/// Return true when valid 3-byte UTF-8 triple `(c0, c1, c2)` (`c0` in `0xE3..=0xED`, valid
-/// continuation bytes `c1` and `c2`) decodes to a verified width-2 CJK/Kana/Hangul scalar.
 @inline(always)
 @overflow(wrap)
 priv fn is_fast_cjk_hangul_3(c0: u8, c1: u8, c2: u8) -> bool {
@@ -1519,8 +1448,6 @@ priv fn is_fast_cjk_hangul_3(c0: u8, c1: u8, c2: u8) -> bool {
     c1 == 0x80u8 && c2 <= 0xA9u8
 }
 
-/// Return true when `(0xE2, c1, c2)` is a valid width-1 box-drawing, block, braille, or
-/// punctuation sequence (`U+2010..=U+2027`, `U+2500..=U+259F`, `U+2800..=U+28FF`).
 @inline(always)
 @overflow(wrap)
 priv fn is_fast_e2_3(c1: u8, c2: u8) -> bool {
@@ -1531,8 +1458,6 @@ priv fn is_fast_e2_3(c1: u8, c2: u8) -> bool {
             || (c1 == 0x80u8 && (c2 - 0x90u8) <= 0x17u8))
 }
 
-/// Tight leaf loop for runs of verified width-2 CJK/Kana/Hangul 3-byte UTF-8 (`0xE3..=0xED`).
-/// Kept out-of-line to reduce register pressure in `try_fast_utf8`.
 @overflow(wrap)
 priv fn utf8_run_cjk_hangul(data: [u8], dn: u64, mut sl: [u64], sl_len: u64, start_i: u64, start_col: u64, base_wide: u64, base_tail: u64) -> (u64, u64) {
     let d_lim: u64 = if dn < data.len() { dn } else { data.len() }
@@ -1582,8 +1507,6 @@ priv fn utf8_run_cjk_hangul(data: [u8], dn: u64, mut sl: [u64], sl_len: u64, sta
     (i, col)
 }
 
-/// Tight leaf loop for runs of verified width-1 `0xE2` box/block/braille/punctuation sequences.
-/// Kept out-of-line to reduce register pressure in `try_fast_utf8`.
 @overflow(wrap)
 priv fn utf8_run_e2(data: [u8], dn: u64, mut sl: [u64], sl_len: u64, start_i: u64, start_col: u64, base: u64) -> (u64, u64) {
     let d_lim: u64 = if dn < data.len() { dn } else { data.len() }
@@ -1628,11 +1551,6 @@ priv fn utf8_run_e2(data: [u8], dn: u64, mut sl: [u64], sl_len: u64, start_i: u6
     (i, col)
 }
 
-/// Coalesce a contiguous `(ZWJ, Extended_Pictographic)*` (and optional trailing `ZWJ`) chain
-/// starting at `data[start..]` onto an immediately preceding width-2 `TAG_CODEPOINT` emoji cell
-/// in one `push_grapheme_slice` call and one batched dirty update.
-/// Caller guarantees `data[start..start + 3]` is `0xE2 0x80 0x8D` (`ZWJ`) and `!modes.left_right_margin`.
-/// Returns the new byte offset `> start` on success, or `0` to fall back to `op_attach_to_prev`.
 @overflow(wrap)
 priv fn try_attach_zwj_run(mut s: Screen, modes: Modes, data: [u8], start: u64, dn: u64) -> u64 {
     if !modes.grapheme_cluster || s.cursor.pending_wrap || s.cursor.col < 2u64 { return 0u64 }
@@ -1681,8 +1599,6 @@ priv fn try_attach_zwj_run(mut s: Screen, modes: Modes, data: [u8], start: u64, 
         break
     }
     if cnt < 3u64 { return 0u64 }
-    // If the pool stays full after compaction, match `feed_one_byte`: drop only the leading
-    // `ZWJ` (`start + 3`) so the following emoji is placed normally instead of being swallowed.
     let .Some(gidx) = s.pages.pages[pid].push_grapheme_slice(sc[0u64..cnt], s.cols) else { return start + 3u64 }
     let base: Cell = cell_grapheme_raw(gidx, WIDE_PRIMARY, c.style_id(), c.has_hyperlink())
     let nc: Cell = cell_with_pen(base, raw)
@@ -1691,8 +1607,6 @@ priv fn try_attach_zwj_run(mut s: Screen, modes: Modes, data: [u8], start: u64, 
     pos
 }
 
-/// Fast inline UTF-8 decoding and batched placement for non-joining 2/3/4-byte scalars,
-/// ill-formed UTF-8 subparts (replaced with `U+FFFD`), and interspersed printable ASCII.
 @overflow(wrap)
 priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u64) -> u64 {
     let dn: u64 = if n < data.len() { n } else { data.len() }
@@ -2043,7 +1957,6 @@ priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u6
             pend_len = 3u64
             break
         }
-        // `b0` is in `0xC2..=0xF4`: general valid 2/3/4-byte scalar or invalid/truncated prefix.
         let (ncp, nlen): (u32, u64) = decode_utf8_fast(data, i, dn)
         if nlen > 0u64 {
             if ncp == 0x200Du32 || ncp == 0xFE0Fu32 || (ncp >= 0x0300u32 && ncp <= 0x036Fu32) {
@@ -2113,8 +2026,6 @@ priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u6
     i
 }
 
-/// Feed `data[start..n]` into active screen `s`, stopping early if a `ScreenAction` fires.
-/// Returns the next unread byte offset.
 @overflow(wrap)
 priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, pixel_size: Option<PixelSize>, data: [u8], start: u64) -> u64 {
     let n: u64 = data.len()
@@ -2228,7 +2139,6 @@ priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
     i
 }
 
-/// Bulk-scan and advance an in-progress `OscString` state across `data[start..n]`.
 @overflow(wrap)
 priv fn advance_osc_string(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, data: [u8], start: u64, n: u64) -> u64 {
     let i: u64 = start
@@ -2286,9 +2196,6 @@ priv fn term_fail_pending_kitty_unsupported(mut t: Terminal) {
     term_complete_kitty_transfer(mut t, move unsupported)
 }
 
-/// Ingest a slice of VT output bytes into `t`. Chunk boundaries are invisible: feeding
-/// one byte at a time yields the same screen, styles, cursor, modes, events, and scrollback
-/// as feeding the entire buffer at once.
 priv fn term_feed(mut t: Terminal, data: [u8]) {
     if t.sink.kitty_pending_transfer is .Some(_) {
         term_fail_pending_kitty_unsupported(mut t)
@@ -2321,50 +2228,6 @@ priv fn term_feed(mut t: Terminal, data: [u8]) {
         }
     }
     term_prune_kitty_evicted(mut t)
-}
-
-priv fn term_feed_until_kitty_transfer(mut t: Terminal, data: [u8]) -> KittyFeedStep {
-    if t.sink.kitty_pending_transfer is .Some(_) {
-        term_fail_pending_kitty_unsupported(mut t)
-    }
-    t.sink.kitty_allow_external_pause = true
-    let n: u64 = data.len()
-    let i: u64 = 0u64
-    while i < n {
-        match t.modes.screen {
-            .Alternate => {
-                let before: u64 = t.alt.generation
-                if t.parser.state is .OscString {
-                    i = advance_osc_string(mut t.alt, t.modes, mut t.parser, mut t.sink, mut t.palette, data, i, n)
-                } else {
-                    i = feed_active(mut t.alt, mut t.modes, mut t.parser, mut t.sink, mut t.palette, t.pixel_size, data, i)
-                }
-                t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.alt.generation, before))
-            },
-            .Primary => {
-                let before: u64 = t.primary.generation
-                if t.parser.state is .OscString {
-                    i = advance_osc_string(mut t.primary, t.modes, mut t.parser, mut t.sink, mut t.palette, data, i, n)
-                } else {
-                    i = feed_active(mut t.primary, mut t.modes, mut t.parser, mut t.sink, mut t.palette, t.pixel_size, data, i)
-                }
-                t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.primary.generation, before))
-            },
-        }
-        if t.sink.action is .PauseForKittyTransfer {
-            t.sink.action = .None
-            t.sink.kitty_allow_external_pause = false
-            let req: Option<KittyTransferRequest> = std.mem.replace<Option<KittyTransferRequest>>(mut t.sink.kitty_pending_request, .None)
-            term_prune_kitty_evicted(mut t)
-            return KittyFeedStep { consumed: i, request: move req }
-        }
-        if !(t.sink.action is .None) {
-            term_flush_action(mut t)
-        }
-    }
-    t.sink.kitty_allow_external_pause = false
-    term_prune_kitty_evicted(mut t)
-    KittyFeedStep { consumed: i, request: .None }
 }
 
 priv fn term_complete_kitty_transfer(mut t: Terminal, move payload: Result<Vec<u8>, KittyTransferError>) {

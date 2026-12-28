@@ -1,7 +1,3 @@
-// The frame's clip table, the same on both GPU hosts (mac/metal_mac.m, linux/wgpu_linux.c).
-// FrameBuffers.clips (blood_ui_present_frame's clips) fill clip-buffer slots 0..fb_cn, and each
-// StrokeInst.meta[0] / TriInst.meta[0] names one of them or UI_NO_CLIP. The host appends the clips
-// it shapes TextRuns and IconRuns with from fb_cn on, so neither overwrites the other.
 #ifndef UI_CLIPS_H
 #define UI_CLIPS_H
 
@@ -9,23 +5,18 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
-#include "mac/ui_types.h"
+#include "ui_types.h"
 
 #ifndef UI_NO_CLIP
 #define UI_NO_CLIP 0xFFFFFFFFu
 #endif
-// StrokeInst.meta[2] bit: the stroke draws on the modal overlay layer (ui.canvas.STROKE_OVERLAY).
 #define UI_STROKE_OVERLAY 4u
-// QuadInst.flags / ImageInst.flags bit 2: modal overlay layer (matches ui.engine.QUAD_OVERLAY).
 #ifndef UI_FLAG_OVERLAY
 #define UI_FLAG_OVERLAY 4u
 #endif
-// QuadInst.flags / ImageInst.flags bit 5: bits 16..31 select FrameBuffers.clips[slot].
 #ifndef UI_FLAG_CLIP_INDEX
 #define UI_FLAG_CLIP_INDEX 32u
 #endif
-// Bits 8..15: ascending 8-bit draw band (0..=255), honored independently on base and overlay layers
-// and ignored by all GPU shaders (matches *_DRAW_BAND_* / MAX_DRAW_BAND in pkg/ui/gpu/abi.blood).
 #ifndef UI_FLAG_DRAW_BAND_SHIFT
 #define UI_FLAG_DRAW_BAND_SHIFT 8u
 #endif
@@ -35,7 +26,6 @@
 #ifndef UI_MAX_DRAW_BAND
 #define UI_MAX_DRAW_BAND 255u
 #endif
-// TriInst.meta[1] and StrokeInst.meta[2] bits 8..15: ascending 8-bit draw band (0..=255).
 #ifndef UI_TRI_BAND_SHIFT
 #define UI_TRI_BAND_SHIFT 8u
 #endif
@@ -48,7 +38,6 @@
 #ifndef UI_STROKE_BAND_MASK
 #define UI_STROKE_BAND_MASK 0xFF00u
 #endif
-// Legacy overlay-band macro names kept for existing callers and parity checks.
 #ifndef UI_FLAG_OVERLAY_BAND_SHIFT
 #define UI_FLAG_OVERLAY_BAND_SHIFT 8u
 #endif
@@ -58,23 +47,18 @@
 #ifndef UI_MAX_OVERLAY_BAND
 #define UI_MAX_OVERLAY_BAND 255u
 #endif
-// TextRun.align bit 2: optically center single-line text on cap height (matches ui.RUN_TRIM_CAP).
 #ifndef UI_RUN_TRIM_CAP
 #define UI_RUN_TRIM_CAP 0x04u
 #endif
-// TextRun.align bit 3: clip lane 1 holds a bit-copied uint32_t draw band (0..=255). Always paired
-// with UI_RUN_CLIP_INDEX; lane 0 holds a slot in 0..fb_cn or UI_NO_CLIP when unclipped.
 #ifndef UI_RUN_BANDED
 #define UI_RUN_BANDED 0x08u
 #endif
-// TextRun.align / IconRun.kind bit 6: lane 0 of clip holds a bit-copied uint32_t slot in 0..fb_cn.
 #ifndef UI_RUN_CLIP_INDEX
 #define UI_RUN_CLIP_INDEX 0x40u
 #endif
 #ifndef UI_ICON_CLIP_INDEX
 #define UI_ICON_CLIP_INDEX 0x40u
 #endif
-// IconRun kind/weight masks and split 8-bit draw band (low nibble in kind[2..5], high in weight[4..7]).
 #ifndef UI_ICON_KIND_MASK
 #define UI_ICON_KIND_MASK 0x03u
 #endif
@@ -90,19 +74,12 @@
 #ifndef UI_ICON_BAND_HI_MASK
 #define UI_ICON_BAND_HI_MASK 0xF0u
 #endif
-// 256-bit occupancy mask covering draw bands 0..=255.
 #ifndef UI_BAND_MASK_WORDS
 #define UI_BAND_MASK_WORDS 8u
 #endif
 
-// The clip-table ceiling, the same fact as `MAX_CLIPS` in pkg/ui/gpu/abi.blood and the three hosts
-// (a `_Static_assert` in each host keeps them equal). A frame may carry this many distinct clips;
-// one that names a slot past its `fb_cn` (or past this cap) is dropped by the host.
 #define UI_CLIP_CAP 16384u
 
-// Whether `cix` names one of the frame's clips (or none at all). A slot at or past `fb_cn` would
-// read a shaped text or icon clip, and one past the table would read out of bounds: either falls
-// closed — the host drops the instance — and never draws it across the whole window.
 static inline bool clip_ok(uint32_t cix, uint32_t fb_cn) {
     return cix == UI_NO_CLIP || cix < fb_cn;
 }
@@ -151,7 +128,6 @@ static inline void ui_band_mask_or(uint32_t dst[8], const uint32_t src[8]) {
     for (uint32_t i = 0u; i < UI_BAND_MASK_WORDS; i++) dst[i] |= src[i];
 }
 
-// Returns the lowest set band >= `from` in 0..=255, or 256u if none remain.
 static inline uint32_t ui_band_mask_next(const uint32_t mask[8], uint32_t from) {
     if (!mask || from > UI_MAX_DRAW_BAND) return 256u;
     uint32_t w = from >> 5u;
@@ -174,10 +150,6 @@ static inline uint32_t ui_band_mask_next(const uint32_t mask[8], uint32_t from) 
 #endif
 }
 
-// Partitions src[0..src_count) into base instances followed by overlay instances, dropping invalid
-// clip slots and stopping at dst_cap (preserving the same prefix when truncated). Zero heap
-// allocations and zero reads from dst; base and overlay bands are tracked and stable-sorted
-// independently, keeping an O(n) single-pass fast path whenever bands are already non-decreasing.
 #define UI_DEFINE_PARTITION_BANDED(fn_name, elem_t, is_ov_expr, clip_ok_expr, band_expr)            \
 static inline void fn_name(                                                                         \
     const elem_t *src, uint64_t src_count, uint32_t fb_cn,                                          \
@@ -319,13 +291,6 @@ static inline float ui_clip_corner_eff(float r, float dx, float dy) {
     return r > d ? (r - d) : 0.0f;
 }
 
-// Intersects a rounded ClipRect with an axis-aligned rectangle (x, y, w, h).
-// Matches ui.engine.clip_rounded_to: an all-zero parent.rect means unclipped, and any disjoint,
-// non-positive, or non-finite intersection collapses to {-1, -1, 0, 0} (matching
-// ui.engine.empty_clip, never {0, 0, 0, 0} which shaders treat as unclipped). Inherited radii are
-// computed against the clamped intersection and are intentionally NOT shrunk to its (w, h) so
-// clip_coverage and rect_holds evaluate the exact parent corner arc (e.g. a 16 pt text line inside
-// a 24 pt rounded card) and never expand past the parent arc.
 static inline ClipRect ui_clip_intersect_aabb(ClipRect parent, float x, float y, float w, float h) {
     ClipRect out;
     out.rect = (blood_f32x4){ -1.0f, -1.0f, 0.0f, 0.0f };
@@ -378,8 +343,6 @@ static inline ClipRect ui_clip_intersect_aabb(ClipRect parent, float x, float y,
     return out;
 }
 
-// Whether strokes[0..sn] upload as they are: base strokes before overlay strokes, no overlay
-// stroke cut off past cap, and every clip index in 0..fb_cn. When so, *base_n is the base count.
 static inline bool strokes_direct(
     const StrokeInst *strokes, uint32_t sn, uint64_t stroke_count, uint32_t cap, uint32_t fb_cn,
     uint32_t *base_n
@@ -402,7 +365,6 @@ static inline bool strokes_direct(
     return true;
 }
 
-// Indexed, banded text uses lane 2 for presentation scale. A zero lane is identity.
 static inline float ui_run_scale(const TextRun *tr) {
     if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return 1.0f;
     float scale;
@@ -410,7 +372,6 @@ static inline float ui_run_scale(const TextRun *tr) {
     return isfinite(scale) && scale > 0.0f ? scale : 1.0f;
 }
 
-// Indexed, banded text uses lane 3 for total vertical presentation scale; zero inherits scale_x.
 static inline float ui_run_scale_y(const TextRun *tr, float scale_x) {
     if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return scale_x;
     float scale_y;

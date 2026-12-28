@@ -1,9 +1,4 @@
 #ifdef __ANDROID__
-// Internal Vulkan 1.1 R8 and optional RGBA8 text atlases and sampled text-pass module for `ui.android`.
-//
-// Every `vkCreate*`, `vkAllocate*`, and `vkMapMemory` call writes into a local
-// temporary handle/pointer and publishes into `BloodVkText` state only after returning
-// `VK_SUCCESS`, because Vulkan leaves output handles undefined on failure.
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
@@ -296,8 +291,6 @@ static bool vt_create_sampler(BloodVkText *vt, bool *out_device_lost) {
     return true;
 }
 
-// Populate both consecutive sampler bindings, initially aliasing R8. Never
-// rewrite a set that an earlier frame may still be using.
 static bool vt_allocate_set(BloodVkText *vt, VkImageView second, VkDescriptorSet *set,
                             bool *out_device_lost) {
     const BloodVkTextVk *vk = &vt->vk;
@@ -485,7 +478,6 @@ fail:
 BLOOD_VK_INTERNAL void blood_vk_text_destroy(BloodVkText *vt, bool safe_to_destroy_gpu) {
     if (vt == NULL) return;
 
-    // Destroy atlas before text backend so `src.ctx` remains valid until atlas teardown completes.
     blood_android_text_atlas_destroy(vt->atlas);
     vt->atlas = NULL;
     blood_android_text_destroy(vt->text);
@@ -590,8 +582,6 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
     if (!vt_stage(vt, &vt->mask, vt->atlas, 1u, frame_idx, &out->device_lost)) return false;
     uint32_t height;
     BloodAndroidTextAtlas *color = blood_android_text_atlas_color(vt->atlas, &height);
-    // A failed optional upload must not disable ordinary text. Keep the dirty
-    // rows pending and bind the mask-only set until a retry succeeds.
     vt->color_ready = false;
     if (color) {
         if (!vt->mixed_set) {
@@ -630,7 +620,6 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
         memcpy(g->rect, src_q->rect, sizeof(g->rect));
         memcpy(g->uv, src_q->uv, sizeof(g->uv));
         memcpy(g->color, src_q->color, sizeof(g->color));
-        // The flat alpha sign selects the plane without splitting a draw band.
         if (src_q->colored) g->color[3] = vt->color_ready ? -g->color[3] : 0.0f;
         memcpy(g->clip, src_q->clip, sizeof(g->clip));
         memcpy(g->clip_radii, src_q->clip_radii, sizeof(g->clip_radii));

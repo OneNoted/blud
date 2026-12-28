@@ -1,5 +1,3 @@
-// X11/XCB fallback backend for the Linux ui host (pkg/ui/linux/x11_linux.c):
-// window creation, EWMH atoms & state messages, event pumping, and RandR display metrics.
 #include "shell_linux.h"
 
 #if UI_LINUX_HAS_SHELL
@@ -10,8 +8,6 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #endif
 #endif
 
-// Pure X11 key repeat classification (no xcb types) so the host and the unit test share one rule:
-// X11 reports repeats as a release immediately followed by a press with the same keycode and time.
 static inline bool x11_repeat_consume_press(
     bool *has_rel, uint8_t last_detail, uint32_t last_time,
     bool synthetic, uint8_t detail, uint32_t ev_time, uint32_t current_time
@@ -61,7 +57,6 @@ static inline bool x11_configure_size_pt(uint16_t width_px, uint16_t height_px, 
 }
 
 static inline void x11_pack_size_hints(float min_w_pt, float min_h_pt, float eff_scale, uint32_t hints[18]) {
-    // ICCCM WM_SIZE_HINTS (18 32-bit fields): flags[0] = PMinSize (1<<4), min_width[5], min_height[6].
     memset(hints, 0, 18u * sizeof(hints[0]));
     bool has_w = isfinite(min_w_pt) && min_w_pt > 0.0f;
     bool has_h = isfinite(min_h_pt) && min_h_pt > 0.0f;
@@ -108,9 +103,7 @@ static void x11_apply_min_size(LinuxShell *s) {
     uint32_t hints[18];
     x11_pack_size_hints(s->min_w_pt, s->min_h_pt, effective_scale(s), hints);
     if (s->x11_positioned) {
-        // Preserve explicit placement across minimum-size changes. Static gravity
-        // keeps the client origin fixed when a window manager adds a frame.
-        hints[0] |= (1u << 0) | (1u << 9); // USPosition | PWinGravity
+        hints[0] |= (1u << 0) | (1u << 9);
         hints[17] = XCB_GRAVITY_STATIC;
     }
     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin,
@@ -124,7 +117,6 @@ UI_LINUX_INTERNAL void sync_x11_min_size(LinuxShell *s) {
 }
 
 UI_LINUX_INTERNAL bool x11_panel_origin(LinuxShell *s, float *xy) {
-    // A window manager can reparent the client; geometry alone is parent-relative.
     xcb_translate_coordinates_reply_t *tr = xcb_translate_coordinates_reply(
         s->xcb, xcb_translate_coordinates(s->xcb, s->xwin, s->xroot, 0, 0), NULL);
     if (!tr || !tr->same_screen) { free(tr); return false; }
@@ -135,7 +127,6 @@ UI_LINUX_INTERNAL bool x11_panel_origin(LinuxShell *s, float *xy) {
 }
 
 UI_LINUX_INTERNAL bool x11_set_panel_origin(LinuxShell *s, float x, float y) {
-    // Match display metrics: UI zoom changes content size, not screen coordinates.
     float px = roundf(x * s->scale), py = roundf(y * s->scale);
     if (!(px >= INT16_MIN && px <= INT16_MAX && py >= INT16_MIN && py <= INT16_MAX)) return false;
     if (px >= s->xscr_w || py >= s->xscr_h ||
@@ -366,7 +357,6 @@ static xcb_atom_t intern(xcb_connection_t *c, const char *name) {
 }
 
 static void x11_set_identity(LinuxShell *s) {
-    // EWMH §5.13 requires WM_CLIENT_MACHINE (no trailing NUL) whenever _NET_WM_PID is published.
     char host[256];
     if (gethostname(host, sizeof(host) - 1u) == 0) {
         host[sizeof(host) - 1u] = '\0';
@@ -391,17 +381,11 @@ static void x11_set_identity(LinuxShell *s) {
         const char *base = slash ? slash + 1 : exe_path;
         if (base[0] != '\0') inst = base;
     }
-    // ICCCM WM_CLASS: two consecutive NUL-terminated STRINGs (instance\0Class\0) derived from the
-    // executable name so multiple windows of the same app share a stable class.
     char buf[512];
     size_t pos = x11_format_wm_class(inst, buf);
     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8u, (uint32_t)pos, buf);
 }
 
-// Pure X11 core keyboard-mapping lookup (X11 protocol section 5 + negotiated XKB group bits in
-// state[14:13]) and `_XKB_RULES_NAMES` parsing. Kept free of xcb types so linux_shell_tests runs
-// them everywhere. Sets `*override_out = true` when the live row overrides XKB (including 0 for
-// an explicitly cleared key or unshifted `[NoSymbol, sym]`), and `false` to keep `xkb_sym`.
 enum { X11_LOCK_NONE = 0u, X11_LOCK_CAPS = 1u, X11_LOCK_SHIFT = 2u };
 
 static inline uint8_t x11_effective_lock_mode(
@@ -423,16 +407,11 @@ static inline uint32_t x11_effective_group(uint16_t state, bool has_xkb, uint8_t
     return (mode_switch_mask != 0u && (state & (uint16_t)mode_switch_mask) != 0u) ? 1u : 0u;
 }
 
-// When `target` is outside `preserve_mask`, prefer `live & ~preserve_mask` if non-zero so a
-// preserved Alt/Super bit alone never triggers a selector sharing that modifier bit.
 static inline uint8_t x11_prefer_unpreserved(uint8_t live, uint8_t target, uint8_t preserve_mask) {
     uint8_t unpres = (uint8_t)(live & (uint8_t)(~preserve_mask));
     return ((target & preserve_mask) == 0u && unpres != 0u) ? unpres : live;
 }
 
-// Remap live Num_Lock, ISO_Level3_Shift, and ISO_Level5_Shift bits onto XKB's compiled modifier
-// bits before updating `xkb_state`, using the live `preserve_mask` (Shift|Lock|Control plus
-// Mod1..Mod5 bits still carrying Alt/Meta/Super/Hyper in Group 0).
 static inline uint8_t x11_translate_xkb_mods(
     uint8_t state_mods, const uint8_t live[3], const uint8_t xkb[3], uint8_t preserve_mask, uint8_t lock_mode
 ) {
@@ -470,10 +449,6 @@ static inline bool x11_no_high_cols(const uint32_t *syms, uint8_t per) {
     return true;
 }
 
-// Whether `syms` is an unambiguous single 2-level remap (non-empty pair 0, pair 1 empty or equal
-// to pair 0, columns 4+ all zero) whose pair 0 differs from compiled group 0 `(g0_l0, g0_l1)`.
-// `has_g0` distinguishes a known empty compiled group-0 base (`[NoSymbol, NoSymbol, ...]`) from
-// an unavailable or multi-keysym layout 0.
 static inline bool x11_is_unambiguous_g0_remap(
     const uint32_t *syms, uint8_t per, bool has_g0, uint32_t g0_l0, uint32_t g0_l1, bool g0_one_level,
     uint32_t (*to_lower)(uint32_t), uint32_t (*to_upper)(uint32_t)
@@ -538,9 +513,6 @@ static inline uint32_t x11_core_keysym_pick(
 ) {
     if (override_out) *override_out = false;
     if (!syms || per == 0u || !to_lower || !to_upper) return 0u;
-    // Check for an entirely zero row across all columns before the level-3/group-2 early returns so
-    // an unbound key (e.g. `xmodmap`) suppresses stale XKB output even under AltGr or group 2/3,
-    // while rows that still hold symbols in later columns keep their XKB resolution.
     bool all_zero = true;
     for (uint8_t col = 0u; col < per; col++) {
         if (syms[col] != 0u) { all_zero = false; break; }
@@ -554,13 +526,6 @@ static inline uint32_t x11_core_keysym_pick(
     bool keep_empty_pair = (has_xkb_lay && !has_xkb_base) || (has_xkb_base && xkb_l0 == 0u && xkb_l1 == 0u);
     bool g0_remap = (raw_group >= 1u)
         && x11_is_unambiguous_g0_remap(syms, per, has_g0, g0_l0, g0_l1, g0_one_level, to_lower, to_upper);
-    // Level-3/5 shifts (e.g. AltGr) live in variable core columns under XKB; the caller sets
-    // `level3_mask` only when XKB resolved level >= 2 for this key. Still override when the live
-    // row is an unambiguous two-level remap differing from compiled group 0 (groups 1..3), or in
-    // group 0/1 when columns 4+ are all zero and the active pair changed away from XKB (e.g.
-    // remapping a 4-level key to `[é, É]` when Num_Lock shares Mod5). Otherwise, without
-    // `libxkbcommon-x11` / `XkbGetMap`, single-key live AltGr remaps leaving `_XKB_RULES_NAMES`
-    // unchanged stay on XKB until a rules-names reload.
     if (has_xkb && level3_mask != 0u && (state & (uint16_t)level3_mask) != 0u && xkb_sym != 0u) {
         bool changed_two_level = g0_remap;
         if (!changed_two_level && raw_group < 2u && x11_no_high_cols(syms, per)) {
@@ -578,10 +543,6 @@ static inline uint32_t x11_core_keysym_pick(
         if (!changed_two_level) return 0u;
     }
     uint32_t group = raw_group;
-    // Under XKB core-compat, columns 0..3 hold groups 0 and 1 (unshifted/shifted), while columns 4+
-    // can carry levels 3..4 of an earlier four-level layout (e.g. `de,us,ru`). Keep XKB for groups
-    // 2+ whenever XKB resolved a symbol or defines the active layout (including an empty base),
-    // unless the live row is an unambiguous single 2-level remap differing from compiled group 0.
     if (group >= 2u) {
         if ((xkb_sym != 0u || xkb_lay_known) && !g0_remap) return 0u;
         group = 0u;
@@ -600,10 +561,6 @@ static inline uint32_t x11_core_keysym_pick(
         if (override_out) *override_out = true;
         return 0u;
     }
-    // When the live core row matches compiled XKB levels 0..1 (and was not already confirmed as
-    // an unambiguous group 1..3 remap against compiled group 0), keep XKB's resolved symbol (even
-    // when `xkb_sym == 0`, e.g. Shift on an unchanged `[a, NoSymbol]`). Gate `s1 == xkb_l0` on
-    // `xkb_one_level` so `[a, a]` matches `[a, NoSymbol]` only for genuine 1-level compiled keys.
     if (!g0_remap && has_xkb_base && x11_rows_match(s0, s1, xkb_l0, xkb_l1, xkb_one_level, to_lower, to_upper)) return 0u;
     if (s1 == 0u) {
         uint32_t lo = to_lower(s0);
@@ -643,10 +600,8 @@ static inline bool x11_parse_xkb_rules_names(
     return any;
 }
 
-// --- X11 keyboard mapping (xcb) ---
 _Static_assert(sizeof(xcb_keysym_t) == sizeof(uint32_t) && sizeof(xkb_keysym_t) == sizeof(uint32_t), "keysym must be 32-bit");
 
-// XKB 1.0 wire events (NewKeyboardNotify=0, MapNotify=1), using only core libxcb (no xcb-xkb dep).
 typedef struct {
     uint8_t  response_type, xkb_type;
     uint16_t sequence;
@@ -672,9 +627,6 @@ enum {
     X11_XKB_NKN_DEVICE_ID_MASK = 0x0004u,
 };
 
-// Negotiate XKB 1.0 on this connection so KeyPress.state carries real group bits [14:13] instead
-// of core compatibility modifiers, then select NewKeyboardNotify + MapNotify (KeySyms | ModMap)
-// because Xorg suppresses core MappingNotify for layout changes on XKB-aware clients.
 static void x11_init_xkb_ext(LinuxShell *s) {
     static xcb_extension_t xkb_ext = { "XKEYBOARD", 0 };
     if (!s || !s->xcb) return;
@@ -702,7 +654,6 @@ static void x11_init_xkb_ext(LinuxShell *s) {
     if (!sterr && strep && strep[0] == 1u) s->x11_xkb_core_dev = strep[1];
     free(strep);
     free(sterr);
-    // affectWhich: NewKeyboard(1<<0) | MapNotify(1<<1); affectMap/map: KeySyms(1<<1) | ModifierMap(1<<2).
     uint16_t map_mask = (uint16_t)(X11_XKB_KEY_SYMS_MASK | X11_XKB_MOD_MAP_MASK);
     struct { uint8_t major, minor; uint16_t len, dev, affect_which, clear, select_all, affect_map, map; } sel_req = {
         qr->major_opcode, 1u, 4u, 0x0100u, 3u, 0u, 1u, map_mask, map_mask
@@ -890,9 +841,6 @@ static void x11_keymap_refresh_mods(LinuxShell *s) {
     bool lock_has_kc = false;
     uint64_t mod_bits[4] = { 0uLL, 0uLL, 0uLL, 0uLL };
     if (kpm > 0u) {
-        // Inspect Lock (mod=1) and Mod1..Mod5 (mod=3..7) using only Group 0's base symbol so
-        // later-group symbols (e.g. `<RALT>` holding `ISO_Level3_Shift` in Group 2 of `us,de`)
-        // cannot claim a keycode's global core modifier bit.
         for (uint32_t mod = 1u; mod < 8u; mod++) {
             if (mod == 2u) continue;
             uint8_t bit = (uint8_t)(1u << mod);
@@ -1026,7 +974,6 @@ static bool x11_create_window(LinuxShell *s, xcb_screen_t *scr, uint32_t events,
     };
     if (override_redirect) mask |= XCB_CW_OVERRIDE_REDIRECT;
     if (argb) {
-        // A different depth can't inherit the root's border pixmap or colormap.
         mask |= XCB_CW_BORDER_PIXEL | XCB_CW_COLORMAP;
         attrs.colormap = xcb_generate_id(s->xcb);
         xcb_generic_error_t *err = xcb_request_check(s->xcb, xcb_create_colormap_checked(
@@ -1066,7 +1013,6 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     x11_init_xkb_ext(s);
     s->xkb_rules_names = intern(s->xcb, "_XKB_RULES_NAMES");
     if (!s->no_key && s->xkb_rules_names != XCB_ATOM_NONE) {
-        // Per-client mask: `setxkbmap` writes `_XKB_RULES_NAMES` after map notification fires.
         uint32_t root_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
         xcb_change_window_attributes(s->xcb, s->xroot, XCB_CW_EVENT_MASK, &root_mask);
     }
@@ -1136,7 +1082,6 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     return s->gpu != NULL;
 }
 
-// Keys and pointers carry the same core state. Only the low byte holds modifiers.
 static uint8_t x11_state_mods(const LinuxShell *s, uint16_t state) {
     uint8_t mods = (uint8_t)(state & 0xFFu);
     if (!s->x11_mods_valid || !s->xkb_map) return mods;
@@ -1147,7 +1092,6 @@ static uint8_t x11_state_mods(const LinuxShell *s, uint16_t state) {
     return x11_translate_xkb_mods(mods, live, xkb, s->x11_mod_preserve, lock);
 }
 
-// Use the event's snapshot without changing the keyboard state on every motion.
 static uint32_t x11_pointer_mods(const LinuxShell *s, uint16_t state) {
     uint8_t mods = x11_state_mods(s, state);
     return ((mods & XCB_MOD_MASK_CONTROL) ? MOD_PRIMARY : 0u)
@@ -1172,8 +1116,6 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         } else if (type == XCB_CONFIGURE_NOTIFY) {
             const xcb_configure_notify_event_t *cn = (const xcb_configure_notify_event_t *)ev;
             uint32_t nw = 0u, nh = 0u;
-            // Keep WM_NORMAL_HINTS PMinSize advisory: ConfigureNotify carries the real X11 drawable
-            // size, so clamping up would diverge the wgpu swapchain on tiling WMs or small displays.
             if (x11_configure_size_pt(cn->width, cn->height, effective_scale(s), &nw, &nh)) {
                 set_size(s, nw, nh);
             }
@@ -1205,7 +1147,6 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
             s->x11_has_rel = false;
             compose_reset(s);
-            // A keyboard grab (a menu, a WM drag) or the pointer's own focus moves no window focus.
             const xcb_focus_in_event_t *fe = (const xcb_focus_in_event_t *)ev;
             if (!s->no_key && fe->mode == XCB_NOTIFY_MODE_NORMAL && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
                 set_focus(s, type == XCB_FOCUS_IN);
@@ -1267,9 +1208,6 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             const xcb_map_notify_event_t *mn = (const xcb_map_notify_event_t *)ev;
             if (mn->window == s->xwin) exposed = true;
         } else if (s->x11_xkb_ev != 0u && type == s->x11_xkb_ev && !s->no_key) {
-            // XKB MapNotify/NewKeyboardNotify carry only the changed range, not the keysym payload
-            // at send time: refresh immediately so persistent remaps, layout switches, and delayed
-            // synthetic typing see the update (a remap restored before drain cannot be recovered).
             uint8_t sub = ((const uint8_t *)ev)[1];
             if (sub == 0u) {
                 XkbNewKbdNotifyWire nk;
@@ -1388,7 +1326,6 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
     if (owner_win == XCB_WINDOW_NONE) {
         return cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
     }
-    // Another client owns CLIPBOARD; discard any local fallback so stale text is never pasted.
     if (cs->has_local) {
         cs->has_local = false;
         free(cs->buf);
@@ -1441,7 +1378,7 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
         }
         cs->reading = false;
         if (cs->read_ok) break;
-        if (!cs->read_done) break; // Timed out; avoid compounding waits across targets.
+        if (!cs->read_done) break;
     }
     uint8_t *got = cs->read_buf;
     size_t got_len = cs->read_ok ? cs->read_len : 0u;
@@ -1503,7 +1440,6 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
 
 UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, uint64_t host, int timeout) {
     struct pollfd display = { .fd = xcb_get_file_descriptor(s->xcb), .events = POLLIN };
-    // A closed X server hangs its connection up and never sends another event.
     if (ui_linux_poll_fds(s, host, &display, timeout) > 0 &&
         (display.revents & (POLLHUP | POLLERR | POLLNVAL))) shell_die(s);
 }
@@ -1546,7 +1482,6 @@ UI_LINUX_INTERNAL void x11_set_title(LinuxShell *s) {
 
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s) {
     if (!s->xcb) return 0;
-    // _NET_WM_STATE_TOGGLE (2) of the fullscreen state, sent to the root as the EWMH asks.
     xcb_client_message_event_t cm;
     memset(&cm, 0, sizeof(cm));
     cm.response_type = XCB_CLIENT_MESSAGE;

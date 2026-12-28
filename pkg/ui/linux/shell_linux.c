@@ -1,8 +1,3 @@
-// In-process native Linux shell dispatcher for ui (pkg/ui/linux/shell_linux.c), the counterpart
-// of mac/shell_mac.m behind the same entry points. Owns the generation-tagged handle table,
-// coalescing event inbox, wake pipe, shared XKB key decoding, scale snapping, headless runner,
-// and public blood_linux_* / blood_ui_* entry points; delegates protocol specifics to
-// wayland_linux.c (Wayland xdg-shell + text-input-v3) and x11_linux.c (XCB + RandR).
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
 #include "../ui_ime.h"
@@ -50,9 +45,6 @@ static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
 static _Thread_local bool tl_linux_in_live_cb = false;
 
-// Leaf lock guarding the per-slot generation handle, shell pointer and synthetic resize flag, so a
-// slot lookup can read or update s->core live-poll depth without pinning s's lifetime. Lock order is
-// always s->mu -> g_linux_slot_mu; never take s->mu or g_shells here.
 static pthread_mutex_t g_linux_slot_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_linux_slot_handle[UI_MAX_WINDOWS];
 static LinuxShell *g_linux_shell_at[UI_MAX_WINDOWS];
@@ -112,14 +104,11 @@ static void stamp_ring_resizes(HostEvent *ring, uint32_t head, uint32_t tail, in
     }
 }
 
-// Gives every queued resize the newest size, so the last one delivered carries it whichever
-// queue goes first.
 static void stamp_resizes_locked(LinuxShell *s, int32_t a, int32_t b) {
     stamp_ring_resizes(s->inbox, s->head, s->tail, a, b);
     stamp_ring_resizes(s->posts.ring, s->posts.head, s->posts.tail, a, b);
 }
 
-// With resizes in one queue alone, each keeps its own size.
 static void order_resize_locked(LinuxShell *s, HostEvent ev) {
     if (ring_has_resize(s->inbox, s->head, s->tail)
         && ring_has_resize(s->posts.ring, s->posts.head, s->posts.tail)) {
@@ -224,7 +213,6 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
     bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev);
 #if UI_LINUX_HAS_SHELL
     if (ev.kind == EV_RESIZE) {
-        // The window has this size even when the event finds no room, so none queued may keep an older one.
         if (!queued) stamp_resizes_locked(s, ev.a, ev.b);
         else order_resize_locked(s, ev);
         linux_clear_resize_synthetic(s);
@@ -258,7 +246,6 @@ static bool repaint_live_locked(const LinuxShell *s) {
         && s->w_pt > 0u && s->h_pt > 0u;
 }
 
-// Caller holds s->mu. A queued resize that stands in for a repaint follows the window's size too.
 static void linux_patch_synthetic_resize_locked(uint64_t host, LinuxShell *s) {
     if (!s || !(repaint_live_locked(s) || linux_is_resize_synthetic(host, s))) return;
     stamp_resizes_locked(s, (int32_t)(s->w_pt * 16u), (int32_t)(s->h_pt * 16u));
@@ -273,20 +260,16 @@ static bool resize_queued_locked(const LinuxShell *s) {
         || ring_has_resize(s->posts.ring, s->posts.head, s->posts.tail);
 }
 
-// A queued resize repaints too, so the repaint leaves it to go in its own place.
 static bool repaint_due_locked(const LinuxShell *s) {
     return repaint_ready_locked(s) && !resize_queued_locked(s);
 }
 
-// With no shell event waiting, every queued post is older than the next one to arrive.
-// Runs on posting threads too, so it reads only what s->mu guards.
 static void sync_post_lead_locked(LinuxShell *s) {
     if (s->head != s->tail || s->repaint_pending) return;
     LinuxPosts *p = &s->posts;
     p->lead = (p->tail + INBOX_CAP - p->head) % INBOX_CAP + (p->quit_pending ? 1u : 0u);
 }
 
-// A quit latches only while the ring is full, so the next pop always has room to queue it.
 static bool post_locked(LinuxShell *s, HostEvent ev) {
     LinuxPosts *p = &s->posts;
     if ((ev.kind == EV_QUIT && p->quit_pending) || !push_ring_locked(p->ring, p->head, &p->tail, ev)) {
@@ -313,7 +296,6 @@ static HostEvent pop_post_locked(LinuxShell *s) {
     return ev;
 }
 
-// Adoption drops the previous owner's posts, but never a quit.
 static void drop_posts_locked(LinuxShell *s) {
     LinuxPosts *p = &s->posts;
     while (p->head != p->tail) {
@@ -365,9 +347,6 @@ static void wake_shell_for_close(void *ptr) {
     }
 }
 
-// Drain the pipe before clearing the wake flag so a byte written by a concurrent signal_wake after
-// the clear cannot be consumed while the wake stays pending (lost-wake race). Every caller checks
-// the inbox before it sleeps again, so any post coalesced before the clear is still observed.
 UI_LINUX_INTERNAL void drain_wake(LinuxShell *s) {
     if (!s) return;
     if (s->wake_fds[0] >= 0) {
@@ -382,7 +361,6 @@ UI_LINUX_INTERNAL void drain_wake(LinuxShell *s) {
     ui_shell_wake_clear(&s->core.wake);
 }
 
-// Keyboard focus reaching or leaving the window, sent once per change as the Mac's key-window events.
 UI_LINUX_INTERNAL void set_focus(LinuxShell *s, bool on) {
     compose_reset(s);
     if (s->focused == on) return;
@@ -418,8 +396,6 @@ static uint32_t gpu_px_for_pt(uint32_t pt, float es, uint32_t max_dim) {
     return (uint32_t)f;
 }
 
-// Snap a logical extent so wgpu's roundf(pt * es) pixel count stays divisible by Wayland's
-// integer wl_surface buffer_scale (preventing fatal WL_SURFACE_ERROR_INVALID_SIZE).
 static uint32_t snap_pt_for_buffer_scale(uint32_t pt, float es, uint32_t bs, uint32_t max_dim) {
     if (pt < 1u) pt = 1u;
     if (pt > 16384u) pt = 16384u;
@@ -447,9 +423,6 @@ static void compute_wayland_gpu_dims(
         gw = snap_pt_for_buffer_scale(gw, px_scale, ubs, max_dim);
         gh = snap_pt_for_buffer_scale(gh, px_scale, ubs, max_dim);
         if (gpu_px_for_pt(gw, px_scale, max_dim) % ubs != 0u || gpu_px_for_pt(gh, px_scale, max_dim) % ubs != 0u) {
-            // Near-integer fractional ui_scale (e.g. 1.015x) or max_dim % 3 != 0 can lack a nearby
-            // multiple; fall back to exact integer buffer_scale so swapchain px is always divisible
-            // by want_bs without resizing the Wayland surface by 2x.
             uint32_t max_pt = max_dim / ubs;
             gw = w_pt < 1u ? 1u : (w_pt > max_pt ? max_pt : w_pt);
             gh = h_pt < 1u ? 1u : (h_pt > max_pt ? max_pt : h_pt);
@@ -560,7 +533,6 @@ UI_LINUX_INTERNAL void set_size(LinuxShell *s, uint32_t w, uint32_t h) {
     push(s, (HostEvent){ .kind = EV_RESIZE, .a = (int32_t)(w * 16u), .b = (int32_t)(h * 16u), .t_ns = mono_ns() });
 }
 
-// The compositor or X server has gone: tell the host to quit, once, and never poll the dead fd again.
 UI_LINUX_INTERNAL void shell_die(LinuxShell *s) {
     pthread_mutex_lock(&s->mu);
     if (atomic_load_explicit(&s->dead, memory_order_acquire)) {
@@ -573,10 +545,6 @@ UI_LINUX_INTERNAL void shell_die(LinuxShell *s) {
     pthread_mutex_unlock(&s->mu);
 }
 
-// The HostEvent key code of a named key (pkg/ui/shell_core.blood's mac_key reads the same table):
-// Tab 9, Enter 13, Escape 27, Backspace 127, Space 32, arrows 0xF700..0xF703, function keys
-// 0xF704..0xF70F (F1..F12), and navigation/edit keys 0xF728..0xF72D (Delete, Home, End, PageUp,
-// PageDown); 0 for any other key.
 static int32_t named_key_code(xkb_keysym_t sym) {
     switch (sym) {
         case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab: return 9;
@@ -622,8 +590,6 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
 static uint64_t toggle_fullscreen(LinuxShell *s);
 static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts);
 
-// Dead keys and Compose sequences, from the locale's Compose table. EV_TEXT is Unicode in every
-// locale, so C and POSIX, like a locale with no table, use the en_US.UTF-8 one.
 static void compose_open(LinuxShell *s) {
     if (!s->xkb_ctx || s->compose) return;
     const char *loc = getenv("LC_ALL");
@@ -645,17 +611,13 @@ static void compose_close(LinuxShell *s) {
     s->compose_held = false;
 }
 
-// Drops an open sequence. compose_held stays, so a key still down keeps its repeats silent.
 UI_LINUX_INTERNAL void compose_reset(LinuxShell *s) {
     if (s->compose) xkb_compose_state_reset(s->compose);
 }
 
-// Feeds one pressed key to the Compose state; true when a sequence took it. A key that breaks a
-// sequence types nothing, as in Xlib.
 static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_repeat, uint64_t ts) {
     if (!s->compose) return false;
     if (is_repeat) return s->compose_held;
-    // Shift, AltGr and the other modifiers are ignored here and leave the sequence open.
     if (xkb_compose_state_feed(s->compose, sym) == XKB_COMPOSE_FEED_IGNORED) return false;
     if ((mods & (MOD_PRIMARY | MOD_ALT | MOD_SUPER)) != 0) {
         compose_reset(s);
@@ -688,14 +650,12 @@ static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }
 
-// Typed text: a character that is not text on the wire is dropped.
 static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
     if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
         push(s, (HostEvent){ .kind = EV_TEXT, .mods = mods, .b = (int32_t)ch, .t_ns = ts });
     }
 }
 
-// One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
 UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
     if (!s->xkb_st) return;
     uint32_t mods = xkb_mods(s->xkb_st);
@@ -703,8 +663,6 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     uint64_t ts = mono_ns();
     if (compose_key(s, sym, mods, is_repeat, ts)) return;
     int32_t named = named_key_code(sym);
-    // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
-    // and nowhere else.
     bool primary = (mods & MOD_PRIMARY) != 0;
     if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
         push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
@@ -713,17 +671,14 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
-        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
         uint32_t ch = xkb_keysym_to_utf32(sym);
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
         if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
     } else {
-        // The character with Shift and Alt applied; a key that types nothing is not text.
         push_text(s, text_ch, ev_mods, ts);
     }
 }
 
-// One pressed key (an xkb keycode) as the HostEvent the Mac host would send for it.
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
@@ -738,8 +693,6 @@ UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
 #include "wayland_linux.c"
 #include "x11_linux.c"
 #endif
-
-// --- Shared dispatch -------------------------------------------------------------------------
 
 static uint64_t toggle_fullscreen(LinuxShell *s) {
     if (s->is_panel) return 0;
@@ -821,11 +774,8 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
     return blood_linux_open_kind(w, h, title, title_len, 0);
 }
 
-// Opens the window; with UI_WINDOW_START_HIDDEN it stays unmapped (no buffer reaches a Wayland
-// surface, no map request an X11 one) until blood_linux_set_visible(host, 1).
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
 #if !UI_LINUX_HAS_WGPU
-    // Report the missing renderer before a display connection can mask it.
     fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
           "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
           "(see pkg/ui/README.md).\n", stderr);
@@ -873,7 +823,6 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         tl = ui_utf8_clamp(title, max_t, max_t);
         if (tl > 0u) memcpy(s->title, title, tl);
     }
-    // A window with no title still names itself: the process's own name stands in.
     if (tl == 0) {
         FILE *f = fopen("/proc/self/comm", "rb");
         size_t n = f ? fread(s->title, 1, sizeof(s->title) - 1, f) : 0;
@@ -919,9 +868,6 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     return handle;
 }
 
-// One generic headless input script, so a window proves itself with no screen: a move to the
-// centre, Tab, Space, Right, Down, a typed 'a' and Ctrl+Super+F, then 120 Hz ticks until
-// script_len events have run, and a quit. The Mac host runs the same script.
 static uint64_t headless_next_event(LinuxShell *s, HostEvent *ev_buf) {
     HostEvent ev;
     memset(&ev, 0, sizeof(ev));
@@ -947,8 +893,6 @@ static int ms_until(uint64_t when, uint64_t now) {
     return ms > 2000u ? 2000 : (int)ms;
 }
 
-// Watches own a CLOEXEC duplicate, never the caller's fd or a shell pointer. A window
-// can close before its watches; the full host handle isolates a reused window slot.
 #define UI_FD_WATCH_CAP 256u
 typedef struct {
     uint64_t host, handle;
@@ -961,7 +905,6 @@ typedef struct {
 static pthread_mutex_t g_fd_mu = PTHREAD_MUTEX_INITIALIZER;
 static LinuxFdWatch g_fd_watches[UI_FD_WATCH_CAP];
 
-// Caller holds g_fd_mu. A poll snapshot can outlive both the slot and its fd number.
 static LinuxFdWatch *fd_watch_locked(uint64_t handle) {
     uint32_t slot = handle & 0xffffu;
     if (!slot || slot > UI_FD_WATCH_CAP) return NULL;
@@ -969,8 +912,6 @@ static LinuxFdWatch *fd_watch_locked(uint64_t handle) {
     return w->host && w->handle == handle ? w : NULL;
 }
 
-// Only interrupt a wait that already took its snapshot. Signalling unconditionally
-// would make the first poll after watch/rearm return before the fd is readable.
 static void notify_fd_change(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s) return;
@@ -1036,8 +977,6 @@ uint64_t blood_ui_unwatch_fd(uint64_t watch) {
     return host != 0;
 }
 
-// Adoption starts a new owner on the same host handle. Unlike normal close,
-// it must retire the previous owner's registrations, including undelivered wakes.
 static void reset_fd_watches(uint64_t host) {
     int fds[UI_FD_WATCH_CAP];
     uint32_t count = 0;
@@ -1052,8 +991,6 @@ static void reset_fd_watches(uint64_t host) {
     for (uint32_t i = 0; i < count; i++) close(fds[i]);
 }
 
-// Wait on the display, wake pipe and this window's armed watches together. A zero
-// host is a Wayland protocol-only wait: it must not consume a wake-only watch.
 UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout) {
     struct pollfd fds[2 + UI_FD_WATCH_CAP];
     uint64_t handles[UI_FD_WATCH_CAP];
@@ -1093,8 +1030,6 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
     return ready;
 }
 
-// Keep readiness on the registration until delivery so cancellation also removes
-// overflow. Round-robin prevents a repeatedly rearmed low slot starving later fds.
 static uint64_t drain_fd_events(LinuxShell *s, uint64_t host, HostEvent *out, uint64_t cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&g_fd_mu);
@@ -1139,11 +1074,6 @@ static inline uint64_t linux_finish_drain_repaint(
     return written;
 }
 
-// Posts older than the first waiting shell event (or repaint) go before it. After that the
-// two queues take turns, so neither a busy producer nor a busy compositor starves the other.
-// A repaint that a full buffer left behind waits for the shell events already queued, then goes
-// ahead of newer ones. A resize waiting in either queue stands in for it. With no room at all
-// this still records the repaint's turn.
 static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
@@ -1193,8 +1123,6 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     return written;
 }
 
-// A full inbox and ready fds must both progress even with a one-event buffer.
-// A turn filled by ordinary input gives the next ready watch first chance.
 static uint64_t drain_events(LinuxShell *s, uint64_t host, HostEvent *out, uint64_t cap) {
     uint64_t first = s->fd_first ? drain_fd_events(s, host, out, 1) : 0;
     uint64_t n = first;
@@ -1258,8 +1186,6 @@ static uint64_t poll_once(LinuxShell *s, uint64_t host, uint64_t wait_ms, HostEv
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
     if (drive_ticks && s->next_tick_ns == 0uLL) s->next_tick_ns = now;
-    // One compositor read can carry many events, so read only into an empty inbox. Posts have
-    // their own queue: they can neither delay this read nor take the room its events need.
     bool read_wayland = s->kind == UI_SURFACE_WAYLAND && inbox_empty;
     if ((empty || read_wayland) && !ui_shell_core_is_closing(&s->core)) {
         int timeout = !empty ? 0 : (wait_ms > 2000u ? 2000 : (int)wait_ms);
@@ -1280,7 +1206,6 @@ static uint64_t poll_once(LinuxShell *s, uint64_t host, uint64_t wait_ms, HostEv
             if (t < timeout) timeout = t;
         }
         if (s->dead) {
-            // Its fd would report hangup at once on every read: sleep out the wait, never spin.
             (void)ui_linux_poll_fds(s, host, NULL, timeout);
         } else if (s->kind == UI_SURFACE_WAYLAND) {
             if (!wayland_wait(s, host, timeout)) shell_die(s);
@@ -1299,7 +1224,6 @@ static uint64_t poll_once(LinuxShell *s, uint64_t host, uint64_t wait_ms, HostEv
         }
     }
     now = mono_ns();
-    // A repeat queued behind waiting input could keep the inbox from emptying, hiding the key's release.
     if (s->rep_active && inbox_empty && now >= s->rep_next_ns) {
         if (s->rep_rate <= 0) {
             s->rep_active = false;
@@ -1343,10 +1267,6 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     }
 }
 
-// Lower `IconRun` entries into centered `TextRun`s (face 0) reusing per-shell scratch buffers.
-// `UI_CAP_ICONS` stays unset because full-color BGRA8 icon atlasing and `blood_ui_evict_icon` are
-// not implemented yet; this keeps SF Symbols, file icons, and emoji visible on Linux without adding
-// a private PUA face slot.
 #include "../ui_icons.h"
 
 static void *linux_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
@@ -1405,9 +1325,6 @@ static void linux_oob_filter_free(LinuxOobFilter *f) {
     free(f->strokes);
 }
 
-// Only called when synthesized banded-icon clips expanded `eff_cn` past `orig_cn`.
-// Zero copies on valid frames; on malformed frames with OOB clip indices in [orig_cn, eff_cn),
-// drops the OOB entries into temporary buffers (or returns false on OOM to drop synthesized clips).
 static bool linux_filter_oob_caller_clips(
     uint32_t orig_cn,
     const QuadInst **quads, uint32_t *qn,
@@ -1510,7 +1427,6 @@ static void linux_lower_icons(
     }
 
     for (uint32_t i = 0u; i < in_n; i++) {
-        // Stop once even a single 0-clip lowered icon would displace a valid caller TextRun.
         if ((uint64_t)out_cn + (uint64_t)ic_out + (uint64_t)caller_res + 1uLL > (uint64_t)UI_CLIP_CAP) break;
         const IconRun *ic = &icons[i];
         uint8_t base_kind = ic->kind & UI_ICON_KIND_MASK;
@@ -1525,7 +1441,6 @@ static void linux_lower_icons(
         tr.rect = ic->rect;
         tr.align = 1u | UI_RUN_TRIM_CAP | (((ic->kind & UI_ICON_OVERLAY) != 0u) ? UI_RUN_OVERLAY : 0u);
 
-        // Validate clip and draw band without committing out_cn until all allocations succeed.
         bool clip_indexed = (ic->kind & UI_ICON_CLIP_INDEX) != 0u;
         uint32_t band = ui_icon_band(ic);
         bool need_synth_clip = false;
@@ -1533,7 +1448,6 @@ static void linux_lower_icons(
         if (clip_indexed) {
             uint32_t ref_ix = 0u;
             memcpy(&ref_ix, &ic->clip, sizeof(ref_ix));
-            // Reject every indexed icon with ref_ix >= orig_cn (including UI_NO_CLIP).
             if (ref_ix >= orig_cn) continue;
             tr.align |= (uint8_t)(UI_RUN_CLIP_INDEX | (band != 0u ? UI_RUN_BANDED : 0u));
             memcpy(&tr.clip, &ref_ix, sizeof(ref_ix));
@@ -1581,7 +1495,6 @@ static void linux_lower_icons(
             continue;
         }
 
-        // Native-tinted file/emoji/multicolor icons encode rgb=(0,0,0) with alpha; use theme ink.
         memcpy(tr.rgba, ic->rgba, 4u);
         bool native_tint = (base_kind == UI_ICON_FILE || base_kind == UI_ICON_EMOJI ||
                             (ic->weight & UI_ICON_MULTICOLOR) != 0u);
@@ -1605,9 +1518,6 @@ static void linux_lower_icons(
         }
         tr.face = 0u;
 
-        // File and emoji icons ignore size_milli (matching macOS). Symbol icons clamp explicit
-        // size_milli to 0.95*side, and glyphs are fitted against actual shaped advance so wide
-        // emoji/VS16/keycap sequences never ellipsize while narrow symbols keep their full size.
         float side = fminf(ic->rect[2], ic->rect[3]);
         float pt;
         if (base_kind == UI_ICON_SYMBOL && ic->size_milli != 0u) {
@@ -1670,8 +1580,6 @@ static void linux_lower_icons(
     if (ic_out == 0u) return;
     uint32_t lowered_count = ic_out;
 
-    // Place lowered icon runs ahead of caller TextRuns (RANK_ICON < RANK_GLYPH) while validating
-    // caller runs against the original text_len and orig_cn so OOB runs cannot alias appended data.
     if (caller_rn > UINT32_MAX - ic_out) return;
     if (caller_rn > 0u) {
         TextRun *nr = (TextRun *)linux_ensure_buf(s->icon_runs, &s->icon_runs_cap, (size_t)ic_out + (size_t)caller_rn, sizeof(TextRun));
@@ -1708,7 +1616,6 @@ static void linux_lower_icons(
         }
     }
 }
-// Every slice is lent for this call only: ui_gpu_render copies them, and keeps no pointer.
 static uint64_t present_scene(
     const TriInst *tris, uint64_t tri_count,
     const IconRun *icons, uint64_t icon_count,
@@ -1725,13 +1632,10 @@ static uint64_t present_scene(
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0;
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
-    // On windowed surfaces wgpu_linux only owns a live swapchain until dedicated offscreen_tex
-    // support lands there; fail closed rather than presenting an offscreen frame to the screen.
     if (offscreen_only && s->kind != UI_SURFACE_HEADLESS) {
         errno = ENOSYS;
         return 0;
     }
-    // A hidden window takes no frame: on Wayland the first buffer would map it.
     if (!ui_shell_core_is_visible(&s->core) && s->kind != UI_SURFACE_HEADLESS) {
         if (!offscreen_only && (flags & 1uLL) == 0uLL) s->animating = false;
         return 0;
@@ -1751,7 +1655,6 @@ static uint64_t present_scene(
         s->animating = active;
     }
     if (s->kind == UI_SURFACE_WAYLAND) {
-        // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
         uint32_t w = s->w_pt, h = s->h_pt;
         if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
         wayland_request_frame(s);
@@ -1788,7 +1691,6 @@ static uint64_t present_scene(
         eff_strokes, eff_sn, eff_images, eff_in, eff_clips, eff_cn, (float)sidebar_w_milli / 256.0f
     );
     linux_oob_filter_free(&oob_owned);
-    // No frame, no commit: the compositor will never answer this request.
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
     if (us > 0) s->wl_scale_pending = false;
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
@@ -1831,10 +1733,6 @@ uint64_t blood_linux_present(
                          strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli);
 }
 
-// Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
-
-// Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
-// again once the compositor configures the next commit and a present attaches a frame.
 uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible) {
     BORROW_SHELL(s, host);
     bool want_visible = visible != 0;
@@ -1896,7 +1794,6 @@ uint64_t blood_linux_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) 
 uint64_t blood_linux_display_at_pointer(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || !out || out_cap < 1u) return 0u;
-    // Wayland does not expose global pointer coordinates; report the surface's active wl_output.
     if (s->kind == UI_SURFACE_WAYLAND) return fill_wayland_display(s, out);
     if (s->kind == UI_SURFACE_XCB) return fill_x11_display(s, true, out);
     return 0u;
@@ -1931,7 +1828,6 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
                    (unsigned long long)s->gpu_us[(s->gpu_n * 99u) / 100u], (unsigned long long)s->gpu_us[s->gpu_n - 1u]);
         }
     }
-    // The renderer goes first: its swapchain presents to the surface torn down below.
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     pthread_mutex_lock(&g_linux_a11y_mu);
     ui_linux_a11y_destroy(s->a11y);
@@ -1970,20 +1866,15 @@ uint64_t blood_linux_close(uint64_t host) {
     return 0;
 }
 
-
 uint64_t blood_ui_capabilities(void) {
 #if !UI_LINUX_HAS_WGPU
     return 0uLL;
 #endif
 #if UI_LINUX_HAS_WGPU
     uint64_t caps = UI_CAP_UI_SCALE;
-    // Before open, only an X11-only session guarantees positioning. Window.open
-    // also probes the selected backend in case Wayland falls back to X11.
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *x = getenv("DISPLAY");
     if (x && *x && !(wl && *wl)) caps |= UI_CAP_PANEL_ORIGIN;
-    // UI_CAP_A11Y stays gated off until a real org.a11y.Bus AT-SPI2 adapter with object
-    // registration and siiva{sv} signals is wired (UI_LINUX_A11Y_ENABLED == 0).
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     caps |= UI_CAP_A11Y;
 #endif
@@ -2270,7 +2161,6 @@ uint64_t blood_ui_present_frame(
     const ImageInst *images, uint64_t image_count, const ClipRect *clips, uint64_t clip_count,
     uint64_t flags, uint64_t sidebar_w_milli
 ) {
-    // Full CAP_TRIS requires analytic edge antialiasing too.
     return present_scene(tris, tri_count, icons, icon_count,
         host, quads, quad_count, runs, run_count, text_bytes, text_len,
         strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli
@@ -2349,7 +2239,6 @@ float blood_ui_ui_scale(uint64_t host) {
     return ui_scale_of(s);
 }
 
-// Capability-gated hooks (return 0 cleanly while their UI_CAP_* bits are unset on Linux).
 uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods) {
     (void)host; (void)id; (void)key_code; (void)mods; return 0u;
 }
@@ -2365,7 +2254,6 @@ uint64_t blood_ui_upload_external_pixels(
     return 0u;
 }
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) { (void)host; (void)slot; return 0u; }
-// This backend has no external texture leases.
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
 uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
     (void)host; (void)key; (void)key_len; return 0u;
@@ -2544,9 +2432,6 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
 UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
 #endif
 
-// Windowed hosts delegate to Wayland wl_data_device or X11 CLIPBOARD (with a per-window local
-// buffer while owning the selection or when the protocol is unavailable). Headless shells return 0
-// to match macOS (!s->window) and Windows (s->headless) data-loss guards.
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0uLL;
@@ -2581,7 +2466,6 @@ uint64_t blood_ui_dropped(uint64_t host, uint8_t *out, uint64_t cap) {
     if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND) return 0uLL;
     return wayland_dropped(s, out, cap);
 }
-
 
 #else
 #include <errno.h>
@@ -2691,7 +2575,6 @@ uint64_t blood_linux_close(uint64_t host) {
     return 0;
 }
 
-// Unified WindowHost ABI (blood_ui_*, headless build without Wayland/XCB headers).
 uint64_t blood_ui_capabilities(void) { return 0uLL; }
 uint64_t blood_ui_clipboard_beside(uint64_t host, uint64_t kind, const uint8_t *bytes, uint64_t len) { (void)host; (void)kind; (void)bytes; (void)len; return 0uLL; }
 uint64_t blood_ui_suspended(uint64_t host) { (void)host; return 0uLL; }
@@ -2815,7 +2698,6 @@ uint64_t blood_ui_upload_external_pixels(
     return 0u;
 }
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) { (void)host; (void)slot; return 0u; }
-// This backend has no external texture leases.
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
 uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
     (void)host; (void)key; (void)key_len; return 0u;
@@ -2891,8 +2773,6 @@ uint64_t blood_ui_drag(uint64_t host, float *at, uint64_t len) { (void)host; (vo
 uint64_t blood_ui_dropped(uint64_t host, uint8_t *out, uint64_t cap) { (void)host; (void)out; (void)cap; return 0uLL; }
 #endif
 
-// Linux has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood
-// over blood_ui_measure_text when this returns 0.
 uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len, float size,
                                 uint64_t face, const uint64_t *bytes, uint64_t count,
                                 float *out, uint64_t cap) {

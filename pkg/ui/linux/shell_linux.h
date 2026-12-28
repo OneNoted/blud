@@ -1,4 +1,3 @@
-// Internal shared types and backend contracts for pkg/ui/linux/{shell,wayland,x11}_linux.c.
 #pragma once
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -53,9 +52,6 @@
 #define UI_LINUX_A11Y_ENABLED 0
 #endif
 
-// When shell_linux.c unity-includes wayland_linux.c and x11_linux.c (default so package.blood
-// requires no extra c_sources), internal helpers stay translation-unit static. Compiling each .c
-// standalone (or with -DUI_LINUX_SHELL_SEPARATE_TU) gives them external linkage with zero warnings.
 #ifdef UI_LINUX_SHELL_UNITY
 #  define UI_LINUX_INTERNAL static
 #else
@@ -82,7 +78,6 @@
 #define EV_FOCUS  13u
 #define EV_MODS   14u
 
-// HostEvent.mods, as the Mac host sends them.
 #define MOD_PRIMARY 1u
 #define MOD_SHIFT   2u
 #define MOD_ALT     4u
@@ -90,12 +85,10 @@
 #define MOD_REPEAT  16u
 _Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
 
-// Events from blood_ui_post_event, apart from the shell's own inbox so that a producer on any
-// thread can never use up the room compositor events need. Guarded by LinuxShell.mu.
 typedef struct LinuxPosts {
     HostEvent ring[INBOX_CAP];
     uint32_t  head, tail;
-    uint32_t  lead; // posts to deliver before the shell's next event
+    uint32_t  lead;
     bool      quit_pending;
     uint32_t  quit_pending_mods;
     uint64_t  quit_pending_ns;
@@ -109,7 +102,7 @@ typedef struct LinuxShell {
     float         ui_scale;
     float         min_w_pt;
     float         min_h_pt;
-    bool          fullscreen; // as last asked for; a hidden Wayland window comes back this way
+    bool          fullscreen;
     bool          animating;
     atomic_bool   dead;
     bool          focused;
@@ -121,25 +114,22 @@ typedef struct LinuxShell {
     uint64_t      next_tick_ns;
     char          title[256];
 
-    // Headless: the PNG close writes, and how many events the input script runs before it quits.
     bool          custom_headless;
     bool          headless_daemon;
     const char   *png_path;
     char          png_buf[1024];
     int           script_step;
     int           script_len;
-    // Live windowed --frames N limit (0 = unlimited).
     int           live_frame_limit;
     uint32_t      live_frames_presented;
     bool          live_quit_sent;
 
-    // Wayland
     struct wl_display    *wl_dpy;
     struct wl_registry   *wl_reg;
     struct wl_compositor *wl_comp;
     uint32_t              wl_comp_ver;
     int32_t               wl_buffer_scale;
-    bool                  wl_scale_pending; // a new buffer scale waits for a buffer that fits it
+    bool                  wl_scale_pending;
     struct xdg_wm_base   *xdg_base;
     struct zxdg_decoration_manager_v1 *deco_mgr;
     struct zxdg_toplevel_decoration_v1 *deco;
@@ -163,7 +153,7 @@ typedef struct LinuxShell {
     int32_t               out_h_px[MAX_OUTPUTS];
     int32_t               out_scale[MAX_OUTPUTS];
     uint32_t              out_name[MAX_OUTPUTS];
-    bool                  out_shows[MAX_OUTPUTS]; // the window is on this output
+    bool                  out_shows[MAX_OUTPUTS];
     uint32_t              out_n;
     uint32_t              active_out;
     bool                  has_active_out;
@@ -193,7 +183,7 @@ typedef struct LinuxShell {
     bool                  unseen;
     int32_t               pending_w, pending_h;
     bool                  pending_full;
-    bool                  acked_full; // the last acked configure was fullscreen
+    bool                  acked_full;
     double                ptr_x, ptr_y;
     bool                  axis_fine;
     double                axis_x, axis_y;
@@ -208,19 +198,17 @@ typedef struct LinuxShell {
     bool                  awaited;
     struct zwp_pointer_gesture_hold_v1 *hold;
 
-    // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
     struct xkb_context   *xkb_ctx;
     struct xkb_keymap    *xkb_map;
     struct xkb_state     *xkb_st;
-    struct xkb_compose_state *compose; // NULL without a Compose table: keys then type as they are
-    bool                  compose_held; // the last key went into a sequence, so its repeats type nothing
+    struct xkb_compose_state *compose;
+    bool                  compose_held;
     int32_t               rep_rate;
     int32_t               rep_delay_ms;
     bool                  rep_active;
     uint32_t              rep_key;
     uint64_t              rep_next_ns;
 
-    // X11
     xcb_colormap_t    x11_argb_colormap;
     xcb_connection_t *xcb;
     xcb_window_t      xwin;
@@ -231,11 +219,8 @@ typedef struct LinuxShell {
     uint32_t          x11_last_rel_time;
     uint8_t           x11_last_rel_detail;
     bool              x11_has_rel;
-    // Latched by X11 expose/map and Wayland frame_done on skipped frames; drained as EV_RESIZE
-    // with the current dimensions.
     bool              repaint_pending;
-    // Zero until a full poll leaves the repaint behind, then one more than the inbox events ahead of it.
-    uint32_t          repaint_turn; // guarded by mu
+    uint32_t          repaint_turn;
     bool              x11_has_xkb;
     bool              x11_mods_valid;
     bool              x11_mods_dirty;
@@ -264,7 +249,7 @@ typedef struct LinuxShell {
     pthread_mutex_t mu;
     bool            mu_init;
     int             wake_fds[2];
-    bool            fd_waiting; // guarded by g_fd_mu
+    bool            fd_waiting;
     bool            fd_first;
     uint32_t        fd_next;
     UiShellCore     core;
@@ -285,7 +270,6 @@ typedef struct LinuxShell {
 
     bool      theme_light;
 
-    // Reusable per-shell scratch buffers for lowering IconRun entries into TextRuns.
     TextRun  *icon_runs;
     size_t    icon_runs_cap;
     uint8_t  *icon_text;
@@ -293,7 +277,6 @@ typedef struct LinuxShell {
     ClipRect *icon_clips;
     size_t    icon_clips_cap;
 
-    // Headless telemetry: frames by kind, and GPU submit samples (microseconds).
     uint32_t  paint_n, relayout_n, rebuild_n;
     uint64_t  gpu_us[BENCH_MAX];
     uint32_t  gpu_n;
@@ -306,7 +289,6 @@ static inline void ui_linux_scrub(uint8_t *buf, size_t len) {
     for (size_t i = 0u; i < len; i++) p[i] = 0u;
 }
 
-// Core dispatcher helpers (shell_linux.c).
 UI_LINUX_INTERNAL uint64_t mono_ns(void);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
@@ -335,7 +317,6 @@ UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_
 UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts);
 #endif
 
-// Wayland backend (wayland_linux.c).
 UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
@@ -356,7 +337,6 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next);
 #endif
 
-// X11/XCB backend (x11_linux.c).
 UI_LINUX_INTERNAL void     configure_x11_window_size(LinuxShell *s);
 UI_LINUX_INTERNAL bool     x11_panel_origin(LinuxShell *s, float *xy);
 UI_LINUX_INTERNAL bool     x11_set_panel_origin(LinuxShell *s, float x, float y);
@@ -371,4 +351,4 @@ UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     x11_set_title(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out);
 
-#endif // UI_LINUX_HAS_SHELL
+#endif

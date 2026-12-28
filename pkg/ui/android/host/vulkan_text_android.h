@@ -1,16 +1,3 @@
-// Internal Vulkan 1.1 dual text atlas upload and sampled text-pass module for
-// `vulkan_android.c`. All functions are hidden (`BLOOD_VK_INTERNAL`); callers must
-// define `VK_NO_PROTOTYPES` before including this header.
-//
-// Ownership and synchronization contract:
-// - Not internally synchronized; serialize all calls on the owning renderer thread.
-// - `blood_vk_text_prepare` runs after waiting on the frame slot's in-flight fence and
-//   before acquiring a swapchain image so OOM never strands an acquired image.
-// - `blood_vk_text_record_upload` must be recorded outside any active render pass
-//   (before `vkCmdBeginRenderPass`).
-// - `blood_vk_text_commit_submit` must be called only after `vkQueueSubmit` returns
-//   `VK_SUCCESS`; on acquire/record/submit failure, pending dirty rows and the
-//   uninitialized-image flag remain intact for the next frame.
 #pragma once
 
 #include <jni.h>
@@ -83,10 +70,6 @@ typedef struct BloodVkTextFramePrep {
     bool device_lost;
 } BloodVkTextFramePrep;
 
-// Create the text backend, CPU atlas, R8 GPU texture, descriptors, pipeline layout, and
-// (when `render_pass != VK_NULL_HANDLE`) the graphics pipeline. Returns `NULL` on error.
-// When non-`NULL`, `*out_device_lost` is cleared on entry and set to `true` if any
-// Vulkan creation/allocation call returns `VK_ERROR_DEVICE_LOST`.
 BLOOD_VK_INTERNAL BloodVkText *blood_vk_text_create(
     JavaVM *vm,
     float scale,
@@ -95,14 +78,8 @@ BLOOD_VK_INTERNAL BloodVkText *blood_vk_text_create(
     VkRenderPass render_pass,
     bool *out_device_lost);
 
-// Destroy CPU state always (atlas before text backend), and destroy Vulkan resources
-// only when `safe_to_destroy_gpu` is true (device idle or lost). Safe with `NULL`.
 BLOOD_VK_INTERNAL void blood_vk_text_destroy(BloodVkText *vt, bool safe_to_destroy_gpu);
 
-// Rebuild the text graphics pipeline for `render_pass`. On failure (or when
-// `render_pass == VK_NULL_HANDLE`), leaves the internal pipeline as `VK_NULL_HANDLE`.
-// When non-`NULL`, `*out_device_lost` is cleared on entry and set to `true` if shader
-// module or pipeline creation returns `VK_ERROR_DEVICE_LOST`.
 BLOOD_VK_INTERNAL bool blood_vk_text_rebuild_pipeline(
     BloodVkText *vt,
     VkRenderPass render_pass,
@@ -111,18 +88,8 @@ BLOOD_VK_INTERNAL bool blood_vk_text_rebuild_pipeline(
 
 struct BloodAndroidFonts;
 BLOOD_VK_INTERNAL void blood_vk_text_set_fonts(BloodVkText *vt, struct BloodAndroidFonts *fonts);
-// Update the display scale (px/dp). Triggers an atlas clear and dirty-range reset when
-// the scale changes.
 BLOOD_VK_INTERNAL void blood_vk_text_set_scale(BloodVkText *vt, float scale);
 
-// Shape `runs` into `frame_idx`'s vertex buffer and stage any pending dirty atlas rows.
-// Zeroes `*out` on entry. Returns `true` when preparation completes (including when `vt` is
-// `NULL` or unavailable, `nr == 0`, caller input slices are null, or zero quads are emitted).
-// Batches above `BLOOD_ANDROID_ATLAS_MAX_RUNS` are clamped and logged once on Android rather
-// than failing. Returns `false` (leaving `*out` zeroed except `out->device_lost`, and keeping
-// any pending dirty atlas rows intact for retry) on invalid `out` or `frame_idx`, transient
-// scratch/shaping/staging/vertex-buffer failures, missing atlas pixels, an uninitialized atlas
-// with no pending upload for non-empty quads, or `VK_ERROR_DEVICE_LOST` (`out->device_lost`).
 BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
     BloodVkText *vt,
     uint32_t frame_idx,
@@ -134,8 +101,6 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
     uint32_t nc,
     BloodVkTextFramePrep *out);
 
-// Record layout barriers and `vkCmdCopyBufferToImage` for rows `[row_y0, row_y1)`.
-// Must be called before `vkCmdBeginRenderPass`.
 BLOOD_VK_INTERNAL void blood_vk_text_record_upload(
     const BloodVkText *vt,
     VkCommandBuffer cmd,
@@ -143,16 +108,12 @@ BLOOD_VK_INTERNAL void blood_vk_text_record_upload(
     uint32_t row_y0,
     uint32_t row_y1);
 
-// Bind the text pipeline, push constants, atlas descriptor set, and per-frame vertex buffer.
 BLOOD_VK_INTERNAL void blood_vk_text_bind(
     const BloodVkText *vt,
     VkCommandBuffer cmd,
     uint32_t frame_idx,
     const BloodVkTextPush *pc);
 
-// Color texture uploads use their independent pending span, even if both mask rows are zero.
-// Commit an upload after `vkQueueSubmit` succeeds, clearing pending dirty rows and
-// recording that the atlas image is in `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`.
 BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt, bool had_upload);
 
 BLOOD_VK_INTERNAL float blood_vk_text_measure(

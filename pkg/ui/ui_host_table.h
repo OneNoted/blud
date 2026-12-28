@@ -1,11 +1,3 @@
-// Shared 16-slot generation-tagged, borrow-counted window handle table for native UI shells.
-// Handles pack ((gen << 32) | (slot + 1)) with gen != 0 so 0 is always invalid/full and stale
-// handles cannot alias reopened windows (ABA-safe). Every cross-thread entry point acquires a
-// scoped borrow; closing marks the slot closing (rejecting further borrows and duplicate closes),
-// optionally wakes active borrowers without holding `mu`, and either drains all active borrows
-// before invoking teardown or—when called on a thread that currently holds a borrow on the same
-// slot (e.g. inside a live-resize or post-pass callback)—defers teardown until that thread ends
-// its outermost borrow, preventing self-deadlock while keeping teardown on the closer thread.
 #pragma once
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -289,8 +281,6 @@ static inline uint64_t ui_host_table_alloc(UiHostTable *t, void *ptr) {
     return handle;
 }
 
-// Acquires a scoped borrow on `handle` for the calling thread. Returns NULL if invalid, stale,
-// or already marked closing (including while a re-entrant close is deferred).
 static inline void *ui_host_table_borrow(UiHostTable *t, uint64_t handle) {
     uint32_t slot = 0u;
     if (!t || !ui_host_table_decode(handle, &slot)) return NULL;
@@ -303,8 +293,6 @@ static inline void *ui_host_table_borrow(UiHostTable *t, uint64_t handle) {
     return ptr;
 }
 
-// Visits live (non-closing) entries while holding `t->mu`, stopping early when `visit_fn`
-// returns true. `visit_fn` must not re-enter `t`.
 static inline bool ui_host_table_for_each(UiHostTable *t, UiHostMatchFn visit_fn, void *ctx) {
     if (!t || !visit_fn) return false;
     bool stopped = false;
@@ -320,8 +308,6 @@ static inline bool ui_host_table_for_each(UiHostTable *t, UiHostMatchFn visit_fn
     return stopped;
 }
 
-// Borrows the first live (non-closing) entry for which `match_fn` returns true and writes its
-// handle to `handle_out` when non-NULL. `match_fn` runs under `t->mu` and must not re-enter `t`.
 static inline void *ui_host_table_borrow_matching(
     UiHostTable *t, UiHostMatchFn match_fn, void *ctx, uint64_t *handle_out
 ) {
@@ -375,9 +361,6 @@ static inline void *ui_host_table_end_borrow_inner(
     return deferred_ptr;
 }
 
-// Ends a borrow acquired by the calling thread. If this is the closer thread's outermost borrow
-// after a deferred `ui_host_table_close`, drains any remaining remote borrows, clears the slot,
-// unlocks `t->mu`, and invokes the stored `close_fn` once.
 static inline void ui_host_table_end_borrow(UiHostTable *t, uint64_t handle) {
     UiHostCloseFn close_fn = NULL;
     void *deferred_ptr = ui_host_table_end_borrow_inner(t, handle, &close_fn);
@@ -424,20 +407,11 @@ static inline void *ui_host_table_release_inner(
     return ptr;
 }
 
-// Atomically marks `handle` closing, invokes optional `wake_fn(ptr)` without holding `t->mu`
-// when any borrow is active, waits for all active borrows to drain, clears the slot, and returns
-// the owned pointer once. Concurrent or repeat releases return NULL. Callers that may close
-// re-entrantly while holding a borrow on the same thread must use `ui_host_table_close`.
 static inline void *ui_host_table_release(UiHostTable *t, uint64_t handle, UiHostWakeFn wake_fn) {
     bool deferred = false;
     return ui_host_table_release_inner(t, handle, wake_fn, NULL, &deferred);
 }
 
-// Re-entrancy-safe close with teardown callback. Marks `handle` closing (idempotent: repeat or
-// concurrent calls return false without calling `wake_fn` or `close_fn` again), invokes optional
-// `wake_fn(ptr)` unlocked when any borrow is active, and runs `close_fn(ptr)` unlocked exactly
-// once—either immediately after draining remote borrows, or when the calling thread exits its
-// outermost borrow on `handle` if it currently holds one.
 static inline bool ui_host_table_close(
     UiHostTable *t, uint64_t handle, UiHostWakeFn wake_fn, UiHostCloseFn close_fn
 ) {

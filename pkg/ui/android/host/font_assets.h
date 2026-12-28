@@ -1,6 +1,3 @@
-// Owned by one Android host across window recreation. Register on the UI thread.
-// The width and atlas caches key by slot, so `version` tells them when a slot
-// changed its file. A path that starts with a slash is a file, others are assets.
 #pragma once
 
 #include <jni.h>
@@ -19,7 +16,7 @@ typedef struct BloodFontAsset {
 } BloodFontAsset;
 
 typedef struct BloodAndroidFonts {
-    jobject context; // borrowed for the host lifetime
+    jobject context;
     BloodFontAsset *slots[256];
     uint64_t version;
 } BloodAndroidFonts;

@@ -1,16 +1,7 @@
-// Owned wgpu-native (Vulkan) renderer for ui on Linux (pkg/ui/linux/wgpu_linux.c): 80-byte
-// QuadInst, 64-byte ImageInst, 64-byte StrokeInst and 32-byte GlyphInst as instanced draws through
-// shaders.wgsl.inc, in unified banded layer order (base then overlay; within each ascending draw
-// band: quads, tris, images, strokes, glyphs), into a Vulkan swapchain or,
-// offscreen target it can write out as a PNG. Built against wgpu-native v29 (webgpu.h + wgpu.h).
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
 #include "../ui_ime.h"
 
-// Direct single-pass HarfBuzz/FreeType/Fontconfig measurement whenever those headers are in the
-// include path (every real desktop Linux build), unless -DUI_LINUX_MEASURE_DIRECT_HB=0 is set.
-// When -DUI_LINUX_HAS_TEXT=1 is forced without those headers (e.g. headerless ui_text_shape mock
-// unit tests), or when -DUI_LINUX_MEASURE_DIRECT_HB=0 is defined, the fallback path below is used.
 #if !defined(UI_LINUX_MEASURE_DIRECT_HB) && UI_LINUX_HAS_TEXT && defined(__has_include)
 #  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) && \
       __has_include(<hb.h>) && __has_include(<hb-ft.h>)
@@ -38,12 +29,10 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 
-// C23 embeds shaders.wgsl.inc as the NUL-terminated ui_shaders_wgsl array.
 #include "shaders_wgsl.h"
 #include "../ui_clips.h"
 #include "near_gpu.h"
 
-// Instances each buffer starts with; reserve_instances grows it for a larger frame.
 #define INITIAL_QUADS   4096u
 #define INITIAL_TRIS    4096u
 #define INITIAL_STROKES 4096u
@@ -51,21 +40,14 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #define MAX_CLIPS       16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define MAX_IMAGE_INSTS 1024u
-// Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES      256u
 
-// One uploaded image: its texture and the bind group image_fs reads it through. Releasing them
-// while a submitted frame still reads them is safe: wgpu keeps a resource alive for its work.
 typedef struct {
     WGPUTexture     tex;
     WGPUTextureView view;
     WGPUBindGroup   group;
 } Image;
 
-// Refcounted device-lost latch shared by UiGpu and async wait states (DeviceWait, MapWait) whose
-// WGPUDevice or WGPUBuffer can outlive UiGpu and still hold a cloned ErrorSink. wgpu-native v29
-// invokes deviceLostCallbackInfo 0..N times while any handle is live and never on normal drop, so
-// the callback only sets `lost` and owns no ref; each handle-holder releases its GPU handle first.
 typedef struct {
     atomic_uint refs;
     atomic_bool lost;
@@ -102,7 +84,6 @@ typedef struct {
     uint32_t    scratch_cap;
 } Pictures;
 
-
 struct UiGpu {
     Pictures            pics;
     UiLinuxPostPass     post_next;
@@ -137,21 +118,16 @@ struct UiGpu {
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
     Image               images[MAX_IMAGES + UI_MAX_EXTERNAL];
-    // Headless: the offscreen target every frame draws into and save_png reads.
     WGPUTexture         target_tex;
     WGPUTextureView     target_view;
     WGPUBuffer          readback_buf;
     uint64_t            readback_cap;
-    // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
     uint32_t            quad_cap, tri_cap, stroke_cap;
     uint64_t            max_storage;
-    // The largest buffer the device makes.
     uint64_t            max_buffer;
-    // The widest and tallest texture the device makes.
     uint32_t            max_dim;
     bool                short_reported, upload_reported;
     DeviceLost         *device_lost;
-    // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
     WGPUCompositeAlphaMode alpha_mode;
@@ -215,9 +191,6 @@ static uint8_t lin_to_srgb_u8(float c) {
     return (uint8_t)roundf(s * 255.0f);
 }
 
-// Heap-allocated 2-owner wait states (refs = 2: caller + callback) for AllowSpontaneous callbacks.
-// If the caller stops waiting early, it never touches the payload and drops its ref; when the late
-// callback finishes and drops the final ref, it releases any unclaimed GPU object and frees state.
 typedef struct {
     atomic_uint refs;
     atomic_bool done;
@@ -283,7 +256,6 @@ typedef struct {
     atomic_uint        refs;
     atomic_bool        done;
     WGPUMapAsyncStatus status;
-    // Owned buffer transferred to callback if the caller times out while map is still pending.
     WGPUBuffer         buf;
     DeviceLost        *lost;
 } MapWait;
@@ -330,7 +302,6 @@ static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUPipelineLayout pl, c
     return wgpuDeviceCreateRenderPipeline(g->device, &desc);
 }
 
-// Standard pipelines blend premultiplied source-over, as metal_mac.m's do.
 static WGPURenderPipeline make_pso(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs) {
     WGPUBlendState blend = {
         .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
@@ -354,8 +325,6 @@ static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
     return f;
 }
 
-// Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and
-// the supported alpha modes before any pipeline is made for that format.
 static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     if (wgpuSurfaceGetCapabilities(g->surface, g->adapter, &caps) != WGPUStatus_Success) return;
@@ -376,8 +345,6 @@ static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
     for (size_t i = 0; i < caps.alphaModeCount; i++) {
         WGPUCompositeAlphaMode mode = caps.alphaModes[i];
         if (mode == WGPUCompositeAlphaMode_Opaque) g->alpha_mode = mode;
-        // Vulkan on X11 often exposes only Opaque and Inherit. Inherit lets
-        // the compositor use the ARGB visual's premultiplied pixels.
         if (mode == WGPUCompositeAlphaMode_Premultiplied) {
             g->panel_alpha_mode = mode;
         } else if (kind == UI_SURFACE_XCB && mode == WGPUCompositeAlphaMode_Inherit &&
@@ -388,7 +355,6 @@ static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
     wgpuSurfaceCapabilitiesFreeMembers(caps);
 }
 
-// Like present, set/cancel on the owner thread. No hook survives a successful draw.
 bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
     if (!g || !g->headless) return false;
     g->post_next = fn;
@@ -404,9 +370,6 @@ static void mark_device_lost(UiGpu *g) {
     if (g && g->device_lost) atomic_store_explicit(&g->device_lost->lost, true, memory_order_release);
 }
 
-// wgpu-core wraps DeviceError::Lost inside outer queue/buffer/command errors via
-// #[error(transparent)], which misses wgpu-native's handle_error downcast_ref::<DeviceError>()
-// check so the failure arrives in the error scope instead of deviceLostCallbackInfo. Match that text too.
 static bool msg_is_device_lost(WGPUStringView msg) {
     static const char needle[] = "device is lost";
     const size_t nlen = sizeof(needle) - 1u;
@@ -431,14 +394,11 @@ static void on_scope(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringV
     }
 }
 
-// wgpu returns a handle even when it could not make the object, and submitting one aborts; only the
-// error scopes tell. It may report running out of memory as either kind.
 static void push_scopes(UiGpu *g) {
     wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
     wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_OutOfMemory);
 }
 
-// Sets *failed if anything since push_scopes failed. wgpu-native answers each pop before it returns.
 static void pop_scopes(UiGpu *g, bool *failed) {
     WGPUPopErrorScopeCallbackInfo pop = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
     pop.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -450,8 +410,6 @@ static void pop_scopes(UiGpu *g, bool *failed) {
     if (is_device_lost(g)) *failed = true;
 }
 
-// wgpu returns a non-null invalid encoder handle on OOM or device loss; check its error scopes
-// before recording or finishing so invalid encoders are never passed to wgpuCommandEncoderFinish.
 static WGPUCommandEncoder create_encoder_checked(UiGpu *g) {
     if (!g || !g->device || is_device_lost(g)) return NULL;
     bool failed = false;
@@ -464,10 +422,6 @@ static WGPUCommandEncoder create_encoder_checked(UiGpu *g) {
     return NULL;
 }
 
-// Probes whether g->device is lost (or unable to create an encoder) proactively before a fatal
-// surface call or after one failed without firing deviceLostCallbackInfo. Creates and immediately
-// releases an unfinished encoder (0 command buffers) under error scopes, conservatively latching
-// device_lost on any error.
 static bool probe_device_lost(UiGpu *g) {
     if (is_device_lost(g)) return true;
     WGPUCommandEncoder enc = create_encoder_checked(g);
@@ -475,7 +429,6 @@ static bool probe_device_lost(UiGpu *g) {
     return is_device_lost(g);
 }
 
-// Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
     if (is_device_lost(g)) return false;
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
@@ -531,7 +484,6 @@ static bool make_pipelines(UiGpu *g) {
     g->shader = wgpuDeviceCreateShaderModule(g->device, &smd);
     if (!g->shader) return false;
 
-    // Group 0, every pipeline: uniforms, the six instance and clip buffers, the glyph atlas.
     WGPUBindGroupLayoutEntry fe[9];
     memset(fe, 0, sizeof(fe));
     for (uint32_t b = 0; b < 6; b++) {
@@ -548,7 +500,6 @@ static bool make_pipelines(UiGpu *g) {
     fd.entryCount = 9; fd.entries = fe;
     g->frame_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &fd);
 
-    // Group 1, images only: the image's texture and a linear sampler.
     WGPUBindGroupLayoutEntry ie[2];
     memset(ie, 0, sizeof(ie));
     ie[0].binding = 0; ie[0].visibility = WGPUShaderStage_Fragment;
@@ -584,11 +535,6 @@ static WGPUBindGroup make_frame_group(UiGpu *g) {
     return frame_group(g, g->quad_buf, g->glyph_buf, g->nearest);
 }
 
-// Doubles the storage buffer in *buf until `need` instances fit, points the frame's bind group at it
-// and returns a CPU copy of the same size, which the caller owns. Returns NULL with nothing changed
-// when they already fit or there is no memory; past the device's limit it grows as far as that.
-// Call it before this frame writes to *buf: the contents are not kept. A submitted frame may still
-// read the old buffer, which wgpu keeps alive for it.
 static void *reserve_instances(UiGpu *g, WGPUBuffer *buf, uint32_t *cap, uint64_t need, size_t stride) {
     if (need <= *cap) return NULL;
     uint64_t limit = g->max_storage / stride;
@@ -624,8 +570,6 @@ static void *reserve_instances(UiGpu *g, WGPUBuffer *buf, uint32_t *cap, uint64_
     return items;
 }
 
-// Makes room for the frame's quads, triangles and strokes. What still does not fit is not drawn, and
-// the first such frame says so.
 static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t strokes) {
     void *items = reserve_instances(g, &g->quad_buf, &g->quad_cap, quads, sizeof(QuadInst));
     if (items) { free(g->quads); g->quads = items; g->quads_key = 0u; }
@@ -643,10 +587,6 @@ static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t stro
     }
 }
 
-// A buffer to copy from and the memory to fill it through, or NULL when there is no memory for it. The
-// caller unmaps it before the copy and releases it. wgpuQueueWriteBuffer and wgpuQueueWriteTexture
-// allocate the same staging memory, but running out there loses the device, and wgpu-native aborts on
-// the next submit.
 static WGPUBuffer make_staging(UiGpu *g, uint64_t size, uint8_t **mapped) {
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.usage = WGPUBufferUsage_MapWrite | WGPUBufferUsage_CopySrc;
@@ -662,8 +602,6 @@ static WGPUBuffer make_staging(UiGpu *g, uint64_t size, uint8_t **mapped) {
     return NULL;
 }
 
-// Records a copy of a frame's instances into dst, ahead of the pass that draws them. False when there
-// is no memory for it: the caller must not draw them, and the first such frame says so.
 static bool upload_instances(UiGpu *g, WGPUCommandEncoder enc, WGPUBuffer dst, const void *items, size_t size, const char *what) {
     uint8_t *mapped;
     WGPUBuffer staging = make_staging(g, size, &mapped);
@@ -681,12 +619,10 @@ static bool upload_instances(UiGpu *g, WGPUCommandEncoder enc, WGPUBuffer dst, c
     return true;
 }
 
-// Bytes a row of w pixels takes in a buffer that wgpu copies to or from a texture.
 static uint32_t copy_row_bytes(uint32_t w) {
     return (w * 4u + 255u) & ~255u;
 }
 
-// How many of `rows` such rows fit one buffer: 0 when not even one does.
 static uint32_t copy_rows(const UiGpu *g, uint32_t row_bytes, uint32_t rows) {
     uint64_t fit = g->max_buffer / row_bytes;
     return fit < rows ? (uint32_t)fit : rows;
@@ -737,8 +673,6 @@ static bool make_resources(UiGpu *g) {
     return g->frame_bg && g->pics.views && g->quads && g->glyphs && g->clips && g->imgs;
 }
 
-// Every window shares one instance, released with the last of them: NVIDIA's Vulkan driver (620.73.04)
-// calls a null pointer when a window presents after another window's instance is gone.
 static pthread_mutex_t g_instance_mu = PTHREAD_MUTEX_INITIALIZER;
 static WGPUInstance    g_instance;
 static uint32_t        g_instance_refs;
@@ -838,7 +772,6 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     adapter_wait_release(aw);
     if (!g->adapter) { ui_gpu_destroy(g); return NULL; }
 
-    // A device allows textures up to 8192 pixels a side unless asked for more.
     WGPULimits lim = WGPU_LIMITS_INIT;
     if (wgpuAdapterGetLimits(g->adapter, &lim) != WGPUStatus_Success) {
         fprintf(stderr, "ui wgpu: could not read the adapter's limits\n");
@@ -884,8 +817,6 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
 
     if (!g->headless) choose_surface_format(g, surf->kind);
     g->text = ui_text_create(g->scale);
-    // Windowed targets are configured on first render, after the shell has
-    // selected the compositing mode. Headless readback needs its target now.
     if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || (g->headless && !configure_targets(g))) {
         fprintf(stderr, "ui wgpu: could not build the renderer\n");
         ui_gpu_destroy(g);
@@ -898,7 +829,6 @@ void ui_gpu_enable_transparency(UiGpu *g) {
     if (!g) return;
     if (g->panel_alpha_mode != WGPUCompositeAlphaMode_Auto && g->alpha_mode != g->panel_alpha_mode) {
         g->alpha_mode = g->panel_alpha_mode;
-        // A resize may have configured the swapchain already: the next frame does it again.
         g->surface_ok = false;
     }
 }
@@ -944,15 +874,12 @@ static void drop_image(Image *im) {
     memset(im, 0, sizeof(*im));
 }
 
-// External slots are disjoint from persistent still images, including auto allocation.
 static uint32_t image_index(uint32_t id) {
     uint32_t slot = id & ~UI_IMAGE_EXTERNAL;
     if ((id & UI_IMAGE_EXTERNAL) && slot && slot <= UI_MAX_EXTERNAL) return MAX_IMAGES + slot - 1;
     return id && id <= MAX_IMAGES ? id - 1 : UINT32_MAX;
 }
 
-// Copies tight RGBA rows into a w by h texture, through as many staging buffers as the device's
-// largest one calls for. False, with nothing submitted, when there is no memory for them.
 static bool fill_texture(UiGpu *g, WGPUTexture tex, const uint8_t *rgba, uint32_t w, uint32_t h) {
     size_t row = (size_t)w * 4u;
     uint32_t bpr = copy_row_bytes(w), step = copy_rows(g, bpr, h);
@@ -983,8 +910,6 @@ static bool fill_texture(UiGpu *g, WGPUTexture tex, const uint8_t *rgba, uint32_
     wgpuCommandEncoderRelease(enc);
     pop_scopes(g, &failed);
     bool ok = cb && !failed && !is_device_lost(g);
-    // Submitting now, not with the next frame, also frees what finished uploads held while a covered
-    // window draws nothing.
     if (ok) wgpuQueueSubmit(g->queue, 1, &cb);
     if (cb) wgpuCommandBufferRelease(cb);
     return ok;
@@ -1004,7 +929,6 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
         slot = image_index(image);
         if (slot == UINT32_MAX) return 0;
     }
-    // A new texture every upload: the one a submitted frame still reads is never written.
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     td.size = (WGPUExtent3D){ w, h, 1 };
@@ -1037,8 +961,6 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     if (g && slot != UINT32_MAX) drop_image(&g->images[slot]);
 }
 
-// Draws 'count' image instances from 'first', one draw per run of instances naming the same image;
-// an instance whose image is not uploaded draws nothing.
 static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
     if (count == 0) return;
     uint32_t i = first, end = first + count;
@@ -1069,8 +991,6 @@ static void draw(WGPURenderPassEncoder rp, WGPURenderPipeline pso, uint32_t firs
     wgpuRenderPassEncoderDraw(rp, 6, count, 0, first);
 }
 
-// Coalesces contiguous runs of regular quads vs QUAD_VIBRANCY (kind == 1) hole punches while
-// preserving exact painter's order.
 static void draw_quads(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
     if (count == 0) return;
     uint32_t i = first, end = first + count;
@@ -1084,8 +1004,6 @@ static void draw_quads(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint3
     }
 }
 
-// Whether strokes[0..sn) can upload directly without partitioning: base before overlay, every clip
-// slot valid, no overlay stroke cut off past cap, and non-decreasing draw bands within each layer.
 static bool strokes_direct_banded(
     const StrokeInst *strokes, uint32_t sn, uint64_t stroke_count, uint32_t cap, uint32_t fb_cn,
     uint32_t *out_base, uint32_t *out_base_max_band, uint32_t base_mask[UI_BAND_MASK_WORDS],
@@ -1221,17 +1139,12 @@ void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) {
     if (g) g->icon_run_prefix = count;
 }
 
-// Releasing an unpresented swapchain texture calls surface_discard, which aborts in wgpu-native
-// when the parent device is lost; release the view and skip the texture release once lost (the
-// intentionally abandoned handle is never called or dropped again, so its ErrorSink cannot fire).
 static void release_unpresented_frame(UiGpu *g, WGPUTextureView view, WGPUTexture frame_tex) {
     if (g->headless) return;
     if (view) wgpuTextureViewRelease(view);
     if (frame_tex && !probe_device_lost(g)) wgpuTextureRelease(frame_tex);
 }
 
-// The view this frame draws into: the offscreen target, or the swapchain's next texture. Retries
-// once after reconfiguring when the swapchain reports Outdated or Lost.
 static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
     *frame_tex = NULL;
     if (is_device_lost(g)) return NULL;
@@ -1304,8 +1217,6 @@ uint64_t ui_gpu_render_scene(
     uint32_t base_max_band = 0u, ov_max_band = 0u;
     uint32_t prim_base_mask[UI_BAND_MASK_WORDS], prim_ov_mask[UI_BAND_MASK_WORDS];
 
-    // Quads in two layers, the base window then the modal overlay, behind a sidebar backing where
-    // the Mac would show its vibrancy view (band 0).
     uint32_t qn = 0u;
     if (sidebar) {
         QuadInst bg;
@@ -1315,8 +1226,6 @@ uint64_t ui_gpu_render_scene(
         g->quads[qn++] = bg;
         ui_band_mask_set(base_mask, 0u);
     }
-    // The frame's own clips take slots 0..fb_cn; the clips ui_text_shape appends for TextRuns
-    // follow them, so neither overwrites the other.
     uint32_t fb_cn = clips ? (clip_count < MAX_CLIPS ? clip_count : MAX_CLIPS) : 0u;
     if (fb_cn > 0u) memcpy(g->clips, clips, (size_t)fb_cn * sizeof(ClipRect));
 
@@ -1340,10 +1249,6 @@ uint64_t ui_gpu_render_scene(
     if (base_i_max > base_max_band) base_max_band = base_i_max;
     if (ov_i_max > ov_max_band) ov_max_band = ov_i_max;
 
-    // Partition canvas strokes into base layer and modal overlay (meta[2] & UI_STROKE_OVERLAY).
-    // paint_live already emits base strokes before overlay strokes, each naming one of the frame's
-    // clips, so when bands are also non-decreasing we upload directly; otherwise fall back to
-    // ui_partition_strokes_banded into a lazily allocated split buffer.
     uint32_t sn = strokes ? (stroke_count < g->stroke_cap ? stroke_count : g->stroke_cap) : 0u;
     uint32_t base_s = 0u, ov_s = 0u, base_s_max = 0u, ov_s_max = 0u;
     bool strokes_sorted = true;
@@ -1414,14 +1319,9 @@ uint64_t ui_gpu_render_scene(
     uint32_t *ov_g_first = g->bands[2], *ov_g_count = g->bands[3];
     uint32_t *base_ig_first = g->bands[4], *base_ig_count = g->bands[5];
     uint32_t *ov_ig_first = g->bands[6], *ov_ig_count = g->bands[7];
-    // Shape caller TextRuns before lowered icon runs so caller text always keeps MAX_GLYPHS
-    // priority; draw_layer emits the icon glyph ranges ahead of caller glyphs in each band.
     const TextRun *caller_runs = runs ? (runs + ic_prefix) : NULL;
     uint32_t caller_rn = run_count - ic_prefix;
     uint32_t cn, base_g, ov_g, base_ig, ov_ig;
-    // When earlier frames' glyphs leave no room for this one's, start the atlas over and shape the
-    // whole frame again: nothing of it is uploaded yet. A frame too big for an empty atlas draws
-    // what fits, since another try would end the same way.
     uint32_t shape[6] = { run_count, ic_prefix, fb_cn, base_max_band, ov_max_band, 1u };
     uint64_t text_key = mix_bytes(1u, shape, sizeof(shape));
     if (runs && text_bytes) {
@@ -1482,8 +1382,6 @@ uint64_t ui_gpu_render_scene(
         return 0;
     }
 
-    // Scope the fixed-size QueueWrite calls after acquire so repeated Timeout/Occluded frames
-    // never accumulate pending_writes staging buffers; OOM or loss here latches device_lost.
     bool failed = false;
     push_scopes(g);
     uint32_t dy0 = 0, dy1 = 0;
@@ -1517,7 +1415,6 @@ uint64_t ui_gpu_render_scene(
     }
     failed = false;
     push_scopes(g);
-    // After the small fixed-size writes above, which cannot fail safely, so these never starve them.
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
     bool have_quads = !qn || same_quads || upload_instances(g, enc, g->quad_buf, g->quads, (size_t)qn * sizeof(QuadInst), "quads");
     if (!have_quads) base_q = ov_q = 0u;
@@ -1595,9 +1492,6 @@ uint64_t ui_gpu_render_scene(
                 wgpuTextureRelease(frame_tex);
             } else {
                 g->surface_ok = false;
-                // wgpuSurfacePresent returns Error without firing deviceLostCallbackInfo on a lost
-                // device; release_unpresented_frame probes before releasing the texture so
-                // surface_discard cannot abort.
                 release_unpresented_frame(g, view, frame_tex);
             }
         }
@@ -1607,8 +1501,6 @@ uint64_t ui_gpu_render_scene(
     return present_elapsed_us(presented, t0, t1);
 }
 
-// PNG writing without a PNG library: rows filtered Sub (1), wrapped in single-block fixed-Huffman
-// deflate (falling back to stored blocks when incompressible), so the bytes need no external zlib.
 static uint32_t crc32_of(uint32_t crc, const uint8_t *p, size_t n) {
     crc = ~crc;
     for (size_t i = 0; i < n; i++) {
@@ -1680,8 +1572,6 @@ static uint32_t adler32_of(const uint8_t *p, size_t n) {
     return (b << 16u) | a;
 }
 
-// Single-block RFC 1950/1951 fixed-Huffman LZ77 deflate; keeps zero extra shared-library deps
-// (no libz/libpng link entry). Returns 0 if cap is reached or hash allocation fails.
 static size_t zlib_deflate_fixed(const uint8_t *src, size_t n, uint8_t *out, size_t cap, uint32_t adler) {
     static const uint16_t lbase[29] = {
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
@@ -1706,7 +1596,7 @@ static size_t zlib_deflate_fixed(const uint8_t *src, size_t n, uint8_t *out, siz
     out[0] = 0x78u;
     out[1] = 0x01u;
     PngBitW bw = { .out = out + 2, .cap = cap - 6u };
-    png_bw_put(&bw, 3u, 3u); // BFINAL=1, BTYPE=01 (fixed Huffman)
+    png_bw_put(&bw, 3u, 3u);
     size_t i = 0u;
     while (i < n && !bw.full) {
         size_t best_len = 0u, best_dist = 0u;
@@ -1714,7 +1604,7 @@ static size_t zlib_deflate_fixed(const uint8_t *src, size_t n, uint8_t *out, siz
             uint32_t h = ((uint32_t)src[i] << 16u) | ((uint32_t)src[i + 1u] << 8u) | src[i + 2u];
             h = (h * 0x1E35A7BDu) >> (32u - HASH_BITS);
             uint32_t prev1 = ht[h & HASH_MASK];
-            ht[h & HASH_MASK] = (uint32_t)(i + 1u); // 1-based so 0 marks empty; n <= 0x7FFFFFFF
+            ht[h & HASH_MASK] = (uint32_t)(i + 1u);
             if (prev1 > 0u) {
                 size_t p = (size_t)(prev1 - 1u);
                 size_t dist = i - p;
@@ -1765,7 +1655,6 @@ static bool write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_
     uint8_t *raw = malloc(raw_len);
     uint8_t *z = malloc(z_cap);
     if (!raw || !z) { free(raw); free(z); return false; }
-    // PNG Sub filter (1): turns flat UI fills and horizontal gradients into zero runs.
     for (uint32_t y = 0u; y < h; y++) {
         uint8_t *dst = raw + (size_t)y * row;
         const uint8_t *src = rgba + (size_t)y * bpr;
@@ -1804,7 +1693,7 @@ static bool write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_
         put_be32(ihdr, w);
         put_be32(ihdr + 4, h);
         ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-        static const uint8_t srgb_intent[1] = { 0 }; // Perceptual sRGB
+        static const uint8_t srgb_intent[1] = { 0 };
         ok = fwrite(sig, 1, 8, fp) == 8 && write_chunk(fp, "IHDR", ihdr, 13) &&
              write_chunk(fp, "sRGB", srgb_intent, 1) &&
              write_chunk(fp, "IDAT", z, (uint32_t)o) && write_chunk(fp, "IEND", NULL, 0);
@@ -1826,8 +1715,6 @@ static void drop_readback_buf(UiGpu *g) {
     g->readback_cap = 0uLL;
 }
 
-// Grows the headless readback buffer under its own scopes so a failed allocation never finishes
-// an invalid command buffer (which wgpu-native retains until teardown if never submitted).
 static bool ensure_readback_buf(UiGpu *g, uint64_t stage_total) {
     if (g->readback_buf && g->readback_cap >= stage_total) return true;
     drop_readback_buf(g);
@@ -1843,7 +1730,6 @@ static bool ensure_readback_buf(UiGpu *g, uint64_t stage_total) {
     return true;
 }
 
-// Reads `rows` rows of the headless target, from row y, into dst as tight BGRA.
 static bool read_rows(UiGpu *g, uint8_t *dst, uint32_t y, uint32_t rows) {
     if (is_device_lost(g)) return false;
     uint32_t bpr = copy_row_bytes(g->px_w);
@@ -1897,15 +1783,13 @@ static bool read_rows(UiGpu *g, uint8_t *dst, uint32_t y, uint32_t rows) {
         }
     }
     if (!atomic_load_explicit(&mw->done, memory_order_acquire)) {
-        // Timed out with map still pending: detach readback_buf into mw so the late callback
-        // unmaps (if mapped) and releases it safely without UAF or poisoning future readbacks.
         g->readback_buf = NULL;
         g->readback_cap = 0uLL;
         map_wait_release(mw);
         return false;
     }
     WGPUMapAsyncStatus map_st = mw->status;
-    mw->buf = NULL; // caller retains ownership of g->readback_buf
+    mw->buf = NULL;
     map_wait_release(mw);
     if (map_failed || map_st != WGPUMapAsyncStatus_Success) {
         drop_readback_buf(g);
@@ -1974,9 +1858,6 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
         free(px);
         return false;
     }
-    // ui_gpu_read_pixels returns tight BGRA linear-premultiplied texels (sRGB-encoded when view_fmt
-    // is *_sRGB, or raw linear when unorm). Un-premultiply in linear space and encode to straight
-    // gamma-sRGB RGBA8 so translucent pixels are neither darkened nor blown out.
     bool is_srgb = g->view_fmt == WGPUTextureFormat_BGRA8UnormSrgb ||
                    g->view_fmt == WGPUTextureFormat_RGBA8UnormSrgb;
     for (size_t i = 0; i < (size_t)total; i += 4u) {
@@ -2006,10 +1887,7 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
 
 void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
-    // Let every submitted frame finish before its buffers and textures go away.
     if (g->device && !is_device_lost(g)) wgpuDevicePoll(g->device, true, NULL);
-    // The swapchain is the device's and the queue's: unconfigure it before either is released, or
-    // wgpu destroys a surface that still points at them.
     if (g->surface && g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
     for (uint32_t i = 0; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) drop_image(&g->images[i]);
 #if UI_LINUX_MEASURE_DIRECT_HB
@@ -2148,7 +2026,6 @@ void ui_gpu_destroy(UiGpu *g) {
 #include <math.h>
 #include <string.h>
 
-// Matches ui.engine.size_pt_to_milli (pkg/ui/gpu/abi.blood) for finite sizes and ft_size_milli (text_linux.c); invalid/non-finite sizes return 0.
 static uint16_t ui_linux_size_milli(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
     if (size_pt >= 4095.9375f) return 65535u;
@@ -2157,7 +2034,6 @@ static uint16_t ui_linux_size_milli(float size_pt) {
     return (uint16_t)sm;
 }
 
-// Matches get_font (text_linux.c) quarter-pixel sizing from size_milli.
 static uint32_t ui_linux_px_q4(uint16_t size_milli, float sc) {
     float pt = (float)size_milli / 16.0f;
     if (pt < 6.0f) pt = 6.0f;
@@ -2545,8 +2421,6 @@ static void ui_measure_forget_text(const UiText *t) {
 }
 #endif
 
-// Single-pass non-rasterizing HarfBuzz width measurement: never calls ui_text_shape or
-// ui_text_begin_frame, so it never writes to or wipes the live glyph atlas.
 float ui_text_measure(
     UiText *t, float scale, const uint8_t *text, uint64_t text_len,
     float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len
@@ -2572,8 +2446,6 @@ float ui_text_measure(
     const MeasureRegFace *reg = (!custom_family && face >= UI_FACE_USER)
         ? ui_measure_find_reg_locked(t, face) : NULL;
     if (cacheable) {
-        // System faces and unregistered user faces resolve to shared sys_faces entries (id 0);
-        // registered user faces carry a monotonic id on MeasureRegFace that changes on rebind.
         owner_id = reg ? reg->id : 0uLL;
         wh = ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face);
         wslot = ui_measure_width_slot(wh);
@@ -2661,15 +2533,6 @@ float ui_text_measure(
 }
 
 #else
-// Test-only headerless fallback compiled when -DUI_LINUX_HAS_TEXT=1 is forced without HarfBuzz/
-// FreeType/Fontconfig headers (e.g. mock ui_text_shape outside-judge tests), or when
-// -DUI_LINUX_MEASURE_DIRECT_HB=0 is explicitly defined. Real desktop builds always use the direct
-// single-pass HarfBuzz measurer above.
-//
-// g_mock_widths and g_mock_owners are test-only, unsynchronized, and have no forget/rebind hook;
-// callers reset them between test cases. This UI_MAX_WINDOWS-sized side table stays in
-// wgpu_linux.c rather than on UiText so mock tests can pass fake or custom-defined UiText * handles
-// without linking text_linux.c or touching ui_linux.h.
 typedef struct {
     const UiText *owners[UI_MAX_WINDOWS];
     uint64_t      ids[UI_MAX_WINDOWS];
@@ -2705,8 +2568,6 @@ static bool ui_linux_measure_visible(
     UiText *t, float sc, uint8_t face, uint16_t size_milli,
     const uint8_t *s, uint32_t len, float *out_pt
 ) {
-    // Clamp size_milli >= 96 (6.0 pt, matching text_linux.c's get_font floor) so box_h = 1.5 * real_pt
-    // stays strictly below (size_milli / 16.0) * 2.2 even when caller passes size_pt <= 4.09 pt.
     uint16_t eff_sm = size_milli < 96u ? 96u : size_milli;
     float real_pt = (float)eff_sm / 16.0f;
     double need_w = (double)len * (double)real_pt * 2.0 + 512.0;
@@ -2773,9 +2634,6 @@ float ui_text_measure(
     uint64_t wh = 0uLL;
     uint32_t wslot = 0u;
     if (text_len <= MEASURE_WIDTH_MAX_BYTES) {
-        // Assign per-UiText ids even for system faces (unlike the direct-HB path, which shares
-        // 0uLL across windows) because mock ui_text_shape callbacks may customize system-face
-        // widths per UiText instance.
         owner_id = ui_measure_mock_owner_id(&g_mock_owners, t);
         wh = ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face);
         wslot = ui_measure_width_slot(wh);

@@ -1,32 +1,21 @@
-/// A UIKit scene drives one window on the main thread. The three WindowHost calls
-/// borrow its native surface only during frame(); nothing native escapes into draw.
 namespace ui.ios
 
-/// Request bit asking the host to keep `CADisplayLink` unpaused for the next frame.
 pub const REQ_WANTS_FRAME: u32 = 1u32
-/// Request bit asking the host to keep the software keyboard input session open.
 pub const REQ_WANTS_KEYBOARD: u32 = 2u32
-/// Request bit asking the host to write a state snapshot.
 pub const REQ_SNAPSHOT: u32 = 4u32
-/// Request bit reporting an active `View.on_drag` gesture on `Surface.window`
-/// (bit 3 / `8u32` is reserved for host key-handled replies).
 pub const REQ_DRAGGING: u32 = 16u32
 
-/// Host wire event reporting that UIKit moved the active `UITextField`'s UTF-16
-/// selection (`a` = start UTF-16 offset, `b` = end UTF-16 offset).
 pub const EV_SELECT: u32 = 256u32
 
 pub struct Surface<Msg> {
     window: ui.Scene<Msg>
     shell: ui.Window
-    /// Hosts with their own semantic projection can skip the UIKit wire format.
     platform_semantics: bool = true
     priv last_a11y_focus: ui.Id = ui.Id.none()
     priv revealed_focus: ui.Id = ui.Id.none()
     priv revealed_h: f32 = 0.0
     priv expanded_text: Vec<u8> = []
     priv expanded_runs: Vec<ui.engine.TextRun> = []
-    /// Set by a step that drew something, until `show_single_line` presents it.
     priv unshown: bool = false
     priv expanded: bool = false
 }
@@ -38,9 +27,6 @@ pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
     }
 }
 
-/// Clears any active press, drag, or `on_input` pointer capture without invoking callbacks.
-/// Prefer `route` / `route_with` (or dispatching `ui.Input.Cancel`) when an `app` is available
-/// so handlers receive `DragKind.Cancel` / `InputKind.Cancel`.
 pub fn cancel<Msg>(mut w: ui.Scene<Msg>) {
     w.eph.held_field_tap = .None
     if w.eph.pointer is .Touches { .. } { w.eph.pointer = .Away }
@@ -50,15 +36,6 @@ pub fn cancel<Msg>(mut w: ui.Scene<Msg>) {
     if cleared_press || cleared_grip { w.pending = w.pending.join(.Paint) }
 }
 
-/// Holds keyboard focus state during an undecided left touch-down on either:
-/// - non-interactive background/scroll content while focus is active (so pan-to-scroll never
-///   drops `WantsKeyboard`; a completed tap blurs focus on release instead), or
-/// - a plain text field without `on_drag`/`on_input` on an unmodified left press (`ev.mods == 0u32`,
-///   so starting a scroll on a field never focuses it or opens the soft keyboard; a completed tap on
-///   the same field focuses it and places the caret on release instead).
-/// Note: `HostEvent` does not yet carry a pointer-source bit (touch vs mouse/stylus), so unmodified
-/// left presses on `ui.ios`/`ui.android` use this deferred-focus path until a pointer-source flag is
-/// added to `HostEvent` (gating on `.Hovers` alone would break touch after any bare `EV_MOVE`).
 priv fn hold_touch_focus<Msg>(mut w: ui.Scene<Msg>, ev: ui.engine.HostEvent) -> bool {
     if ev.kind != ui.engine.EV_DOWN { return false }
     if !(ui.engine.button_from_mods(ev.mods) is .Left) { return false }
@@ -145,7 +122,6 @@ priv fn should_blur_on_tap_up<Msg>(w: ui.Scene<Msg>, ev: ui.engine.HostEvent) ->
 pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
     if !ui.engine.route_event_tick(ev, mut w, mut app) { return }
     if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
-    // EV_BLUR decodes to Input.Cancel below; clear_held_touch preserves grip while captured/pressed.
     if ev.kind == ui.engine.EV_BLUR {
         clear_held_touch(mut w)
     }
@@ -180,52 +156,6 @@ pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, e
     }
 }
 
-@inline
-pub fn route_with<A, Msg: std.Clone + std.Storable>(
-    mut w: ui.Scene<Msg>,
-    mut app: A,
-    ev: ui.engine.HostEvent,
-    draw: |A, mut ui.View<Msg>| -> () from { draw },
-    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
-) {
-    if !ui.engine.route_event_tick_with(ev, mut w, mut app, draw, on) { return }
-    if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
-    // EV_BLUR decodes to Input.Cancel below; clear_held_touch preserves grip while captured/pressed.
-    if ev.kind == ui.engine.EV_BLUR {
-        clear_held_touch(mut w)
-    }
-    if ev.kind == ui.engine.EV_RESIZE || ev.kind == ui.engine.EV_SCROLL {
-        clear_held_touch(mut w)
-        if w.has_pointer_capture() {
-            w.input_with(mut app, .Cancel, draw, on)
-            if w.quit { return }
-        } else {
-            cancel(mut w)
-        }
-    }
-    if ev.kind == ui.engine.EV_TICK && ev.t_ns < w.now_ns { return }
-    if hold_touch_focus(mut w, ev) { return }
-    if ev.kind == ui.engine.EV_DOWN && (ui.engine.button_from_mods(ev.mods) is .Left) {
-        clear_held_touch(mut w)
-    }
-    let tap_up = take_held_field_tap_up(mut w, ev)
-    if tap_up is .Focus {
-        let down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, ..ev }
-        let _ = ui.engine.dispatch_host_event_with(down, mut w, mut app, draw, on)
-        if !w.quit {
-            let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut app, draw, on)
-        }
-        return
-    }
-    let blur_tap = (tap_up is .Pass) && should_blur_on_tap_up(w, ev)
-    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut app, draw, on)
-    if blur_tap || (tap_up is .Cancel) { clear_held_touch(mut w) }
-    if blur_tap && !w.quit {
-        w.input_with(mut app, .Focus { id: ui.Id.none() }, draw, on)
-    }
-}
-
-/// Converts a UTF-16 code-unit offset inside `bytes[at..at + len]` to a byte offset.
 priv fn byte_at(bytes: [u8], at: u64, len: u64, units: i32) -> u64 {
     if units <= 0i32 || at >= bytes.len { return 0u64 }
     let avail = bytes.len - at
@@ -244,7 +174,6 @@ priv fn byte_at(bytes: [u8], at: u64, len: u64, units: i32) -> u64 {
     p - at
 }
 
-/// Focused editable single-line field and its UTF-8 span in the active declaration bytes.
 priv fn editor<Msg>(w: ui.Scene<Msg>) -> Option<(ui.engine.FieldBinding, u32, u32)> {
     let .Some(f) = ui.engine.current_field(w, w.eph.focus) else { return .None }
     if !(f.kind is .SingleLine) || f.read_only { return .None }
@@ -265,9 +194,6 @@ priv fn select_utf16<Msg>(mut w: ui.Scene<Msg>, anchor_u16: i32, caret_u16: i32)
     }
 }
 
-/// Sends the focused single-line field's current UTF-8 text and UTF-16 selection
-/// to UIKit as a lone zero-area `TextField` node after `visible()`, even when the
-/// field has an empty label or is scrolled out of view.
 priv fn push_editor<Msg>(w: ui.Scene<Msg>, handle: u64) needs { ui.WindowHost } {
     let .Some((f, at, len)) = editor(w) else { return }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
@@ -286,8 +212,6 @@ priv fn push_editor<Msg>(w: ui.Scene<Msg>, handle: u64) needs { ui.WindowHost } 
     let _ = ui.WindowHost.a11y_update(handle, node, removed, bytes, f.id.bits, 0)
 }
 
-/// The semantic tree uses parent-relative presentation coordinates. UIKit needs
-/// clipped presentation coordinates, including on paint-only scroll frames.
 pub fn visible<Msg>(w: ui.Scene<Msg>, mut nodes: Vec<ui.engine.A11yNode>) {
     nodes.clear()
     for i in 0..w.slab.v.decl.len() {
@@ -317,10 +241,6 @@ priv fn reveal_target<Msg>(s: Surface<Msg>, pending: Option<ui.authority.Target>
     (ui.Id.none(), .None)
 }
 
-/// Scrolls ancestor `View.scroll` containers so the focused (or `cmds.focus`-targeted)
-/// field sits inside their visible viewports when focus moves to a field or the surface
-/// height changes (such as when `keyboardLayoutGuide` resizes for the software keyboard).
-/// Runs once per `(focus, height)` pair so the user can scroll freely afterward.
 priv fn reveal_focus<Msg>(mut s: Surface<Msg>, pending: Option<ui.authority.Target>) -> bool {
     let (id, rearm) = reveal_target(s, pending)
     let n_laid = s.window.slab.laid.target.len()
@@ -384,26 +304,6 @@ priv fn reveal_focus<Msg>(mut s: Surface<Msg>, pending: Option<ui.authority.Targ
     moved
 }
 
-pub fn Surface.frame<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
-    s.frame_single_line(app, handle, 0.0, 0u64)
-}
-
-/// Steps and presents like `Surface.frame`. When `max_run_dp > 0.0`, expands wrapped `TextRun`s
-/// and lines wider than `max_run_dp` logical points into contiguous single-line runs (capped at
-/// `max_runs`) in a scratch buffer before `WindowHost.present_frame`, leaving `fb.runs` untouched.
-pub fn Surface.frame_single_line<A: ui.App<Msg>, Msg>(
-    mut s: Surface<Msg>,
-    app: A,
-    handle: u64,
-    max_run_dp: f32,
-    max_runs: u64,
-) needs { ui.WindowHost } {
-    s.step_hidden(app, handle)
-    s.show_single_line(handle, max_run_dp, max_runs)
-}
-
-/// The first half of `Surface.frame`: builds and lays out without presenting. An app that corrects
-/// its scroll position from the new layout steps until it is right, then shows the result once.
 pub fn Surface.step_hidden<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
     let text = ui.engine.HostText { handle }
     let pending = s.window.pending_focus
@@ -415,7 +315,6 @@ pub fn Surface.step_hidden<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, han
     }
 }
 
-/// The second half: presents what the steps since the last call drew. Does nothing if that is nothing.
 pub fn Surface.show_single_line<Msg>(mut s: Surface<Msg>, handle: u64, max_run_dp: f32, max_runs: u64) needs { ui.WindowHost } {
     if !s.unshown { return }
     s.unshown = false
@@ -436,40 +335,6 @@ pub fn Surface.repaint<Msg>(mut s: Surface<Msg>, handle: u64, marks: [ui.PaintRe
     let _ = ui.WindowHost.present_frame(handle, fb.quads.view_of(), fb.tris.view_of(), fb.icons.view_of(),
         runs_out, text_out, fb.strokes.view_of(), fb.images.view_of(), fb.clips.view_of(), 0, 0)
     true
-}
-
-@inline
-pub fn Surface.frame_with<A, Msg: std.Storable>(
-    mut s: Surface<Msg>,
-    app: A,
-    handle: u64,
-    draw: |A, mut ui.View<Msg>| -> () from { draw },
-) needs { ui.WindowHost } {
-    s.frame_single_line_with(app, handle, 0.0, 0u64, draw)
-}
-
-/// Closure form of `Surface.frame_single_line` (matches `Surface.frame_with` when `max_run_dp <= 0.0`).
-@inline
-pub fn Surface.frame_single_line_with<A, Msg: std.Storable>(
-    mut s: Surface<Msg>,
-    app: A,
-    handle: u64,
-    max_run_dp: f32,
-    max_runs: u64,
-    draw: |A, mut ui.View<Msg>| -> () from { draw },
-) needs { ui.WindowHost } {
-    let text = ui.engine.HostText { handle }
-    let pending = s.window.pending_focus
-    if s.window.step_host_text_with(app, mut s.shell, text, draw) is .Idle {
-        s.show_single_line(handle, max_run_dp, max_runs)
-        return
-    }
-    s.unshown = false
-    if reveal_focus(mut s, pending) {
-        s.window.pending = .Paint
-        let _ = s.window.step_host_text_with(app, mut s.shell, text, draw)
-    }
-    finish_frame(mut s, handle, max_run_dp, max_runs)
 }
 
 priv fn finish_frame<Msg>(mut s: Surface<Msg>, handle: u64, max_run_dp: f32, max_runs: u64) needs { ui.WindowHost } {
@@ -508,8 +373,6 @@ priv fn finish_frame<Msg>(mut s: Surface<Msg>, handle: u64, max_run_dp: f32, max
     s.shell.core.restore_auto_loose()
 }
 
-/// Low bits drive the display link, keyboard, snapshot, and active drag state.
-/// The upper 24 bits are the active editor's UTF-8 budget; zero closes the input session.
 pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) -> u32 requires editor_bytes <= 0xFFFFFF {
     let flags: u32 = if s.window.wants_frame() { REQ_WANTS_FRAME } else { 0u32 }
     if editor_bytes > 0u32 { flags = flags | REQ_WANTS_KEYBOARD | (editor_bytes << 8) }

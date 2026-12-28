@@ -1,38 +1,18 @@
-/// Pure-Blood DEC Sixel graphics decoder (VT340 / xterm compatible).
-///
-/// Decodes the body of a `DCS P1 ; P2 ; P3 q <payload> ST` sequence into a tightly
-/// packed row-major RGBA8888 buffer using a two-pass scan-and-render pipeline so the
-/// output allocation happens at most once (zero heap allocations on empty payloads or
-/// rejected inputs).
-///
-/// Pure, zero-FFI, and zero-`unsafe`. Drawn pixels that extend past the capped
-/// `(max_width, max_height)` bounds are clipped cleanly; explicit raster attributes
-/// (`" Pan ; Pad ; Ph ; Pv`) exceeding those bounds, non-empty payloads decoded with
-/// a zero dimension bound, decoded RGBA size exceeding a non-zero `options.max_bytes`,
-/// or streams exceeding `MAX_SIXEL_PIXEL_WRITES` fail with
-/// `SixelTooLarge`.
 namespace vt
 
-/// Maximum supported image width or height in pixels (`4096`).
 pub const MAX_SIXEL_DIM: u32 = 4096u32
 
-/// Number of addressable color registers (indices wrap modulo `MAX_SIXEL_COLORS`).
 pub const MAX_SIXEL_COLORS: u64 = 1024u64
 
-/// Maximum per-command repeat count honored for `!Pn` graphics repeat introducers.
 pub const MAX_SIXEL_REPEAT: u32 = 4096u32
 
-/// Maximum cumulative visible pixel writes permitted across a single decoded stream.
 pub const MAX_SIXEL_PIXEL_WRITES: u64 = 67_108_864u64
 
-/// Maximum buffered raw byte budget for a single `DCS ... q` Sixel payload (32 MiB; larger than
-/// `DCS_MAX_BYTES` to leave room for large Sixel payloads, which can exceed 1 MiB).
 pub const MAX_SIXEL_DCS_BYTES: u64 = 32u64 * 1024u64 * 1024u64
 
 priv const SX_U64_MAX_DIV10: u64 = 1_844_674_407_370_955_161u64
 priv const SX_U64_MAX_MOD10: u64 = 5u64
 
-/// Classic DEC VT340 16-color default palette packed as `0x00RRGGBB`.
 priv const SX_VT340_PALETTE: [u32; 16] = [
     0x000000u32,
     0x3333CCu32,
@@ -52,27 +32,12 @@ priv const SX_VT340_PALETTE: [u32; 16] = [
     0xCCCCCCu32,
 ]
 
-/// Background fill policy selected by DCS parameter `P2`.
-///
-/// - `Opaque` (`P2 == 0`, `2`, or omitted): unset pixels are filled with register `0`
-///   at alpha `255`.
-/// - `Transparent` (`P2 == 1`): unset pixels remain `rgba(0, 0, 0, 0)`.
 @derive(Copy, Eq, Show)
 pub enum SixelBgMode {
     Opaque,
     Transparent,
 }
 
-/// Caller-supplied bounds, background mode, and default pixel aspect ratio for
-/// `sixel_decode`.
-///
-/// `max_width` and `max_height` are capped at `MAX_SIXEL_DIM`. When both `aspect_pan`
-/// (numerator) and `aspect_pad` (denominator) are non-zero, they seed
-/// `SixelImage.aspect_num` and `SixelImage.aspect_den` before any raster attributes
-/// (`" Pan ; Pad ; Ph ; Pv`) override them; leaving `aspect_pan`/`aspect_pad` as `0/0`
-/// defaults to `1:1` (matching xterm) unless the caller sets them from
-/// `sixel_aspect_from_p1`. When `max_bytes` is non-zero, decoding also fails with
-/// `SixelTooLarge` before allocating the RGBA buffer whenever `width * height * 4 > max_bytes`.
 @derive(Copy, Eq, Show)
 pub struct SixelOptions {
     pub max_width: u32 = MAX_SIXEL_DIM,
@@ -83,7 +48,6 @@ pub struct SixelOptions {
     pub aspect_pan: u16 = 0u16,
 }
 
-/// Decoded Sixel image stored as tightly packed `width * height * 4` row-major RGBA8888.
 pub struct SixelImage {
     pub width: u32,
     pub height: u32,
@@ -92,34 +56,12 @@ pub struct SixelImage {
     pub rgba: Vec<u8>,
 }
 
-/// Failure raised by `sixel_decode` when declared dimensions, zero bounds on non-empty
-/// input, decoded RGBA byte size (`options.max_bytes`), or cumulative visible pixel writes
-/// exceed the allowed limit.
 @derive(Copy, Eq, Show)
 pub struct SixelTooLarge {
     pub have: u64,
     pub max: u64,
 }
 
-/// Map the DCS `P1` macro (pixel aspect ratio) parameter to `(pan, pad)` using the
-/// DEC VT340 table.
-///
-/// Returns `(2, 1)` for `0`, `1`, `5`, or `6`; `(5, 1)` for `2`; `(3, 1)` for `3` or
-/// `4`; and `(1, 1)` for any other value.
-@inline(always)
-pub fn sixel_aspect_from_p1(p1: u16) -> (u16, u16) {
-    match p1 {
-        0u16 | 1u16 => (2u16, 1u16),
-        2u16 => (5u16, 1u16),
-        3u16 | 4u16 => (3u16, 1u16),
-        5u16 | 6u16 => (2u16, 1u16),
-        _ => (1u16, 1u16),
-    }
-}
-
-/// Map the DCS `P2` background-select parameter to `SixelBgMode`.
-///
-/// Returns `.Transparent` when `p2 == 1`, and `.Opaque` for `0`, `2`, or any other value.
 @inline(always)
 pub fn sixel_bg_mode_from_p2(p2: u16) -> SixelBgMode {
     if p2 == 1u16 {
@@ -129,17 +71,6 @@ pub fn sixel_bg_mode_from_p2(p2: u16) -> SixelBgMode {
     }
 }
 
-/// Return the standard DEC VT340 16-color palette as packed `0x00RRGGBB` entries.
-pub fn sixel_default_palette() -> [u32; 16] {
-    SX_VT340_PALETTE
-}
-
-/// Convert a DEC VT340 HLS triple `(h_deg, l_pct, s_pct)` to 8-bit `(r, g, b)`.
-///
-/// DEC Sixel rotates hue by `+240` degrees relative to standard CSS HSL:
-/// `H=0` is blue, `H=120` is red, and `H=240` is green. `h_deg` wraps modulo `360`
-/// without overflow; `l_pct` and `s_pct` are clamped to `0..=100`. Computed with exact
-/// integer arithmetic and half-up rounding.
 pub fn sixel_hls_to_rgb(h_deg: u32, l_pct: u32, s_pct: u32) -> (u8, u8, u8) {
     let h_std: u32 = ((h_deg % 360u32) + 240u32) % 360u32
     let l: u32 = if l_pct > 100u32 { 100u32 } else { l_pct }
@@ -172,24 +103,6 @@ pub fn sixel_hls_to_rgb(h_deg: u32, l_pct: u32, s_pct: u32) -> (u8, u8, u8) {
     )
 }
 
-/// Decode a raw DEC Sixel `payload` (the bytes after `DCS ... q` and before `ST`).
-///
-/// - Pass 1 scans the stream without allocating to determine raster attributes (only the
-///   first `"` encountered before any sixel data byte takes effect), aspect ratio,
-///   drawn extents, and cumulative visible non-empty pixel writes.
-/// - Returns a `0x0` image with an empty `rgba` buffer when the payload contains neither
-///   sixel data bytes nor non-zero declared raster dimensions.
-/// - Fails with `SixelTooLarge` before allocating `rgba` when a non-empty payload has
-///   `max_width == 0` or `max_height == 0`, when declared raster attributes `Ph`/`Pv`
-///   exceed the capped bounds, when `options.max_bytes > 0` and
-///   `width * height * 4 > options.max_bytes`, or when cumulative visible pixel writes exceed
-///   `MAX_SIXEL_PIXEL_WRITES`.
-/// - Drawn sixels extending past the capped bounds are clipped cleanly.
-/// - The active foreground color register starts at `3` (matching xterm) so uncolored
-///   sixel data is not invisible against an opaque register `0` background.
-/// - In `Opaque` mode, the background color is captured from register `0` immediately
-///   before the first sixel data byte is emitted (or from register `0` at end of input
-///   when raster dimensions were declared without sixel bytes).
 pub fn sixel_decode(payload: [u8], options: SixelOptions) -> SixelImage fails { SixelTooLarge } {
     let max_w: u64 = if options.max_width > MAX_SIXEL_DIM {
         MAX_SIXEL_DIM.to_u64()
@@ -274,10 +187,6 @@ pub fn sixel_decode(payload: [u8], options: SixelOptions) -> SixelImage fails { 
     }
 }
 
-// ============================================================================
-// Private helpers
-// ============================================================================
-
 @derive(Copy, Eq)
 priv struct SxParams {
     priv values: [u64; 5],
@@ -314,7 +223,6 @@ priv fn sx_pack_rgb(r: u8, g: u8, b: u8) -> u32 {
     (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
 }
 
-/// Unpacks a `0x00RRGGBB` palette entry into `(r, g, b)` channels.
 @inline(always)
 priv fn sx_unpack_rgb(rgb: u32) -> (u8, u8, u8) {
     (((rgb >> 16) & 0xFF).to_u8(), ((rgb >> 8) & 0xFF).to_u8(), (rgb & 0xFF).to_u8())
@@ -370,7 +278,6 @@ priv fn sx_is_sixel(b: u8) -> bool {
     b >= '?' && b <= '~'
 }
 
-/// Returns the number of visible rows (`0..=6`) in the 6-row band starting at `y`.
 @inline(always)
 priv fn sx_band_rows(y: u64, height: u64) -> u64 {
     if y >= height { return 0 }
@@ -378,7 +285,6 @@ priv fn sx_band_rows(y: u64, height: u64) -> u64 {
     if avail < 6 { avail } else { 6 }
 }
 
-/// Returns the exclusive index of visible columns from `start`; caller ensures `start <= payload_len`.
 @inline(always)
 @overflow(trap)
 priv fn sx_raw_vis_end(payload_len: u64, start: u64, cur_x: u64, max_w: u64, rows: u64) -> u64 {
@@ -387,7 +293,6 @@ priv fn sx_raw_vis_end(payload_len: u64, start: u64, cur_x: u64, max_w: u64, row
     if avail < payload_len - start { start + avail } else { payload_len }
 }
 
-/// Advances past consecutive raw sixel bytes in `payload` starting at `start`.
 @inline(always)
 priv fn sx_skip_raw_run(payload: [u8], start: u64) -> u64 {
     let i = start
@@ -501,8 +406,6 @@ priv fn sx_parse_repeat(payload: [u8], start: u64, n: u64) -> SxRepeat {
     }
 }
 
-/// Scans consecutive raw sixel bytes from `start`, returning `(next_i, non_empty)` where
-/// `non_empty` counts visible bytes with at least one set bit when `rows > 0`.
 @overflow(wrap)
 priv fn sx_scan_raw_run(payload: [u8], start: u64, cur_x: u64, max_w: u64, rows: u64) -> (u64, u64) {
     let vis_lim = sx_raw_vis_end(payload.len(), start, cur_x, max_w, rows)
@@ -547,7 +450,6 @@ priv fn sx_scan(
                 let room = MAX_SIXEL_PIXEL_WRITES - pixel_writes
                 let fit = room / rows
                 if non_empty > fit {
-                    // Report the first crossing byte's total to match per-byte `sx_add_pixel_writes`.
                     fail SixelTooLarge {
                         have: pixel_writes + (fit + 1) * rows,
                         max: MAX_SIXEL_PIXEL_WRITES,
@@ -665,7 +567,6 @@ priv fn sx_apply_color(params: SxParams, mut pal: [u32; 1024]) -> u64 {
     reg
 }
 
-/// Writes one opaque `(r, g, b, 255)` pixel at `off`; caller guarantees `off + 4 <= dst.len()`.
 @inline(always)
 @overflow(wrap)
 priv fn sx_put_px(mut dst: [u8], off: u64, r: u8, g: u8, b: u8) {
@@ -675,8 +576,6 @@ priv fn sx_put_px(mut dst: [u8], off: u64, r: u8, g: u8, b: u8) {
     dst[off + 3] = 255
 }
 
-/// Fills whole 4-byte pixels in `dst[start..end]` with opaque `(r, g, b, 255)` using SIMD stores;
-/// caller guarantees `start <= end && end <= dst.len()`.
 @inline(always)
 @overflow(wrap)
 priv fn sx_fill_rgba(mut dst: [u8], start: u64, end: u64, r: u8, g: u8, b: u8) {
@@ -704,7 +603,6 @@ priv fn sx_fill_rgba(mut dst: [u8], start: u64, end: u64, r: u8, g: u8, b: u8) {
     }
 }
 
-/// Paints a repeated sixel column (`count` wide) using `sx_fill_rgba` per active bit row.
 @inline(always)
 @overflow(wrap)
 priv fn sx_paint_sixel(
@@ -736,7 +634,6 @@ priv fn sx_paint_sixel(
     }
 }
 
-/// Paints consecutive raw sixel bytes from `start`, returning the first non-sixel index.
 @overflow(wrap)
 priv fn sx_paint_raw_run(
     payload: [u8],
@@ -805,9 +702,6 @@ priv fn sx_paint_raw_run(
     sx_skip_raw_run(payload, i)
 }
 
-/// Pre-fills `dst[0..total]` with `rgb` when `bg_mode` is `.Opaque`. Because sixel painting writes
-/// only alpha `255` and skips unset bits, filling before the first sixel preserves the initial
-/// register `0` color for all unpainted pixels.
 @inline(always)
 priv fn sx_fill_opaque_bg(mut dst: [u8], total: u64, rgb: u32, bg_mode: SixelBgMode) {
     if bg_mode == .Opaque {

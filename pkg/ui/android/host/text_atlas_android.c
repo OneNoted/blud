@@ -1,6 +1,4 @@
 #ifdef __ANDROID__
-// C23 shelf-packed text-run atlas (R8 mask and lazy RGBA8), collision-free run cache, and
-// `TextRun` quad emitter.
 #include "text_atlas_android.h"
 
 #include <math.h>
@@ -68,8 +66,6 @@ typedef enum LookupStatus {
 
 struct BloodAndroidTextAtlas {
     uint32_t dim, height, stride;
-    // The mask is reused one strip at a time, oldest first, so that a full
-    // atlas costs a few lines and not every line on the screen.
     uint32_t strips, strip_h, strip_at;
     uint64_t frame, pass, strip_pass[BLOOD_ATLAS_STRIPS];
     BloodAndroidTextAtlas *color;
@@ -138,7 +134,6 @@ static uint64_t hash_run_key(uint32_t face, uint16_t size_milli, uint32_t scale_
     return h == 0uLL ? 1uLL : h;
 }
 
-// Neighbors in time stay neighbors in the texture, which keeps uploads short.
 static uint32_t strip_top(const BloodAndroidTextAtlas *a) {
     uint32_t n = a->strips, i = a->strip_at;
     return (i * 2u < n ? i * 2u : (n - i) * 2u - 1u) * a->strip_h;
@@ -157,7 +152,7 @@ static void start_strip(BloodAndroidTextAtlas *a) {
 
 static bool shelf_alloc(BloodAndroidTextAtlas *a, uint32_t w, uint32_t h,
                         uint32_t *out_x, uint32_t *out_y) {
-    uint32_t limit = a->dim - 1u; // Reserve 1 px zero-alpha outer border on all 4 sides.
+    uint32_t limit = a->dim - 1u;
     uint32_t max_item = a->dim - 2u;
     if (w == 0u || h == 0u || w > max_item || h > max_item) return false;
 
@@ -174,7 +169,6 @@ static bool shelf_alloc(BloodAndroidTextAtlas *a, uint32_t w, uint32_t h,
     }
     if (h > floor_y - row_y) return false;
 
-    // Commit only after both dimensions fit so a failed probe never wastes the current shelf.
     a->cursor_x = (w < limit - cur_x) ? (cur_x + w + 1u) : limit;
     a->shelf_y = row_y;
     a->shelf_h = (h > row_h) ? h : row_h;
@@ -200,7 +194,6 @@ static void clear_edge(BloodAndroidTextAtlas *a, uint32_t x, uint32_t y, uint32_
 static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
                                            const BloodAndroidTextSource *src, bool color);
 
-// Return either a matching entry or the insertion slot in this plane.
 static AtlasEntry *find_slot(BloodAndroidTextAtlas *a, uint64_t h, uint32_t face,
                              uint16_t size_milli, const uint8_t *text, uint32_t byte_len,
                              uint32_t ink) {
@@ -222,7 +215,6 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
                                         const AtlasEntry **out_entry, BloodAndroidTextAtlas **plane) {
     uint64_t h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len);
     uint32_t ink = 0xff000000u | ((uint32_t)rgba[0] << 16) | ((uint32_t)rgba[1] << 8) | rgba[2];
-    // Let Android apply its foreground-dependent glyph coverage when blending in sRGB.
     uint32_t paint = a->src.encoded ? ink : UINT32_MAX;
     AtlasEntry *empty = find_slot(a, h, face, size_milli, text, byte_len, a->src.encoded ? ink : 0);
     if (empty && empty->used) {
@@ -244,7 +236,6 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
     if (!a->src.rasterize(a->src.ctx, text, byte_len, size_pt, face, a->scale, paint, &bmp)) {
         return LOOKUP_SKIP;
     }
-    // Keep the shaped line intact when it includes a color glyph.
     float probe_scale = a->scale;
     bool color = bmp.argb != NULL;
     if (color) {
@@ -303,7 +294,6 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
             uint32_t p = src[x];
             uint8_t alpha = (uint8_t)(p >> 24);
             dst[3] = alpha;
-            // Premultiply before bilinear sampling, including translucent edges.
             dst[0] = (uint8_t)(a->channel[(p >> 16) & 255] * alpha + 0.5f);
             dst[1] = (uint8_t)(a->channel[(p >> 8) & 255] * alpha + 0.5f);
             dst[2] = (uint8_t)(a->channel[p & 255] * alpha + 0.5f);
@@ -450,7 +440,6 @@ static bool resolve_run_clip(const TextRun *tr, const ClipRect *clips, uint32_t 
         return false;
     }
 
-    // Matches text_linux.c:591-604: preserve original parent vertical clip bounds for feathering.
     if (isfinite(tr->fade_y) && tr->fade_y > 0.0f && has_parent) {
         *out_fade_y = fminf(tr->fade_y, 255.0f);
         out_fade_y_bounds[0] = parent_y;
@@ -496,7 +485,6 @@ static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
     BloodAndroidTextAtlas *a = (BloodAndroidTextAtlas *)calloc(1u, sizeof(*a));
     if (a == NULL) return NULL;
 
-    // Preserve the maximum shaped line width, even on wide displays.
     a->height = !color ? blood_android_text_atlas_height(dim) : dim > 1024u ? 1024u : dim;
     a->strips = color || a->height / BLOOD_ATLAS_STRIPS < 256u ? 1u : BLOOD_ATLAS_STRIPS;
     a->strip_h = a->height / a->strips;
@@ -517,7 +505,6 @@ static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
     a->shelf_y = 1u;
     a->key_cap = BLOOD_ATLAS_KEY_ARENA_CAP;
     a->dirty_top = 0u;
-    // The lazy color plane only needs rows touched by a run, even on first upload.
     a->dirty_bot = color ? 0u : a->height;
     a->generation = 1uLL;
     return a;
@@ -552,9 +539,6 @@ static int by_place(const void *left, const void *right) {
     return p->y != q->y ? (p->y < q->y ? -1 : 1) : (p->x > q->x) - (p->x < q->x);
 }
 
-// Move on to the oldest strip. Runs that are still on the screen close ranks,
-// the others are forgotten. Returns whether this pass had already used the
-// strip, so quads made from it point at the wrong place.
 static bool take_strip(BloodAndroidTextAtlas *a) {
     a->strip_at = (a->strip_at + 1u) % a->strips;
     uint32_t top = strip_top(a), bot = top + a->strip_h;
@@ -747,8 +731,6 @@ restart:
         if (st == LOOKUP_FULL && plane == a && a->strips > 1u) continue;
         if (st == LOOKUP_FULL) {
             bool *allow_reset = plane == a ? &reset_mask : &reset_color;
-            // If the visible lines alone fill a fresh color plane, repack at
-            // half density. Keep the mask and the original layout untouched.
             bool compact = plane != a && !reset_color && plane->scale == sc;
             if (*allow_reset || compact) {
                 if (compact) plane->scale = sc * 0.5f;
@@ -765,7 +747,6 @@ restart:
         plane->entries[entry - plane->entries].seen = a->frame;
         if (plane == a && a->strips > 1u) a->strip_pass[strip_of(a, entry->y)] = a->pass;
 
-        // Keep the atlas key and font metrics at the declared point size.
         float zoom = ui_run_scale(tr);
         float zoom_y = ui_run_scale_y(tr, zoom);
         float density_x = plane->scale / zoom;
@@ -784,8 +765,6 @@ restart:
             cap_dp = 0.0f;
         }
 
-        // Snap resting baseline/origin in device pixels before applying shift, blending the
-        // rounding residual by TextRun.loose (matching pkg/ui/linux/text_linux.c:416-423).
         float loose = isfinite(tr->loose) ? fminf(fmaxf(tr->loose, 0.0f), 1.0f) : 0.0f;
         if (zoom != 1.0f || zoom_y != 1.0f) loose = 1.0f;
         float rest_base_px = ((tr->align & UI_RUN_TRIM_CAP) != 0u && cap_dp > 0.0f)

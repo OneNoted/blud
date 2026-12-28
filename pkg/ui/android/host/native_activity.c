@@ -1,17 +1,4 @@
 #ifdef __ANDROID__
-// C23 Android ANativeActivity host shell driving `ui.android.Surface<Msg>`.
-//
-// Each activity owns a `BloodAndroidHost` stored in `activity->instance` (no global
-// singleton surface). Every host callback entrypoint pins `pin_depth` so re-entrant
-// `onDestroy` or window replacement never frees the host or destroys a renderer while a
-// caller is on the stack; retired renderers, deferred host teardown, and deferred window
-// configures drain in FIFO order when the outermost pin unwinds. Monotonic non-zero
-// `window_gen` and `input_queue_gen` counters guard against stale pointers and ABA reuse.
-// Blood `WindowHost` callbacks are resolved only while an event dispatch is actively in
-// flight on the host's UI thread through a bounded, handle-keyed borrow table
-// (`UI_MAX_WINDOWS` slots). Queued `AChoreographer` and `ALooper` callbacks hold a
-// generation-tagged slot token rather than a raw pointer so callbacks arriving after
-// `onDestroy` are ignored without dereferencing freed memory.
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -40,9 +27,6 @@
 #include "font_assets.h"
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
-// Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
-// transaction buffer (TransactionTooLargeException); persist larger state externally under
-// `activity->internalDataPath`.
 #define BLOOD_ANDROID_MAX_SNAPSHOT_BYTES    (512u * 1024u)
 #define BLOOD_ANDROID_MAX_CONFIGURE_REPLAYS 4u
 #define BLOOD_ANDROID_DRAG_SLOP_DP          7.0f
@@ -119,8 +103,6 @@ typedef struct BloodAndroidHost {
     BloodAndroidFonts           fonts;
     bool                        has_renderer;
     bool                        dragging;
-    // `grabbed`: EV_DOWN returned BLOOD_ANDROID_REQ_DRAGGING (active View.on_drag).
-    // `sliding`: sideways movement locked this touch to the control instead of scrolling.
     bool                        grabbed;
     bool                        sliding;
     bool                        configured;
@@ -146,15 +128,11 @@ typedef struct BloodAndroidHost {
     bool                        keyboard_retry_show;
     bool                        keyboard_sync_in_flight;
     uint64_t                    keyboard_dismiss_seq;
-    // Snapshotted at AMOTION_EVENT_ACTION_DOWN; deliberately not reset by blood_android_reset_pointer (which runs right before EV_UP).
     uint64_t                    tap_keyboard_dismiss_seq;
-    // BLOOD_ANDROID_REQ_HANDLED from the latest BLOOD_ANDROID_EV_KEY.
     bool                        key_handled;
-    // The app used the current Back press, so its repeats and UP stay away from Android too.
     bool                        back_captured;
 #ifdef BLOOD_ANDROID_VIEW
     bool                        encoded, translucent;
-    // Local references borrowed only during the JNI tick call.
     JNIEnv                     *view_env;
     jbooleanArray               surface_live;
 #endif
@@ -452,18 +430,12 @@ static void blood_android_pin(BloodAndroidHost *host) {
     host->pin_depth++;
 }
 
-// Releases one lifetime pin on `host`. Returns true if `host` is still alive and not
-// destroyed after unpinning; returns false if `host` is destroyed (deferred under an
-// outer pin) or was just freed by this outermost unpin. Callers must not touch `host`
-// after this returns false.
 static bool blood_android_unpin(BloodAndroidHost *host) {
     if (host == NULL) return false;
     if (host->pin_depth > 1u) {
         host->pin_depth--;
         return !host->destroyed;
     }
-    // Keep pin_depth == 1 while draining so nested callbacks triggered by renderer
-    // destruction, surface close, or deferred configure defer their own teardown.
     uint32_t configure_replays = 0u;
     uint32_t keyboard_sync_replays = 0u;
     bool blur_dispatched = false;
@@ -561,9 +533,6 @@ static void blood_android_reset_pointer(BloodAndroidHost *host) {
     host->sliding = false;
 }
 
-// Returns +1 to call showSoftInput, -1 to call hideSoftInput, or 0 for no-op.
-// Defers showing until focused, resumed, and not user-dismissed; re-shows when
-// keyboard_retry_show is set; always permits hide while keyboard_open is true.
 static inline int blood_android_keyboard_action(
     bool wants_keyboard,
     bool keyboard_open,
@@ -663,8 +632,6 @@ static JNIEnv *blood_android_jni_env(ANativeActivity *activity, bool *attached) 
     return env;
 }
 
-// NativeActivity's content view is not the input method's served view. Request the IME
-// on the window DecorView instead, and use its window token when hiding.
 static bool blood_android_jni_keyboard(ANativeActivity *activity, JNIEnv *env, bool show) {
     bool ok = false;
     jobject imm = NULL;
@@ -720,7 +687,6 @@ done:
     return ok;
 }
 
-// Caller must hold a pin on `host`. Returns true if showSoftInput or hideSoftInput ran.
 static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
     int act = blood_android_pending_keyboard_action(host);
     if (act == 0) return false;
@@ -742,15 +708,11 @@ static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
         ANativeActivity_hideSoftInput(activity, ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY);
     }
     host->keyboard_open = act > 0 ? shown : false;
-    // A rejected request stays retryable through wants_keyboard on the next focus
-    // callback instead of leaving keyboard_open latched to a keyboard never shown.
     host->keyboard_retry_show = act > 0 && !shown;
     host->keyboard_sync_in_flight = false;
     return true;
 }
 
-// Caller must hold a pin on `host`. Returns true if `host` is not destroyed after
-// dispatch or skip, and false if `host` is NULL or was marked destroyed during dispatch.
 static bool blood_android_dispatch_pinned(
     BloodAndroidHost *host,
     uint32_t kind,
@@ -848,11 +810,6 @@ static bool blood_android_dispatch_pinned(
     } else if (kind == BLOOD_ANDROID_EV_UP && host->window_focused &&
                !host->paused && !host->stopped && !host->keyboard_shown_in_tap &&
                host->keyboard_dismiss_seq == tap_dismiss_seq) {
-        // Explicit non-drag tap while an editor still wants the keyboard retries
-        // showSoftInput so Back (or API 33+ predictive back / IME collapse buttons
-        // that never deliver AKEYCODE_BACK) cannot permanently latch it shut.
-        // Keep keyboard_open intact until sync runs so a deferred/re-entrant
-        // blur, resize, or Back dismiss still observes it.
         host->keyboard_dismissed = false;
         host->keyboard_retry_show = true;
     }
@@ -881,7 +838,6 @@ static bool blood_android_dispatch_pinned(
     }
 
     (void)blood_android_sync_keyboard(host);
-    // BLOOD_ANDROID_REQ_SNAPSHOT is fulfilled synchronously in onSaveInstanceState.
     return !host->destroyed;
 }
 
@@ -1184,8 +1140,6 @@ done:
     ANativeWindow_release(win);
 }
 
-// --- WindowHost ABI bridge (matching pkg/ui/ios/BloodViewController.m) ---
-
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_font(
     uint64_t host, uint64_t face, const uint8_t *path, uint64_t len, uint64_t style) {
     BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
@@ -1355,7 +1309,6 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
         if ((*env)->MonitorEnter(env, s->surface_live) != JNI_OK) goto done;
         jboolean live = JNI_FALSE;
         (*env)->GetBooleanArrayRegion(env, s->surface_live, 0, 1, &live);
-        // BloodView clears BUSY after the enclosing tick returns.
         if (live) (*env)->SetBooleanArrayRegion(env, s->surface_live, 1, 1, &live);
         (*env)->MonitorExit(env, s->surface_live);
         if (!live) goto done;
@@ -1417,8 +1370,6 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_update(
     return 0uLL;
 }
 
-// --- Input translation ---
-
 static bool blood_android_find_pointer(
     const AInputEvent *ev, size_t count, int32_t pointer_id, size_t *idx_out) {
     for (size_t i = 0; i < count; i++) {
@@ -1456,8 +1407,6 @@ static bool blood_android_track_touch(
     float dy_dp = y_dp - host->origin_y_dp;
     if (!host->dragging && !host->sliding &&
         hypotf(dx_dp, dy_dp) > BLOOD_ANDROID_DRAG_SLOP_DP) {
-        // A sideways drag on a grabbed View.on_drag control belongs to the control;
-        // a vertical drag (or any drag on a non-draggable control) scrolls the list.
         if (host->grabbed && fabsf(dx_dp) > fabsf(dy_dp)) {
             host->sliding = true;
         } else {
@@ -1482,7 +1431,6 @@ static bool blood_android_track_touch(
         }
     }
     if (host->dragging) {
-        // EV_SCROLL uses content-motion sign (+b moves content down, matching BloodViewController.m).
         int32_t dy = blood_android_fixed16_dp(y_dp - host->previous_y_dp);
         host->previous_y_dp = y_dp;
         if (dy != 0) {
@@ -1541,8 +1489,6 @@ static int blood_android_handle_scroll(
         !host->configured || host->window_gen != wgen) {
         return 1;
     }
-    // Android reports VSCROLL +1 up / -1 down and HSCROLL +1 right / -1 left.
-    // EV_SCROLL uses content-motion sign (+a content right, +b content down).
     int32_t a = blood_android_fixed16_dp((isfinite(h) ? -h : 0.0f) * BLOOD_ANDROID_WHEEL_NOTCH_DP);
     int32_t b = blood_android_fixed16_dp((isfinite(v) ? v : 0.0f) * BLOOD_ANDROID_WHEEL_NOTCH_DP);
     if (a != 0 || b != 0) {
@@ -1700,8 +1646,6 @@ static int blood_android_handle_motion(
 
 static uint32_t blood_android_map_mods(int32_t meta);
 
-// Android character key codes name the unshifted key. Keep this mapping ahead of the named-key
-// switch so ordinary text, shortcut chords, and releases all share one lowercase base key.
 static int32_t blood_android_base_character(int32_t key_code) {
     if (key_code >= AKEYCODE_A && key_code <= AKEYCODE_Z) {
         return 'a' + (key_code - AKEYCODE_A);
@@ -1768,8 +1712,6 @@ static int blood_android_handle_character_key(
     int32_t scan_code = AKeyEvent_getScanCode(ev);
     uint64_t now_ns = blood_android_event_ns(AKeyEvent_getEventTime(ev));
 
-    // Space is a named key on every host. Other Ctrl/Meta/Alt chords are shortcuts, never text;
-    // their key is the lowercase unshifted character even when Shift is held.
     bool shortcut = (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_OPT)) != 0u;
     if (kind == BLOOD_ANDROID_EV_KEY_UP || base == UI_KEY_SPACE || shortcut) {
         (void)blood_android_dispatch_pinned(
@@ -1784,7 +1726,6 @@ static int blood_android_handle_character_key(
 
 static uint32_t blood_android_map_mods(int32_t meta) {
     uint32_t mods = 0u;
-    // Match pkg/ui/window/core.blood (Ctrl -> UI_MOD_CMD, Meta -> UI_MOD_CTRL on non-Apple hosts).
     if ((meta & AMETA_CTRL_ON) != 0)  mods |= UI_MOD_CMD;
     if ((meta & AMETA_SHIFT_ON) != 0) mods |= UI_MOD_SHIFT;
     if ((meta & AMETA_ALT_ON) != 0)   mods |= UI_MOD_OPT;
@@ -1804,9 +1745,6 @@ static void blood_android_dispatch_key(
         host, kind, mods, wire_key, scan_code, now_ns, NULL, 0, false);
 }
 
-// Back reaches the app as Escape on the first DOWN, and that reply settles the whole press:
-// Android goes back on an UP whose DOWN it also got, so DOWN, repeats and UP finish alike.
-// `deliver` is false when the host cannot dispatch; a new press is then left to Android.
 static int blood_android_handle_back(BloodAndroidHost *host, const AInputEvent *ev, bool deliver) {
     int32_t action = AKeyEvent_getAction(ev);
     if (action == AKEY_EVENT_ACTION_DOWN) {
@@ -1831,9 +1769,6 @@ static int blood_android_handle_back(BloodAndroidHost *host, const AInputEvent *
         }
         return 1;
     }
-    // System Back may dismiss the IME while focus remains (API 33+ predictive
-    // back and the IME collapse button bypass AInputQueue without a JNI
-    // WindowInsets.Type.ime() observer, and are recovered by tapping the editor).
     if ((AKeyEvent_getFlags(ev) & AKEY_EVENT_FLAG_CANCELED) == 0) {
         blood_android_note_back_dismiss(host);
     }
@@ -1872,7 +1807,6 @@ static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *e
         case AKEYCODE_DPAD_RIGHT:   wire_key = UI_KEY_RIGHT; break;
         case AKEYCODE_BACK:         return blood_android_handle_back(host, ev, true);
         default:
-            // Leave system keys (Home, Volume, etc.) unhandled for Android.
             return 0;
     }
 
@@ -1956,8 +1890,6 @@ static int blood_android_on_input(int fd, int events, void *data) {
     }
     return 1;
 }
-
-// --- ANativeActivity lifecycle callbacks ---
 
 static void blood_android_finish_pending_input(BloodAndroidHost *host, AInputQueue *queue) {
     if (host != NULL && queue != NULL && host->pending_input_event != NULL) {
@@ -2233,8 +2165,6 @@ static void blood_android_on_native_window_created(ANativeActivity *activity, AN
     host->retry = false;
     host->blur_pending = false;
     if (!host->trapped) {
-        // Defer through unpin so any retired renderer for the previous window finishes
-        // destroying before the new renderer is created.
         host->configure_pending = true;
         host->configure_force_resize = true;
     }

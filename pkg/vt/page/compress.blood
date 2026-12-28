@@ -1,41 +1,3 @@
-/// Pure-Blood incremental idle scrollback compression (`BVTP` v1 codec over RFC 8878 Zstd).
-///
-/// Cold scrollback `Page`s are serialized losslessly (cells, `RowMeta`, `StyleTable`,
-/// `GraphemePool`, and `LinkPool` with exact IDs, refcounts, free list, and epoch),
-/// compressed with `std.compress.zstd` (checksummed RFC 8878 frames: single-segment up to
-/// 4 MiB, or windowed with an exact 4 MiB `Window_Descriptor` above 4 MiB),
-/// and stored in `PageStorage.Cold(ColdPage)` with an exact-sized `std.bytes.Bytes`.
-/// Replacing a cold page's backing `buf`/`Vec` fields with empty zero-capacity values
-/// releases its allocations immediately.
-///
-/// ## Runtime page release (`std/rt/slab.blood`, `std/rt/buf.blood`, `std/rt/libc.blood`)
-/// - `std/rt/slab.blood` only backs the 32 B and 64 B classes in 16 KiB slabs carved from
-///   1 MiB chunks; emptied slabs above `slab_keep_limit` in `std/rt/slab.blood`
-///   (`clamp(SLAB_OWNED_AT / 4, SLAB_KEEP, SLAB_KEEP_MAX)` = 256..=4096 slabs,
-///   4..=64 MiB admission cap on non-worker threads; `SLAB_KEEP_WORKER = 32` on pool
-///   workers, trimmed to `SLAB_KEEP_IDLE = 8` before parking idle) call
-///   `madvise(MADV_DONTNEED)` on Linux, `madvise(MADV_FREE_REUSABLE)` on Darwin, or
-///   `VirtualAlloc(MEM_RESET)` on Windows
-///   (when `page_size <= 16 KiB`), and `munmap` the 1 MiB chunk once all 63 slabs are
-///   released.
-/// - `std/rt/buf.blood` (`BUF_CACHE_CLASS_MAX = 4104` in `std/rt/mem.blood`) treats every
-///   whole-block buffer `> 4104` bytes (`4104` = `4096` B usable payload + 8-byte
-///   `BUF_GUARD_BYTES` trailer) as `BUF_CLASS_UNCACHED`, bypassing both slabs and the
-///   per-thread free cache and calling `rt_host_free` (`free`) immediately on drop. Thus
-///   every buffer with `> 4096` B usable payload (`> 4104` B whole-block) is uncached, and
-///   256 KiB `Page.cells` slabs, 64 KiB `LinkPool.cell_links` arrays, and `> 4 KiB`
-///   `Page.meta` buffers are returned to the host allocator immediately when replaced with
-///   empty buffers.
-/// - On single-threaded Linux glibc, `tune_glibc_mmap` (`std/rt/buf.blood`) locks
-///   `M_MMAP_THRESHOLD` to `32 MiB + 64 KiB` and `M_TRIM_THRESHOLD` to `64 MiB + 128 KiB`
-///   once heap usage reaches `128 KiB` (unless overridden via `MALLOC_MMAP_THRESHOLD_` /
-///   `MALLOC_TRIM_THRESHOLD_` / `GLIBC_TUNABLES`), so freed 256 KiB slabs stay on glibc's
-///   `brk` heap for reuse until the host allocator trims them. `std/rt/libc.blood` already
-///   implements `std.rt.trim_heap()` (`malloc_trim(0)` on Linux glibc,
-///   `malloc_zone_pressure_relief` on Darwin, `HeapCompact` on Windows), but it is
-///   currently fenced out of `pkg/*` packages; `pkg/vt` keeps `caps: []` and zero `std/`
-///   changes. Callers can invoke the public wrapper `std.mem.trim_heap()`
-///   (`std/mem.blood`) to return freed `brk` pages promptly.
 namespace vt
 
 priv const CM_MAGIC_0: u8 = 0x42u8
@@ -44,25 +6,9 @@ priv const CM_MAGIC_2: u8 = 0x54u8
 priv const CM_MAGIC_3: u8 = 0x50u8
 priv const CM_VERSION: u8 = 1u8
 priv const CM_HEADER_BYTES: u64 = 46u64
-/// Strict upper bound on an uncompressed `BVTP` v1 page payload (16 MiB).
-/// Covers a maximally packed `Page` (`256 KiB` cells + `512 KiB` meta at `cols = 1`
-/// + `~983 KiB` styles + `~4.7 MiB` graphemes + `~1.1 MiB` hyperlinks) with headroom.
 priv const CM_MAX_RAW_PAGE_BYTES: u64 = 16_777_216u64
 priv const CM_MIN_DECODE_WINDOW: u64 = 131_072u64
-/// Exact window emitted by `std.compress.zstd` one-shot compression when `live_bytes` exceeds it.
-/// `BVTP` v1 cold pages exist only in memory for the current process (never persisted across
-/// restarts), so matching the live encoder's `ONESHOT_WINDOW_LOG` needs no historical 4 MiB
-/// compatibility window; pin one explicitly here if `BVTP` frames are ever persisted.
 priv const CM_ONESHOT_WINDOW_BYTES: u64 = 1u64 << std.compress.zstd.ONESHOT_WINDOW_LOG
-/// Number of resident recycled `Page` slabs retained on `PageList.free` during idle pruning.
-priv const CM_FREE_LIST_KEEP: u64 = 2u64
-
-/// Compressed backing payload for a single cold scrollback `Page`.
-///
-/// The compressed page keeps its slot in `PageList.pages` / `PageList.ring` (so `max_pages`
-/// and `max_total_rows` scrollback eviction stay unchanged regardless of compression), while
-/// `live_bytes` records the exact uncompressed serialized `BVTP` v1 payload byte count before
-/// compression for stats and bounded Zstd decoding.
 pub struct ColdPage {
     pub row_count: u64,
     pub cols: u64,
@@ -71,46 +17,12 @@ pub struct ColdPage {
     pub data: std.bytes.Bytes,
 }
 
-/// Backing storage state of a `Page`.
 pub enum PageStorage {
-    /// Uncompressed cell slab, row metadata, and side tables are resident on the `Page`.
     Live,
-    /// Resident on the `Page`; a prior compression pass saved zero bytes, so future idle
-    /// passes skip it until `Page.reset` recycles the slot.
     Incompressible,
-    /// Resident buffers were replaced with empty zero-capacity buffers and stored as a
-    /// bounded checksummed Zstd-compressed `BVTP` v1 payload.
     Cold(ColdPage),
 }
 
-/// Outcome of one budgeted `Terminal.compress_cold_scrollback` call.
-@derive(Copy, Eq, Show)
-pub struct CompressReport {
-    pub pages_compressed: u64,
-    pub pages_skipped: u64,
-    pub bytes_before: u64,
-    pub bytes_after: u64,
-    pub has_more: bool,
-}
-
-/// Active primary-screen page residency and scrollback compression statistics.
-///
-/// `live_bytes`, `compressed_bytes`, and `saved_bytes` report the currently compressed
-/// (`cold_pages`) cohort so `compressed_bytes` is `0` when nothing is compressed and
-/// `saved_bytes == live_bytes - compressed_bytes` always equals the exact bytes reclaimed.
-/// `decode_failures` counts cold-page materialization failures (`PageList.materialize_page_with`)
-/// and is preserved monotonically across the `Terminal` lifetime (including resize, reflow, and `RIS`).
-@derive(Copy, Eq, Show)
-pub struct ScrollbackStats {
-    pub live_pages: u64,
-    pub cold_pages: u64,
-    pub live_bytes: u64,
-    pub compressed_bytes: u64,
-    pub saved_bytes: u64,
-    pub decode_failures: u64,
-}
-
-/// Failure reason when decoding a `ColdPage` (`BVTP` v1 over Zstd).
 @derive(Copy, Eq, Show)
 pub enum PageDecodeError {
     BadMagic,
@@ -121,8 +33,6 @@ pub enum PageDecodeError {
     DecompressFailed(std.compress.zstd.Error),
 }
 
-/// Single-entry decoded-page cache for read-only traversals across potentially cold pages.
-/// Allocates zero heap memory when every visited page is `Live` or `Incompressible`.
 priv struct PageReadCache {
     priv cached_pid: u64,
     priv has_page: bool,
@@ -154,8 +64,6 @@ priv fn cm_cache_release(mut c: PageReadCache) {
     c.scratch = std.compress.zstd.DecompressScratch.new()
 }
 
-/// Ensure `c.page` holds the decoded contents of `pl.pages[pid]` when it is `Cold`.
-/// Returns `true` when `pl.pages[pid]` is cold (caller reads `c.page`), `false` when live.
 @inline(always)
 priv fn cm_cache_load(mut c: PageReadCache, pl: PageList, pid: u64) -> bool {
     if pl.cold_count == 0u64 || !pl.pages[pid].is_cold() {
@@ -205,9 +113,6 @@ priv fn cm_cache_row_meta(mut c: PageReadCache, pl: PageList, abs_row: u64) -> R
     }
 }
 
-/// Decode a raw packed color only when it matches the canonical encoding produced by
-/// `PackedColor.from_color` (rejecting nonzero default payloads, out-of-range or padded
-/// indexed tags, and unknown tags).
 priv fn PackedColor.from_canonical_raw(raw: u32) -> Option<PackedColor> {
     let c: PackedColor = PackedColor.from_raw(raw)
     if PackedColor.from_color(c.to_color()) == c {
@@ -281,186 +186,6 @@ priv fn cm_read_str(raw: [u8], mut pos: u64, n: u64) -> str fails { PageDecodeEr
     }
 }
 
-/// Serialize a resident `Page` into `out` using the versioned `BVTP` v1 little-endian layout.
-priv fn cm_encode_page_raw(p: Page, cols: u64, rows_cap: u64, mut out: std.bytes.Bytes) {
-    out.clear()
-    let sr: u64 = if p.start_row > p.row_count { p.row_count } else { p.start_row }
-    let rc: u64 = p.row_count
-    let live_rows: u64 = rc - sr
-    let live_cells: u64 = live_rows * cols
-    let est: u64 = CM_HEADER_BYTES + live_cells * 8u64 + live_rows * 16u64 + 64u64
-    out.reserve(est)
-
-    out.push_byte(CM_MAGIC_0)
-    out.push_byte(CM_MAGIC_1)
-    out.push_byte(CM_MAGIC_2)
-    out.push_byte(CM_MAGIC_3)
-    out.push_byte(CM_VERSION)
-    out.push_byte(0u8)
-    out.push_u64_le(cols)
-    out.push_u64_le(rows_cap)
-    out.push_u64_le(sr)
-    out.push_u64_le(rc)
-    out.push_u64_le(p.epoch)
-
-    if p.has_row_slots() {
-        let rr: u64 = sr
-        while rr < rc {
-            let base: u64 = p.row_slot(rr) * cols
-            let c: u64 = 0u64
-            while c < cols {
-                out.push_u64_le(std.buf.get<u64>(p.cells, base + c))
-                c += 1u64
-            }
-            rr += 1u64
-        }
-    } else {
-        let cell_start: u64 = sr * cols
-        let cell_end: u64 = rc * cols
-        let ci: u64 = cell_start
-        while ci < cell_end {
-            out.push_u64_le(std.buf.get<u64>(p.cells, ci))
-            ci += 1u64
-        }
-    }
-
-    let ri: u64 = sr
-    while ri < rc {
-        let m: RowMeta = std.buf.get<RowMeta>(p.meta, ri)
-        out.push_u64_le(m.id)
-        out.push_u32_le(m.gen)
-        out.push_u16_le(m.flags)
-        out.push_u16_le(m.used_cols)
-        ri += 1u64
-    }
-
-    let s_count: u64 = p.styles.entries.len()
-    out.push_u32_le(s_count.to_u32())
-    let si: u64 = 0u64
-    while si < s_count {
-        let st: Style = p.styles.entries[si]
-        out.push_u32_le(st.fg.raw())
-        out.push_u32_le(st.bg.raw())
-        out.push_u32_le(st.underline_color.raw())
-        out.push_u16_le(st.attrs)
-        out.push_byte(st.underline.to_u64().to_u8())
-        si += 1u64
-    }
-
-    let g_sc_count: u64 = p.graphemes.scalars.len()
-    let g_sp_count: u64 = p.graphemes.spans.len()
-    out.push_u32_le(g_sc_count.to_u32())
-    out.push_u32_le(g_sp_count.to_u32())
-    let gi: u64 = 0u64
-    while gi < g_sc_count {
-        out.push_u32_le(p.graphemes.scalars[gi])
-        gi += 1u64
-    }
-    let gsi: u64 = 0u64
-    while gsi < g_sp_count {
-        let sp: GraphemeSpan = p.graphemes.spans[gsi]
-        out.push_u32_le(sp.offset)
-        out.push_u16_le(sp.len)
-        out.push_u16_le(sp.pad)
-        gsi += 1u64
-    }
-
-    out.push_u64_le(p.links.epoch)
-    let l_count: u64 = p.links.links.len()
-    out.push_u32_le(l_count.to_u32())
-    out.push_byte(if p.links.has_bindings { 1u8 } else { 0u8 })
-    let li: u64 = 0u64
-    while li < l_count {
-        let lrc: u32 = p.links.refcounts[li]
-        out.push_u32_le(lrc)
-        if li == 0u64 || lrc == 0u32 {
-            out.push_u32_le(0u32)
-            out.push_u32_le(0u32)
-        } else if p.links.links.get_view(li) is .Some(hl) {
-            out.push_u32_le(hl.id.len().to_u32())
-            out.push_u32_le(hl.uri.len().to_u32())
-            out.push_str(hl.id)
-            out.push_str(hl.uri)
-        } else {
-            out.push_u32_le(0u32)
-            out.push_u32_le(0u32)
-        }
-        li += 1u64
-    }
-
-    let fi_count: u64 = p.links.free_ids.len()
-    out.push_u32_le(fi_count.to_u32())
-    let fi: u64 = 0u64
-    while fi < fi_count {
-        out.push_u16_le(p.links.free_ids[fi])
-        fi += 1u64
-    }
-
-    let cl_len: u64 = if p.links.has_bindings {
-        let n: u64 = p.links.cell_links.len()
-        if n > PAGE_CELLS { PAGE_CELLS } else { n }
-    } else {
-        0u64
-    }
-    if p.has_row_slots() {
-        let bind_count: u64 = 0u64
-        if cl_len > 0u64 {
-            let rr: u64 = sr
-            while rr < rc {
-                let base: u64 = p.row_slot(rr) * cols
-                let c: u64 = 0u64
-                while c < cols && base + c < cl_len {
-                    if p.links.cell_links[base + c] != 0u16 {
-                        bind_count += 1u64
-                    }
-                    c += 1u64
-                }
-                rr += 1u64
-            }
-        }
-        out.push_u32_le(bind_count.to_u32())
-        if bind_count > 0u64 {
-            let rr: u64 = sr
-            while rr < rc {
-                let base: u64 = p.row_slot(rr) * cols
-                let lbase: u64 = rr * cols
-                let c: u64 = 0u64
-                while c < cols && base + c < cl_len {
-                    let lid: u16 = p.links.cell_links[base + c]
-                    if lid != 0u16 {
-                        out.push_u16_le((lbase + c).to_u16())
-                        out.push_u16_le(lid)
-                    }
-                    c += 1u64
-                }
-                rr += 1u64
-            }
-        }
-    } else {
-        let bind_count: u64 = 0u64
-        let bi: u64 = 0u64
-        while bi < cl_len {
-            if p.links.cell_links[bi] != 0u16 {
-                bind_count += 1u64
-            }
-            bi += 1u64
-        }
-        out.push_u32_le(bind_count.to_u32())
-        if bind_count > 0u64 {
-            let bw: u64 = 0u64
-            while bw < cl_len {
-                let lid: u16 = p.links.cell_links[bw]
-                if lid != 0u16 {
-                    out.push_u16_le(bw.to_u16())
-                    out.push_u16_le(lid)
-                }
-                bw += 1u64
-            }
-        }
-    }
-}
-
-/// Parse and strictly validate an uncompressed `BVTP` v1 page payload.
 priv fn cm_parse_page_raw(
     raw: [u8],
     expected_cols: u64,
@@ -741,41 +466,6 @@ priv fn cm_parse_page_raw(
     }
 }
 
-/// Compress a resident `Page` into an exact-sized `ColdPage`, or return `.None` if Zstd
-/// produces zero savings (`compressed.len() >= live_bytes`).
-priv fn cm_encode_page(
-    p: Page,
-    cols: u64,
-    rows_cap: u64,
-    mut scratch: std.compress.zstd.CompressScratch,
-    mut raw_buf: std.bytes.Bytes,
-    mut comp_buf: Vec<u8>,
-) -> Option<ColdPage> {
-    cm_encode_page_raw(p, cols, rows_cap, mut raw_buf)
-    let live_bytes: u64 = raw_buf.len()
-    if live_bytes == 0u64 {
-        return .None
-    }
-    comp_buf.clear()
-    let written: u64 = std.compress.zstd.compress_with_scratch_into(raw_buf.view_of(), mut scratch, mut comp_buf)
-    if written == 0u64 || written >= live_bytes {
-        return .None
-    }
-    let exact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(written)
-    exact.push_bytes(comp_buf.view_of())
-    .Some(ColdPage {
-        row_count: p.row_count,
-        cols,
-        rows_cap,
-        live_bytes,
-        data: move exact,
-    })
-}
-
-/// Strictly decode a `ColdPage` using a bounded single-frame Zstd check (enforcing
-/// `DecodeOptions.strict_window`, exact frame EOF, content checksum, exact
-/// `content_size == Some(live_bytes)`, and either `single_segment` or—when `live_bytes` exceeds
-/// 4 MiB—a windowed frame with an exact 4 MiB window) followed by `BVTP` v1 validation.
 priv fn cm_decode_page(
     cold: ColdPage,
     mut scratch: std.compress.zstd.DecompressScratch,
@@ -906,7 +596,6 @@ priv fn cm_decode_cold_or_blank(
     }
 }
 
-/// One-shot read-only decode of a cold `Page` (falls back to a safe blank page if corrupt).
 @cold
 priv fn cm_decode_page_or_blank(p: Page, rows_cap: u64, cols: u64) -> Page {
     match p.storage {
@@ -919,7 +608,6 @@ priv fn cm_decode_page_or_blank(p: Page, rows_cap: u64, cols: u64) -> Page {
     }
 }
 
-/// One-shot read of `RowMeta` from a cold page.
 @cold
 priv fn cm_read_row_meta(pl: PageList, loc: RowLoc) -> RowMeta {
     let pid: u64 = loc.page_id.to_u64()
@@ -927,7 +615,6 @@ priv fn cm_read_row_meta(pl: PageList, loc: RowLoc) -> RowMeta {
     std.buf.get<RowMeta>(tmp.meta, loc.row_in_page.to_u64())
 }
 
-/// Materialize `pl.pages[pid]` in place if it is `Cold`, reusing `scratch` and `raw_buf`.
 pub fn PageList.materialize_page_with(
     mut pl: PageList,
     pid: u64,
@@ -980,7 +667,6 @@ pub fn PageList.materialize_page_with(
     }
 }
 
-/// Materialize a single `Cold` page `pid` in place.
 @cold
 pub fn PageList.materialize_page(mut pl: PageList, pid: u64) {
     if !pl.pages[pid].is_cold() {
@@ -991,7 +677,6 @@ pub fn PageList.materialize_page(mut pl: PageList, pid: u64) {
     pl.materialize_page_with(pid, mut scratch, mut raw_buf)
 }
 
-/// Materialize every active `Cold` page in `pl` back to `Live`, reusing one scratch workspace.
 pub fn PageList.materialize_all(mut pl: PageList) {
     if pl.cold_count == 0u64 {
         return
@@ -1009,7 +694,6 @@ pub fn PageList.materialize_all(mut pl: PageList) {
     pl.cold_count = 0u64
 }
 
-/// Return `(view_guard_rel, view_last_rel, live_guard_rel)` in `0..ring_count` coordinates.
 priv fn cm_protected_ranges(s: Screen) -> (u64, u64, u64) {
     let rc: u64 = s.pages.ring_count
     let rcap: u64 = s.pages.rows_cap
@@ -1031,11 +715,6 @@ priv fn cm_protected_ranges(s: Screen) -> (u64, u64, u64) {
     let view_last_rel: u64 = (hs + view_last) / rcap
     let view_guard_rel: u64 = if view_first_rel > 0u64 { view_first_rel - 1u64 } else { 0u64 }
     (view_guard_rel, view_last_rel, live_guard_rel)
-}
-
-@inline(always)
-priv fn cm_is_rel_protected(rel: u64, ring_count: u64, view_guard: u64, view_last: u64, live_guard: u64) -> bool {
-    rel + 1u64 >= ring_count || rel >= live_guard || (rel >= view_guard && rel <= view_last)
 }
 
 priv fn PageList.range_has_cold(pl: PageList, start_rel: u64, end_rel: u64) -> bool {
@@ -1067,9 +746,6 @@ priv fn PageList.materialize_range(
     }
 }
 
-/// Materialize any `Cold` page in the compression-protected band: the visible viewport plus one
-/// guard page above it, and the live viewport plus one guard page above it (`cm_protected_ranges`).
-/// Performs zero heap allocation when every protected page is already live.
 pub fn Screen.materialize_viewport(mut s: Screen) {
     let rc: u64 = s.pages.ring_count
     if s.pages.cold_count == 0u64 || rc == 0u64 {
@@ -1094,76 +770,6 @@ pub fn Screen.materialize_viewport(mut s: Screen) {
     }
 }
 
-@inline(always)
-priv fn cm_is_page_resident(p: Page) -> bool {
-    p.cells.len() > 0u64 || p.meta.len() > 0u64
-}
-
-/// Return `true` when more than `CM_FREE_LIST_KEEP` resident pages remain on `pl.free`.
-priv fn cm_has_excess_free_pages(pl: PageList) -> bool {
-    let resident: u64 = 0u64
-    let i: u64 = pl.free.len()
-    while i > 0u64 {
-        i -= 1u64
-        let fid: u64 = pl.free[i].to_u64()
-        if cm_is_page_resident(pl.pages[fid]) {
-            resident += 1u64
-            if resident > CM_FREE_LIST_KEEP {
-                return true
-            }
-        }
-    }
-    false
-}
-
-/// Release backing buffers on excess resident recycled pages in `pl.free`, keeping at most
-/// `CM_FREE_LIST_KEEP` warm slabs and preserving every slot ID in `pl.free`.
-priv fn cm_prune_free_list(mut pl: PageList) -> u64 {
-    let kept_resident: u64 = 0u64
-    let released: u64 = 0u64
-    let i: u64 = pl.free.len()
-    while i > 0u64 {
-        i -= 1u64
-        let fid: u64 = pl.free[i].to_u64()
-        if cm_is_page_resident(pl.pages[fid]) {
-            if kept_resident < CM_FREE_LIST_KEEP {
-                kept_resident += 1u64
-            } else {
-                pl.pages[fid].release_buffers()
-                released += 1u64
-            }
-        }
-    }
-    released
-}
-
-priv fn cm_has_eligible_from(
-    s: Screen,
-    start_rel: u64,
-    view_guard: u64,
-    view_last: u64,
-    live_guard: u64,
-) -> bool {
-    let rc: u64 = s.pages.ring_count
-    let rel: u64 = start_rel
-    while rel < rc {
-        if !cm_is_rel_protected(rel, rc, view_guard, view_last, live_guard) {
-            let pid: u64 = s.pages.ring[(s.pages.ring_head + rel) & s.pages.ring_mask].to_u64()
-            if s.pages.pages[pid].storage is .Live {
-                return true
-            }
-        }
-        rel += 1u64
-    }
-    false
-}
-
-/// Reusable Zstd and serialization scratch buffers stored on `Screen` across incremental
-/// `compress_cold_scrollback` calls. Created only when a nonzero call finds an eligible page, and
-/// dropped to `.None` at the end of any nonzero call that leaves no eligible pages (including the
-/// call that created it), even if excess free-list pages remain, or when the screen is replaced or
-/// dropped. Zero-budget probes (`max_pages == 0`) and `Terminal.clear_scrollback` / `CSI 3 J`
-/// leave any cached workspace alone until the next nonzero call.
 priv struct CompressWork {
     priv scratch: std.compress.zstd.CompressScratch,
     priv raw_buf: std.bytes.Bytes,
@@ -1175,137 +781,5 @@ priv fn CompressWork.new() -> CompressWork {
         scratch: std.compress.zstd.CompressScratch.new(),
         raw_buf: std.bytes.Bytes.new(),
         comp_buf: Vec.new(),
-    }
-}
-
-/// Incrementally compress up to `max_pages` oldest eligible cold scrollback pages on `s`.
-/// When `max_pages == 0`, performs no compression or pruning and reports `has_more` only
-/// (including whether excess resident pages beyond `CM_FREE_LIST_KEEP` remain on `s.pages.free`).
-pub fn Screen.compress_cold_scrollback(mut s: Screen, max_pages: u64) -> CompressReport {
-    if !s.has_scrollback || s.pages.ring_count == 0u64 {
-        if max_pages > 0 {
-            s.compress_work = .None
-        }
-        return CompressReport {
-            pages_compressed: 0u64,
-            pages_skipped: 0u64,
-            bytes_before: 0u64,
-            bytes_after: 0u64,
-            has_more: false,
-        }
-    }
-    let (view_guard, view_last, live_guard) = cm_protected_ranges(s)
-    if max_pages == 0u64 {
-        return CompressReport {
-            pages_compressed: 0u64,
-            pages_skipped: 0u64,
-            bytes_before: 0u64,
-            bytes_after: 0u64,
-            has_more: cm_has_eligible_from(s, 0u64, view_guard, view_last, live_guard)
-                || cm_has_excess_free_pages(s.pages),
-        }
-    }
-    let pages_compressed: u64 = 0u64
-    let pages_skipped: u64 = 0u64
-    let bytes_before: u64 = 0u64
-    let bytes_after: u64 = 0u64
-    let next_rel: u64 = 0u64
-    let rc: u64 = s.pages.ring_count
-    let cols: u64 = s.pages.cols
-    let rows_cap: u64 = s.pages.rows_cap
-    let has_first: bool = cm_has_eligible_from(s, 0u64, view_guard, view_last, live_guard)
-    if has_first {
-        let work = match std.mem.replace(mut s.compress_work, .None) {
-            .Some(w) => move w,
-            .None => CompressWork.new(),
-        }
-        let attempted: u64 = 0u64
-        let rel: u64 = 0u64
-        while rel < rc && attempted < max_pages {
-            if !cm_is_rel_protected(rel, rc, view_guard, view_last, live_guard) {
-                let pid: u64 = s.pages.ring[(s.pages.ring_head + rel) & s.pages.ring_mask].to_u64()
-                if s.pages.pages[pid].storage is .Live {
-                    attempted += 1u64
-                    // `cm_encode_page_raw` reads cells and `cell_links` through `row_slots`, so
-                    // permuted pages encode directly in logical order.
-                    match cm_encode_page(
-                        s.pages.pages[pid],
-                        cols,
-                        rows_cap,
-                        mut work.scratch,
-                        mut work.raw_buf,
-                        mut work.comp_buf,
-                    ) {
-                        .Some(cold) => {
-                            let before: u64 = cold.live_bytes
-                            let after: u64 = cold.data.len()
-                            s.pages.pages[pid].release_buffers()
-                            s.pages.pages[pid].storage = .Cold(move cold)
-                            s.pages.cold_count += 1u64
-                            pages_compressed += 1u64
-                            bytes_before += before
-                            bytes_after += after
-                        },
-                        .None => {
-                            s.pages.pages[pid].storage = .Incompressible
-                            pages_skipped += 1u64
-                        },
-                    }
-                }
-            }
-            rel += 1u64
-        }
-        next_rel = rel
-        s.compress_work = .Some(move work)
-    } else {
-        next_rel = rc
-    }
-    let pruned: u64 = cm_prune_free_list(mut s.pages)
-    if pages_compressed > 0u64 || pruned > 0u64 {
-        s.invalidate_style_cache()
-    }
-    let has_more_pages = cm_has_eligible_from(s, next_rel, view_guard, view_last, live_guard)
-    if !has_more_pages {
-        s.compress_work = .None
-    }
-    let has_more = has_more_pages || cm_has_excess_free_pages(s.pages)
-    CompressReport {
-        pages_compressed,
-        pages_skipped,
-        bytes_before,
-        bytes_after,
-        has_more,
-    }
-}
-
-/// Compute residency and compression statistics across `s`'s active page ring.
-pub fn Screen.scrollback_stats(s: Screen) -> ScrollbackStats {
-    let live_pages: u64 = 0u64
-    let cold_pages: u64 = 0u64
-    let live_bytes: u64 = 0u64
-    let compressed_bytes: u64 = 0u64
-    let rel: u64 = 0u64
-    while rel < s.pages.ring_count {
-        let pid: u64 = s.pages.ring[(s.pages.ring_head + rel) & s.pages.ring_mask].to_u64()
-        match s.pages.pages[pid].storage {
-            .Cold(cold) => {
-                cold_pages += 1u64
-                live_bytes += cold.live_bytes
-                compressed_bytes += cold.data.len()
-            },
-            _ => {
-                live_pages += 1u64
-            },
-        }
-        rel += 1u64
-    }
-    let saved_bytes: u64 = if live_bytes > compressed_bytes { live_bytes - compressed_bytes } else { 0u64 }
-    ScrollbackStats {
-        live_pages,
-        cold_pages,
-        live_bytes,
-        compressed_bytes,
-        saved_bytes,
-        decode_failures: s.pages.decode_failures,
     }
 }

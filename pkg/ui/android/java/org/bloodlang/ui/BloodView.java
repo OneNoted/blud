@@ -32,7 +32,6 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-/** Load the application's Blood library before constructing this view. */
 public final class BloodView extends FrameLayout implements SurfaceHolder.Callback, DisplayManager.DisplayListener {
     private static native long open(Context context, byte[] state, boolean encoded, boolean translucent);
     private static native android.graphics.Typeface typeface(long token, int face);
@@ -53,14 +52,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int PRECISE = 1 << 22;
     private final Choreographer clock = Choreographer.getInstance();
     private final ViewConfiguration config;
-    // OverScroller exposes speed magnitude only. Keep Android's spline per axis.
     private final OverScroller horizontal, vertical;
-    private static final int STOP_FLING = CAPTURE; // SCROLL reply only
+    private static final int STOP_FLING = CAPTURE;
     private volatile Handler worker;
     private HandlerThread thread;
     private final Handler main = new Handler(android.os.Looper.getMainLooper());
     private volatile byte[] restored;
-    // One gate per Surface. Only the render thread starts GPU work.
     private static final int LIVE = 0, BUSY = 1;
     private boolean[] surfaceLive;
     private volatile float density;
@@ -70,7 +67,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private Boolean darkIcons;
     private WindowInsets edges;
     private int animations;
-    // Only accessed by the render thread, including during save and detach.
     private long token;
     private boolean configured, dragging;
 
@@ -182,7 +178,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private SurfaceHolder shown;
     private int shownFormat, shownWidth, shownHeight;
 
-    /** UI thread: draw everything this much larger than the display's density asks for. */
     public void setZoom(float next) {
         if (next == zoom || !(next > 0)) return;
         zoom = next;
@@ -229,7 +224,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private java.util.function.Consumer<Boolean> windowListener;
 
-    /** UI thread: hears whether the graphics for a new or resized window could be started. */
     public void setWindowListener(java.util.function.Consumer<Boolean> hears) { windowListener = hears; }
 
     private static void finishGpuWork(boolean[] live) {
@@ -239,8 +233,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
-    // Prevent new work, then give an in-flight call a bounded time to finish.
-    // The worker retains its ANativeWindow and renderer until that call returns.
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         ready = false;
         stopFrames();
@@ -278,7 +270,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 snapshot();
                 saved.countDown();
             });
-            // Give an idle app a moment to save; otherwise use the last snapshot.
             try {
                 saved.await(150, TimeUnit.MILLISECONDS);
             } catch (InterruptedException interrupted) {
@@ -310,7 +301,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             token = 0;
             requestedBack = 0;
             main.post(() -> {
-                // A quick reattach queues open behind close on this same thread.
                 if (worker == null && thread == owner.getLooper().getThread()) {
                     thread.quitSafely();
                     thread = null;
@@ -342,13 +332,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(focused ? FOCUS : BLUR, 0, 0, 0, System.nanoTime(), null);
     }
 
-    /** Read on the UI thread before handling an Activity shortcut. */
     public boolean isComposingText() {
         return editor.hasFocus() &&
                 android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editor.getText()) >= 0;
     }
 
-    /** Set the status bar foreground without changing the navigation bar or Activity callbacks. */
     public void setDarkStatusBarIcons(boolean dark) {
         darkIcons = dark;
         applyIcons();
@@ -455,8 +443,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(kind, 0, a, b, System.nanoTime(), data);
     }
 
-    // Tab changes Blood's focus on the render thread. Hold subsequent keys until
-    // a frame that includes the Tab installs the new Editable on this thread.
     private final ArrayDeque<KeyEvent> pendingKeys = new ArrayDeque<>();
     private boolean changingFocus;
     private long lastNavigationKey;
@@ -482,7 +468,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private boolean backDown;
     private android.window.OnBackInvokedCallback backCallback;
 
-    // Only loaded on Android 14+, where Android supplies gesture progress.
     private final class Preview implements android.window.OnBackAnimationCallback {
         private int edge = -1;
 
@@ -534,8 +519,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     @Override public boolean dispatchKeyEventPreIme(KeyEvent e) {
-        // restartInput is asynchronous. Keep a rapid sequence of navigation
-        // keys and the following keystroke together in the new EditText.
         boolean burst = editor.hasFocus() && e.getEventTime() - lastNavigationKey < ViewConfiguration.getDoubleTapTimeout();
         if (burst && !e.isPrintingKey()) lastNavigationKey = e.getEventTime();
         if (e.getKeyCode() == KeyEvent.KEYCODE_TAB ||
@@ -623,10 +606,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
-    /**
-     * Queue a callback on the app thread, even without a Surface. Call from
-     * any thread. A detached View rejects new work.
-     */
     public boolean postEvent(int code, byte[] data) {
         Handler owner = worker;
         if (owner == null) return false;
@@ -637,13 +616,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         });
     }
 
-    // UI thread. Only vote on the Vulkan surface, never change the window mode.
     private Surface target;
     private float voted;
     private boolean touching, flinging, animating, boosting, boostAnimations = true;
     private final Runnable releaseRate = () -> vote(0);
 
-    /** UI thread: disable while only decorative animation needs ticks. */
     public void setBoostAnimations(boolean enabled) {
         boostAnimations = enabled;
         updateRate();
@@ -678,8 +655,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private void vote(float hz) {
         if (Build.VERSION.SDK_INT < 30 || hz == voted || target == null || !target.isValid()) return;
-        // Two arguments request seamless changes only. AT_LEAST (API 36) is
-        // the UI compatibility value; keep compilation with SDK 30 possible.
         int compatibility = Build.VERSION.SDK_INT >= 36 && hz > 0 ? 2 : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
         target.setFrameRate(hz, compatibility);
         voted = hz;
@@ -691,7 +666,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         refreshRate();
     }
 
-    /** Request a single display tick on the UI thread. */
     public void requestFrame() {
         pending = true;
         if (!visible || !ready || scheduled || inFlight) return;
@@ -803,8 +777,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(SCROLL, PRECISE | ENDED << 19, 0, 0, ns, null);
     }
 
-    // The scroller reads the clock of the thread it runs on. Step back to the
-    // frame's own time, or a late worker shows as uneven speed.
     private static float placeAt(OverScroller axis, float last, double lateMs) {
         axis.computeScrollOffset();
         if (axis.isFinished()) return axis.getCurrX();
@@ -829,8 +801,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         flingY = nextY;
     }
 
-    // Keep the samples for VelocityTracker, but deliver a single displacement
-    // to Blood per refresh. A terminal event must never pass a pending move.
     private MotionEvent latestMove;
 
     private void flushMove() {
@@ -900,7 +870,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         return true;
     }
 
-    /** UI thread: the band of the window where a swipe from the side is a touch, not Android's back. */
     public void keepGestures(int from, int to) {
         if (Build.VERSION.SDK_INT < 29) return;
         setSystemGestureExclusionRects(to > from
@@ -910,7 +879,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int UNDECIDED = 0, OPENS = 1, SHUTS = 2;
     private Pull pull;
 
-    /** UI thread: hold the keyboard this many pixels below its open place, until releaseKeyboard. */
     public void pullKeyboard(int down) {
         if (Build.VERSION.SDK_INT < 30) return;
         if (pull == null || pull.verdict != UNDECIDED) {
@@ -924,13 +892,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         pull.place();
     }
 
-    /** UI thread: let the keyboard fall shut or spring back open. */
     public void releaseKeyboard(boolean shuts) {
         if (pull != null) pull.release(shuts);
         else if (shuts) editor.hideKeyboard();
     }
 
-    // Only loaded on Android 11+, where an app may move the keyboard itself.
     private final class Pull implements android.view.WindowInsetsAnimationControlListener {
         final android.os.CancellationSignal signal = new android.os.CancellationSignal();
         private android.view.WindowInsetsAnimationController grip;
@@ -1055,7 +1021,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (action == MotionEvent.ACTION_CANCEL) cancelTouch(ns);
         else if (action == MotionEvent.ACTION_MOVE) moveTouch(e, ns);
         else if (action == MotionEvent.ACTION_UP) {
-            // A quick swipe may arrive as just DOWN and UP.
             if (!scrubbing && (e.getX() != x || e.getY() != y)) moveTouch(e, ns);
             if (scrolling) {
                 velocity.computeCurrentVelocity(1000, config.getScaledMaximumFlingVelocity());

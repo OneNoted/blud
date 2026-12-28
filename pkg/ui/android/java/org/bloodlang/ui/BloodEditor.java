@@ -28,7 +28,6 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 
-/** Android owns the live Editable, including its composing spans and undo history. */
 final class BloodEditor extends EditText {
     private final BloodView owner;
     private final InputMethodManager ime;
@@ -43,7 +42,6 @@ final class BloodEditor extends EditText {
     private byte[] lastMarks = new byte[0];
     private String marked = "";
 
-    /** One piece of the text on a plate. It keeps its letters' width, so nothing around it moves. */
     private final class Chip extends ReplacementSpan {
         final String words;
         final boolean picture;
@@ -108,7 +106,6 @@ final class BloodEditor extends EditText {
 
     @Override public InputConnection onCreateInputConnection(EditorInfo info) {
         InputConnection connection = super.onCreateInputConnection(info);
-        // TextView adds NO_ENTER_ACTION for every multiline input.
         if (action != 3) info.imeOptions &= ~EditorInfo.IME_FLAG_NO_ENTER_ACTION;
         if (kind != 5 || connection == null) return connection;
         long target = field, version = revision;
@@ -136,8 +133,6 @@ final class BloodEditor extends EditText {
         owner.editorEvent(260, bytes.length, bytes.length, header(bytes.length).put(bytes).array());
     }
 
-    // Gboard may still have edits in transit when Android delivers a tap
-    // or Ctrl+Enter. Keep the action behind a short burst of edits.
     private long lastEdit;
     private final ArrayDeque<Runnable> pending = new ArrayDeque<>();
 
@@ -231,7 +226,6 @@ final class BloodEditor extends EditText {
         super.scrollTo(x, kind == 1 && getLayout() != null && getLayout().getHeight() <= most ? 0 : y);
     }
 
-    /** A piece that lost a letter goes as a whole, as one deletion. */
     private boolean whole() {
         Editable text = getText();
         for (Chip one : text.getSpans(0, text.length(), Chip.class)) {
@@ -332,7 +326,6 @@ final class BloodEditor extends EditText {
         keyboard &= 255;
         if (getCurrentTextColor() != color) setTextColor(color);
         boolean changed = field != id || keyboard != kind || action != enter;
-        // An echo, even one several frames old, must never reset the live Editable.
         int length = ByteBuffer.wrap(bytes, 80, 16).order(ByteOrder.LITTLE_ENDIAN).getInt();
         ByteBuffer more = ByteBuffer.wrap(bytes, 84, 12).order(ByteOrder.LITTLE_ENDIAN);
         int count = more.getInt(), ink = more.getInt() | 0xff000000, plate = more.getInt() | 0xff000000;

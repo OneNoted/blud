@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "mac/ui_types.h"
+#include "ui_types.h"
 #ifdef __cplusplus
 extern "C" {
 #endif

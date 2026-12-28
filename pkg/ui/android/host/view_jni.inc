@@ -1,9 +1,6 @@
-// Loaded only by View apps. Each view serializes all calls on its render thread.
-// Reuse the NativeActivity host's handles, image storage and WindowHost callbacks.
 #include <android/native_window_jni.h>
 #include "vulkan_android.h"
 
-// A trap invalidates the app. Preserve its diagnostic in Android's crash record.
 static void view_check_trap(void) {
     if (!blood_last_trap_code()) return;
     const char *message = blood_last_trap_msg();

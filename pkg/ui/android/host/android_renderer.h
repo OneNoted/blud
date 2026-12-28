@@ -1,13 +1,3 @@
-// Pluggable C23 renderer vtable consumed by `pkg/ui/android/host/native_activity.c`.
-//
-// Register a backend via `blood_android_set_renderer_ops` before the first window is
-// created (e.g. from `JNI_OnLoad`). `ANativeActivity_onCreate` invokes
-// `on_activity_create(activity->vm)` when non-`NULL` and `activity->vm != NULL` so
-// `android:hasCode="false"` `NativeActivity` APKs, which do not invoke `JNI_OnLoad`, can
-// capture the `JavaVM` before the first window is created; linking `bootstrap_android.c`
-// auto-registers the Vulkan 1.1 backend during `dlopen`. When no backend is registered
-// (or NULL is passed), the host runs as an inert headless shell whose draw/text calls
-// return 0 so it compiles and links standalone before a Vulkan renderer is wired in.
 #pragma once
 
 #include <jni.h>
@@ -26,9 +16,6 @@ typedef struct BloodAndroidRenderer BloodAndroidRenderer;
 struct AndroidImages;
 struct BloodAndroidFonts;
 
-// The host retains `window` via `ANativeWindow_acquire` for the entire lifetime of the
-// returned renderer until `destroy(r)` returns (even if `onNativeWindowDestroyed` fires
-// earlier), then releases it via `ANativeWindow_release`.
 typedef struct BloodAndroidRendererOps {
     BloodAndroidRenderer *(*create)(
         ANativeWindow *window,
@@ -74,9 +61,7 @@ typedef struct BloodAndroidRendererOps {
         uint32_t face,
         float out[4]);
     uint64_t (*dropped_frames)(BloodAndroidRenderer *r);
-    // Optional; invoked by `ANativeActivity_onCreate` when `activity->vm != NULL`.
     void (*on_activity_create)(JavaVM *vm);
-    // Borrowed until destroy. The activity retains uploads across window changes.
     void (*set_fonts)(BloodAndroidRenderer *r, struct BloodAndroidFonts *fonts);
     void (*set_images)(BloodAndroidRenderer *r, const struct AndroidImages *images);
 } BloodAndroidRendererOps;
@@ -89,10 +74,6 @@ typedef struct BloodAndroidRendererOps {
 #endif
 #endif
 
-// Install (by copying `*ops`) the renderer vtable used for subsequent renderer
-// creations. Must be called before `ANativeActivity_onCreate` for `on_activity_create`
-// to run (e.g. via `bootstrap_android.c` or `JNI_OnLoad`). Pass NULL to revert to the
-// inert headless fallback.
 BLOOD_ANDROID_EXPORT void blood_android_set_renderer_ops(const BloodAndroidRendererOps *ops);
 
 #ifdef __cplusplus

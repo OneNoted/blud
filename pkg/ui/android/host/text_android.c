@@ -1,9 +1,4 @@
 #ifdef __ANDROID__
-// C23 Android JNI text measurement, font metrics, and color rasterization backend.
-//
-// Decodes UTF-8 strictly per RFC 3629 (Unicode Table 3-7 maximal subpart replacement
-// with U+FFFD) into UTF-16 for `JNIEnv::NewString` so supplementary code points never
-// hit ART's Modified UTF-8 abort in `NewStringUTF`.
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -44,15 +39,13 @@
 
 static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
 
-// Widths that Android measured before. Every presented frame measures each visible line again, and
-// each of those is a call into Java. A full slot is replaced.
 #define BLOOD_TEXT_WIDTHS 1024u
 #define BLOOD_TEXT_WIDTH_BYTES 120u
 
 typedef struct {
     float pt, width;
     uint32_t face;
-    uint8_t len; // 0 when the slot is empty
+    uint8_t len;
     uint8_t text[BLOOD_TEXT_WIDTH_BYTES];
 } TextWidth;
 
@@ -61,9 +54,8 @@ struct BloodAndroidText {
     bool mu_init;
     JavaVM *vm;
     bool encoded;
-    TextWidth widths[BLOOD_TEXT_WIDTHS]; // guarded by mu
+    TextWidth widths[BLOOD_TEXT_WIDTHS];
 
-    // Cached global references (released in `text_release_refs`).
     jclass cls_paint, cls_fm, cls_typeface, cls_rect, cls_bitmap, cls_config, cls_canvas;
     jobject paint, fm, rect, argb_8888, default_tf;
     jstring tnum_str, cap_h_str;
@@ -81,7 +73,6 @@ struct BloodAndroidText {
     uint32_t worn_face, worn_ink;
     uint64_t worn_fonts;
 
-    // Cached method and field IDs (not object references; never freed).
     jmethodID paint_init, paint_set_color, paint_set_text_size, paint_set_spacing, paint_set_typeface;
     jmethodID paint_set_features, paint_measure_text, paint_get_fm, paint_get_text_bounds;
     jmethodID fm_init, tf_create_weight, tf_create_family, rect_init;
@@ -159,7 +150,6 @@ static void text_leave(BloodAndroidText *t, bool attached) {
     jni_detach(t->vm, attached);
 }
 
-// Consumes `local` (always deletes it) and returns a new global ref, or `NULL`.
 static jobject jni_take_global(JNIEnv *env, jobject local) {
     if (jni_clear_exc(env) || local == NULL) {
         jni_unref_local(env, local);
@@ -202,9 +192,6 @@ static bool jni_sfid(JNIEnv *e, jclass c, const char *n, const char *s, jfieldID
     return (!jni_clear_exc(e) && *o != NULL) ? true : ((*o = NULL), false);
 }
 
-// Strict RFC 3629 UTF-8 to UTF-16 decoder using Unicode Table 3-7 maximal subpart
-// replacement (emitting U+FFFD per ill-formed maximal subpart). Caller provides `dst`
-// of capacity >= `len` (UTF-16 code unit count never exceeds UTF-8 byte count).
 static jsize utf8_to_utf16(const uint8_t *src, size_t len, jchar *dst) {
     size_t i = 0u, out = 0u;
     while (i < len) {
@@ -269,7 +256,6 @@ static jstring jni_new_string_utf8(
     return s;
 }
 
-// Matches `ft_size_milli` in `pkg/ui/linux/text_linux.c`; invalid sizes return `0.0f`.
 static float size_milli_quantize(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0.0f;
     if (size_pt >= 4095.9375f) return 65535.0f / 16.0f;
@@ -417,8 +403,6 @@ void blood_android_text_set_fonts(BloodAndroidText *t, BloodAndroidFonts *fonts)
 
 uint64_t blood_android_text_fonts_version(const BloodAndroidText *t) { return t && t->fonts ? t->fonts->version : 0u; }
 
-// Builder reads directly from the APK's AssetManager and keeps system fallback.
-// All temporary Java objects live in the caller's local frame.
 static jobject build_asset(JNIEnv *env, jobject context, BloodFontAsset *asset) {
     jclass ctx = (*env)->FindClass(env, "android/content/Context");
     jmethodID get_assets, init, build, variation, create, get_weight;
@@ -477,10 +461,8 @@ static bool apply_paint(
     if (family_len == 0u && t->worn && t->worn_size == size && t->worn_face == face && t->worn_fonts == fonts) return true;
     uint32_t wanted = face;
     t->worn = t->worn_metrics = false;
-    // Paint shapes the full string, including joining scripts and emoji sequences.
     uint32_t spacing = face >> 8;
     face &= 255u;
-    // Mirrors Font.feature_bits: three units per step above 1/16 em.
     uint32_t magnitude = spacing & 511u;
     if (magnitude > 256u) magnitude = 256u + (magnitude - 256u) * 3u;
     float em = (float)magnitude / 4096.0f;
@@ -494,9 +476,6 @@ static bool apply_paint(
     if (!chosen) chosen = t->typefaces[slot];
     if (family != NULL && family_len > 0u && family_len <= BLOOD_TEXT_MAX_FAMILY_BYTES &&
         memchr(family, 0, (size_t)family_len) == NULL) {
-        // AOSP Typeface.create(String, int) returns Typeface.DEFAULT (never NULL) when a
-        // family is unknown; keep the built-in slot (e.g. MONOSPACE) unless the caller
-        // explicitly asked for sans-serif or roboto.
         bool wants_default = ascii_eq_ci(family, (size_t)family_len, "sans-serif")
             || ascii_eq_ci(family, (size_t)family_len, "roboto");
         jstring fam_s = jni_new_string_utf8(env, family, (size_t)family_len, NULL);
@@ -645,7 +624,6 @@ void blood_android_text_destroy(BloodAndroidText *t) {
     free(t);
 }
 
-// The slot this text belongs in, or NULL for text that is not remembered.
 static TextWidth *width_slot(BloodAndroidText *t, const uint8_t *text, uint64_t len, float pt, uint32_t face,
                              uint64_t family_len) {
     if (len == 0u || len > BLOOD_TEXT_WIDTH_BYTES || family_len != 0u) return NULL;

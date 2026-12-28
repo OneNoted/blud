@@ -18,13 +18,11 @@ import java.util.LinkedHashMap;
 
 import static android.view.accessibility.AccessibilityNodeInfo.*;
 
-/** Virtual descendants in Blood's reading order. Android ids survive re-layout. */
 final class BloodAccessibility extends AccessibilityNodeProvider {
     private static final String[] CLASSES = {
         "ViewGroup", "GridView", "ScrollView", "ListView", "TextView", "TextView",
         "TextView", "Button", "EditText", "Switch", "ViewGroup", "View"
     };
-    // TalkBack treats ids in the Android framework range as system actions.
     private static final int CUSTOM = 0x7f010000;
     private static final class Node {
         long key;
@@ -85,7 +83,6 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         long focus = data.getLong();
         int depth = data.getInt();
-        // The opener is absent from the sheet, so keep its Blood key.
         Node opener = nodes.get(focused);
         while (openers.size() < depth) openers.add(opener == null ? 0L : opener.key);
         long restore = 0;

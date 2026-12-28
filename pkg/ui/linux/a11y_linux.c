@@ -1,7 +1,3 @@
-// Optional AT-SPI D-Bus accessibility adapter for Linux (pkg/ui/linux/a11y_linux.c).
-// Active only when Wayland/XCB shell headers and <dbus/dbus.h> are installed (UI_LINUX_HAS_ATSPI == 1);
-// UI_CAP_A11Y stays gated off in shell_linux.c until full org.a11y.Bus object registration and
-// siiva{sv} signal payloads are wired.
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
 #include <errno.h>
@@ -76,7 +72,6 @@ static bool emit_atspi_signal(DBusConnection *bus, const char *path, const char 
     if (!bus) return false;
     const char *det = detail ? detail : "";
     size_t dlen = strlen(det);
-    // Belt-and-suspenders RFC-3629 guard so invalid UTF-8 can never trigger libdbus abort().
     if (ui_utf8_clamp((const uint8_t *)det, dlen, dlen) != dlen) return false;
     DBusMessage *msg = dbus_message_new_signal(path, "org.a11y.atspi.Event.Object", member);
     if (!msg) return false;
@@ -165,8 +160,6 @@ bool ui_linux_a11y_update(
             added = true;
         }
         UiLinuxA11yEntry *e = &a->entries[ix];
-        // A switch reports AT-SPI's check box role; its checked state rides the existing
-        // StateChanged signal (the same path as focus) because this adapter has no action path.
         bool was_checked = !added && (e->node.flags & UI_A11Y_FLAG_CHECKED) != 0u;
         bool was_mixed = !added && !was_checked && e->value && strcmp(e->value, "mixed") == 0;
         bool is_checked = (n->flags & UI_A11Y_FLAG_CHECKED) != 0u;

@@ -1,5 +1,3 @@
-// The optional WaylandHost extension remains callable on other desktop hosts
-// and on Linux builds without the desktop development headers.
 #include <stdint.h>
 #ifdef __linux__
 #include "ui_linux.h"
