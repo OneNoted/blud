@@ -3,8 +3,7 @@
 #include "../ui_ime.h"
 
 #if !defined(UI_LINUX_MEASURE_DIRECT_HB) && UI_LINUX_HAS_TEXT && defined(__has_include)
-#  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) && \
-      __has_include(<hb.h>) && __has_include(<hb-ft.h>)
+#if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) &&        __has_include(<hb.h>) && __has_include(<hb-ft.h>)
 #    define UI_LINUX_MEASURE_DIRECT_HB 1
 #  endif
 #endif

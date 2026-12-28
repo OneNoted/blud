@@ -47,50 +47,10 @@ struct zwp_tablet_tool_v2;
 
 #ifndef WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE
 #define WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE
-/**
- * @page page_iface_wp_cursor_shape_manager_v1 wp_cursor_shape_manager_v1
- * @section page_iface_wp_cursor_shape_manager_v1_desc Description
- *
- * This global offers an alternative, optional way to set cursor images. This
- * new way uses enumerated cursors instead of a wl_surface like
- * wl_pointer.set_cursor does.
- *
- * Warning! The protocol described in this file is currently in the testing
- * phase. Backward compatible changes may be added together with the
- * corresponding interface version bump. Backward incompatible changes can
- * only be done by creating a new major version of the extension.
- * @section page_iface_wp_cursor_shape_manager_v1_api API
- * See @ref iface_wp_cursor_shape_manager_v1.
- */
-/**
- * @defgroup iface_wp_cursor_shape_manager_v1 The wp_cursor_shape_manager_v1 interface
- *
- * This global offers an alternative, optional way to set cursor images. This
- * new way uses enumerated cursors instead of a wl_surface like
- * wl_pointer.set_cursor does.
- *
- * Warning! The protocol described in this file is currently in the testing
- * phase. Backward compatible changes may be added together with the
- * corresponding interface version bump. Backward incompatible changes can
- * only be done by creating a new major version of the extension.
- */
 extern const struct wl_interface wp_cursor_shape_manager_v1_interface;
 #endif
 #ifndef WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE
 #define WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE
-/**
- * @page page_iface_wp_cursor_shape_device_v1 wp_cursor_shape_device_v1
- * @section page_iface_wp_cursor_shape_device_v1_desc Description
- *
- * This interface allows clients to set the cursor shape.
- * @section page_iface_wp_cursor_shape_device_v1_api API
- * See @ref iface_wp_cursor_shape_device_v1.
- */
-/**
- * @defgroup iface_wp_cursor_shape_device_v1 The wp_cursor_shape_device_v1 interface
- *
- * This interface allows clients to set the cursor shape.
- */
 extern const struct wl_interface wp_cursor_shape_device_v1_interface;
 #endif
 
@@ -98,28 +58,16 @@ extern const struct wl_interface wp_cursor_shape_device_v1_interface;
 #define WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER 1
 #define WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2 2
 
-
-/**
- * @ingroup iface_wp_cursor_shape_manager_v1
- */
 #define WP_CURSOR_SHAPE_MANAGER_V1_DESTROY_SINCE_VERSION 1
-/**
- * @ingroup iface_wp_cursor_shape_manager_v1
- */
 #define WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER_SINCE_VERSION 1
-/**
- * @ingroup iface_wp_cursor_shape_manager_v1
- */
 #define WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2_SINCE_VERSION 1
 
-/** @ingroup iface_wp_cursor_shape_manager_v1 */
 static inline void
 wp_cursor_shape_manager_v1_set_user_data(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1, void *user_data)
 {
 	wl_proxy_set_user_data((struct wl_proxy *) wp_cursor_shape_manager_v1, user_data);
 }
 
-/** @ingroup iface_wp_cursor_shape_manager_v1 */
 static inline void *
 wp_cursor_shape_manager_v1_get_user_data(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1)
 {
@@ -132,11 +80,6 @@ wp_cursor_shape_manager_v1_get_version(struct wp_cursor_shape_manager_v1 *wp_cur
 	return wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_manager_v1);
 }
 
-/**
- * @ingroup iface_wp_cursor_shape_manager_v1
- *
- * Destroy the cursor shape manager.
- */
 static inline void
 wp_cursor_shape_manager_v1_destroy(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1)
 {
@@ -144,14 +87,6 @@ wp_cursor_shape_manager_v1_destroy(struct wp_cursor_shape_manager_v1 *wp_cursor_
 			 WP_CURSOR_SHAPE_MANAGER_V1_DESTROY, NULL, wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_manager_v1), WL_MARSHAL_FLAG_DESTROY);
 }
 
-/**
- * @ingroup iface_wp_cursor_shape_manager_v1
- *
- * Obtain a wp_cursor_shape_device_v1 for a wl_pointer object.
- *
- * When the pointer capability is removed from the wl_seat, the
- * wp_cursor_shape_device_v1 object becomes inert.
- */
 static inline struct wp_cursor_shape_device_v1 *
 wp_cursor_shape_manager_v1_get_pointer(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1, struct wl_pointer *pointer)
 {
@@ -163,14 +98,6 @@ wp_cursor_shape_manager_v1_get_pointer(struct wp_cursor_shape_manager_v1 *wp_cur
 	return (struct wp_cursor_shape_device_v1 *) cursor_shape_device;
 }
 
-/**
- * @ingroup iface_wp_cursor_shape_manager_v1
- *
- * Obtain a wp_cursor_shape_device_v1 for a zwp_tablet_tool_v2 object.
- *
- * When the zwp_tablet_tool_v2 is removed, the wp_cursor_shape_device_v1
- * object becomes inert.
- */
 static inline struct wp_cursor_shape_device_v1 *
 wp_cursor_shape_manager_v1_get_tablet_tool_v2(struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1, struct zwp_tablet_tool_v2 *tablet_tool)
 {
@@ -202,194 +129,66 @@ wp_cursor_shape_manager_v1_get_tablet_tool_v2(struct wp_cursor_shape_manager_v1 
  * should use visually compatible images and metaphors.
  */
 enum wp_cursor_shape_device_v1_shape {
-	/**
-	 * default cursor
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT = 1,
-	/**
-	 * a context menu is available for the object under the cursor
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CONTEXT_MENU = 2,
-	/**
-	 * help is available for the object under the cursor
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_HELP = 3,
-	/**
-	 * pointer that indicates a link or another interactive element
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER = 4,
-	/**
-	 * progress indicator
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_PROGRESS = 5,
-	/**
-	 * program is busy, user should wait
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT = 6,
-	/**
-	 * a cell or set of cells may be selected
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CELL = 7,
-	/**
-	 * simple crosshair
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR = 8,
-	/**
-	 * text may be selected
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT = 9,
-	/**
-	 * vertical text may be selected
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_VERTICAL_TEXT = 10,
-	/**
-	 * drag-and-drop: alias of/shortcut to something is to be created
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALIAS = 11,
-	/**
-	 * drag-and-drop: something is to be copied
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COPY = 12,
-	/**
-	 * drag-and-drop: something is to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE = 13,
-	/**
-	 * drag-and-drop: the dragged item cannot be dropped at the current cursor location
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NO_DROP = 14,
-	/**
-	 * drag-and-drop: the requested action will not be carried out
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NOT_ALLOWED = 15,
-	/**
-	 * drag-and-drop: something can be grabbed
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB = 16,
-	/**
-	 * drag-and-drop: something is being grabbed
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING = 17,
-	/**
-	 * resizing: the east border is to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE = 18,
-	/**
-	 * resizing: the north border is to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE = 19,
-	/**
-	 * resizing: the north-east corner is to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NE_RESIZE = 20,
-	/**
-	 * resizing: the north-west corner is to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NW_RESIZE = 21,
-	/**
-	 * resizing: the south border is to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE = 22,
-	/**
-	 * resizing: the south-east corner is to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE = 23,
-	/**
-	 * resizing: the south-west corner is to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SW_RESIZE = 24,
-	/**
-	 * resizing: the west border is to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE = 25,
-	/**
-	 * resizing: the east and west borders are to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE = 26,
-	/**
-	 * resizing: the north and south borders are to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE = 27,
-	/**
-	 * resizing: the north-east and south-west corners are to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE = 28,
-	/**
-	 * resizing: the north-west and south-east corners are to be moved
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE = 29,
-	/**
-	 * resizing: that the item/column can be resized horizontally
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COL_RESIZE = 30,
-	/**
-	 * resizing: that the item/row can be resized vertically
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ROW_RESIZE = 31,
-	/**
-	 * something can be scrolled in any direction
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_SCROLL = 32,
-	/**
-	 * something can be zoomed in
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_IN = 33,
-	/**
-	 * something can be zoomed out
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT = 34,
-	/**
-	 * drag-and-drop: the user will select which action will be carried out (non-css value)
-	 * @since 2
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK = 35,
-	/**
-	 * resizing: something can be moved or resized in any direction (non-css value)
-	 * @since 2
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE = 36,
 };
-/**
- * @ingroup iface_wp_cursor_shape_device_v1
- */
 #define WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK_SINCE_VERSION 2
-/**
- * @ingroup iface_wp_cursor_shape_device_v1
- */
 #define WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE_SINCE_VERSION 2
-#endif /* WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ENUM */
+#endif
 
 #ifndef WP_CURSOR_SHAPE_DEVICE_V1_ERROR_ENUM
 #define WP_CURSOR_SHAPE_DEVICE_V1_ERROR_ENUM
 enum wp_cursor_shape_device_v1_error {
-	/**
-	 * the specified shape value is invalid
-	 */
 	WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE = 1,
 };
-#endif /* WP_CURSOR_SHAPE_DEVICE_V1_ERROR_ENUM */
+#endif
 
 #define WP_CURSOR_SHAPE_DEVICE_V1_DESTROY 0
 #define WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE 1
 
-
-/**
- * @ingroup iface_wp_cursor_shape_device_v1
- */
 #define WP_CURSOR_SHAPE_DEVICE_V1_DESTROY_SINCE_VERSION 1
-/**
- * @ingroup iface_wp_cursor_shape_device_v1
- */
 #define WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE_SINCE_VERSION 1
 
-/** @ingroup iface_wp_cursor_shape_device_v1 */
 static inline void
 wp_cursor_shape_device_v1_set_user_data(struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1, void *user_data)
 {
 	wl_proxy_set_user_data((struct wl_proxy *) wp_cursor_shape_device_v1, user_data);
 }
 
-/** @ingroup iface_wp_cursor_shape_device_v1 */
 static inline void *
 wp_cursor_shape_device_v1_get_user_data(struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1)
 {
@@ -402,13 +201,6 @@ wp_cursor_shape_device_v1_get_version(struct wp_cursor_shape_device_v1 *wp_curso
 	return wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_device_v1);
 }
 
-/**
- * @ingroup iface_wp_cursor_shape_device_v1
- *
- * Destroy the cursor shape device.
- *
- * The device cursor shape remains unchanged.
- */
 static inline void
 wp_cursor_shape_device_v1_destroy(struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1)
 {
@@ -416,28 +208,6 @@ wp_cursor_shape_device_v1_destroy(struct wp_cursor_shape_device_v1 *wp_cursor_sh
 			 WP_CURSOR_SHAPE_DEVICE_V1_DESTROY, NULL, wl_proxy_get_version((struct wl_proxy *) wp_cursor_shape_device_v1), WL_MARSHAL_FLAG_DESTROY);
 }
 
-/**
- * @ingroup iface_wp_cursor_shape_device_v1
- *
- * Sets the device cursor to the specified shape. The compositor will
- * change the cursor image based on the specified shape.
- *
- * The cursor actually changes only if the input device focus is one of
- * the requesting client's surfaces. If any, the previous cursor image
- * (surface or shape) is replaced.
- *
- * The "shape" argument must be a valid enum entry, otherwise the
- * invalid_shape protocol error is raised.
- *
- * This is similar to the wl_pointer.set_cursor and
- * zwp_tablet_tool_v2.set_cursor requests, but this request accepts a
- * shape instead of contents in the form of a surface. Clients can mix
- * set_cursor and set_shape requests.
- *
- * The serial parameter must match the latest wl_pointer.enter or
- * zwp_tablet_tool_v2.proximity_in serial number sent to the client.
- * Otherwise the request will be ignored.
- */
 static inline void
 wp_cursor_shape_device_v1_set_shape(struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1, uint32_t serial, uint32_t shape)
 {

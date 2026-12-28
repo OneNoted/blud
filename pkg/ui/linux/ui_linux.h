@@ -22,24 +22,16 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #include "../ui_host_abi.h"
 
 #if defined(__has_include)
-#  if __has_include(<wayland-client.h>) && __has_include(<xcb/xcb.h>) && \
-      __has_include(<xkbcommon/xkbcommon.h>) && __has_include(<xkbcommon/xkbcommon-keysyms.h>)
+#if __has_include(<wayland-client.h>) && __has_include(<xcb/xcb.h>) &&        __has_include(<xkbcommon/xkbcommon.h>) && __has_include(<xkbcommon/xkbcommon-keysyms.h>)
 #    define UI_LINUX_HAS_SHELL 1
 #  endif
 #  if defined(UI_LINUX_HAS_SHELL) && __has_include(<wayland-util.h>)
 #    define UI_LINUX_HAS_WAYLAND_PROTO 1
 #  endif
-#  if defined(UI_LINUX_HAS_SHELL) && __has_include(<dbus/dbus.h>)
-#    define UI_LINUX_HAS_ATSPI 1
-#  endif
-#  if defined(UI_LINUX_HAS_WAYLAND_PROTO) && __has_include("third_party/text-input-unstable-v3-client-protocol.h")
-#    define UI_LINUX_HAS_TEXT_INPUT 1
-#  endif
 #  if !defined(UI_LINUX_HAS_WGPU) && __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
 #    define UI_LINUX_HAS_WGPU 1
 #  endif
-#  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) && \
-      __has_include(<hb.h>) && __has_include(<hb-ft.h>)
+#if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) &&        __has_include(<hb.h>) && __has_include(<hb-ft.h>)
 #    define UI_LINUX_HAS_TEXT 1
 #  endif
 #endif
@@ -48,12 +40,6 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #endif
 #ifndef UI_LINUX_HAS_WAYLAND_PROTO
 #  define UI_LINUX_HAS_WAYLAND_PROTO 0
-#endif
-#ifndef UI_LINUX_HAS_ATSPI
-#  define UI_LINUX_HAS_ATSPI 0
-#endif
-#ifndef UI_LINUX_HAS_TEXT_INPUT
-#  define UI_LINUX_HAS_TEXT_INPUT 0
 #endif
 #ifndef UI_LINUX_HAS_WGPU
 #  define UI_LINUX_HAS_WGPU 0
@@ -115,18 +101,6 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 #define UI_ATLAS_DIM    2048u
 #define UI_MAX_IMAGE_DIM 16384u
 #define UI_NO_CLIP      0xFFFFFFFFu
-
-typedef struct UiLinuxA11y UiLinuxA11y;
-UiLinuxA11y *ui_linux_a11y_create(const char *title);
-bool         ui_linux_a11y_update(
-    UiLinuxA11y *a,
-    const UiA11yNode *nodes, uint64_t node_count,
-    const uint64_t *removed, uint64_t removed_count,
-    const uint8_t *text_bytes, uint64_t text_len,
-    uint64_t focus_id, bool focus_changed
-);
-bool         ui_linux_a11y_announce(UiLinuxA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
-void         ui_linux_a11y_destroy(UiLinuxA11y *a);
 
 typedef struct UiText UiText;
 UiText        *ui_text_create(float scale);

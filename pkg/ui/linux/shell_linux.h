@@ -11,9 +11,6 @@
 #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
 #include "third_party/cursor-shape-v1-client-protocol.h"
 #include "third_party/pointer-gestures-unstable-v1-client-protocol.h"
-#if UI_LINUX_HAS_TEXT_INPUT
-#include "third_party/text-input-unstable-v3-client-protocol.h"
-#endif
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
 #include "scroll_flow.h"
@@ -48,9 +45,6 @@
 #include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
-#ifndef UI_LINUX_A11Y_ENABLED
-#define UI_LINUX_A11Y_ENABLED 0
-#endif
 
 #ifdef UI_LINUX_SHELL_UNITY
 #  define UI_LINUX_INTERNAL static
@@ -160,18 +154,6 @@ typedef struct LinuxShell {
     struct wl_surface    *wl_surf;
     struct xdg_surface   *xdg_surf;
     struct xdg_toplevel  *xdg_top;
-#if UI_LINUX_HAS_TEXT_INPUT
-    struct zwp_text_input_manager_v3 *ti_mgr;
-    struct zwp_text_input_v3         *ti;
-    bool                              ti_pending_preedit;
-    bool                              ti_pending_commit;
-    char                              ti_preedit_pend[UI_IME_BUF_CAP];
-    uint32_t                          ti_preedit_pend_len;
-    int32_t                           ti_preedit_pend_begin;
-    int32_t                           ti_preedit_pend_end;
-    char                              ti_commit_pend[UI_IME_BUF_CAP];
-    uint32_t                          ti_commit_pend_len;
-#endif
     struct wl_callback   *frame_cb;
     bool                  calm;
     bool                  frame_skipped;
@@ -259,14 +241,6 @@ typedef struct LinuxShell {
     uint32_t  quit_pending_mods;
     uint64_t  quit_pending_ns;
     LinuxPosts posts;
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-    UiLinuxA11y *a11y;
-#endif
-#if UI_LINUX_HAS_TEXT_INPUT
-    char         ime_preedit[UI_IME_BUF_CAP];
-    uint32_t     ime_preedit_len;
-    UiImeCommitQueue ime_commits;
-#endif
 
     bool      theme_light;
 
@@ -290,9 +264,6 @@ static inline void ui_linux_scrub(uint8_t *buf, size_t len) {
 }
 
 UI_LINUX_INTERNAL uint64_t mono_ns(void);
-#if UI_LINUX_HAS_TEXT_INPUT
-UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
-#endif
 UI_LINUX_INTERNAL void     ui_linux_push(LinuxShell *s, HostEvent ev);
 UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
 UI_LINUX_INTERNAL int      ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout);
@@ -313,9 +284,6 @@ UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_up(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
-#if UI_LINUX_HAS_TEXT_INPUT
-UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts);
-#endif
 
 UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
@@ -333,9 +301,6 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
 UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
-#if UI_LINUX_HAS_TEXT_INPUT
-UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next);
-#endif
 
 UI_LINUX_INTERNAL void     configure_x11_window_size(LinuxShell *s);
 UI_LINUX_INTERNAL bool     x11_panel_origin(LinuxShell *s, float *xy);

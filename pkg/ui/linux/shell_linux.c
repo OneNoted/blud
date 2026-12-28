@@ -17,9 +17,6 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #ifndef UI_LINUX_HAS_XRANDR
 #  define UI_LINUX_HAS_XRANDR 0
 #endif
-#ifndef UI_LINUX_A11Y_ENABLED
-#define UI_LINUX_A11Y_ENABLED 0
-#endif
 #include "../ui_clips.h"
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
@@ -49,9 +46,6 @@ static pthread_mutex_t g_linux_slot_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_linux_slot_handle[UI_MAX_WINDOWS];
 static LinuxShell *g_linux_shell_at[UI_MAX_WINDOWS];
 static bool g_linux_resize_synthetic[UI_MAX_WINDOWS];
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-static pthread_mutex_t g_linux_a11y_mu = PTHREAD_MUTEX_INITIALIZER;
-#endif
 
 static uint32_t linux_host_slot(uint64_t host) {
     uint32_t slot = 0u;
@@ -454,11 +448,6 @@ UI_LINUX_INTERNAL void resize_gpu_for_shell(LinuxShell *s) {
     ui_gpu_resize(s->gpu, gw, gh, es);
 }
 
-#if UI_LINUX_HAS_TEXT_INPUT
-UI_LINUX_INTERNAL bool ui_linux_push_locked(LinuxShell *s, HostEvent ev) {
-    return push_locked(s, ev);
-}
-#endif
 
 UI_LINUX_INTERNAL void ui_linux_push(LinuxShell *s, HostEvent ev) {
     push(s, ev);
@@ -503,24 +492,6 @@ UI_LINUX_INTERNAL void ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32
     wayland_gpu_dims(s, es, gw_out, gh_out, es_out);
 }
 
-#if UI_LINUX_HAS_TEXT_INPUT
-UI_LINUX_INTERNAL void ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts) {
-    UiImeCommitQueue *q = &s->ime_commits;
-    uint32_t queued = ui_ime_commit_queue_push(q, bytes, len);
-    if (queued > 0u) {
-        int32_t first = (int32_t)ui_utf8_first_scalar(bytes, queued);
-        if (!push_locked(s, (HostEvent){
-            .kind = UI_EV_COMMIT,
-            .mods = composed ? UI_COMMIT_COMPOSED : 0u,
-            .a = (int32_t)queued,
-            .b = first,
-            .t_ns = ts,
-        })) {
-            ui_ime_commit_queue_unpush(q);
-        }
-    }
-}
-#endif
 
 UI_LINUX_INTERNAL void set_size(LinuxShell *s, uint32_t w, uint32_t h) {
     if (w < 1u || h < 1u) return;
@@ -1828,12 +1799,6 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
                    (unsigned long long)s->gpu_us[(s->gpu_n * 99u) / 100u], (unsigned long long)s->gpu_us[s->gpu_n - 1u]);
         }
     }
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-    pthread_mutex_lock(&g_linux_a11y_mu);
-    ui_linux_a11y_destroy(s->a11y);
-    s->a11y = NULL;
-    pthread_mutex_unlock(&g_linux_a11y_mu);
-#endif
     ui_gpu_destroy(s->gpu);
     teardown_wayland(s);
     teardown_x11(s);
@@ -1875,12 +1840,6 @@ uint64_t blood_ui_capabilities(void) {
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *x = getenv("DISPLAY");
     if (x && *x && !(wl && *wl)) caps |= UI_CAP_PANEL_ORIGIN;
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-    caps |= UI_CAP_A11Y;
-#endif
-#if UI_LINUX_HAS_TEXT_INPUT
-    caps |= UI_CAP_IME;
-#endif
     return caps;
 #endif
 }
@@ -1909,40 +1868,20 @@ uint64_t blood_ui_adopt(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0uLL;
     if (linux_live_is_active(host, s)) return 0uLL;
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-    UiLinuxA11y *old_a11y = NULL;
-    pthread_mutex_lock(&g_linux_a11y_mu);
-#endif
     pthread_mutex_lock(&s->mu);
     if (atomic_load_explicit(&s->dead, memory_order_acquire) ||
         ui_shell_core_is_closing(&s->core) ||
         linux_live_is_active(host, s)) {
         pthread_mutex_unlock(&s->mu);
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-        pthread_mutex_unlock(&g_linux_a11y_mu);
-#endif
         return 0uLL;
     }
     bool focused = s->kind == UI_SURFACE_HEADLESS ? true : s->focused;
     s->fd_next = 0;
     s->fd_first = false;
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-    old_a11y = s->a11y;
-    s->a11y = NULL;
-#endif
     if (s->gpu) (void)ui_gpu_post_next(s->gpu, NULL, NULL);
     if (s->kind == UI_SURFACE_HEADLESS) s->custom_headless = true;
     s->rep_active = false;
     compose_reset(s);
-#if UI_LINUX_HAS_TEXT_INPUT
-    s->ime_preedit_len = 0u;
-    s->ime_preedit[0] = '\0';
-    s->ime_commits = (UiImeCommitQueue){ 0 };
-    s->ti_pending_preedit = false;
-    s->ti_pending_commit = false;
-    s->ti_preedit_pend_len = 0u;
-    s->ti_commit_pend_len = 0u;
-#endif
     bool had_pending = s->quit_pending;
     uint32_t saved_mods = s->quit_pending_mods;
     uint64_t saved_ns = s->quit_pending_ns;
@@ -1980,13 +1919,6 @@ uint64_t blood_ui_adopt(uint64_t host) {
         .t_ns = ts,
     });
     pthread_mutex_unlock(&s->mu);
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-    pthread_mutex_unlock(&g_linux_a11y_mu);
-    if (old_a11y) ui_linux_a11y_destroy(old_a11y);
-#endif
-#if UI_LINUX_HAS_TEXT_INPUT
-    if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
-#endif
     reset_fd_watches(host);
     signal_wake(s);
     return host;
@@ -2319,99 +2251,29 @@ uint64_t blood_ui_a11y_update(
     const uint8_t *text_bytes, uint64_t text_len,
     uint64_t focus_id, uint64_t focus_changed
 ) {
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-    BORROW_SHELL(s, host);
-    if (!s || s->dead) return 0u;
-    pthread_mutex_lock(&g_linux_a11y_mu);
-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
-    uint64_t ok = 0u;
-    if (s->a11y) {
-        ok = ui_linux_a11y_update(
-            s->a11y, nodes, node_count, removed, removed_count, text_bytes, text_len,
-            focus_id, focus_changed != 0uLL
-        ) ? 1u : 0u;
-    }
-    pthread_mutex_unlock(&g_linux_a11y_mu);
-    return ok;
-#endif
-#if !(UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED)
     (void)host; (void)nodes; (void)node_count; (void)removed; (void)removed_count;
     (void)text_bytes; (void)text_len; (void)focus_id; (void)focus_changed;
     errno = ENOSYS;
     return 0u;
-#endif
 }
 uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t polite) {
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-    BORROW_SHELL(s, host);
-    if (!s || s->dead || !text || text_len == 0u) return 0u;
-    pthread_mutex_lock(&g_linux_a11y_mu);
-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
-    uint64_t ok = 0u;
-    if (s->a11y) ok = ui_linux_a11y_announce(s->a11y, text, text_len, polite != 0uLL) ? 1u : 0u;
-    pthread_mutex_unlock(&g_linux_a11y_mu);
-    return ok;
-#endif
-#if !(UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED)
     (void)host; (void)text; (void)text_len; (void)polite;
     errno = ENOSYS;
     return 0u;
-#endif
 }
 
 uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint64_t count) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || !cursor || count == 0u) return 0u;
-#if UI_LINUX_HAS_TEXT_INPUT
-    UiImeCursor next = cursor[0];
-    if (next.active == 0u) {
-        pthread_mutex_lock(&s->mu);
-        s->ime_preedit_len = 0u;
-        s->ime_preedit[0] = '\0';
-        pthread_mutex_unlock(&s->mu);
-    }
-    if (s->kind == UI_SURFACE_WAYLAND) return wayland_sync_ime_cursor(s, next);
     return 0u;
-#endif
-#if !UI_LINUX_HAS_TEXT_INPUT
-    return 0u;
-#endif
 }
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
-#if UI_LINUX_HAS_TEXT_INPUT
-    BORROW_SHELL(s, host);
-    if (!s || s->dead || !out || out_cap == 0u) return 0u;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0u;
-    pthread_mutex_lock(&s->mu);
-    if (s->ime_preedit_len > 0u) {
-        n = (uint64_t)ui_utf8_clamp((const uint8_t *)s->ime_preedit, s->ime_preedit_len, cap);
-        if (n > 0u) memcpy(out, s->ime_preedit, (size_t)n);
-        if (n < cap) out[n] = 0u;
-    }
-    pthread_mutex_unlock(&s->mu);
-    return n;
-#endif
-#if !UI_LINUX_HAS_TEXT_INPUT
     (void)host; (void)out; (void)out_cap;
     return 0u;
-#endif
 }
 uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
-#if UI_LINUX_HAS_TEXT_INPUT
-    BORROW_SHELL(s, host);
-    if (!s || s->dead || !out || out_cap == 0u) return 0u;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0u;
-    pthread_mutex_lock(&s->mu);
-    n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
-    pthread_mutex_unlock(&s->mu);
-    return n;
-#endif
-#if !UI_LINUX_HAS_TEXT_INPUT
     (void)host; (void)out; (void)out_cap;
     return 0u;
-#endif
 }
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
