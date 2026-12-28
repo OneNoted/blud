@@ -5,10 +5,10 @@ What the code cannot tell you. Everything else: `blood map 'app/usage.blood'`, `
 | After an edit | `blood check` |
 | The part you change | `blood test app/usage_tests.blood`, for the phone `blood test android -k WORD` |
 | See a phone screen | `tools/preview/look.sh SCRIPT OUTDIR` |
-| Desktop | `blood build --dev app.main -o dist/blud`; `BLUD_DEMO=1` opens made-up sessions |
+| Desktop | `blood build --dev desktop.main -o dist/blud`; `BLUD_DEMO=1` opens made-up sessions |
 | Phone | `sh android/build.sh --fast` |
-| Before a commit | `blood test app android line & sh android/check.sh && wait $!` |
-| Dead code | `blood lint --dead --entry app.main --entry gauge.main --entry preview.main --entry drive.main` |
+| Before a commit | `blood test app android line desktop pkg/vt & sh android/check.sh && wait $!` |
+| Dead code | `blood lint --dead --entry desktop.main --entry gauge.main --entry preview.main --entry drive.main` |
 | Frame times | `blood --slot gauge build tools/gauge --symbols -o dist/gauge-sym`, `dist/gauge-sym replay DIR`; on a phone `adb logcat \| grep blud`, where `drawn for` must stop when nothing moves |
 
 - `BLOOD_CC="$PWD/vendor/wgpu/bin/clang"`, `BLOOD_CACHE_MAX_GB=40`, `BLOOD_JOBS=12 BLOOD_JOBSERVER_SLOTS=12`: set them once and leave them, a changed value throws results away.

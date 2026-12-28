@@ -209,7 +209,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     }
     var out_col = vec4<f32>(0.0);
     let shadow = f16x4(q.shadow);
-    let has_shadow = shadow.x > 0.01 && shadow.w > 0.001;
+    let has_shadow = shadow.x > 0.01 && shadow.w > 0.001 && fill_cov < 1.0;
     if (has_shadow) {
         let sp = p - vec2<f32>(0.0, shadow.y);
         out_col = vec4<f32>(0.0, 0.0, 0.0, shadow_rounded_box(sp, half_sz, shadow_corner_radius(sp, r4, shadow.x), shadow.x, max_rad <= 0.01) * shadow.w);
@@ -222,10 +222,10 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         bc = ink * clamp(fill_cov - inner_cov, 0.0, 1.0);
     }
     let quad_col = bc + fill * max(fill_cov - bc.a, 0.0);
-    out_col = quad_col + out_col * (1.0 - clamp(quad_col.a, 0.0, 1.0));
+    out_col = quad_col + out_col * (1.0 - fill_cov);
     out_col = out_col * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
-    if (has_shadow && quad_col.a < 1.0) {
+    if (has_shadow) {
         out_col = vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), out_col.a);
     }
     return out_col;

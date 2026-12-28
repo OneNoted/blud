@@ -83,7 +83,7 @@ git clone https://github.com/OneNoted/blud
 cd blud
 sh tools/setup.sh
 blood pkg fetch
-BLOOD_CC="$PWD/vendor/wgpu/bin/clang" blood build app.main -o dist/blud
+BLOOD_CC="$PWD/vendor/wgpu/bin/clang" blood build desktop.main -o dist/blud
 dist/blud
 ```
 

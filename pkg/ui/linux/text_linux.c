@@ -16,6 +16,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include FT_TRUETYPE_TABLES_H
 #include <hb.h>
 #include <hb-ft.h>
+#include "shape_linux.h"
 
 #define FONT_CACHE   96u
 #define GLYPH_BITS   14u
@@ -28,7 +29,6 @@ UI_LINUX_DEP_LIB("freetype");
 #define SHAPE_CACHE_MAX_GLYPHS 256u
 _Static_assert((SHAPE_CACHE_SETS & (SHAPE_CACHE_SETS - 1u)) == 0u, "SHAPE_CACHE_SETS must be power of two");
 _Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_CAP");
-#define MAX_LINES    64u
 #define PATH_CAP     1024u
 #define GLYPH_MAX_PX 256u
 #define FALLBACK_SLOT UI_FACE_SLOTS
@@ -479,11 +479,8 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
             }
         }
     }
-    hb_buffer_clear_contents(t->buf);
     int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
-    hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
-    hb_buffer_guess_segment_properties(t->buf);
-    hb_shape(f->hb, t->buf, NULL, 0);
+    shape_utf8(f->hb, f->ft, t->buf, s, hb_len);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
@@ -630,17 +627,16 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
     float bottom = (tr->rect[1] + tr->rect[3]) * sc;
     float pitch = f->line_px;
     float base = tr->rect[1] * sc + pitch - f->descent_px;
-    uint32_t lines = 0;
     uint32_t p0 = 0;
     while (p0 <= len) {
         uint32_t p1 = p0;
-        while (p1 < len && s[p1] != '\n') p1++;
+        while (p1 < len && s[p1] != '\n' && s[p1] != '\r') p1++;
         float pw = 0.0f;
         const Shaped *shaped = NULL;
         uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped) : 0u;
         uint32_t start = 0;
         do {
-            if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
+            if (base + f->descent_px > bottom + 0.5f) return;
             float w = 0.0f;
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
@@ -657,12 +653,11 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
             uint32_t end = i, next = i;
             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
             emit_range(t, em, f, fb, shaped, start, end, box_x, base);
-            lines++;
             base += pitch;
             start = next;
         } while (start < n);
         if (p1 >= len) break;
-        p0 = p1 + 1;
+        p0 = p1 + ((s[p1] == '\r' && p1 + 1u < len && s[p1 + 1u] == '\n') ? 2u : 1u);
     }
 }
 

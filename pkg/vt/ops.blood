@@ -17,17 +17,17 @@ pub struct ResizeMap {
     pub old_cols: u64,
 }
 
-priv fn remap_row(row: u64, new_rows: u64, rmap: ResizeMap) -> u64 {
+priv fn remap_row(row: u64, new_rows: u64, rmap: ResizeMap) -> Option<u64> {
     let cur_abs = rmap.old_sb.saturating_add(row)
     if cur_abs < rmap.src_start {
-        return 0u64
+        return .None
     }
     let new_abs: u64 = cur_abs - rmap.src_start
     if new_abs < rmap.new_sb {
-        return 0u64
+        return .None
     }
     let rel: u64 = new_abs - rmap.new_sb
-    if rel >= new_rows { new_rows - 1u64 } else { rel }
+    .Some(if rel >= new_rows { new_rows - 1 } else { rel })
 }
 
 priv fn remap_col_pw(mut col: u64, mut pending_wrap: bool, old_cols: u64, new_cols: u64) {
@@ -70,8 +70,35 @@ priv fn op_clamp_cursor_dw(mut s: Screen) {
 priv fn remap_saved_cursor(mut sc: SavedCursor, new_rows_in: u64, new_cols_in: u64, rmap: ResizeMap) {
     let new_rows: u64 = clamp_dim(new_rows_in, MIN_DIM, MAX_ROWS)
     let new_cols: u64 = clamp_dim(new_cols_in, MIN_DIM, MAX_COLS)
-    sc.row = remap_row(sc.row, new_rows, rmap)
-    remap_col_pw(mut sc.col, mut sc.pending_wrap, rmap.old_cols, new_cols)
+    if remap_row(sc.row, new_rows, rmap) is .Some(row) {
+        sc.row = row
+        remap_col_pw(mut sc.col, mut sc.pending_wrap, rmap.old_cols, new_cols)
+    } else {
+        let clamped = rf_clamp_top_cursor(rmap.new_sb == 0 && sc.pending_wrap, new_cols)
+        sc.row = clamped.row
+        sc.col = clamped.col
+        sc.pending_wrap = clamped.pending_wrap
+    }
+}
+
+priv fn remap_saved_on_screen(s: Screen, sc: SavedCursor, rmap: ResizeMap) -> SavedCursor {
+    let updated = sc
+    if s.has_double_width {
+        let mapped = remap_row(sc.row, s.rows, rmap)
+        let sz = screen_row_line_size(s, mapped ?? 0)
+        if sz.is_double_width() {
+            let eff = line_size_effective_cols(s.cols, sz)
+            if mapped is .Some(row) {
+                updated.row = row
+                remap_col_pw_dw(mut updated.col, mut updated.pending_wrap, eff)
+                return updated
+            }
+            let clamped = rf_clamp_top_cursor(rmap.new_sb == 0 && sc.pending_wrap, eff)
+            return SavedCursor { row: clamped.row, col: clamped.col, pending_wrap: clamped.pending_wrap, ..sc }
+        }
+    }
+    remap_saved_cursor(mut updated, s.rows, s.cols, rmap)
+    updated
 }
 
 @inline(always)
@@ -104,7 +131,58 @@ priv fn clear_row_flag(mut s: Screen, loc: RowLoc, flag: u16) {
     }
 }
 
-priv fn clear_abs_wide_head(mut s: Screen, prev_abs: u64) {
+@derive(Copy, Eq)
+priv enum WideHeadExit {
+    Erase,
+    Demote,
+}
+
+@inline(always)
+priv fn demote_wide_head_raw(raw: u64) -> u64 {
+    raw & ~((CELL_WIDTH_MASK << CELL_WIDTH_SHIFT) | CELL_HYPERLINK_BIT)
+}
+
+@inline(always)
+priv fn write_unlinked_cell(mut page: Page, off: u64, raw: u64, repl: u64) {
+    if (raw & CELL_HYPERLINK_BIT) != 0 {
+        page.links.unbind(off.to_u32())
+    }
+    std.buf.set<u64>(mut page.cells, off, repl)
+}
+
+@inline(always)
+priv fn demote_wide_head_at(mut page: Page, off: u64) {
+    let raw = std.buf.get<u64>(page.cells, off)
+    if Cell.from_raw(raw).width_bits() == WIDE_HEAD {
+        write_unlinked_cell(mut page, off, raw, demote_wide_head_raw(raw))
+    }
+}
+
+priv fn exit_trailing_wide_head(
+    mut page: Page,
+    cell_off: u64,
+    row_cols: u64,
+    used_cols: u64,
+    mode: WideHeadExit,
+) -> u64 {
+    let off = cell_off + row_cols - 1
+    let raw = std.buf.get<u64>(page.cells, off)
+    let repl = match mode {
+        .Erase => 0,
+        .Demote => demote_wide_head_raw(raw),
+    }
+    write_unlinked_cell(mut page, off, raw, repl)
+    if repl != 0 || used_cols < row_cols {
+        return used_cols
+    }
+    let uc = row_cols - 1
+    while uc > 0 && std.buf.get<u64>(page.cells, cell_off + uc - 1) == 0 {
+        uc -= 1
+    }
+    uc
+}
+
+priv fn clear_abs_wide_head(mut s: Screen, prev_abs: u64, mode: WideHeadExit) {
     if prev_abs >= s.pages.total_rows || s.cols == 0u64 { return }
     let ploc: RowLoc = s.pages.locate(prev_abs)
     let ppid: u64 = ploc.page_id.to_u64()
@@ -112,37 +190,29 @@ priv fn clear_abs_wide_head(mut s: Screen, prev_abs: u64) {
     let pm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[ppid].meta, prip)
     if (pm.flags & ROW_HAS_WIDE) == 0u16 { return }
     let row_cols: u64 = if pm.is_double_width() { line_size_effective_cols(s.cols, pm.line_size()) } else { s.cols }
-    let last_off: u64 = ploc.cell_off + row_cols - 1u64
-    let raw: u64 = std.buf.get<u64>(s.pages.pages[ppid].cells, last_off)
+    let raw: u64 = std.buf.get<u64>(s.pages.pages[ppid].cells, ploc.cell_off + row_cols - 1)
     if Cell.from_raw(raw).width_bits() != WIDE_HEAD { return }
-    if (raw & CELL_HYPERLINK_BIT) != 0u64 {
-        s.pages.pages[ppid].links.unbind(last_off.to_u32())
-    }
-    std.buf.set<u64>(mut s.pages.pages[ppid].cells, last_off, 0u64)
-    let new_flags: u16 = pm.flags
-    let uc: u64 = pm.used_cols.to_u64()
-    if uc >= row_cols {
-        uc = row_cols - 1u64
-        while uc > 0u64 && std.buf.get<u64>(s.pages.pages[ppid].cells, ploc.cell_off + uc - 1u64) == 0u64 {
-            uc -= 1u64
-        }
-    }
+    let uc = exit_trailing_wide_head(mut s.pages.pages[ppid], ploc.cell_off, row_cols, pm.used_cols.to_u64(), mode)
     std.buf.set<RowMeta>(mut s.pages.pages[ppid].meta, prip, RowMeta {
         id: pm.id,
         gen: wrap_add_u32(pm.gen, 1u32),
-        flags: new_flags,
+        flags: pm.flags,
         used_cols: uc.to_u16(),
     })
-    let sb: u64 = s.scrollback_len()
-    let vp_base: u64 = if s.scroll_offset >= sb { 0u64 } else { sb - s.scroll_offset }
-    if prev_abs >= vp_base {
-        let vis: u64 = prev_abs - vp_base
+    mark_abs_row_dirty(mut s, prev_abs)
+}
+
+priv fn mark_abs_row_dirty(mut s: Screen, abs_r: u64) {
+    let vp_base = s.scrollback_len().saturating_sub(s.scroll_offset)
+    if abs_r >= vp_base {
+        let vis = abs_r - vp_base
         if vis < s.rows {
-            s.dirty[vis >> 6u64] = s.dirty[vis >> 6u64] | (1u64 << (vis & 63u64))
+            let one: u64 = 1
+            s.dirty[vis >> 6] = s.dirty[vis >> 6] | (one << (vis & 63))
             s.dirty_any = true
         }
     }
-    s.generation = wrap_add_u64(s.generation, 1u64)
+    s.generation = wrap_add_u64(s.generation, 1)
 }
 
 priv fn clear_abs_wrap(mut s: Screen, abs_r: u64) {
@@ -158,27 +228,29 @@ priv fn clear_abs_wrap(mut s: Screen, abs_r: u64) {
         flags: m.flags & ~ROW_WRAP,
         used_cols: m.used_cols,
     })
-    let sb: u64 = s.scrollback_len()
-    let vp_base: u64 = if s.scroll_offset >= sb { 0u64 } else { sb - s.scroll_offset }
-    if abs_r >= vp_base {
-        let vis: u64 = abs_r - vp_base
-        if vis < s.rows {
-            s.dirty[vis >> 6u64] = s.dirty[vis >> 6u64] | (1u64 << (vis & 63u64))
-            s.dirty_any = true
-        }
-    }
-    s.generation = wrap_add_u64(s.generation, 1u64)
+    mark_abs_row_dirty(mut s, abs_r)
 }
 
 priv fn clear_row_wide_head(mut s: Screen, row: u64) {
     if row >= s.rows { return }
-    clear_abs_wide_head(mut s, s.live_abs_row(row))
+    clear_abs_wide_head(mut s, s.live_abs_row(row), .Erase)
 }
 
 priv fn clear_prev_wide_head(mut s: Screen, row: u64) {
     let abs_r: u64 = s.live_abs_row(row)
     if abs_r == 0u64 { return }
-    clear_abs_wide_head(mut s, abs_r - 1u64)
+    clear_abs_wide_head(mut s, abs_r - 1, .Erase)
+}
+
+priv fn demote_row_wide_head(mut s: Screen, row: u64) {
+    if row >= s.rows { return }
+    clear_abs_wide_head(mut s, s.live_abs_row(row), .Demote)
+}
+
+priv fn demote_prev_wide_head(mut s: Screen, row: u64) {
+    let abs_r = s.live_abs_row(row)
+    if abs_r == 0 { return }
+    clear_abs_wide_head(mut s, abs_r - 1, .Demote)
 }
 
 priv fn recompute_used_cols(mut s: Screen, loc: RowLoc, upper: u64) {
@@ -394,7 +466,7 @@ priv fn screen_scroll_up_ext(
             }
             if !keep_bottom_wide_head && new_sb + erase_start > 0u64 {
                 let prev_abs: u64 = new_sb + erase_start - 1u64
-                clear_abs_wide_head(mut s, prev_abs)
+                clear_abs_wide_head(mut s, prev_abs, .Demote)
                 clear_abs_wrap(mut s, prev_abs)
             }
             let pinned_from: u64 = new_sb + erase_start
@@ -435,7 +507,7 @@ priv fn screen_scroll_up_ext(
         }
         let was_idle: bool = s.pages.deferred_scroll == 0u64
         if was_idle && top > 0u64 {
-            clear_prev_wide_head(mut s, top)
+            demote_prev_wide_head(mut s, top)
             clear_abs_wrap(mut s, top - 1u64)
         }
         let bf: u16 = if fill_raw != 0u64 { ROW_STYLED } else { 0u16 }
@@ -445,7 +517,7 @@ priv fn screen_scroll_up_ext(
         if (prev_flags & (ROW_HAS_WIDE | ROW_WRAP)) != 0u16 {
             s.flush_sb0_ring()
             if (prev_flags & ROW_HAS_WIDE) != 0u16 {
-                clear_row_wide_head(mut s, bottom - 1u64)
+                demote_row_wide_head(mut s, bottom - 1)
             }
             if (prev_flags & ROW_WRAP) != 0u16 {
                 clear_abs_wrap(mut s, bottom - 1u64)
@@ -474,7 +546,7 @@ priv fn screen_scroll_up_ext(
     let sb: u64 = s.scrollback_len()
     let top_abs: u64 = sb + top
     if top_abs > 0u64 {
-        clear_prev_wide_head(mut s, top)
+        demote_prev_wide_head(mut s, top)
         clear_abs_wrap(mut s, top_abs - 1u64)
     }
     let erase_start: u64 = bottom + 1u64 - n
@@ -500,7 +572,7 @@ priv fn screen_scroll_up_ext(
     }
     if !keep_bottom_wide_head && erase_start > top {
         if !did_fast || (prev_flags & ROW_HAS_WIDE) != 0u16 {
-            clear_row_wide_head(mut s, erase_start - 1u64)
+            demote_row_wide_head(mut s, erase_start - 1)
         }
         if !did_fast || (prev_flags & ROW_WRAP) != 0u16 {
             clear_abs_wrap(mut s, sb + erase_start - 1u64)
@@ -585,7 +657,7 @@ priv fn screen_scroll_down(mut s: Screen, top: u64, bottom: u64, count: u64) {
     let sb: u64 = s.scrollback_len()
     let top_abs: u64 = sb + top
     if top_abs > 0u64 {
-        clear_prev_wide_head(mut s, top)
+        demote_prev_wide_head(mut s, top)
         clear_abs_wrap(mut s, top_abs - 1u64)
     }
     let (did_fast, _prev_flags): (bool, u16) = op_try_scroll_same_page(mut s, sb, top, bottom, n, s.cached_erase_raw, false)
@@ -610,7 +682,7 @@ priv fn screen_scroll_down(mut s: Screen, top: u64, bottom: u64, count: u64) {
         }
     }
     if n < region_len {
-        clear_row_wide_head(mut s, bottom)
+        demote_row_wide_head(mut s, bottom)
         clear_abs_wrap(mut s, sb + bottom)
     }
 }
@@ -775,13 +847,13 @@ priv fn op_copy_row_cols_dw(mut s: Screen, dst_row: u64, src_row: u64, left: u64
     if left <= 1u64
         && (dm0.flags & ROW_HAS_WIDE) != 0u16
         && Cell.from_raw(std.buf.get<u64>(s.pages.pages[dp].cells, d_off)).width_bits() == WIDE_PRIMARY {
-        clear_prev_wide_head(mut s, dst_row)
+        demote_prev_wide_head(mut s, dst_row)
     }
     clear_range_overlaps(mut s, dloc, left, dst_end)
     if left < copy_end {
         let src_split_left: bool = op_clear_edge_wide_overlaps(mut s, sloc, left, copy_end)
         if src_split_left && left == 1u64 {
-            clear_prev_wide_head(mut s, src_row)
+            demote_prev_wide_head(mut s, src_row)
         }
     }
     let dm_old: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dp].meta, dloc.row_in_page.to_u64())
@@ -790,10 +862,7 @@ priv fn op_copy_row_cols_dw(mut s: Screen, dst_row: u64, src_row: u64, left: u64
     if left < copy_end {
         new_flags = op_copy_cells_range(mut s, dloc, sloc, sm.flags, left, copy_end, new_flags)
         if copy_end == src_eff || (end_col >= dst_eff && copy_end == dst_eff) {
-            if Cell.from_raw(std.buf.get<u64>(s.pages.pages[dp].cells, d_off + copy_end - 1u64)).width_bits() == WIDE_HEAD {
-                blank_cell_and_unbind(mut s, dloc, copy_end - 1u64)
-                if s.cached_erase_raw != 0u64 { new_flags = new_flags | ROW_STYLED }
-            }
+            demote_wide_head_at(mut s.pages.pages[dp], d_off + copy_end - 1)
         }
     }
     let erase_start: u64 = if copy_end < left { left } else { copy_end }
@@ -831,13 +900,13 @@ priv fn op_copy_row_cols(mut s: Screen, dst_row: u64, src_row: u64, left: u64, e
         let dm0: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dp].meta, dloc.row_in_page.to_u64())
         if (dm0.flags & ROW_HAS_WIDE) != 0u16
             && Cell.from_raw(std.buf.get<u64>(s.pages.pages[dp].cells, d_off)).width_bits() == WIDE_PRIMARY {
-            clear_prev_wide_head(mut s, dst_row)
+            demote_prev_wide_head(mut s, dst_row)
         }
     }
     clear_range_overlaps(mut s, dloc, left, end_col)
     let src_split_left: bool = op_clear_edge_wide_overlaps(mut s, sloc, left, end_col)
     if src_split_left && left == 1u64 {
-        clear_prev_wide_head(mut s, src_row)
+        demote_prev_wide_head(mut s, src_row)
     }
     let dm_old: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dp].meta, dloc.row_in_page.to_u64())
     let sm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[sp].meta, sloc.row_in_page.to_u64())
@@ -852,9 +921,7 @@ priv fn op_copy_row_cols(mut s: Screen, dst_row: u64, src_row: u64, left: u64, e
         } else {
             s.cols
         }
-        if Cell.from_raw(std.buf.get<u64>(s.pages.pages[dp].cells, d_off + eff_end - 1u64)).width_bits() == WIDE_HEAD {
-            blank_cell_and_unbind(mut s, dloc, eff_end - 1u64)
-        }
+        demote_wide_head_at(mut s.pages.pages[dp], d_off + eff_end - 1)
     }
     std.buf.set<RowMeta>(mut s.pages.pages[dp].meta, dloc.row_in_page.to_u64(), RowMeta {
         id: dm_old.id,
@@ -923,7 +990,7 @@ priv fn op_scroll_down_rect(mut s: Screen, top: u64, bottom: u64, left: u64, rig
     let n: u64 = if count > region_len { region_len } else { count }
     let end_col: u64 = right + 1u64
     if left <= 1u64 {
-        clear_prev_wide_head(mut s, top)
+        demote_prev_wide_head(mut s, top)
     }
     let doomed_start: u64 = bottom + 1u64 - n
     let d: u64 = doomed_start
@@ -945,7 +1012,7 @@ priv fn op_scroll_down_rect(mut s: Screen, top: u64, bottom: u64, left: u64, rig
     }
     if end_col == s.cols && n < region_len {
         let sb: u64 = s.scrollback_len()
-        clear_row_wide_head(mut s, bottom)
+        demote_row_wide_head(mut s, bottom)
         clear_abs_wrap(mut s, sb + bottom)
     }
 }
@@ -1010,7 +1077,8 @@ priv fn op_erase_unprotected(
     let abs_r: u64 = s.live_abs_row(row)
     let loc: RowLoc = s.pages.locate(abs_r)
     let pid: u64 = loc.page_id.to_u64()
-    if (wrap is .ClearAtEnd) && ec == s.cols {
+    let row_cols = if s.has_double_width { screen_row_effective_cols(s, row) } else { s.cols }
+    if (wrap is .ClearAtEnd) && ec >= row_cols {
         clear_row_wide_head(mut s, row)
         clear_abs_wrap(mut s, abs_r)
     }
@@ -1041,7 +1109,8 @@ priv fn op_erase_line_range(s: Screen, mode: u64) -> Option<(u64, u64)> {
 priv fn op_erase_line(mut s: Screen, mode: u64, kind: EraseKind) {
     let .Some((start, end)) = op_erase_line_range(s, mode) else { return }
     s.cursor.pending_wrap = false
-    match kind {
+    let eff: EraseKind = if s.protected_mode is .Iso { .Selective } else { kind }
+    match eff {
         .All => { screen_erase_row_range(mut s, s.cursor.row, start, end) },
         .Selective => {
             let wrap: EraseWrap = if mode == 1u64 { .Keep } else { .ClearAtEnd }
@@ -1057,17 +1126,18 @@ priv fn op_erase_display(mut s: Screen, mode: u64, kind: EraseKind) {
         op_erase_scrollback(mut s)
         return
     }
+    let eff: EraseKind = if s.protected_mode is .Iso { .Selective } else { kind }
     if mode < 2u64 {
-        if (kind is .All) && mode == 0u64 && s.cursor.col == 0u64 {
+        if (eff is .All) && mode == 0u64 && s.cursor.col == 0u64 {
             screen_erase_row_reset_size(mut s, s.cursor.row, 0u64, s.cols)
         } else {
-            op_erase_line(mut s, mode, kind)
+            op_erase_line(mut s, mode, eff)
         }
     }
     let r: u64 = if mode == 0u64 { s.cursor.row + 1u64 } else { 0u64 }
     let stop: u64 = if mode == 1u64 { s.cursor.row } else { s.rows }
     while r < stop {
-        match kind {
+        match eff {
             .All => { screen_erase_row_reset_size(mut s, r, 0u64, s.cols) },
             .Selective => { op_erase_unprotected(mut s, r, 0u64, s.cols, .Keep) },
         }
@@ -1163,7 +1233,6 @@ priv fn op_linefeed(mut s: Screen, modes: Modes, keep_bottom_wide_head: bool) {
 }
 
 priv fn screen_reverse_index(mut s: Screen, modes: Modes) {
-    s.cursor.pending_wrap = false
     if s.cursor.row == s.scroll_top {
         let left: u64 = s.effective_left(modes)
         let right: u64 = s.effective_right(modes)
@@ -1172,6 +1241,7 @@ priv fn screen_reverse_index(mut s: Screen, modes: Modes) {
             if s.has_double_width {
                 op_clamp_cursor_dw(mut s)
             }
+            return
         }
     } else if s.cursor.row > 0u64 {
         s.cursor.row -= 1u64
@@ -1180,6 +1250,7 @@ priv fn screen_reverse_index(mut s: Screen, modes: Modes) {
             s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
         }
     }
+    s.cursor.pending_wrap = false
 }
 
 priv fn op_insert_chars_range(mut s: Screen, row: u64, col: u64, end_col: u64, count: u64, check_prev_wide: bool) {
@@ -1379,7 +1450,7 @@ priv fn op_width_from_utf8(bytes: [u8], method: ui.tokens.WidthMethod) -> u64 {
     tmp.push_bytes(bytes)
     let combined: str = tmp.into_str() ?? ""
     if combined.len() == 0u64 { return 0u64 }
-    ui.tokens.cluster_width_with(combined, 0u64, combined.len(), method)
+    ui.tokens.str_width_with(combined, method)
 }
 
 priv fn op_slice_has_widener(prev: [u32]) -> bool {
@@ -1455,7 +1526,6 @@ priv fn op_measure_join_slice(prev: [u32], cp: u32, method: ui.tokens.WidthMetho
     let plen: u64 = prev.len()
     let first_cp: u32 = if plen > 0u64 { prev[0u64] } else { 0u32 }
     if !require_join && (method is .Unicode) {
-        if cp == 0xFE0Fu32 { return .Some(2u64) }
         if ((cp < 0x2000u32 && !op_is_conjunct_linker(cp)) || cp == 0x200Du32)
             && first_cp != 0x1160u32
             && !op_slice_has_widener(prev)
@@ -1505,7 +1575,7 @@ priv fn op_measure_join_slice(prev: [u32], cp: u32, method: ui.tokens.WidthMetho
         if !need_width { return .Some(1u64) }
         let combined: str = tmp.into_str() ?? ""
         if combined.len() == 0u64 { return .None }
-        return .Some(ui.tokens.cluster_width_with(combined, 0u64, combined.len(), method))
+        return .Some(ui.tokens.str_width_with(combined, method))
     }
     let raw: [u8; 68] = [0u8; 68]
     let n: u64 = 0u64
@@ -1518,14 +1588,16 @@ priv fn op_measure_join_slice(prev: [u32], cp: u32, method: ui.tokens.WidthMetho
     if n == 0u64 { return .None }
     if join_req && std.text.next_grapheme_bytes(raw[0u64..n], 0u64) != n { return .None }
     if !need_width { return .Some(1u64) }
-    if (method is .Unicode) && cp == 0xFE0Fu32 { return .Some(2u64) }
+    if (method is .Unicode) && cp == 0xFE0F && std.text.next_grapheme_bytes(raw[0..n], 0) == n {
+        return .Some(2)
+    }
     .Some(op_width_from_utf8(raw[0u64..n], method))
 }
 
 priv fn op_measure_join_pair(base_cp: u32, cp: u32, method: ui.tokens.WidthMethod, require_join: bool, need_width: bool) -> Option<u64> {
     if !require_join && !need_width { return .Some(1u64) }
     if !require_join && (method is .Unicode) {
-        if cp == 0xFE0Fu32 { return .Some(2u64) }
+        if cp == 0xFE0F && base_cp != 0x00AD { return .Some(2) }
         if ((cp < 0x2000u32 && !op_is_conjunct_linker(cp)) || cp == 0x200Du32) && base_cp != 0x1160u32 {
             return .Some(1u64)
         }
@@ -1542,7 +1614,7 @@ priv fn op_measure_join_pair(base_cp: u32, cp: u32, method: ui.tokens.WidthMetho
     if join_req && std.text.next_grapheme_bytes(raw[0u64..n], 0u64) != n { return .None }
     if !need_width { return .Some(1u64) }
     if method is .Unicode {
-        if cp == 0xFE0Fu32 { return .Some(2u64) }
+        if cp == 0xFE0F && base_cp != 0x00AD { return .Some(2) }
         if base_cp >= 0x1F1E6u32 && base_cp <= 0x1F1FFu32 && cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32 {
             return .Some(2u64)
         }
@@ -1768,10 +1840,12 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
             let can_advance: bool = s.cursor.row == s.scroll_bottom || s.cursor.row + 1u64 < s.rows
             if can_advance {
                 did_scroll = s.cursor.row == s.scroll_bottom
-                let spacer_base: Cell = cell_codepoint_raw(0u32, WIDE_HEAD, 0u16, false)
+                let spacer_base: Cell = cell_codepoint_raw(0u32, WIDE_HEAD, sid, false)
                 let spacer: Cell = cell_with_pen(spacer_base, pen & CELL_PROTECTED_BIT)
+                let sp_flags: u16 = ROW_WRAP | ROW_HAS_WIDE
+                    | (if sid != 0u16 { ROW_STYLED } else { 0u16 })
                 std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + last_c, spacer.raw())
-                s.mark_dirty_loc(s.cursor.row, loc, ROW_WRAP | ROW_HAS_WIDE, last_c + 1u64)
+                s.mark_dirty_loc(s.cursor.row, loc, sp_flags, last_c + 1u64)
                 s.cursor.col = 0u64
                 screen_linefeed_ext(mut s, true)
             } else {
@@ -1809,7 +1883,7 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
             if dcol == 1u64 && (dm.flags & ROW_HAS_WIDE) != 0u16 {
                 let c0: u64 = std.buf.get<u64>(s.pages.pages[dpid].cells, dloc.cell_off)
                 if Cell.from_raw(c0).width_bits() == WIDE_PRIMARY {
-                    clear_prev_wide_head(mut s, s.cursor.row)
+                    demote_prev_wide_head(mut s, s.cursor.row)
                 }
             }
             clear_range_overlaps(mut s, dloc, dcol, dcol + 2u64)
@@ -1941,16 +2015,19 @@ priv fn screen_put_scalar_width(mut s: Screen, modes: Modes, cp_in: u32, width_o
             if !has_lr {
                 let last_c: u64 = row_right
                 if last_c <= 1u64 && Cell.from_raw(std.buf.get<u64>(s.pages.pages[ppid].cells, prev_loc.cell_off)).width_bits() == WIDE_PRIMARY {
-                    clear_prev_wide_head(mut s, s.cursor.row)
+                    demote_prev_wide_head(mut s, s.cursor.row)
                 }
                 clear_cell_overlap(mut s, prev_loc, last_c)
                 let can_advance: bool = s.cursor.row == s.scroll_bottom || s.cursor.row + 1u64 < s.rows
                 if can_advance {
-                    let spacer_base: Cell = cell_codepoint_raw(0u32, WIDE_HEAD, 0u16, false)
+                    let sp_sid: u16 = s.resolve_style_for_page(prev_loc.page_id)
+                    let spacer_base: Cell = cell_codepoint_raw(0u32, WIDE_HEAD, sp_sid, false)
                     let prot: u64 = screen_pen_bits(s) & CELL_PROTECTED_BIT
                     let spacer: Cell = cell_with_pen(spacer_base, prot)
+                    let sp_flags: u16 = ROW_WRAP | ROW_HAS_WIDE
+                        | (if sp_sid != 0u16 { ROW_STYLED } else { 0u16 })
                     std.buf.set<u64>(mut s.pages.pages[ppid].cells, prev_loc.cell_off + last_c, spacer.raw())
-                    s.mark_dirty_loc(s.cursor.row, prev_loc, ROW_WRAP | ROW_HAS_WIDE, row_right + 1u64)
+                    s.mark_dirty_loc(s.cursor.row, prev_loc, sp_flags, row_right + 1u64)
                     s.cursor.col = 0u64
                     screen_linefeed_ext(mut s, true)
                 } else {
@@ -2004,7 +2081,7 @@ priv fn screen_put_scalar_width(mut s: Screen, modes: Modes, cp_in: u32, width_o
         if (col == 1u64 || (col == 0u64 && eff_w != 2u64)) && (m.flags & ROW_HAS_WIDE) != 0u16 {
             let c0: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off)
             if Cell.from_raw(c0).width_bits() == WIDE_PRIMARY {
-                clear_prev_wide_head(mut s, s.cursor.row)
+                demote_prev_wide_head(mut s, s.cursor.row)
             }
         }
         clear_range_overlaps(mut s, loc, col, col + eff_w)
@@ -2277,6 +2354,17 @@ priv fn screen_execute_c0(mut s: Screen, modes: Modes, mut sink: TermSink, b: u8
     }
 }
 
+priv fn set_protected_mode(mut s: Screen, mode: ProtectedMode) {
+    match mode {
+        .Off => { s.protected = false },
+        .Dec | .Iso => {
+            s.protected = true
+            s.protected_mode = mode
+        },
+    }
+    s.invalidate_style_cache()
+}
+
 priv fn screen_dispatch_esc(mut s: Screen, mut modes: Modes, csi: CsiParams, mut sink: TermSink, final_b: u8) {
     if csi.inter_len == 0u8 {
         match final_b {
@@ -2330,6 +2418,8 @@ priv fn screen_dispatch_esc(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
             'M' => { screen_reverse_index(mut s, modes) },
             'N' => { s.single_shift = .Some(.G2) },
             'O' => { s.single_shift = .Some(.G3) },
+            'V' => { set_protected_mode(mut s, .Iso) },
+            'W' => { set_protected_mode(mut s, .Off) },
             'c' => { sink.action = .HardReset },
             _ => {},
         }
@@ -2686,6 +2776,7 @@ priv fn screen_soft_reset(mut s: Screen, mut modes: Modes) {
     s.scroll_right = s.cols - 1u64
     s.style = Style.default()
     s.protected = false
+    s.protected_mode = .Off
     s.active_link = .None
     s.invalidate_style_cache()
     s.saved = .None
@@ -2818,8 +2909,7 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
         } else if inter == '"' && final_b == 'q' {
             let ps: u64 = csi.primary_val(0u64, 0u64)
             if ps <= 2u64 {
-                s.protected = ps == 1u64
-                s.invalidate_style_cache()
+                set_protected_mode(mut s, if ps == 1 { .Dec } else { .Off })
             }
         } else if inter == '!' && final_b == 'p' {
             screen_soft_reset(mut s, mut modes)
@@ -2965,7 +3055,11 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
             let end_col: u64 = right + 1u64
             let stop: u64 = if s.cursor.col + n > end_col { end_col } else { s.cursor.col + n }
             if s.cursor.col < stop {
-                screen_erase_row_range(mut s, s.cursor.row, s.cursor.col, stop)
+                if s.protected_mode is .Iso {
+                    op_erase_unprotected(mut s, s.cursor.row, s.cursor.col, stop, .ClearAtEnd)
+                } else {
+                    screen_erase_row_range(mut s, s.cursor.row, s.cursor.col, stop)
+                }
             }
         },
         'L' => {
@@ -3500,7 +3594,7 @@ priv fn screen_resize_with_scroll(
         let min_keep_rows: u64 = old_sb_len + new_rows
         let min_keep_cursor: u64 = old_sb_len + old_cur_row + 1u64
         while copy_end > min_keep_rows && copy_end > min_keep_cursor {
-            if !page_list_row_has_no_text(s.pages, copy_end - 1u64) { break }
+            if !page_list_row_has_no_text(s.pages, copy_end - 1, copy_cols) { break }
             copy_end -= 1u64
         }
     }
@@ -3572,10 +3666,8 @@ priv fn screen_resize_with_scroll(
                 let clear_edge: bool = edge_wb == WIDE_HEAD || (copy_cols < old_cols && edge_wb == WIDE_PRIMARY)
                 let cleared_any: bool = false
                 if clear_edge {
-                    if (edge_raw & CELL_HYPERLINK_BIT) != 0u64 {
-                        fresh.pages[dpid].links.unbind(edge_off.to_u32())
-                    }
-                    std.buf.set<u64>(mut fresh.pages[dpid].cells, edge_off, 0u64)
+                    let repl = if edge_wb == WIDE_HEAD { demote_wide_head_raw(edge_raw) } else { 0 }
+                    write_unlinked_cell(mut fresh.pages[dpid], edge_off, edge_raw, repl)
                     cleared_any = true
                 }
                 let drip: u64 = dloc.row_in_page.to_u64()
@@ -3617,14 +3709,7 @@ priv fn screen_resize_with_scroll(
                             fill_u64_range(mut fresh.pages[dpid].cells, dloc.cell_off + eff, new_cols - eff, 0u64)
                         }
                         if eff > 0u64 && (dm2.flags & ROW_HAS_WIDE) != 0u16 {
-                            let hoff: u64 = dloc.cell_off + eff - 1u64
-                            let hraw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, hoff)
-                            if Cell.from_raw(hraw).width_bits() == WIDE_HEAD {
-                                if (hraw & CELL_HYPERLINK_BIT) != 0u64 {
-                                    fresh.pages[dpid].links.unbind(hoff.to_u32())
-                                }
-                                std.buf.set<u64>(mut fresh.pages[dpid].cells, hoff, 0u64)
-                            }
+                            demote_wide_head_at(mut fresh.pages[dpid], dloc.cell_off + eff - 1)
                         }
                         let uc2: u64 = dm2.used_cols.to_u64()
                         if uc2 > eff { uc2 = eff }
@@ -3654,16 +3739,7 @@ priv fn screen_resize_with_scroll(
     if is_wh || (lm.flags & ROW_WRAP) != 0u16 {
         let luc: u64 = lm.used_cols.to_u64()
         if is_wh {
-            if (lraw & CELL_HYPERLINK_BIT) != 0u64 {
-                s.pages.pages[lpid].links.unbind(loff.to_u32())
-            }
-            std.buf.set<u64>(mut s.pages.pages[lpid].cells, loff, 0u64)
-            if luc >= new_cols {
-                luc = new_cols - 1u64
-                while luc > 0u64 && std.buf.get<u64>(s.pages.pages[lpid].cells, last_loc.cell_off + luc - 1u64) == 0u64 {
-                    luc -= 1u64
-                }
-            }
+            luc = exit_trailing_wide_head(mut s.pages.pages[lpid], last_loc.cell_off, new_cols, luc, .Demote)
         }
         std.buf.set<RowMeta>(mut s.pages.pages[lpid].meta, lrip, RowMeta {
             id: lm.id,
@@ -3703,24 +3779,21 @@ priv fn screen_resize_with_scroll(
         },
     }
     let rmap: ResizeMap = ResizeMap { old_sb: old_sb_len, src_start, new_sb: sb, old_cols }
-    s.cursor.row = remap_row(s.cursor.row, new_rows, rmap)
+    let mapped_cur = remap_row(s.cursor.row, new_rows, rmap)
+    s.cursor.row = mapped_cur ?? 0
     let cur_sz: LineSize = if s.has_double_width { screen_row_line_size(s, s.cursor.row) } else { .Single }
-    if cur_sz.is_double_width() {
-        remap_col_pw_dw(mut s.cursor.col, mut s.cursor.pending_wrap, line_size_effective_cols(new_cols, cur_sz))
+    let cur_eff = line_size_effective_cols(new_cols, cur_sz)
+    if mapped_cur is .None {
+        let clamped = rf_clamp_top_cursor(s.cursor.pending_wrap, cur_eff)
+        s.cursor.col = clamped.col
+        s.cursor.pending_wrap = clamped.pending_wrap
+    } else if cur_sz.is_double_width() {
+        remap_col_pw_dw(mut s.cursor.col, mut s.cursor.pending_wrap, cur_eff)
     } else {
         remap_col_pw(mut s.cursor.col, mut s.cursor.pending_wrap, old_cols, new_cols)
     }
     if s.saved is .Some(sc) {
-        let updated: SavedCursor = sc
-        let saved_row: u64 = remap_row(updated.row, new_rows, rmap)
-        let saved_sz: LineSize = if s.has_double_width { screen_row_line_size(s, saved_row) } else { .Single }
-        if saved_sz.is_double_width() {
-            updated.row = saved_row
-            remap_col_pw_dw(mut updated.col, mut updated.pending_wrap, line_size_effective_cols(new_cols, saved_sz))
-        } else {
-            remap_saved_cursor(mut updated, new_rows, new_cols, rmap)
-        }
-        s.saved = .Some(updated)
+        s.saved = .Some(remap_saved_on_screen(s, sc, rmap))
     }
     if width_changed {
         let new_words: u64 = (new_cols + 63u64) / 64u64
@@ -3761,6 +3834,7 @@ priv fn clear_screen_bce(mut s: Screen) {
         r += 1u64
     }
     s.has_double_width = false
+    s.cursor.pending_wrap = false
     s.cached_erase_raw = saved_erase
 }
 
