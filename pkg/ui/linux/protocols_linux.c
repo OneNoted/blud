@@ -1,6 +1,5 @@
 #include "ui_linux.h"
 
-#if UI_LINUX_HAS_WAYLAND_PROTO && UI_LINUX_HAS_SHELL
 UI_LINUX_DEP_LIB("wayland-client");
 #include "third_party/xdg-shell-protocol.c"
 #undef WL_PRIVATE
@@ -14,6 +13,3 @@ UI_LINUX_DEP_LIB("wayland-client");
 WL_PRIVATE __attribute__((weak)) const struct wl_interface zwp_tablet_tool_v2_interface = {
     .name = "zwp_tablet_tool_v2", .version = 1,
 };
-#else
-typedef int ui_linux_protocols_stub_t;
-#endif

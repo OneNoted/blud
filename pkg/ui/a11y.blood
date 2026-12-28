@@ -83,15 +83,13 @@ pub struct Sem {
     value_len: u32
     value: u64
     flags: u8
-    pos_in_set: u64
-    set_size: u64
     bounds: ui.Rect
 }
 
 @budget(max_heap_allocs: 0)
 priv fn same_sem(a: ui.engine.Sem, b: ui.engine.Sem) -> bool {
     a.parent == b.parent && a.role == b.role && a.label == b.label && a.value == b.value && a.flags == b.flags
-        && a.pos_in_set == b.pos_in_set && a.set_size == b.set_size && a.bounds == b.bounds
+        && a.bounds == b.bounds
 }
 
 @budget(max_heap_allocs: 0)
@@ -162,13 +160,6 @@ pub fn TreeUpdate.is_empty(u: ui.engine.TreeUpdate) -> bool {
 }
 
 @derive(Copy)
-pub enum Seat {
-    Plain
-    Row { pos: u64, of: u64 }
-    Header
-}
-
-@derive(Copy)
 pub struct OverlayBackdrop {
     at: u64
     end: u64
@@ -222,7 +213,6 @@ pub struct Access {
     curr: ui.engine.SemTree
     was: ui.engine.SemTree
     update: ui.engine.TreeUpdate
-    seat: Vec<ui.engine.Seat>
     overlays: Vec<ui.engine.OverlayBackdrop>
     priv vis_text: Vec<A11yVisibleText>
     priv pending_names: Vec<A11yPendingName>
@@ -236,7 +226,6 @@ pub struct Access {
     moving: bool = false
     scrolling: bool = false
     scroll_clock: u64 = 0
-    priv defer_sync: bool = false
 }
 
 pub fn Access.new(cap: u64) -> ui.engine.Access {
@@ -245,7 +234,6 @@ pub fn Access.new(cap: u64) -> ui.engine.Access {
         curr: ui.engine.SemTree.new(cap)
         was: ui.engine.SemTree.new(cap)
         update: ui.engine.TreeUpdate { nodes: Vec.with_capacity<ui.engine.Sem>(cap), removed: Vec.with_capacity<ui.Id>(cap), focus: Option<ui.Id>.None }
-        seat: Vec.with_capacity<ui.engine.Seat>(cap)
         overlays: Vec.with_capacity<ui.engine.OverlayBackdrop>(ov_cap)
         vis_text: Vec.new<A11yVisibleText>()
         pending_names: Vec.new<A11yPendingName>()
@@ -258,46 +246,14 @@ pub fn Access.new(cap: u64) -> ui.engine.Access {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn role_of(k: ui.engine.Kind, seat: ui.engine.Seat, clickable: bool) -> Option<ui.engine.Role> {
-    match seat {
-        ui.engine.Seat.Header => Option<ui.engine.Role>.Some { value: ui.engine.Role.Heading }
-        ui.engine.Seat.Row { pos: _, of: _ } => Option<ui.engine.Role>.Some { value: ui.engine.Role.ListItem }
-        ui.engine.Seat.Plain => if clickable { Option<ui.engine.Role>.Some { value: ui.engine.Role.Button } } else { match k {
-            ui.engine.Kind.Row { align: _ } | ui.engine.Kind.Col { align: _ } | ui.engine.Kind.Stack => Option<ui.engine.Role>.Some { value: ui.engine.Role.Group }
-            ui.engine.Kind.Grid { at: _, cols: _ } => Option<ui.engine.Role>.Some { value: ui.engine.Role.Grid }
-            ui.engine.Kind.Scroll => Option<ui.engine.Role>.Some { value: ui.engine.Role.ScrollView }
-            ui.engine.Kind.List { at: _ } => Option<ui.engine.Role>.Some { value: ui.engine.Role.List }
-            ui.engine.Kind.Text => Option<ui.engine.Role>.Some { value: ui.engine.Role.Label }
-            ui.engine.Kind.Button => Option<ui.engine.Role>.Some { value: ui.engine.Role.Button }
-            ui.engine.Kind.Surface { slot: _ } => Option<ui.engine.Role>.Some { value: ui.engine.Role.Embed }
-            ui.engine.Kind.Spacer | ui.engine.Kind.Icon => Option<ui.engine.Role>.None
-        } }
-    }
-}
-
-priv fn seat_all(decl: ui.engine.Decl, mut a: ui.engine.Access) {
-    let n = decl.len()
-    a.seat.clear()
-    if decl.lists.len() == 0 { return }
-    for _i in 0..n { a.seat.push(ui.engine.Seat.Plain) }
-    for i in 0..n {
-        if decl.kind[i] is ui.engine.Kind.List { at } {
-            let end = decl.end[i].to_u64()
-            let value = decl.lists[at.to_u64()]
-            let k: u64 = 0
-            loop (j: u64 = i + 1) {
-                if j >= end { break () } else {
-                    let next = decl.end[j].to_u64()
-                    let header = next >= end && value.sticky is .Some(_)
-                    let umax: u64 = 18446744073709551615u64
-                    let base = if k >= umax - value.first { umax } else { value.first + k }
-                    let pos = if base == umax { umax } else { base + 1 }
-                    a.seat[j] = if header { ui.engine.Seat.Header } else { ui.engine.Seat.Row { pos, of: value.count } }
-                    k = k + 1
-                    continue(next)
-                }
-            }
-        }
+priv fn role_of(k: ui.engine.Kind, clickable: bool) -> Option<ui.engine.Role> {
+    if clickable { return .Some(.Button) }
+    match k {
+        .Row(_) | .Col(_) | .Stack => .Some(.Group)
+        .Scroll => .Some(.ScrollView)
+        .Text => .Some(.Label)
+        .Button => .Some(.Button)
+        .Spacer => .None
     }
 }
 
@@ -305,7 +261,6 @@ priv fn seat_all(decl: ui.engine.Decl, mut a: ui.engine.Access) {
 priv fn a11y_clips_children(decl: ui.engine.Decl, i: u64) -> bool {
     decl.clips_children(i)
         || decl.kind[i] is ui.engine.Kind.Scroll
-        || decl.kind[i] is ui.engine.Kind.List { at: _ }
 }
 
 priv fn collect_overlays(decl: ui.engine.Decl, shown: ui.engine.Shown, mut out: Vec<ui.engine.OverlayBackdrop>) {
@@ -427,7 +382,7 @@ priv fn a11y_local_area(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64, in
     let p = decl.parent[i]
     while p != ui.NO_NODE {
         let px = p.to_u64()
-        if decl.kind[px] is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } { break }
+        if decl.kind[px] is ui.engine.Kind.Scroll { break }
         if decl.clips_children(px) {
             if !clipped {
                 edges = a11y_edges_from_rect(area)
@@ -554,7 +509,7 @@ priv fn a11y_emitted_ancestor_overflow(
             let anc = decl.parent[cu]
             while anc != ui.NO_NODE {
                 let au = anc.to_u64()
-                if decl.kind[au] is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } {
+                if decl.kind[au] is ui.engine.Kind.Scroll {
                     in_scroll = true
                     break
                 }
@@ -627,7 +582,7 @@ priv fn visibility_signature(
             if end > hidden_until { hidden_until = end }
         }
         let k = decl.kind[i]
-        if k is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } {
+        if k is ui.engine.Kind.Scroll {
             if geom_ok {
                 let end = decl.end[i].to_u64()
                 if a11y_viewport_open(shown, i, area) {
@@ -655,22 +610,6 @@ priv fn visibility_signature(
         h = (h ^ v).wrapping_mul(std.hash.FNV_PRIME)
     }
     h
-}
-
-fn offscreen_row(decl: Decl, shown: ui.engine.Shown, curr: SemTree, old: Sem) -> bool {
-    if !(old.role is .ListItem) || old.pos_in_set == 0 { return false }
-    let .Some(i) = decl.find(old.parent) else { return false }
-    let ix = i.to_u64()
-    let .List(at) = decl.kind[ix] else { return false }
-    if ix >= shown.presented.len() { return false }
-    let inner = a11y_inner_clip_rect(shown, ix)
-    if !(inner.w > 0.0 && inner.h > 0.0) { return false }
-    let list = decl.lists[at.to_u64()]
-    if old.set_size != list.count || old.pos_in_set > list.count { return false }
-    if old.pos_in_set > list.first && old.pos_in_set <= list.end { return false }
-    for node in curr.nodes {
-        if node.id == old.parent { break node.role is .List }
-    } else { false }
 }
 
 priv const A11Y_DERIVED_LABEL_MAX_BYTES: u64 = 512u64
@@ -832,7 +771,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             vis = vis.wrapping_mul(std.hash.FNV_PRIME)
             continue
         }
-        if k is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } {
+        if k is ui.engine.Kind.Scroll {
             let end = decl.end[i].to_u64()
             if a11y_viewport_open(shown, i, area) {
                 if end > scroll_until { scroll_until = end }
@@ -869,7 +808,6 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         }
         if i < disabled_until { flags |= ui.DISABLED }
         else if (flags & ui.DISABLED) != 0 { disabled_until = decl.end[i].to_u64() }
-        let seat: Seat = if a.seat.len() == 0 { .Plain } else { a.seat[i] }
         let clickable = !(k is ui.engine.Kind.Scroll) && decl.has_routes && (decl.msg[i] is .Some(_) || is_draggable)
         let action_click = !(k is ui.engine.Kind.Scroll) && decl.has_routes && (decl.msg[i] is .Some(_))
         let is_interactive = clickable
@@ -908,9 +846,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             }
         }
         if origins.sp > 0u64 { origins.pop_to(i) }
-        let role: Option<ui.engine.Role> = match role_of(k, seat, clickable) {
+        let role: Option<ui.engine.Role> = match role_of(k, clickable) {
             .Some(v) => .Some(v),
-            .None => if !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
+            .None => if !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler && (k is ui.engine.Kind.Spacer) { .Some(ui.engine.Role.Group) } else { .None }
         }
         let pending_ix: u32 = ui.NO_NODE
         if role is .Some(value) {
@@ -933,8 +871,6 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             let (lat, llen) = if label_len != 0u32 { put_text(mut a.curr, decl.bytes, label_at, label_len) } else { (0u32, 0u32) }
             let final_role = if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
             let (vstart, vcopied) = if vlen == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, vat, vlen) }
-            let pos: u64 = if seat is ui.engine.Seat.Row { pos, of: _ } { pos } else { 0 }
-            let of: u64 = if seat is ui.engine.Seat.Row { pos: _, of } { of } else { 0 }
             let id = decl.id[i]
             if id == voice { saw_voice = true }
             a.curr.ids.push(id)
@@ -949,8 +885,6 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 value_len: vcopied
                 value: if vcopied == 0u32 { std.hash.FNV_BASIS } else { text_hash(decl.bytes, vat, vcopied) }
                 flags
-                pos_in_set: pos
-                set_size: of
                 bounds: ui.Rect { x: r.x - o.x, y: r.y - o.y, w: r.w, h: r.h }
             })
             let sem_ix = a.curr.nodes.len() - 1u64
@@ -961,7 +895,6 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 && field_label is .None
                 && !is_dialog
                 && final_role is ui.engine.Role.Button
-                && !(k is ui.engine.Kind.List { at: _ } | ui.engine.Kind.Grid { at: _, cols: _ })
                 && !ui.engine.is_modal_backdrop(decl, i)
                 && sem_ix < ui.NO_NODE.to_u64()
                 && a.pending_names.len() < ui.NO_NODE.to_u64() {
@@ -1016,20 +949,6 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         }
     }
     resolve_pending_names(decl.bytes, decl.len(), mut a)
-    if !voice.is_none() && !saw_voice {
-        if a.was.find(voice) is .Some(value) && value < a.was.nodes.len() {
-            let s = a.was.nodes[value]
-            if !offscreen_row(decl, shown, a.curr, s) { seal(mut a.curr); return vis }
-            let (lat, llen) = put_text(mut a.curr, a.was.bytes, s.label_at, s.label_len)
-            let (vat, vlen) = put_text(mut a.curr, a.was.bytes, s.value_at, s.value_len)
-            s.label_at = lat
-            s.label_len = llen
-            s.value_at = vat
-            s.value_len = vlen
-            a.curr.ids.push(voice)
-            a.curr.nodes.push(s)
-        }
-    }
     seal(mut a.curr)
     vis
 }
@@ -1099,10 +1018,9 @@ fn mark_signature(decl: Decl) -> u64 {
 }
 
 pub fn Access.sync(mut a: ui.engine.Access, decl: ui.engine.Decl, shown: ui.engine.Shown, eph: ui.engine.Ephemera, laid_out: bool) {
-    if a.defer_sync { return }
     let marks = mark_signature(decl)
     collect_overlays(decl, shown, mut a.overlays)
-    let settled = shown.bounds_settled || (a.moving && !shown.moving) || (a.scrolling && !shown.scrolling)
+    let settled = (a.moving && !shown.moving) || (a.scrolling && !shown.scrolling)
     a.moving = shown.moving
     a.scrolling = shown.scrolling
     let forced = laid_out || eph.voice != a.voice || marks != a.marks || settled || a.scroll_clock != eph.scroll_clock
@@ -1110,7 +1028,6 @@ pub fn Access.sync(mut a: ui.engine.Access, decl: ui.engine.Decl, shown: ui.engi
         a.marks = marks
         a.scroll_clock = eph.scroll_clock
         swap_trees(mut a)
-        seat_all(decl, mut a)
         let vis = build(decl, shown, eph.voice, mut a)
         a.vis_sig = vis
         diff(mut a)
@@ -1136,8 +1053,8 @@ pub fn Sem.to_abi(s: ui.engine.Sem, label_at: u32, value_at: u32) -> ui.engine.A
         label_len: s.label_len
         value_at
         value_len: s.value_len
-        pos_in_set: clamp_u32(s.pos_in_set)
-        set_size: clamp_u32(s.set_size)
+        pos_in_set: 0
+        set_size: 0
         role: s.role.raw()
         flags: s.flags
         reserved: 0u16

@@ -7,7 +7,6 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#if UI_LINUX_HAS_WAYLAND_PROTO && UI_LINUX_HAS_SHELL
 #include <wayland-client.h>
 #include "third_party/linux-dmabuf-v1-client-protocol.h"
 
@@ -68,10 +67,8 @@ static bool near_device(struct wl_display *display, dev_t *device) {
     *device = near.device;
     return near.found;
 }
-#endif
 
 static bool near_driver(const UiSurface *surf, char *name, size_t cap) {
-#if UI_LINUX_HAS_WAYLAND_PROTO && UI_LINUX_HAS_SHELL
     dev_t device = 0;
     if (!surf || surf->kind != UI_SURFACE_WAYLAND || !surf->display || !near_device(surf->display, &device)) return false;
     char link[64], target[256];
@@ -82,10 +79,6 @@ static bool near_driver(const UiSurface *surf, char *name, size_t cap) {
     const char *slash = strrchr(target, '/');
     snprintf(name, cap, "%s", slash ? slash + 1 : target);
     return true;
-#else
-    (void)surf; (void)name; (void)cap;
-    return false;
-#endif
 }
 
 static bool near_egl_vendor(const char *want, char *path, size_t cap) {

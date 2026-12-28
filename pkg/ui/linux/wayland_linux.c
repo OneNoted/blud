@@ -1,6 +1,5 @@
 #include "shell_linux.h"
 
-#if UI_LINUX_HAS_SHELL
 #ifndef UI_LINUX_SHELL_UNITY
 UI_LINUX_DEP_LIB("wayland-client");
 #endif
@@ -390,20 +389,6 @@ static void wl_clip_ensure_device(LinuxShell *s) {
     if (cs->dev) wl_data_device_add_listener(cs->dev, &wl_clip_dd_l, cs);
 }
 
-static void toplevel_min_size(LinuxShell *s) {
-    float ui_sc = ui_scale_of(s);
-    int32_t mw = s->min_w_pt > 0.0f ? (int32_t)lroundf(s->min_w_pt * ui_sc) : 0;
-    int32_t mh = s->min_h_pt > 0.0f ? (int32_t)lroundf(s->min_h_pt * ui_sc) : 0;
-    xdg_toplevel_set_min_size(s->xdg_top, mw, mh);
-}
-
-UI_LINUX_INTERNAL void sync_wayland_min_size(LinuxShell *s) {
-    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->xdg_top) return;
-    toplevel_min_size(s);
-    if (s->wl_surf && !s->wl_scale_pending) wl_surface_commit(s->wl_surf);
-    if (s->wl_dpy) (void)wl_display_flush(s->wl_dpy);
-}
-
 static struct xkb_keymap *parse_keymap(struct xkb_context *ctx, const char *text, size_t size) {
     size_t len = strnlen(text, size);
     for (size_t i = len; i < size; i++) {
@@ -450,7 +435,6 @@ static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
 static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *sf, struct wl_array *keys) {
     (void)k; (void)sf; (void)keys;
     LinuxShell *s = d;
-    if (s->no_key) return;
     wl_clip_set_serial(s, ser);
     set_focus(s, true);
 }
@@ -468,7 +452,6 @@ static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_su
 static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t state) {
     (void)k; (void)t;
     LinuxShell *s = d;
-    if (s->no_key) return;
     uint32_t kc = key + 8u;
     if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
         wl_clip_set_serial(s, ser);
@@ -486,7 +469,6 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
 static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
     (void)k; (void)ser;
     LinuxShell *s = d;
-    if (s->no_key) return;
     if (s->xkb_st) {
         xkb_state_update_mask(s->xkb_st, dep, lat, lock, 0, 0, grp);
         ui_linux_push(s, (HostEvent){ .kind = EV_MODS, .mods = xkb_mods(s->xkb_st), .t_ns = mono_ns() });
@@ -538,7 +520,7 @@ UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind) {
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
     (void)p;
     LinuxShell *s = d;
-    if (sf != s->wl_surf || !ui_shell_core_is_visible(&s->core)) return;
+    if (sf != s->wl_surf) return;
     s->ptr_serial = ser;
     s->ptr_inside = true;
     (void)apply_cursor(s, s->cur_kind);
@@ -689,7 +671,7 @@ static void release_wl_pointer(LinuxShell *s) {
 
 static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
     LinuxShell *s = d;
-    if (!s->no_key && (caps & WL_SEAT_CAPABILITY_KEYBOARD)) {
+    if (caps & WL_SEAT_CAPABILITY_KEYBOARD) {
         if (!s->wl_kbd) {
             s->wl_kbd = wl_seat_get_keyboard(seat);
             if (s->wl_kbd) wl_keyboard_add_listener(s->wl_kbd, &kbd_l, s);
@@ -697,7 +679,7 @@ static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
     } else if (s->wl_kbd) {
         release_wl_keyboard(s);
     }
-    if (!s->ignores_mouse && (caps & WL_SEAT_CAPABILITY_POINTER)) {
+    if (caps & WL_SEAT_CAPABILITY_POINTER) {
         if (!s->wl_ptr) {
             s->wl_ptr = wl_seat_get_pointer(seat);
             if (s->wl_ptr) wl_pointer_add_listener(s->wl_ptr, &ptr_l, s);
@@ -930,7 +912,6 @@ static bool create_toplevel(LinuxShell *s, const char *app_id) {
     xdg_toplevel_add_listener(s->xdg_top, &top_l, s);
     xdg_toplevel_set_title(s->xdg_top, s->title);
     xdg_toplevel_set_app_id(s->xdg_top, app_id);
-    toplevel_min_size(s);
     if (s->fullscreen) xdg_toplevel_set_fullscreen(s->xdg_top, NULL);
     if (s->deco_mgr) {
         s->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(s->deco_mgr, s->xdg_top);
@@ -1006,13 +987,6 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     char app_id[256];
     app_id_of(s->title, app_id, sizeof(app_id));
     if (!create_toplevel(s, app_id)) goto fail;
-    if (s->ignores_mouse) {
-        struct wl_region *empty = wl_compositor_create_region(s->wl_comp);
-        if (empty) {
-            wl_surface_set_input_region(s->wl_surf, empty);
-            wl_region_destroy(empty);
-        }
-    }
     wl_surface_commit(s->wl_surf);
     for (int i = 0; i < 50 && !s->configured; i++) {
         if (wl_display_roundtrip(s->wl_dpy) < 0) goto fail;
@@ -1047,7 +1021,7 @@ fail:
     return false;
 }
 
-UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, uint64_t host, int timeout) {
+UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, int timeout) {
     int spins = 0;
     while (wl_display_prepare_read(s->wl_dpy) != 0) {
         int n = wl_display_dispatch_pending(s->wl_dpy);
@@ -1064,7 +1038,7 @@ UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, uint64_t host, int timeout) {
         wl_events |= POLLOUT;
     }
     struct pollfd display = { .fd = wl_display_get_fd(s->wl_dpy), .events = wl_events };
-    int n = ui_linux_poll_fds(s, host, &display, timeout);
+    int n = ui_linux_poll_fds(s, &display, timeout);
     if (n < 0) {
         wl_display_cancel_read(s->wl_dpy);
         return errno == EINTR;
@@ -1148,7 +1122,7 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
         uint64_t now = mono_ns();
         if (now >= deadline) {
             s->frame_skipped = true;
-        } else if (!wayland_wait(s, 0, (int)((deadline - now) / 1000000uLL) + 1)) {
+        } else if (!wayland_wait(s, (int)((deadline - now) / 1000000uLL) + 1)) {
             shell_die(s);
             return false;
         } else if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) {
@@ -1159,35 +1133,6 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
         }
     }
     return !s->frame_cb && !atomic_load_explicit(&s->dead, memory_order_acquire) && !ui_shell_core_is_closing(&s->core);
-}
-
-UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
-    if (!ui_shell_core_is_visible(&s->core)) {
-        if (!wayland_frame_ready(s)) ui_gpu_retire_swapchain(s->gpu);
-        if (s->dead) return 0;
-        wayland_drop_frame(s);
-        if (s->ptr_inside) pointer_left(s);
-        destroy_toplevel(s);
-        wl_surface_attach(s->wl_surf, NULL, 0, 0);
-        wl_surface_commit(s->wl_surf);
-        if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
-        s->configured = false;
-    } else if (!s->configured) {
-        char app_id[256];
-        app_id_of(s->title, app_id, sizeof(app_id));
-        if (!create_toplevel(s, app_id)) goto fail;
-        wl_surface_commit(s->wl_surf);
-        for (int i = 0; i < 50 && !s->configured; i++) {
-            if (wl_display_roundtrip(s->wl_dpy) < 0 || s->dead) { shell_die(s); goto fail; }
-        }
-        if (!s->configured) goto fail;
-    }
-    return 1;
-fail:
-    ui_shell_core_set_visible(&s->core, false);
-    destroy_toplevel(s);
-    if (!s->dead && s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
-    return 0;
 }
 
 UI_LINUX_INTERNAL void wayland_set_title(LinuxShell *s) {
@@ -1204,29 +1149,6 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
     else xdg_toplevel_unset_fullscreen(s->xdg_top);
     wl_display_flush(s->wl_dpy);
     return 1;
-}
-
-UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out) {
-    if (s->out_n == 0) return 0u;
-    uint32_t idx = (s->has_active_out && s->active_out < s->out_n) ? s->active_out : 0u;
-    if (s->out_w_px[idx] <= 0 || s->out_h_px[idx] <= 0) {
-        bool found = false;
-        for (uint32_t i = 0; i < s->out_n; i++) {
-            if (s->out_w_px[i] > 0 && s->out_h_px[i] > 0) { idx = i; found = true; break; }
-        }
-        if (!found) return 0u;
-    }
-    float sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
-    float w_pt = (float)s->out_w_px[idx] / sc;
-    float h_pt = (float)s->out_h_px[idx] / sc;
-    memset(out, 0, sizeof(*out));
-    blood_f32x4 fr = { (float)s->out_x[idx], (float)s->out_y[idx], w_pt, h_pt };
-    out->frame = fr;
-    out->visible = fr;
-    out->safe_insets = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
-    out->scale = sc;
-    out->flags = UI_DISPLAY_TOP_LEFT_ORIGIN | (idx == 0u ? UI_DISPLAY_IS_PRIMARY : 0u);
-    return 1u;
 }
 
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_beside(LinuxShell *s, uint64_t kind, const uint8_t *bytes, size_t nbytes) {
@@ -1396,7 +1318,7 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, u
     if (wl_display_get_error(s->wl_dpy) != 0) { shell_die(s); return 0uLL; }
     WlClipState *cs = wl_clip_find(s);
     if (!cs) return 0uLL;
-    if (wl_display_dispatch_pending(s->wl_dpy) < 0 || !wayland_wait(s, 0, 0) || wl_display_dispatch_pending(s->wl_dpy) < 0) {
+    if (wl_display_dispatch_pending(s->wl_dpy) < 0 || !wayland_wait(s, 0) || wl_display_dispatch_pending(s->wl_dpy) < 0) {
         shell_die(s);
         return 0uLL;
     }
@@ -1445,6 +1367,3 @@ UI_LINUX_INTERNAL uint64_t wayland_dropped(LinuxShell *s, uint8_t *out, uint64_t
     return n;
 }
 
-#else
-typedef int ui_linux_wayland_stub_t;
-#endif

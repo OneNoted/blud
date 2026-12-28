@@ -22,19 +22,18 @@ struct Picture {
 };
 
 static WGPUBindGroup frame_group(UiGpu *g, WGPUBuffer quads, WGPUBuffer glyphs, WGPUSampler sampler) {
-    WGPUBindGroupEntry be[9];
+    WGPUBindGroupEntry be[7];
     memset(be, 0, sizeof(be));
-    WGPUBuffer bufs[6] = { g->uni_buf, quads, glyphs, g->clip_buf, g->stroke_buf, g->image_buf };
-    for (uint32_t b = 0; b < 6; b++) {
+    WGPUBuffer bufs[5] = { g->uni_buf, quads, glyphs, g->clip_buf, g->image_buf };
+    for (uint32_t b = 0; b < 5; b++) {
         be[b].binding = b;
         be[b].buffer = bufs[b];
         be[b].size = b == 0 ? sizeof(ViewUniforms) : wgpuBufferGetSize(bufs[b]);
     }
-    be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
-    be[6].binding = 6; be[6].textureView = g->atlas_view;
-    be[7].binding = 7; be[7].sampler = sampler;
+    be[5].binding = 5; be[5].textureView = g->atlas_view;
+    be[6].binding = 6; be[6].sampler = sampler;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->frame_bgl; bgd.entryCount = 9; bgd.entries = be;
+    bgd.layout = g->frame_bgl; bgd.entryCount = 7; bgd.entries = be;
     return wgpuDeviceCreateBindGroup(g->device, &bgd);
 }
 

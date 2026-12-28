@@ -5,7 +5,7 @@ What the code cannot tell you. Everything else: `blood map 'app/usage.blood'`, `
 | After an edit | `blood check` |
 | The part you change | `blood test app/usage_tests.blood`, for the phone `blood test android -k WORD` |
 | See a phone screen | `tools/preview/look.sh SCRIPT OUTDIR` |
-| Desktop | `blood build --dev app.main -o dist/blud`, made-up sessions with `BLUD_DEMO=1` |
+| Desktop | `blood build --dev app.main -o dist/blud`; `BLUD_DEMO=1` opens made-up sessions |
 | Phone | `sh android/build.sh --fast` |
 | Before a commit | `blood test app android line & sh android/check.sh && wait $!` |
 | Dead code | `blood lint --dead --entry app.main --entry gauge.main --entry preview.main --entry drive.main` |

@@ -4,16 +4,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#ifndef UI_IME_BUF_CAP
-#define UI_IME_BUF_CAP 1024u
-#endif
-#ifndef UI_IME_COMMIT_MAX
-#define UI_IME_COMMIT_MAX 16u
-#endif
-
-_Static_assert(UI_IME_BUF_CAP >= 5u, "UI_IME_BUF_CAP must hold at least one 4-byte scalar + NUL");
-_Static_assert(UI_IME_COMMIT_MAX >= 1u, "UI_IME_COMMIT_MAX must be positive");
-
 static inline size_t ui_utf8_clamp(const uint8_t *buf, size_t len, size_t max_len) {
     if (!buf || len == 0u || max_len == 0u) return 0u;
     size_t limit = len < max_len ? len : max_len;
@@ -68,58 +58,4 @@ static inline uint32_t ui_utf8_scalar_at(const uint8_t *s, size_t len, size_t i)
     if (!s || i >= len) return 0u;
     uint32_t cp = ui_utf8_first_scalar(s + i, len - i);
     return (cp != 0u || s[i] == 0u) ? cp : 0xFFFDu;
-}
-
-typedef struct UiImeCommitQueue {
-    char     slots[UI_IME_COMMIT_MAX][UI_IME_BUF_CAP];
-    uint32_t lens[UI_IME_COMMIT_MAX];
-    uint32_t head;
-    uint32_t tail;
-    uint32_t count;
-} UiImeCommitQueue;
-
-static inline uint32_t ui_ime_commit_queue_push(UiImeCommitQueue *q, const uint8_t *buf, size_t len) {
-    if (!q || !buf || q->count >= UI_IME_COMMIT_MAX) return 0u;
-    size_t n = ui_utf8_clamp(buf, len, UI_IME_BUF_CAP - 1u);
-    if (n == 0u) return 0u;
-    uint32_t slot = q->tail;
-    memcpy(q->slots[slot], buf, n);
-    q->slots[slot][n] = '\0';
-    q->lens[slot] = (uint32_t)n;
-    q->tail = (slot + 1u) % UI_IME_COMMIT_MAX;
-    q->count++;
-    return (uint32_t)n;
-}
-
-static inline void ui_ime_commit_queue_unpush(UiImeCommitQueue *q) {
-    if (!q || q->count == 0u) return;
-    uint32_t slot = (q->tail + UI_IME_COMMIT_MAX - 1u) % UI_IME_COMMIT_MAX;
-    q->slots[slot][0] = '\0';
-    q->lens[slot] = 0u;
-    q->tail = slot;
-    q->count--;
-}
-
-static inline size_t ui_ime_commit_queue_peek_len(const UiImeCommitQueue *q) {
-    if (!q || q->count == 0u) return 0u;
-    uint32_t slot = q->head % UI_IME_COMMIT_MAX;
-    size_t slen = (size_t)q->lens[slot];
-    if (slen >= UI_IME_BUF_CAP) slen = UI_IME_BUF_CAP - 1u;
-    return ui_utf8_clamp((const uint8_t *)q->slots[slot], slen, slen);
-}
-
-static inline size_t ui_ime_commit_queue_pop(UiImeCommitQueue *q, uint8_t *out, size_t out_cap) {
-    if (!q || !out || out_cap == 0u || q->count == 0u) return 0u;
-    uint32_t slot = q->head % UI_IME_COMMIT_MAX;
-    size_t slen = (size_t)q->lens[slot];
-    if (slen >= UI_IME_BUF_CAP) slen = UI_IME_BUF_CAP - 1u;
-    size_t valid = ui_utf8_clamp((const uint8_t *)q->slots[slot], slen, slen);
-    if (out_cap < valid) return 0u;
-    if (valid > 0u) memcpy(out, q->slots[slot], valid);
-    if (valid < out_cap) out[valid] = 0u;
-    q->slots[slot][0] = '\0';
-    q->lens[slot] = 0u;
-    q->head = (slot + 1u) % UI_IME_COMMIT_MAX;
-    q->count--;
-    return valid;
 }

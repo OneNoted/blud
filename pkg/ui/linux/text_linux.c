@@ -1,8 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
-#include "../ui_ime.h"
+#include "../ui_utf8.h"
 #include "../ui_clips.h"
-#if UI_LINUX_HAS_TEXT
 UI_LINUX_DEP_LIB("harfbuzz");
 UI_LINUX_DEP_LIB("fontconfig");
 UI_LINUX_DEP_LIB("freetype");
@@ -891,77 +890,3 @@ bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4])
     return true;
 }
 
-#else
-#include <errno.h>
-
-UiText *ui_text_create(float scale) {
-    (void)scale;
-    errno = ENOSYS;
-    return NULL;
-}
-
-void ui_text_destroy(UiText *t) {
-    (void)t;
-}
-
-void ui_text_set_scale(UiText *t, float scale) {
-    (void)t; (void)scale;
-}
-
-bool ui_text_begin_frame(UiText *t) {
-    (void)t;
-    return false;
-}
-
-bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
-    (void)t; (void)face; (void)spec; (void)spec_len; (void)weight;
-    errno = ENOSYS;
-    return false;
-}
-
-uint32_t ui_text_shape(
-    UiText *t,
-    const TextRun *runs, uint32_t run_count,
-    const uint8_t *text_bytes, uint64_t text_len,
-    bool overlay,
-    GlyphInst *out, uint32_t start, uint32_t cap,
-    ClipRect *clips, uint32_t *clip_count, uint32_t clip_cap, uint32_t frame_clips
-) {
-    return ui_text_shape_band(t, runs, run_count, text_bytes, text_len, overlay,
-        out, start, cap, clips, clip_count, clip_cap, frame_clips, -1);
-}
-
-uint32_t ui_text_shape_band(
-    UiText *t,
-    const TextRun *runs, uint32_t run_count,
-    const uint8_t *text_bytes, uint64_t text_len,
-    bool overlay,
-    GlyphInst *out, uint32_t start, uint32_t cap,
-    ClipRect *clips, uint32_t *clip_count, uint32_t clip_cap, uint32_t frame_clips,
-    int32_t want_band
-) {
-    (void)t; (void)runs; (void)run_count; (void)text_bytes; (void)text_len;
-    (void)overlay; (void)out; (void)start; (void)cap;
-    (void)clips; (void)clip_count; (void)clip_cap; (void)frame_clips; (void)want_band;
-    errno = ENOSYS;
-    return 0;
-}
-
-bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
-    (void)t; (void)y0; (void)y1;
-    errno = ENOSYS;
-    return false;
-}
-
-const uint8_t *ui_text_atlas(const UiText *t) {
-    (void)t;
-    errno = ENOSYS;
-    return NULL;
-}
-
-bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]) {
-    (void)t; (void)size_pt; (void)face; (void)out;
-    errno = ENOSYS;
-    return false;
-}
-#endif

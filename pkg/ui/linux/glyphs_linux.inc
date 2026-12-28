@@ -155,16 +155,6 @@ static Cluster next_cluster(const uint8_t *s, uint32_t len, uint32_t at) {
     return c;
 }
 
-uint32_t ui_text_cells(const uint8_t *s, uint32_t len) {
-    uint32_t cells = 0u;
-    for (uint32_t i = 0u; i < len;) {
-        Cluster c = next_cluster(s, len, i);
-        cells += c.cells;
-        i = c.end;
-    }
-    return cells;
-}
-
 static uint32_t find_spare(UiText *t, uint32_t px_q4, uint32_t cp, uint32_t kind) {
     SpareSpot *spot = &t->spare_spots[((cp * 4u + kind) * 0x9E3779B1u) >> (32u - SPARE_BITS)];
     if (spot->cp == cp && spot->kind == kind + 1u) return spot->slot;

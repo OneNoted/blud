@@ -3,10 +3,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "ui_linux.h"
-#include "../ui_ime.h"
+#include "../ui_utf8.h"
 #include "../ui_inbox.h"
 
-#if UI_LINUX_HAS_SHELL
 #include "third_party/xdg-shell-client-protocol.h"
 #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
 #include "third_party/cursor-shape-v1-client-protocol.h"
@@ -32,28 +31,13 @@
 #include <wayland-client.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
-#if !defined(UI_LINUX_HAS_XRANDR) && defined(__has_include)
-#  if __has_include(<xcb/randr.h>)
-#    define UI_LINUX_HAS_XRANDR 1
-#    include <xcb/randr.h>
-#  endif
-#endif
-#ifndef UI_LINUX_HAS_XRANDR
-#  define UI_LINUX_HAS_XRANDR 0
-#endif
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
-
-#ifdef UI_LINUX_SHELL_UNITY
 #  define UI_LINUX_INTERNAL static
-#else
-#  define UI_LINUX_INTERNAL
-#endif
 
 #define INBOX_CAP   256u
-#define BENCH_MAX   512u
 #define MAX_OUTPUTS 8u
 #define TICK_NS     8333333uLL
 #define CALM_TICK_NS 33000000uLL
@@ -94,29 +78,12 @@ typedef struct LinuxShell {
     uint32_t      w_pt, h_pt;
     float         scale;
     float         ui_scale;
-    float         min_w_pt;
-    float         min_h_pt;
     bool          fullscreen;
     bool          animating;
     atomic_bool   dead;
     bool          focused;
-    bool          is_panel;
-    bool          is_overlay;
-    bool          no_key;
-    bool          ignores_mouse;
-    bool          activating;
     uint64_t      next_tick_ns;
     char          title[256];
-
-    bool          custom_headless;
-    bool          headless_daemon;
-    const char   *png_path;
-    char          png_buf[1024];
-    int           script_step;
-    int           script_len;
-    int           live_frame_limit;
-    uint32_t      live_frames_presented;
-    bool          live_quit_sent;
 
     struct wl_display    *wl_dpy;
     struct wl_registry   *wl_reg;
@@ -190,14 +157,11 @@ typedef struct LinuxShell {
     bool                  rep_active;
     uint32_t              rep_key;
     uint64_t              rep_next_ns;
-
-    xcb_colormap_t    x11_argb_colormap;
     xcb_connection_t *xcb;
     xcb_window_t      xwin;
     xcb_window_t      xroot;
-    bool              x11_positioned;
     uint16_t          xscr_w, xscr_h;
-    xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea;
+    xcb_atom_t        wm_protocols, wm_delete, net_state, net_full;
     uint32_t          x11_last_rel_time;
     uint8_t           x11_last_rel_detail;
     bool              x11_has_rel;
@@ -231,9 +195,6 @@ typedef struct LinuxShell {
     pthread_mutex_t mu;
     bool            mu_init;
     int             wake_fds[2];
-    bool            fd_waiting;
-    bool            fd_first;
-    uint32_t        fd_next;
     UiShellCore     core;
     HostEvent inbox[INBOX_CAP];
     uint32_t  head, tail;
@@ -241,20 +202,6 @@ typedef struct LinuxShell {
     uint32_t  quit_pending_mods;
     uint64_t  quit_pending_ns;
     LinuxPosts posts;
-
-    bool      theme_light;
-
-    TextRun  *icon_runs;
-    size_t    icon_runs_cap;
-    uint8_t  *icon_text;
-    size_t    icon_text_cap;
-    ClipRect *icon_clips;
-    size_t    icon_clips_cap;
-
-    uint32_t  paint_n, relayout_n, rebuild_n;
-    uint64_t  gpu_us[BENCH_MAX];
-    uint32_t  gpu_n;
-    uint32_t  last_quads, last_runs, last_strokes, last_images;
 } LinuxShell;
 
 static inline void ui_linux_scrub(uint8_t *buf, size_t len) {
@@ -266,7 +213,7 @@ static inline void ui_linux_scrub(uint8_t *buf, size_t len) {
 UI_LINUX_INTERNAL uint64_t mono_ns(void);
 UI_LINUX_INTERNAL void     ui_linux_push(LinuxShell *s, HostEvent ev);
 UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
-UI_LINUX_INTERNAL int      ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout);
+UI_LINUX_INTERNAL int      ui_linux_poll_fds(LinuxShell *s, struct pollfd *display, int timeout);
 UI_LINUX_INTERNAL void     drain_wake(LinuxShell *s);
 UI_LINUX_INTERNAL void     signal_wake(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_focus(LinuxShell *s, bool on);
@@ -285,10 +232,9 @@ UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, 
 UI_LINUX_INTERNAL void     key_up(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
 
-UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
-UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, uint64_t host, int timeout);
+UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, int timeout);
 UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
@@ -296,24 +242,14 @@ UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
 UI_LINUX_INTERNAL void     step_scroll(LinuxShell *s, uint64_t now);
 UI_LINUX_INTERNAL void     turn_wheel(LinuxShell *s, uint32_t mods, double dx, double dy);
 UI_LINUX_INTERNAL bool     wayland_unseen(LinuxShell *s);
-UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
-UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
 
-UI_LINUX_INTERNAL void     configure_x11_window_size(LinuxShell *s);
-UI_LINUX_INTERNAL bool     x11_panel_origin(LinuxShell *s, float *xy);
-UI_LINUX_INTERNAL bool     x11_set_panel_origin(LinuxShell *s, float x, float y);
-UI_LINUX_INTERNAL void     sync_x11_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_x11(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_x11(LinuxShell *s);
 UI_LINUX_INTERNAL void     pump_x11(LinuxShell *s);
-UI_LINUX_INTERNAL void     x11_wait(LinuxShell *s, uint64_t host, int timeout);
-UI_LINUX_INTERNAL void     x11_set_visible(LinuxShell *s);
-UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
+UI_LINUX_INTERNAL void     x11_wait(LinuxShell *s, int timeout);
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     x11_set_title(LinuxShell *s);
-UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out);
 
-#endif

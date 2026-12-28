@@ -10,16 +10,6 @@ struct QuadInst {
     shadow: vec2<u32>,
 }
 
-struct TriInst {
-    a: vec2<f32>,
-    b: vec2<f32>,
-    c: vec2<f32>,
-    ink_a: vec2<u32>,
-    ink_b: vec2<u32>,
-    ink_c: vec2<u32>,
-    info: vec4<u32>,
-}
-
 struct GlyphInst {
     pos: vec2<f32>,
     color: vec2<u32>,
@@ -27,14 +17,6 @@ struct GlyphInst {
     uv_pos: u32,
     uv_size: u32,
     clip_ix: u32,
-}
-
-struct StrokeInst {
-    ctrl: vec4<f32>,
-    end_w: vec4<f32>,
-    arc: vec2<u32>,
-    ink: vec2<u32>,
-    info: vec4<u32>,
 }
 
 struct ImageInst {
@@ -62,10 +44,9 @@ struct ClipRect {
 @group(0) @binding(1) var<storage, read> quads: array<QuadInst>;
 @group(0) @binding(2) var<storage, read> glyphs: array<GlyphInst>;
 @group(0) @binding(3) var<storage, read> clips: array<ClipRect>;
-@group(0) @binding(4) var<storage, read> strokes: array<StrokeInst>;
-@group(0) @binding(5) var<storage, read> images: array<ImageInst>;
-@group(0) @binding(6) var atlas: texture_2d<f32>;
-@group(0) @binding(7) var atlas_samp: sampler;
+@group(0) @binding(4) var<storage, read> images: array<ImageInst>;
+@group(0) @binding(5) var atlas: texture_2d<f32>;
+@group(0) @binding(6) var atlas_samp: sampler;
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_samp: sampler;
 
@@ -145,21 +126,10 @@ fn shadow_rounded_box(p: vec2<f32>, half_size: vec2<f32>, r: f32, sigma: f32, sh
     return clamp(mix(base, arc, corner_w), 0.0, 1.0);
 }
 
-fn sdf_rrect(p: vec2<f32>, half_size: vec2<f32>, r: f32, squircle: bool) -> f32 {
-    let min_half = min(half_size.x, half_size.y);
-    let rad = min(r, min_half);
+fn sdf_rrect(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
+    let rad = min(r, min(half_size.x, half_size.y));
     let q = abs(p) - (half_size - vec2<f32>(rad));
-    let qp = max(q, vec2<f32>(0.0));
-    var outer: f32;
-    if (squircle && rad > 1.5 && rad < min_half * 0.95 && qp.x > 0.0 && qp.y > 0.0) {
-        let ratio = rad / max(min_half, 1e-4);
-        let exp_p = mix(2.7, 2.0, smoothstep(0.55, 0.95, ratio));
-        let n = qp / rad;
-        outer = pow(pow(n.x, exp_p) + pow(n.y, exp_p), 1.0 / exp_p) * rad;
-    } else {
-        outer = length(qp);
-    }
-    return outer + min(max(q.x, q.y), 0.0) - rad;
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rad;
 }
 
 fn quad_corner_radius(p: vec2<f32>, r: vec4<f32>) -> f32 {
@@ -199,7 +169,7 @@ struct QuadVOut {
 fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> QuadVOut {
     let q = quads[iid];
     let sh = f16x4(q.shadow);
-    let pad = select(1.5, sh.x * 2.4 + abs(sh.y) + 2.0, q.kind == 0u && sh.x > 0.01 && sh.w > 0.001);
+    let pad = select(1.5, sh.x * 2.4 + abs(sh.y) + 2.0, sh.x > 0.01 && sh.w > 0.001);
     let lo = q.rect.xy - vec2<f32>(pad);
     let hi = q.rect.xy + q.rect.zw + vec2<f32>(pad);
     var corners = array<vec2<f32>, 6>(
@@ -232,93 +202,10 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let r4 = f16x4(q.radii);
     let rad = quad_corner_radius(p, r4);
     let max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
-    let d = sdf_rrect(p, half_sz, rad, (q.flags & 1u) != 0u);
+    let d = sdf_rrect(p, half_sz, rad);
     var fill_cov = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
     if (max_rad <= 0.01) {
         fill_cov = select(0.0, 1.0, abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y);
-    }
-    if (q.kind == 1u) {
-        let vc = fill_cov * clip_cov;
-        if (vc <= 0.0005) { discard; }
-        return fill * vc;
-    }
-    if (q.kind == 4u) {
-        let ur = p / max(half_sz, vec2<f32>(1e-4));
-        let d2 = dot(ur, ur);
-        if (d2 >= 1.0) { discard; }
-        let s0 = f16x4(q.shadow).x;
-        let sigma = select(0.45, s0, s0 > 0.01);
-        let k = 0.5 / (sigma * sigma);
-        let edge = exp(-k);
-        let fall = clamp((exp(-k * d2) - edge) / max(1.0 - edge, 1e-5), 0.0, 1.0) * (1.0 - d2);
-        let out_col = fill * (fall * clip_cov);
-        if (out_col.a <= 0.0005) { discard; }
-        return vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), out_col.a);
-    }
-    if (q.kind == 2u || q.kind == 3u) {
-        if (fill_cov <= 0.0005) { discard; }
-        let rim = f16x4(q.border);
-        let lit = f16x4(q.shadow);
-        let rim_ink = f16x4(q.second_ink);
-        let pill = q.kind == 3u;
-        let k = min(vec2<f32>(max(max_rad * 1.25, 12.0)), max(half_sz * 0.85, vec2<f32>(2.0)));
-        let d_pos = max(half_sz - p, vec2<f32>(0.0));
-        let d_neg = max(half_sz + p, vec2<f32>(0.0));
-        let raw_n = exp(-d_pos / k) - exp(-d_neg / k);
-        let n = raw_n / sqrt(dot(raw_n, raw_n) + 0.015);
-        let top_light = clamp(-n.y, 0.0, 1.0);
-        let bot_bounce = clamp(n.y, 0.0, 1.0);
-        let diag_tl = pow(clamp(dot(n, normalize(vec2<f32>(-0.65, -0.76))), 0.0, 1.0), 2.1);
-        let diag_br = pow(clamp(dot(n, normalize(vec2<f32>(0.65, 0.76))), 0.0, 1.0), 2.4);
-        var hi = vec3<f32>(1.0);
-        if (rim_ink.w > 0.0005) {
-            let unpre = clamp(rim_ink.rgb / max(rim_ink.w, 0.0005), vec3<f32>(0.0), vec3<f32>(1.0));
-            hi = unpre / max(max(unpre.r, unpre.g), max(unpre.b, 0.001));
-        }
-        var col = fill * fill_cov;
-        if (lit.z > 0.0005) {
-            let ny = clamp((in.pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
-            let sheen = exp(-ny * 5.2) * lit.z * fill_cov;
-            col = vec4<f32>(col.rgb + hi * sheen, clamp(col.a + sheen * 0.4, 0.0, 1.0));
-        }
-        if (rim.z > 0.0005) {
-            let fresnel = exp(-max(-d, 0.0) / (max(rim.y, 1.0) * 0.36)) * fill_cov;
-            let dir_w = select(0.72 + 0.28 * top_light + 0.14 * bot_bounce + lit.y * (0.25 * diag_tl + 0.18 * diag_br), 0.45 + 0.65 * top_light, pill);
-            let g = fresnel * rim.z * dir_w;
-            let gc = vec4<f32>(hi * g, clamp(g * 0.82, 0.0, 0.88));
-            col = gc + col * (1.0 - gc.a);
-        }
-        let ring = clamp(fill_cov - clamp(0.5 - (d + max(rim.x, 0.5)) / (2.0 * aa), 0.0, 1.0), 0.0, 1.0);
-        if (ring > 0.0005 && rim_ink.w > 0.0005) {
-            let rim_w = select(0.45 + 0.55 * top_light + 0.25 * bot_bounce + lit.x * (0.35 * diag_tl + 0.22 * diag_br), 0.30 + 0.85 * top_light, pill);
-            var bc = rim_ink * (ring * rim_w);
-            if ((q.flags & 16u) == 0u && rim.w > 0.0005) {
-                let prism = rim.w * ring * (0.35 + 0.65 * (diag_tl + diag_br));
-                let disp = vec3<f32>(clamp(-n.x, 0.0, 1.0), clamp(abs(n.y), 0.0, 1.0) * 0.5, clamp(n.x, 0.0, 1.0));
-                bc = vec4<f32>(bc.rgb + disp * (prism * 0.35), bc.a);
-            }
-            col = bc + col * (1.0 - clamp(bc.a, 0.0, 1.0));
-        }
-        col = col * clip_cov;
-        if (col.a <= 0.0005) { discard; }
-        return vec4<f32>(ign_dither_srgb(in.pos.xy, col), col.a);
-    }
-    if (q.kind == 5u) {
-        if (fill_cov <= 0.0005) { discard; }
-        let gsh = f16x4(q.shadow);
-        let gb = f16x4(q.border);
-        let tx = clamp((in.pt.x - q.rect.x) / max(q.rect.z, 1.0), 0.0, 1.0);
-        let ty = clamp((in.pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
-        let t = select(tx, ty, gsh.x > 0.5);
-        let grad = mix(fill, f16x4(q.second_ink), t);
-        var ra = 0.0;
-        if (gb.x > 0.01 && gsh.y > 0.001) {
-            let ring = clamp(fill_cov - clamp(0.5 - (d + gb.x) / (2.0 * aa), 0.0, 1.0), 0.0, 1.0);
-            ra = clamp(gsh.y * ring, 0.0, 1.0);
-        }
-        let gcol = (vec4<f32>(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0)) * clip_cov;
-        if (gcol.a <= 0.0005) { discard; }
-        return vec4<f32>(ign_dither_srgb(in.pos.xy, gcol), gcol.a);
     }
     var out_col = vec4<f32>(0.0);
     let shadow = f16x4(q.shadow);
@@ -342,34 +229,6 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         out_col = vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), out_col.a);
     }
     return out_col;
-}
-
-@fragment
-fn vibrancy_fs(in: QuadVOut) -> @location(0) vec4<f32> {
-    let q = quads[in.iid];
-    let aa = 0.5 / max(u.scale, 1.0);
-    var clip_cov = 1.0;
-    if ((q.flags & 32u) != 0u) {
-        let cslot = q.flags >> 16u;
-        if (cslot >= arrayLength(&clips)) { discard; }
-        clip_cov = clip_coverage(clips[cslot], in.pt, aa);
-        if (clip_cov <= 0.0005) { discard; }
-    } else if (clipped(q.clip, in.pt)) {
-        discard;
-    }
-    let half_sz = q.rect.zw * 0.5;
-    let p = in.pt - (q.rect.xy + half_sz);
-    let r4 = f16x4(q.radii);
-    let rad = quad_corner_radius(p, r4);
-    let max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
-    let d = sdf_rrect(p, half_sz, rad, (q.flags & 1u) != 0u);
-    var fill_cov = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
-    if (max_rad <= 0.01) {
-        fill_cov = select(0.0, 1.0, abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y);
-    }
-    fill_cov = fill_cov * clip_cov;
-    if (fill_cov <= 0.0005) { discard; }
-    return vec4<f32>(0.0, 0.0, 0.0, fill_cov);
 }
 
 struct GlyphVOut {
@@ -480,219 +339,6 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     return lin * boosted;
 }
 
-struct StrokeVOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) pt: vec2<f32>,
-    @location(1) @interpolate(flat) iid: u32,
-}
-
-@vertex
-fn stroke_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> StrokeVOut {
-    let s = strokes[iid];
-    let pad = s.end_w.z + 2.0;
-    var lo: vec2<f32>;
-    var hi: vec2<f32>;
-    if (s.info.w == 2u) {
-        let r = s.end_w.x + pad;
-        lo = s.ctrl.xy - vec2<f32>(r);
-        hi = s.ctrl.xy + vec2<f32>(r);
-    } else {
-        lo = min(s.ctrl.xy, min(s.ctrl.zw, s.end_w.xy)) - vec2<f32>(pad);
-        hi = max(s.ctrl.xy, max(s.ctrl.zw, s.end_w.xy)) + vec2<f32>(pad);
-    }
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(lo.x, lo.y), vec2<f32>(hi.x, lo.y), vec2<f32>(lo.x, hi.y),
-        vec2<f32>(hi.x, lo.y), vec2<f32>(hi.x, hi.y), vec2<f32>(lo.x, hi.y),
-    );
-    var out: StrokeVOut;
-    out.pt = corners[vid];
-    out.pos = to_ndc(out.pt);
-    out.iid = iid;
-    return out;
-}
-
-fn bezier_at(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, t: f32) -> vec2<f32> {
-    let m = 1.0 - t;
-    return m * m * p0 + 2.0 * m * t * p1 + t * t * p2;
-}
-
-fn bezier_t(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
-    var t = 0.5;
-    for (var i = 0; i < 5; i = i + 1) {
-        let m = 1.0 - t;
-        let db = 2.0 * m * (p1 - p0) + 2.0 * t * (p2 - p1);
-        t = clamp(t - dot(bezier_at(p0, p1, p2, t) - p, db) / (dot(db, db) + 1e-5), 0.0, 1.0);
-    }
-    return t;
-}
-
-fn bezier_speed_int(x: f32, d2: f32, eps: f32) -> f32 {
-    let r = sqrt(x * x + d2);
-    var lt = 0.0;
-    if (d2 > eps) {
-        lt = d2 * sign(x) * log(max((abs(x) + r) / sqrt(d2), 1.0));
-    }
-    return 0.5 * (x * r + lt);
-}
-
-fn bezier_arc_len(a: vec2<f32>, b: vec2<f32>, t: f32) -> f32 {
-    let c2 = dot(a, a);
-    let a2 = dot(b, b);
-    if (a2 <= 1e-4 * c2) { return t * length(a + (0.5 * t) * b); }
-    let sa = sqrt(a2);
-    let u0 = dot(a, b) / sa;
-    let u1 = u0 + sa * t;
-    let d2 = max(c2 - u0 * u0, 0.0);
-    let eps = 1e-10 * max(c2, a2);
-    return max((bezier_speed_int(u1, d2, eps) - bezier_speed_int(u0, d2, eps)) / sa, 0.0);
-}
-
-fn bezier_t_for_s(a: vec2<f32>, b: vec2<f32>, total: f32, s_norm: f32) -> f32 {
-    if (s_norm <= 0.0 || s_norm >= 1.0 || total <= 1e-6) { return s_norm; }
-    let goal = s_norm * total;
-    var lo = 0.0;
-    var hi = 1.0;
-    var t = s_norm;
-    for (var i = 0; i < 6; i = i + 1) {
-        let err = bezier_arc_len(a, b, t) - goal;
-        if (abs(err) <= 1e-5 * total) { return t; }
-        if (err < 0.0) { lo = t; } else { hi = t; }
-        let spd = length(a + t * b);
-        let mid = 0.5 * (lo + hi);
-        let cand = select(mid, t - err / spd, spd > 1e-5);
-        t = select(mid, cand, cand > lo && cand < hi);
-    }
-    return t;
-}
-
-@fragment
-fn stroke_fs(in: StrokeVOut) -> @location(0) vec4<f32> {
-    let s = strokes[in.iid];
-    let hw = s.end_w.z;
-    let len = s.end_w.w;
-    let aa = 0.75 / max(u.scale, 1.0);
-    var clip_cov = 1.0;
-    let cix = s.info.x;
-    if (cix != 0xFFFFFFFFu && cix < arrayLength(&clips)) {
-        clip_cov = clip_coverage(clips[cix], in.pt, 0.5 / max(u.scale, 1.0));
-        if (clip_cov <= 0.0005) { discard; }
-    }
-    let p = in.pt;
-    let arc = f16x4(s.arc);
-    let s0 = arc.x;
-    let s1 = arc.y;
-    let feather = arc.z;
-    let period = arc.w;
-    let dashed = (s.info.z & 16u) != 0u && period > 0.01;
-    let is_arc = s.info.w == 2u;
-    let a0 = s.ctrl.z;
-    let sweep = s.ctrl.w - a0;
-    var d: f32;
-    var t: f32;
-    if (is_arc) {
-        let v = p - s.ctrl.xy;
-        d = abs(length(v) - s.end_w.x);
-        var ang = a0;
-        if (dot(v, v) >= 1e-12) { ang = atan2(v.y, v.x); }
-        var rel = (ang - a0) % 6.2831853;
-        if (sweep >= 0.0) {
-            if (rel < 0.0) { rel = rel + 6.2831853; }
-        } else if (rel > 0.0) {
-            rel = rel - 6.2831853;
-        }
-        t = select(rel / sweep, 0.0, sweep == 0.0);
-    } else {
-        t = bezier_t(p, s.ctrl.xy, s.ctrl.zw, s.end_w.xy);
-        d = length(p - bezier_at(s.ctrl.xy, s.ctrl.zw, s.end_w.xy, t));
-    }
-    var use_arc_len = false;
-    var ba = vec2<f32>(0.0);
-    var bb = vec2<f32>(0.0);
-    var bez_total = 0.0;
-    let t_raw = t;
-    if (!is_arc && (s0 > 0.0 || s1 < 1.0 || feather > 0.01 || dashed)) {
-        let p0 = s.ctrl.xy;
-        let p1 = s.ctrl.zw;
-        let p2 = s.end_w.xy;
-        ba = p1 - p0;
-        bb = p0 - 2.0 * p1 + p2;
-        if (dot(bb, bb) > 1e-4 * dot(ba, ba)) {
-            bez_total = bezier_arc_len(ba, bb, 1.0);
-            if (bez_total > 1e-6) {
-                use_arc_len = true;
-                if (t_raw <= 0.0) {
-                    t = 0.0;
-                } else if (t_raw >= 1.0) {
-                    t = 1.0;
-                } else {
-                    t = clamp(bezier_arc_len(ba, bb, t_raw) / bez_total, 0.0, 1.0);
-                }
-            }
-        }
-    }
-    if ((s.info.z & 1u) != 0u) {
-        var e0: vec2<f32>;
-        var e1: vec2<f32>;
-        if (is_arc) {
-            let r = s.end_w.x;
-            e0 = s.ctrl.xy + r * vec2<f32>(cos(a0 + sweep * s0), sin(a0 + sweep * s0));
-            e1 = s.ctrl.xy + r * vec2<f32>(cos(a0 + sweep * s1), sin(a0 + sweep * s1));
-        } else {
-            let t0 = select(s0, bezier_t_for_s(ba, bb, bez_total, s0), use_arc_len);
-            let t1 = select(s1, bezier_t_for_s(ba, bb, bez_total, s1), use_arc_len);
-            e0 = bezier_at(s.ctrl.xy, s.ctrl.zw, s.end_w.xy, t0);
-            e1 = bezier_at(s.ctrl.xy, s.ctrl.zw, s.end_w.xy, t1);
-        }
-        let d0 = length(p - e0);
-        let d1 = length(p - e1);
-        let cap_d = min(d0, d1);
-        if (t < s0 || t > s1) {
-            if (cap_d > hw + aa) { discard; }
-            d = cap_d;
-            t = select(s1, s0, d0 <= d1);
-        } else {
-            d = min(d, cap_d);
-        }
-    } else {
-        if (t < s0 || t > s1) { discard; }
-        if (!is_arc) {
-            let p0 = s.ctrl.xy;
-            let p1 = s.ctrl.zw;
-            let p2 = s.end_w.xy;
-            if (s0 <= 0.0 && t_raw <= 0.0) {
-                var tg0 = p1 - p0;
-                if (dot(tg0, tg0) < 1e-8) { tg0 = p2 - p0; }
-                if (dot(p - p0, tg0) < 0.0) { discard; }
-            }
-            if (s1 >= 1.0 && t_raw >= 1.0) {
-                var tg1 = p2 - p1;
-                if (dot(tg1, tg1) < 1e-8) { tg1 = p2 - p0; }
-                if (dot(p - p2, tg1) > 0.0) { discard; }
-            }
-        }
-    }
-    let cov = clamp((hw + 0.5 * aa - d) / max(aa, 1e-4), 0.0, 1.0) * clip_cov;
-    if (cov <= 0.002) { discard; }
-    var fade = 1.0;
-    if (feather > 0.01) {
-        let span = max(len * u.scale, 1e-3);
-        fade = clamp((t - s0) * span / feather, 0.0, 1.0);
-        fade = fade * fade;
-    }
-    if (dashed) {
-        let duty = f32(s.info.y) / 255.0;
-        if (fract(t * len / period) > duty) { discard; }
-    }
-    let ink = f16x4(s.ink);
-    let a = ink.a * cov * fade;
-    if (a <= 0.0005) { discard; }
-    var out_col = vec4<f32>(ink.rgb * cov * fade, a);
-    if (feather > 0.01) {
-        out_col = vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), a);
-    }
-    return out_col;
-}
-
 struct ImageVOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) pt: vec2<f32>,
@@ -728,29 +374,4 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     let out_col = vec4<f32>(c.rgb * c.a, c.a) * f16x4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
     return out_col;
-}
-
-@group(0) @binding(8) var<storage, read> triangles: array<TriInst>;
-struct TriVOut {
-    @builtin(position) pos: vec4f,
-    @location(0) pt: vec2f,
-    @location(1) color: vec4f,
-    @location(2) @interpolate(flat) clip_ix: u32,
-}
-@vertex
-fn tri_vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> TriVOut {
-    let t = triangles[i];
-    let pt = array<vec2f,3>(t.a,t.b,t.c)[v];
-    let color = array<vec2u,3>(t.ink_a,t.ink_b,t.ink_c)[v];
-    return TriVOut(to_ndc(pt),pt,f16x4(color),t.info.x);
-}
-@fragment
-fn tri_fs(in: TriVOut) -> @location(0) vec4f {
-    let slot = in.clip_ix & 0xffffu;
-    var clip_cov = 1.0;
-    if (in.clip_ix != 0xffffffffu && slot < arrayLength(&clips)) {
-        clip_cov = clip_coverage(clips[slot], in.pt, 0.5 / max(u.scale, 1.0));
-        if (clip_cov <= 0.0005) { discard; }
-    }
-    return in.color * clip_cov;
 }

@@ -10,8 +10,6 @@ pub const EV_SELECT: u32 = 256u32
 pub struct Surface<Msg> {
     window: ui.Scene<Msg>
     shell: ui.Window
-    platform_semantics: bool = true
-    priv last_a11y_focus: ui.Id = ui.Id.none()
     priv revealed_focus: ui.Id = ui.Id.none()
     priv revealed_h: f32 = 0.0
     priv expanded_text: Vec<u8> = []
@@ -20,10 +18,10 @@ pub struct Surface<Msg> {
     priv expanded: bool = false
 }
 
-pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
+pub fn Surface.new<Msg>(capacity: u64) -> Surface<Msg> {
     Surface<Msg> {
         window: ui.Scene.open<Msg>(capacity, 1.0, 1.0)
-        shell: ui.Window.headless(theme)
+        shell: ui.Window.lent(0)
     }
 }
 
@@ -119,7 +117,7 @@ priv fn should_blur_on_tap_up<Msg>(w: ui.Scene<Msg>, ev: ui.engine.HostEvent) ->
         && (!w.eph.focus.is_none() || w.eph.input_focused is .Some(_))
 }
 
-pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
+pub fn route<A: ?Discard + ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
     if !ui.engine.route_event_tick(ev, mut w, mut app) { return }
     if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
     if ev.kind == ui.engine.EV_BLUR {
@@ -129,7 +127,6 @@ pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, e
         clear_held_touch(mut w)
         if w.has_pointer_capture() {
             w.input(mut app, .Cancel)
-            if w.quit { return }
         } else {
             cancel(mut w)
         }
@@ -142,16 +139,14 @@ pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, e
     let tap_up = take_held_field_tap_up(mut w, ev)
     if tap_up is .Focus {
         let down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, ..ev }
-        let _ = ui.engine.dispatch_host_event(down, mut w, mut app)
-        if !w.quit {
-            let _ = ui.engine.dispatch_host_event(ev, mut w, mut app)
-        }
+        ui.engine.dispatch_host_event(down, mut w, mut app)
+        ui.engine.dispatch_host_event(ev, mut w, mut app)
         return
     }
     let blur_tap = (tap_up is .Pass) && should_blur_on_tap_up(w, ev)
-    let _ = ui.engine.dispatch_host_event(ev, mut w, mut app)
+    ui.engine.dispatch_host_event(ev, mut w, mut app)
     if blur_tap || (tap_up is .Cancel) { clear_held_touch(mut w) }
-    if blur_tap && !w.quit {
+    if blur_tap {
         w.input(mut app, .Focus { id: ui.Id.none() })
     }
 }
@@ -191,40 +186,6 @@ priv fn select_utf16<Msg>(mut w: ui.Scene<Msg>, anchor_u16: i32, caret_u16: i32)
     let clamped = ui.engine.clamp_field_selection(w, f.id, raw)
     if ui.engine.sync_field_eph(mut w, f.id, clamped) {
         w.pending = w.pending.join(.Paint)
-    }
-}
-
-priv fn push_editor<Msg>(w: ui.Scene<Msg>, handle: u64) needs { ui.WindowHost } {
-    let .Some((f, at, len)) = editor(w) else { return }
-    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
-    let sel = ui.engine.input_selection(w, f.id, f)
-    let lo_byte = std.num.min<u64>(sel.anchor, sel.caret)
-    let hi_byte = std.num.max<u64>(sel.anchor, sel.caret)
-    let u16_lo = ui.edit_utf16(bytes, at.to_u64(), len.to_u64(), lo_byte)
-    let u16_hi = if lo_byte == hi_byte { u16_lo } else { ui.edit_utf16(bytes, at.to_u64(), len.to_u64(), hi_byte) }
-    let node: [ui.engine.A11yNode; 1] = [ui.engine.A11yNode {
-        id: f.id.bits, parent: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0
-        label_at: 0, label_len: 0, value_at: at, value_len: len
-        pos_in_set: u16_lo, set_size: u16_hi
-        role: ui.engine.Role.TextField.raw(), flags: 0, reserved: 0, pad: 0
-    }]
-    let removed: [u64; 0] = []
-    let _ = ui.WindowHost.a11y_update(handle, node, removed, bytes, f.id.bits, 0)
-}
-
-pub fn visible<Msg>(w: ui.Scene<Msg>, mut nodes: Vec<ui.engine.A11yNode>) {
-    nodes.clear()
-    for i in 0..w.slab.v.decl.len() {
-        let id = w.slab.shown.id[i]
-        if w.a11y.node(id) is .Some(sem) {
-            if sem.label_len > 0 && w.slab.shown.alpha[i] > 0.0 {
-                let r = ui.engine.clip_to(w.slab.shown.clip[i], w.slab.shown.presented[i])
-                if r.w > 0.0 && r.h > 0.0 {
-                    let wire = sem.to_abi(sem.label_at, sem.value_at)
-                    nodes.push(ui.engine.A11yNode { x: r.x, y: r.y, w: r.w, h: r.h, ..wire })
-                }
-            }
-        }
     }
 }
 
@@ -304,7 +265,7 @@ priv fn reveal_focus<Msg>(mut s: Surface<Msg>, pending: Option<ui.authority.Targ
     moved
 }
 
-pub fn Surface.step_hidden<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
+pub fn Surface.step_hidden<A: ?Discard + ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
     let text = ui.engine.HostText { handle }
     let pending = s.window.pending_focus
     if s.window.step_host_text(app, mut s.shell, text) is .Idle { return }
@@ -326,31 +287,19 @@ pub fn Surface.fresh<Msg>(s: Surface<Msg>) -> bool { s.unshown }
 pub fn Surface.repaint<Msg>(mut s: Surface<Msg>, handle: u64, marks: [ui.PaintRect]) -> bool needs { ui.WindowHost } {
     let w = s.window
     if s.unshown || w.staged || !(w.pending is ui.engine.FrameKind.Idle) || w.now_ns <= w.shown_ns { return false }
-    if !ui.engine.encode_marks(mut s.window.slab.v.decl, s.window.slab.shown, marks, mut s.shell.core.fb) { return false }
+    if !ui.engine.encode_marks(mut s.window.slab.v.decl, s.window.slab.shown, marks, mut s.shell.fb) { return false }
     s.window.shown_ns = s.window.now_ns
-    let fb = s.shell.core.fb
+    let fb = s.shell.fb
     let frame_text: [u8] = if fb.text.len() > 0u64 { fb.text.view_of() } else { s.window.slab.v.decl.bytes.view_of() }
     let text_out: [u8] = if s.expanded && s.expanded_text.len() > 0u64 { s.expanded_text.view_of() } else { frame_text }
     let runs_out: [ui.engine.TextRun] = if s.expanded { s.expanded_runs.view_of() } else { fb.runs.view_of() }
-    let _ = ui.WindowHost.present_frame(handle, fb.quads.view_of(), fb.tris.view_of(), fb.icons.view_of(),
-        runs_out, text_out, fb.strokes.view_of(), fb.images.view_of(), fb.clips.view_of(), 0, 0)
+    let _ = ui.WindowHost.present_frame(handle, fb.quads.view_of(), runs_out, text_out, fb.images.view_of(), fb.clips.view_of(), 0)
     true
 }
 
 priv fn finish_frame<Msg>(mut s: Surface<Msg>, handle: u64, max_run_dp: f32, max_runs: u64) needs { ui.WindowHost } {
-    if s.platform_semantics {
-        visible(s.window, mut s.shell.a11y_nodes)
-        s.shell.a11y_removed.clear()
-        let cur_focus = s.window.eph.focus
-        let focus_changed = cur_focus != s.last_a11y_focus
-        if ui.WindowHost.a11y_update(handle, s.shell.a11y_nodes.view_of(), s.shell.a11y_removed.view_of(),
-            s.window.a11y.curr.bytes.view_of(), cur_focus.bits, ui.engine.shell_flag(focus_changed)) == 1u64 {
-            s.last_a11y_focus = cur_focus
-        }
-        push_editor(s.window, handle)
-    }
-    s.shell.core.sync_moving_run_loose(s.window.wants_frame_now())
-    let fb = s.shell.core.fb
+    s.shell.sync_moving_run_loose(s.window.wants_frame_now())
+    let fb = s.shell.fb
     let frame_text: [u8] = if fb.text.len() > 0u64 { fb.text.view_of() } else { s.window.slab.v.decl.bytes.view_of() }
     let use_expanded = std.f32.is_finite(max_run_dp) && max_run_dp > 0.0
         && provide { ui.engine.HostTextProbe.Live } { ui.engine.expand_frame_runs_with(
@@ -367,10 +316,9 @@ priv fn finish_frame<Msg>(mut s: Surface<Msg>, handle: u64, max_run_dp: f32, max
     s.expanded = use_expanded
     let text_out: [u8] = if use_expanded && s.expanded_text.len() > 0u64 { s.expanded_text.view_of() } else { frame_text }
     let runs_out: [ui.engine.TextRun] = if use_expanded { s.expanded_runs.view_of() } else { fb.runs.view_of() }
-    let _ = ui.WindowHost.present_frame(handle, fb.quads.view_of(), fb.tris.view_of(), fb.icons.view_of(),
-        runs_out, text_out, fb.strokes.view_of(), fb.images.view_of(),
-        fb.clips.view_of(), 0, 0)
-    s.shell.core.restore_auto_loose()
+    let _ = ui.WindowHost.present_frame(handle, fb.quads.view_of(), runs_out, text_out, fb.images.view_of(),
+        fb.clips.view_of(), 0)
+    s.shell.restore_auto_loose()
 }
 
 pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) -> u32 requires editor_bytes <= 0xFFFFFF {

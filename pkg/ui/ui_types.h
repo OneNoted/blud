@@ -110,39 +110,6 @@ typedef __n128 blood_u32x4;
 #error "blood_u32x4 requires Clang, GCC, or MSVC ARM64 vector ABI support"
 #endif
 #endif
-typedef struct StrokeInst {
-    blood_f32x4 ctrl;
-    blood_f32x4 end_w;
-    blood_f16x4 arc;
-    blood_f16x4 ink;
-    blood_u32x4 meta;
-} StrokeInst;
-_Static_assert(sizeof(StrokeInst) == 64, "StrokeInst: size");
-_Static_assert(_Alignof(StrokeInst) == 16, "StrokeInst: align");
-_Static_assert(offsetof(StrokeInst, ctrl) == 0, "StrokeInst.ctrl: offset");
-_Static_assert(offsetof(StrokeInst, end_w) == 16, "StrokeInst.end_w: offset");
-_Static_assert(offsetof(StrokeInst, arc) == 32, "StrokeInst.arc: offset");
-_Static_assert(offsetof(StrokeInst, ink) == 40, "StrokeInst.ink: offset");
-_Static_assert(offsetof(StrokeInst, meta) == 48, "StrokeInst.meta: offset");
-
-typedef struct TriInst {
-    blood_f32x2 a;
-    blood_f32x2 b;
-    blood_f32x2 c;
-    blood_f16x4 ink_a;
-    blood_f16x4 ink_b;
-    blood_f16x4 ink_c;
-    blood_u32x4 meta;
-} TriInst;
-_Static_assert(sizeof(TriInst) == 64, "TriInst: size");
-_Static_assert(_Alignof(TriInst) == 16, "TriInst: align");
-_Static_assert(offsetof(TriInst, a) == 0, "TriInst.a: offset");
-_Static_assert(offsetof(TriInst, b) == 8, "TriInst.b: offset");
-_Static_assert(offsetof(TriInst, c) == 16, "TriInst.c: offset");
-_Static_assert(offsetof(TriInst, ink_a) == 24, "TriInst.ink_a: offset");
-_Static_assert(offsetof(TriInst, ink_b) == 32, "TriInst.ink_b: offset");
-_Static_assert(offsetof(TriInst, ink_c) == 40, "TriInst.ink_c: offset");
-_Static_assert(offsetof(TriInst, meta) == 48, "TriInst.meta: offset");
 
 typedef struct ImageInst {
     blood_f32x4 rect;
@@ -188,27 +155,6 @@ _Static_assert(offsetof(TextRun, shift) == 48, "TextRun.shift: offset");
 _Static_assert(offsetof(TextRun, loose) == 56, "TextRun.loose: offset");
 _Static_assert(offsetof(TextRun, fade_y) == 60, "TextRun.fade_y: offset");
 
-typedef struct IconRun {
-    blood_f32x4 rect;
-    blood_f32x4 clip;
-    uint32_t byte_off;
-    uint32_t byte_len;
-    uint16_t size_milli;
-    uint8_t kind;
-    uint8_t weight;
-    uint8_t rgba[4];
-} IconRun;
-_Static_assert(sizeof(IconRun) == 48, "IconRun: size");
-_Static_assert(_Alignof(IconRun) == 16, "IconRun: align");
-_Static_assert(offsetof(IconRun, rect) == 0, "IconRun.rect: offset");
-_Static_assert(offsetof(IconRun, clip) == 16, "IconRun.clip: offset");
-_Static_assert(offsetof(IconRun, byte_off) == 32, "IconRun.byte_off: offset");
-_Static_assert(offsetof(IconRun, byte_len) == 36, "IconRun.byte_len: offset");
-_Static_assert(offsetof(IconRun, size_milli) == 40, "IconRun.size_milli: offset");
-_Static_assert(offsetof(IconRun, kind) == 42, "IconRun.kind: offset");
-_Static_assert(offsetof(IconRun, weight) == 43, "IconRun.weight: offset");
-_Static_assert(offsetof(IconRun, rgba) == 44, "IconRun.rgba: offset");
-
 typedef struct HostEvent {
     uint32_t kind;
     uint32_t mods;
@@ -235,25 +181,6 @@ _Static_assert(offsetof(FrameUniforms, viewport_pt) == 0, "FrameUniforms.viewpor
 _Static_assert(offsetof(FrameUniforms, scale) == 8, "FrameUniforms.scale: offset");
 _Static_assert(offsetof(FrameUniforms, frame_ix) == 12, "FrameUniforms.frame_ix: offset");
 
-typedef struct FrostUniforms {
-    blood_f32x4 rect;
-    blood_f32x2 viewport_pt;
-    float radius;
-    float alpha;
-    float scale;
-    uint32_t squircle;
-    blood_f32x2 pad;
-} FrostUniforms;
-_Static_assert(sizeof(FrostUniforms) == 48, "FrostUniforms: size");
-_Static_assert(_Alignof(FrostUniforms) == 16, "FrostUniforms: align");
-_Static_assert(offsetof(FrostUniforms, rect) == 0, "FrostUniforms.rect: offset");
-_Static_assert(offsetof(FrostUniforms, viewport_pt) == 16, "FrostUniforms.viewport_pt: offset");
-_Static_assert(offsetof(FrostUniforms, radius) == 24, "FrostUniforms.radius: offset");
-_Static_assert(offsetof(FrostUniforms, alpha) == 28, "FrostUniforms.alpha: offset");
-_Static_assert(offsetof(FrostUniforms, scale) == 32, "FrostUniforms.scale: offset");
-_Static_assert(offsetof(FrostUniforms, squircle) == 36, "FrostUniforms.squircle: offset");
-_Static_assert(offsetof(FrostUniforms, pad) == 40, "FrostUniforms.pad: offset");
-
 typedef struct ClipRect {
     blood_f32x4 rect;
     blood_f32x4 radii;
@@ -272,25 +199,6 @@ typedef uint32_t GlassAppearance;
 enum { GlassAppearance_Dark = 0, GlassAppearance_Light = 1 };
 _Static_assert(sizeof(GlassAppearance) == 4, "GlassAppearance: size");
 _Static_assert(_Alignof(GlassAppearance) == 4, "GlassAppearance: align");
-
-typedef struct GlassKnobs {
-    float glass_opacity;
-    float frost_opacity;
-    float tint_alpha;
-    float corner_radius;
-    uint32_t tint_rgb;
-    GlassStyle style;
-    GlassAppearance appearance;
-} GlassKnobs;
-_Static_assert(sizeof(GlassKnobs) == 28, "GlassKnobs: size");
-_Static_assert(_Alignof(GlassKnobs) == 4, "GlassKnobs: align");
-_Static_assert(offsetof(GlassKnobs, glass_opacity) == 0, "GlassKnobs.glass_opacity: offset");
-_Static_assert(offsetof(GlassKnobs, frost_opacity) == 4, "GlassKnobs.frost_opacity: offset");
-_Static_assert(offsetof(GlassKnobs, tint_alpha) == 8, "GlassKnobs.tint_alpha: offset");
-_Static_assert(offsetof(GlassKnobs, corner_radius) == 12, "GlassKnobs.corner_radius: offset");
-_Static_assert(offsetof(GlassKnobs, tint_rgb) == 16, "GlassKnobs.tint_rgb: offset");
-_Static_assert(offsetof(GlassKnobs, style) == 20, "GlassKnobs.style: offset");
-_Static_assert(offsetof(GlassKnobs, appearance) == 24, "GlassKnobs.appearance: offset");
 
 typedef uint32_t ExternalSource;
 enum { ExternalSource_MetalTexture = 0, ExternalSource_PixelBuffer = 1, ExternalSource_Surface = 2 };

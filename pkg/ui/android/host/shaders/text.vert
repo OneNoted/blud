@@ -19,8 +19,6 @@ layout(location = 2) flat out vec4 v_color;
 layout(location = 3) flat out vec4 v_clip;
 layout(location = 4) flat out vec4 v_clip_radii;
 layout(location = 5) flat out vec3 v_fade;
-
-// Bits 0..1 of pc.flags encode swapchain preTransform rotation (0/90/180/270 deg CW).
 const uint PC_ROT_MASK = 3u;
 
 const vec2 k_corners[6] = vec2[6](
@@ -49,8 +47,6 @@ void main() {
     vec2 pt = in_rect.xy + in_rect.zw * corner;
     v_pt = pt;
     v_uv = mix(in_uv.xy, in_uv.zw, corner);
-
-    // Vulkan NDC has top-left (-1, -1) and bottom-right (+1, +1), matching logical dp.
     vec2 ndc = (pt / pc.viewport_dp) * 2.0 - 1.0;
     uint rot = pc.flags & PC_ROT_MASK;
     if (rot == 1u) {

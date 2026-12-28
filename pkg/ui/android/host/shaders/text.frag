@@ -17,9 +17,6 @@ layout(set = 0, binding = 0) uniform sampler2D u_atlas;
 layout(set = 0, binding = 1) uniform sampler2D u_color;
 
 layout(location = 0) out vec4 out_color;
-
-// Exact 4-corner CSG intersection clip coverage in [0, 1], matching quad.frag and
-// pkg/ui/linux/shaders.wgsl.inc.
 float clip_coverage(vec4 c, vec4 cr, vec2 pt, float aa) {
     if (all(equal(c, vec4(0.0)))) {
         return 1.0;

@@ -10,7 +10,6 @@
 #ifndef UI_NO_CLIP
 #define UI_NO_CLIP 0xFFFFFFFFu
 #endif
-#define UI_STROKE_OVERLAY 4u
 #ifndef UI_FLAG_OVERLAY
 #define UI_FLAG_OVERLAY 4u
 #endif
@@ -26,27 +25,6 @@
 #ifndef UI_MAX_DRAW_BAND
 #define UI_MAX_DRAW_BAND 255u
 #endif
-#ifndef UI_TRI_BAND_SHIFT
-#define UI_TRI_BAND_SHIFT 8u
-#endif
-#ifndef UI_TRI_BAND_MASK
-#define UI_TRI_BAND_MASK 0xFF00u
-#endif
-#ifndef UI_STROKE_BAND_SHIFT
-#define UI_STROKE_BAND_SHIFT 8u
-#endif
-#ifndef UI_STROKE_BAND_MASK
-#define UI_STROKE_BAND_MASK 0xFF00u
-#endif
-#ifndef UI_FLAG_OVERLAY_BAND_SHIFT
-#define UI_FLAG_OVERLAY_BAND_SHIFT 8u
-#endif
-#ifndef UI_FLAG_OVERLAY_BAND_MASK
-#define UI_FLAG_OVERLAY_BAND_MASK 0xFF00u
-#endif
-#ifndef UI_MAX_OVERLAY_BAND
-#define UI_MAX_OVERLAY_BAND 255u
-#endif
 #ifndef UI_RUN_TRIM_CAP
 #define UI_RUN_TRIM_CAP 0x04u
 #endif
@@ -55,24 +33,6 @@
 #endif
 #ifndef UI_RUN_CLIP_INDEX
 #define UI_RUN_CLIP_INDEX 0x40u
-#endif
-#ifndef UI_ICON_CLIP_INDEX
-#define UI_ICON_CLIP_INDEX 0x40u
-#endif
-#ifndef UI_ICON_KIND_MASK
-#define UI_ICON_KIND_MASK 0x03u
-#endif
-#ifndef UI_ICON_BAND_LO_SHIFT
-#define UI_ICON_BAND_LO_SHIFT 2u
-#endif
-#ifndef UI_ICON_BAND_LO_MASK
-#define UI_ICON_BAND_LO_MASK 0x3Cu
-#endif
-#ifndef UI_ICON_WEIGHT_MASK
-#define UI_ICON_WEIGHT_MASK 0x07u
-#endif
-#ifndef UI_ICON_BAND_HI_MASK
-#define UI_ICON_BAND_HI_MASK 0xF0u
 #endif
 #ifndef UI_BAND_MASK_WORDS
 #define UI_BAND_MASK_WORDS 8u
@@ -99,20 +59,6 @@ static inline uint32_t ui_run_band(const TextRun *tr) {
     uint32_t lane1 = 0u;
     memcpy(&lane1, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(lane1));
     return lane1 & UI_MAX_DRAW_BAND;
-}
-
-static inline uint32_t ui_icon_band(const IconRun *ic) {
-    if (!ic) return 0u;
-    return (uint32_t)(ic->weight & UI_ICON_BAND_HI_MASK)
-        | (((uint32_t)(ic->kind & UI_ICON_BAND_LO_MASK)) >> UI_ICON_BAND_LO_SHIFT);
-}
-
-static inline uint32_t ui_tri_band(const TriInst *t) {
-    return t ? ((t->meta[1] >> UI_TRI_BAND_SHIFT) & UI_MAX_DRAW_BAND) : 0u;
-}
-
-static inline uint32_t ui_stroke_band(const StrokeInst *s) {
-    return s ? ((s->meta[2] >> UI_STROKE_BAND_SHIFT) & UI_MAX_DRAW_BAND) : 0u;
 }
 
 static inline void ui_band_mask_set(uint32_t mask[8], uint32_t b) {
@@ -251,10 +197,6 @@ UI_DEFINE_PARTITION_BANDED(ui_partition_quads_banded, QuadInst,
     (it->flags & UI_FLAG_OVERLAY) != 0u, inst_clip_ok(it->flags, fb_cn), ui_draw_band(it->flags))
 UI_DEFINE_PARTITION_BANDED(ui_partition_images_banded, ImageInst,
     (it->flags & UI_FLAG_OVERLAY) != 0u, inst_clip_ok(it->flags, fb_cn), ui_draw_band(it->flags))
-UI_DEFINE_PARTITION_BANDED(ui_partition_tris_banded, TriInst,
-    (it->meta[1] & UI_FLAG_OVERLAY) != 0u, clip_ok(it->meta[0], fb_cn), ui_tri_band(it))
-UI_DEFINE_PARTITION_BANDED(ui_partition_strokes_banded, StrokeInst,
-    (it->meta[2] & UI_STROKE_OVERLAY) != 0u, clip_ok(it->meta[0], fb_cn), ui_stroke_band(it))
 
 #undef UI_DEFINE_PARTITION_BANDED
 
@@ -267,18 +209,6 @@ static inline uint32_t ui_quad_band_end(const QuadInst *quads, uint32_t start, u
 static inline uint32_t ui_image_band_end(const ImageInst *imgs, uint32_t start, uint32_t end, uint32_t band) {
     uint32_t i = start;
     while (i < end && ui_draw_band(imgs[i].flags) == band) i++;
-    return i;
-}
-
-static inline uint32_t ui_tri_band_end(const TriInst *tris, uint32_t start, uint32_t end, uint32_t band) {
-    uint32_t i = start;
-    while (i < end && ui_tri_band(&tris[i]) == band) i++;
-    return i;
-}
-
-static inline uint32_t ui_stroke_band_end(const StrokeInst *strokes, uint32_t start, uint32_t end, uint32_t band) {
-    uint32_t i = start;
-    while (i < end && ui_stroke_band(&strokes[i]) == band) i++;
     return i;
 }
 
@@ -341,28 +271,6 @@ static inline ClipRect ui_clip_intersect_aabb(ClipRect parent, float x, float y,
     float bl = ui_clip_corner_eff(r3, dl, db);
     out.radii = (blood_f32x4){ tl, tr, br, bl };
     return out;
-}
-
-static inline bool strokes_direct(
-    const StrokeInst *strokes, uint32_t sn, uint64_t stroke_count, uint32_t cap, uint32_t fb_cn,
-    uint32_t *base_n
-) {
-    bool seen_ov = false;
-    uint32_t base = 0;
-    for (uint32_t i = 0; i < sn; i++) {
-        uint32_t cix = strokes[i].meta[0];
-        if (cix != UI_NO_CLIP && cix >= fb_cn) return false;
-        if ((strokes[i].meta[2] & UI_STROKE_OVERLAY) != 0u) {
-            seen_ov = true;
-        } else if (seen_ov) {
-            return false;
-        } else {
-            base++;
-        }
-    }
-    if (seen_ov && stroke_count > cap) return false;
-    *base_n = base;
-    return true;
 }
 
 static inline float ui_run_scale(const TextRun *tr) {

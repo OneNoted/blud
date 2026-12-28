@@ -21,33 +21,6 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #endif
 #include "../ui_host_abi.h"
 
-#if defined(__has_include)
-#if __has_include(<wayland-client.h>) && __has_include(<xcb/xcb.h>) &&        __has_include(<xkbcommon/xkbcommon.h>) && __has_include(<xkbcommon/xkbcommon-keysyms.h>)
-#    define UI_LINUX_HAS_SHELL 1
-#  endif
-#  if defined(UI_LINUX_HAS_SHELL) && __has_include(<wayland-util.h>)
-#    define UI_LINUX_HAS_WAYLAND_PROTO 1
-#  endif
-#  if !defined(UI_LINUX_HAS_WGPU) && __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
-#    define UI_LINUX_HAS_WGPU 1
-#  endif
-#if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) &&        __has_include(<hb.h>) && __has_include(<hb-ft.h>)
-#    define UI_LINUX_HAS_TEXT 1
-#  endif
-#endif
-#ifndef UI_LINUX_HAS_SHELL
-#  define UI_LINUX_HAS_SHELL 0
-#endif
-#ifndef UI_LINUX_HAS_WAYLAND_PROTO
-#  define UI_LINUX_HAS_WAYLAND_PROTO 0
-#endif
-#ifndef UI_LINUX_HAS_WGPU
-#  define UI_LINUX_HAS_WGPU 0
-#endif
-#ifndef UI_LINUX_HAS_TEXT
-#  define UI_LINUX_HAS_TEXT 0
-#endif
-
 #if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
 #  define UI_LINUX_DEP_LIB(lib) \
      __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
@@ -58,32 +31,6 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len);
-uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind);
-uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible);
-uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
-uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap);
-uint64_t blood_linux_present(
-    uint64_t host,
-    const QuadInst *quads, uint64_t quad_count,
-    const TextRun *runs, uint64_t run_count,
-    const uint8_t *text_bytes, uint64_t text_len,
-    const StrokeInst *strokes, uint64_t stroke_count,
-    const ImageInst *images, uint64_t image_count,
-    const ClipRect *clips, uint64_t clip_count,
-    uint64_t flags,
-    uint64_t sidebar_w_milli
-);
-uint64_t blood_linux_close(uint64_t host);
-uint64_t blood_linux_toggle_fullscreen(uint64_t host);
-uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight);
-uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h);
-uint64_t blood_linux_image_release(uint64_t host, uint64_t image);
-uint64_t blood_linux_screenshot(uint64_t host, const uint8_t *path, uint64_t path_len);
-uint64_t blood_linux_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap);
-uint64_t blood_linux_display_at_pointer(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap);
-uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap);
 
 #define UI_FACE_MONO         4u
 #define UI_FACE_LIGHT        5u
@@ -139,7 +86,6 @@ uint32_t       ui_text_place(UiText *t, const UiLaidGlyph *laid, uint32_t count,
 uint32_t       ui_text_epoch(const UiText *t);
 uint32_t       ui_text_fonts(const UiText *t);
 float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
-uint32_t       ui_text_cells(const uint8_t *text, uint32_t len);
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
 
 typedef enum { UI_SURFACE_HEADLESS = 0, UI_SURFACE_WAYLAND = 1, UI_SURFACE_XCB = 2 } UiSurfaceKind;
@@ -151,38 +97,18 @@ typedef struct {
 } UiSurface;
 
 typedef struct UiGpu UiGpu;
-typedef void (*UiLinuxPostPass)(void *ctx, void *device, void *encoder, void *target,
-                                uint32_t width, uint32_t height);
-bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx);
-uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 uint32_t ui_gpu_max_dim(const UiGpu *g);
-void     ui_gpu_enable_transparency(UiGpu *g);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
-void     ui_gpu_retire_swapchain(UiGpu *g);
-uint64_t ui_gpu_render(
-    UiGpu *g,
-    const QuadInst *quads, uint32_t quad_count,
-    const TextRun *runs, uint32_t run_count,
-    const uint8_t *text_bytes, uint64_t text_len,
-    const StrokeInst *strokes, uint32_t stroke_count,
-    const ImageInst *images, uint32_t image_count,
-    const ClipRect *clips, uint32_t clip_count,
-    float sidebar_w_pt
-);
 uint64_t ui_gpu_render_scene(
     UiGpu *g,
-    const TriInst *tris, uint32_t tri_count,
     const QuadInst *quads, uint32_t quad_count,
     const TextRun *runs, uint32_t run_count,
     const uint8_t *text_bytes, uint64_t text_len,
-    const StrokeInst *strokes, uint32_t stroke_count,
     const ImageInst *images, uint32_t image_count,
-    const ClipRect *clips, uint32_t clip_count,
-    float sidebar_w_pt
+    const ClipRect *clips, uint32_t clip_count
 );
-void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);

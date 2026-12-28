@@ -1214,30 +1214,12 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     return written;
 }
 
-BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(
-    uint64_t host,
-    DisplayMetrics *out_ptr,
-    uint64_t out_len) {
+BLOOD_ANDROID_EXPORT float blood_ui_scale(uint64_t host) {
     BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
-    if (s == NULL) return 0uLL;
-    uint64_t written = 0uLL;
-    if (out_ptr != NULL && out_len >= 1uLL && s->configured &&
-        !s->stopped && !s->trapped && isfinite(s->scale) && s->scale > 0.0f) {
-        float w_dp = (float)s->width_px / s->scale;
-        float h_dp = (float)s->height_px / s->scale;
-        if (isfinite(w_dp) && isfinite(h_dp) && w_dp > 0.0f && h_dp > 0.0f) {
-            DisplayMetrics dm;
-            memset(&dm, 0, sizeof(dm));
-            dm.frame = (blood_f32x4){ 0.0f, 0.0f, w_dp, h_dp };
-            dm.visible = dm.frame;
-            dm.scale = s->scale;
-            dm.flags = UI_DISPLAY_IS_PRIMARY | UI_DISPLAY_TOP_LEFT_ORIGIN;
-            memcpy(out_ptr, &dm, sizeof(dm));
-            written = 1uLL;
-        }
-    }
+    if (s == NULL) return 0.0f;
+    float scale = s->configured && !s->stopped && !s->trapped && isfinite(s->scale) && s->scale > 0.0f ? s->scale : 0.0f;
     (void)blood_android_unpin(s);
-    return written;
+    return scale;
 }
 
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
@@ -1249,38 +1231,28 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
     uint64_t host,
     const QuadInst *quads_ptr,
     uint64_t quads_len,
-    const TriInst *tris_ptr,
-    uint64_t tris_len,
-    const IconRun *icons_ptr,
-    uint64_t icons_len,
     const TextRun *runs_ptr,
     uint64_t runs_len,
     const uint8_t *text_bytes_ptr,
     uint64_t text_bytes_len,
-    const StrokeInst *strokes_ptr,
-    uint64_t strokes_len,
     const ImageInst *images_ptr,
     uint64_t images_len,
     const ClipRect *clips_ptr,
     uint64_t clips_len,
-    uint64_t flags,
-    uint64_t sidebar_w_milli) {
+    uint64_t flags) {
     BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
     if (s == NULL) return 0uLL;
     uint64_t us = 0uLL;
     const uint64_t known_flags =
         1uLL | 6uLL | (uint64_t)UI_PRESENT_OFFSCREEN | (uint64_t)UI_PRESENT_SYNC_TX;
-    if ((flags & ~known_flags) != 0uLL || sidebar_w_milli != 0uLL) goto done;
-    if ((quads_len | tris_len | icons_len | runs_len | strokes_len | images_len | clips_len) >
+    if ((flags & ~known_flags) != 0uLL) goto done;
+    if ((quads_len | runs_len | images_len | clips_len) >
         UINT32_MAX) {
         goto done;
     }
     if ((quads_len > 0uLL && quads_ptr == NULL) ||
-        (tris_len > 0uLL && tris_ptr == NULL) ||
-        (icons_len > 0uLL && icons_ptr == NULL) ||
         (runs_len > 0uLL && runs_ptr == NULL) ||
         (text_bytes_len > 0uLL && text_bytes_ptr == NULL) ||
-        (strokes_len > 0uLL && strokes_ptr == NULL) ||
         (images_len > 0uLL && images_ptr == NULL) ||
         (clips_len > 0uLL && clips_ptr == NULL)) {
         goto done;
@@ -1318,16 +1290,10 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
         r,
         quads_ptr,
         (uint32_t)quads_len,
-        tris_ptr,
-        (uint32_t)tris_len,
-        icons_ptr,
-        (uint32_t)icons_len,
         runs_ptr,
         (uint32_t)runs_len,
         text_bytes_ptr,
         text_bytes_len,
-        strokes_ptr,
-        (uint32_t)strokes_len,
         images_ptr,
         (uint32_t)images_len,
         clips_ptr,

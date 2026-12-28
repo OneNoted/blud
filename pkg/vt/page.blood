@@ -91,7 +91,6 @@ pub struct Page {
     pub graphemes: GraphemePool,
     pub links: LinkPool,
     pub epoch: u64,
-    pub storage: PageStorage,
     priv meta_matches_cells: bool,
     priv live_used_trusted: bool,
 }
@@ -108,7 +107,6 @@ pub fn Page.new(rows_cap: u64) -> Page {
         graphemes: GraphemePool.new(),
         links: LinkPool.new(),
         epoch: 1u64,
-        storage: .Live,
         meta_matches_cells: true,
         live_used_trusted: true,
     }
@@ -126,15 +124,9 @@ pub fn Page.empty() -> Page {
         graphemes: GraphemePool.new(),
         links: LinkPool.new(),
         epoch: 1u64,
-        storage: .Live,
         meta_matches_cells: true,
         live_used_trusted: true,
     }
-}
-
-@inline(always)
-pub fn Page.is_cold(p: Page) -> bool {
-    p.storage is .Cold(_)
 }
 
 @inline(always)
@@ -419,12 +411,10 @@ pub fn Page.reset(mut p: Page) {
     p.styles.clear()
     p.graphemes.clear()
     p.links.clear()
-    p.storage = .Live
     p.epoch = bump_epoch(p.epoch)
 }
 
 pub fn Page.reset_for_cap(mut p: Page, rows_cap: u64) {
-    p.storage = .Live
     let re_cells: bool = false
     if p.cells.len() != PAGE_CELLS {
         p.cells = std.buf.filled<u64>(PAGE_CELLS, 0u64)
@@ -446,7 +436,6 @@ pub fn Page.reset_for_cap(mut p: Page, rows_cap: u64) {
 }
 
 priv fn Page.reset_for_foreign_reuse(mut p: Page, rows_cap: u64) {
-    p.storage = .Live
     p.row_slots = std.buf.new<u16>()
     if p.meta.len() != rows_cap {
         p.meta = std.buf.new<RowMeta>()
@@ -626,8 +615,6 @@ pub struct PageList {
     pub total_rows: u64,
     pub next_row_id: u64,
     pub row_id_stride: u64,
-    pub cold_count: u64,
-    pub decode_failures: u64,
     pub has_permuted: bool,
     pub deferred_scroll: u64,
     pub defer_top: u64,
@@ -684,8 +671,6 @@ pub fn PageList.new(
         total_rows: 0u64,
         next_row_id: initial_row_id,
         row_id_stride: 2u64,
-        cold_count: 0u64,
-        decode_failures: 0u64,
         has_permuted: false,
         deferred_scroll: 0u64,
         defer_top: 0u64,
@@ -875,9 +860,6 @@ priv fn PageList.acquire_page(mut pl: PageList) -> u64 {
         pl.head_skip = 0u64
         pl.total_rows -= dropped
         evicted = dropped
-        if pl.pages[old_idx].is_cold() && pl.cold_count > 0u64 {
-            pl.cold_count -= 1u64
-        }
         pl.pages[old_idx].reset_for_cap(pl.rows_cap)
         old_id
     }
@@ -1005,38 +987,8 @@ pub fn PageList.append_blank_row(mut pl: PageList, fill_raw: u64) -> u64 {
     evicted
 }
 
-priv fn page_list_is_row_cold(pl: PageList, abs_row: u64) -> bool {
-    if pl.cold_count == 0u64 {
-        return false
-    }
-    let loc: RowLoc = pl.locate(abs_row)
-    pl.pages[loc.page_id.to_u64()].is_cold()
-}
-
-priv fn page_list_ensure_row_live(mut pl: PageList, abs_row: u64) {
-    if pl.cold_count == 0u64 {
-        return
-    }
-    let loc: RowLoc = pl.locate(abs_row)
-    let pid: u64 = loc.page_id.to_u64()
-    if pl.pages[pid].is_cold() {
-        pl.materialize_page(pid)
-    }
-}
-
 priv fn page_list_retire_to_free(mut pl: PageList, page_id: u32) {
-    let idx: u64 = page_id.to_u64()
-    if pl.pages[idx].is_cold() {
-        pl.pages[idx].storage = .Live
-        pl.pages[idx].start_row = 0u64
-        pl.pages[idx].row_count = 0u64
-        pl.pages[idx].epoch = bump_epoch(pl.pages[idx].epoch)
-        if pl.cold_count > 0u64 {
-            pl.cold_count -= 1u64
-        }
-    } else {
-        pl.pages[idx].links.clear()
-    }
+    pl.pages[page_id.to_u64()].links.clear()
     pl.free.push(page_id)
 }
 
@@ -1120,9 +1072,6 @@ priv fn page_list_drop_newest(mut pl: PageList, keep_rows: u64) {
     }
     if rem > 0u64 && pl.ring_count > 0u64 {
         let tid: u64 = pl.ring[(pl.ring_head + pl.ring_count - 1u64) & pl.ring_mask].to_u64()
-        if pl.pages[tid].is_cold() {
-            pl.materialize_page(tid)
-        }
         let old_rc: u64 = pl.pages[tid].row_count
         let new_rc: u64 = if rem >= old_rc { 0u64 } else { old_rc - rem }
         page_list_unbind_rows(mut pl, tid, new_rc, old_rc)
@@ -1263,15 +1212,7 @@ pub fn copy_row_between(
     let dl: RowLoc = dst.locate(dst_abs)
     let sp: u64 = sl.page_id.to_u64()
     let dp: u64 = dl.page_id.to_u64()
-    if dst.cold_count > 0u64 && dst.pages[dp].is_cold() {
-        dst.materialize_page(dp)
-    }
-    if src.cold_count > 0u64 && src.pages[sp].is_cold() {
-        let tmp: Page = cm_decode_page_or_blank(src.pages[sp], src.rows_cap, src.cols)
-        copy_row_from_page(mut dst, dl, tmp, sl, copy_cols, fill_raw, bump_gen)
-    } else {
-        copy_row_from_page(mut dst, dl, src.pages[sp], sl, copy_cols, fill_raw, bump_gen)
-    }
+    copy_row_from_page(mut dst, dl, src.pages[sp], sl, copy_cols, fill_raw, bump_gen)
 }
 
 pub fn PageList.copy_row_within(mut pl: PageList, dst_abs: u64, src_abs: u64) {
@@ -1280,10 +1221,6 @@ pub fn PageList.copy_row_within(mut pl: PageList, dst_abs: u64, src_abs: u64) {
     let dl: RowLoc = pl.locate(dst_abs)
     let sp: u64 = sl.page_id.to_u64()
     let dp: u64 = dl.page_id.to_u64()
-    if pl.cold_count > 0u64 {
-        if pl.pages[sp].is_cold() { pl.materialize_page(sp) }
-        if pl.pages[dp].is_cold() { pl.materialize_page(dp) }
-    }
     let cols: u64 = pl.cols
     let s_off: u64 = sl.cell_off
     let d_off: u64 = dl.cell_off
