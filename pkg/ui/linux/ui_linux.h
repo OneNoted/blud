@@ -114,7 +114,8 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 uint32_t ui_gpu_picture(UiGpu *g, uint32_t id, const QuadInst *quads, uint32_t quad_count, const TextRun *runs, uint32_t run_count, const uint8_t *bytes, uint64_t byte_len);
 UiText  *ui_gpu_text(UiGpu *g);
-bool     ui_gpu_save_png(UiGpu *g, const char *path);
+bool     ui_gpu_save_png(UiGpu *g, const char *path, const uint32_t cut[4]);
+bool     ui_gpu_aside(UiGpu *g, bool on);
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
 void     ui_gpu_destroy(UiGpu *g);
 

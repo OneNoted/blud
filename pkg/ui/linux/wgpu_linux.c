@@ -1589,7 +1589,19 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     return tight_total;
 }
 
-bool ui_gpu_save_png(UiGpu *g, const char *path) {
+bool ui_gpu_aside(UiGpu *g, bool on) {
+    if (!g || g->headless == on) return false;
+    g->headless = on;
+    if (on) return true;
+    if (g->target_view) wgpuTextureViewRelease(g->target_view);
+    if (g->target_tex) wgpuTextureRelease(g->target_tex);
+    g->target_view = NULL;
+    g->target_tex = NULL;
+    drop_readback_buf(g);
+    return true;
+}
+
+bool ui_gpu_save_png(UiGpu *g, const char *path, const uint32_t cut[4]) {
     if (!g || is_device_lost(g) || !g->headless || !g->target_tex || !path || g->px_w == 0 || g->px_h == 0) return false;
     uint64_t tight_bpr = (uint64_t)g->px_w * 4uLL;
     if ((uint64_t)g->px_h > UINT64_MAX / tight_bpr) return false;
@@ -1623,7 +1635,12 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
             px[i + 3u] = al;
         }
     }
-    bool ok = write_png(path, px, g->px_w, g->px_h);
+    uint32_t x = cut && cut[0] < g->px_w ? cut[0] : 0u, y = cut && cut[1] < g->px_h ? cut[1] : 0u;
+    uint32_t w = cut && cut[2] ? cut[2] : g->px_w, h = cut && cut[3] ? cut[3] : g->px_h;
+    if (w > g->px_w - x) w = g->px_w - x;
+    if (h > g->px_h - y) h = g->px_h - y;
+    for (uint32_t r = 0; r < h; r++) memmove(px + (size_t)r * w * 4u, px + ((size_t)(y + r) * g->px_w + x) * 4u, (size_t)w * 4u);
+    bool ok = write_png(path, px, w, h);
     free(px);
     return ok;
 }

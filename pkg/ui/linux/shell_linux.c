@@ -973,6 +973,14 @@ uint64_t blood_ui_present_frame(
 ) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0;
+    if (s->shoots[0]) {
+        bool aside = ui_gpu_aside(s->gpu, true);
+        bool ok = ui_gpu_render_scene(s->gpu, quads, (uint32_t)quad_count, runs, (uint32_t)run_count, text_bytes, text_len, images, (uint32_t)image_count, clips, (uint32_t)clip_count) != 0u
+            && ui_gpu_save_png(s->gpu, s->shoots, s->shoots_cut);
+        if (aside) ui_gpu_aside(s->gpu, false);
+        s->shoots[0] = '\0';
+        return ok ? 1u : 0u;
+    }
     bool active = (flags & 1uLL) != 0;
     s->calm = active && (flags & UI_PRESENT_CALM) != 0uLL;
     if (s->calm) s->next_tick_ns = mono_ns() + calm_pace(s);
@@ -1022,7 +1030,18 @@ uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_l
     char cpath[4096];
     memcpy(cpath, path, (size_t)path_len);
     cpath[path_len] = '\0';
-    return ui_gpu_save_png(s->gpu, cpath) ? 1u : 0u;
+    return ui_gpu_save_png(s->gpu, cpath, NULL) ? 1u : 0u;
+}
+
+uint64_t blood_ui_shoot(uint64_t host, const uint8_t *path, uint64_t path_len, uint64_t at, uint64_t size) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || !path || path_len == 0 || path_len >= sizeof(s->shoots)) return 0;
+    if (memchr(path, 0, (size_t)path_len) != NULL) return 0;
+    memcpy(s->shoots, path, (size_t)path_len);
+    s->shoots[path_len] = '\0';
+    s->shoots_cut[0] = (uint32_t)(at >> 32); s->shoots_cut[1] = (uint32_t)at;
+    s->shoots_cut[2] = (uint32_t)(size >> 32); s->shoots_cut[3] = (uint32_t)size;
+    return 1;
 }
 
 static void destroy_shell(LinuxShell *s) {

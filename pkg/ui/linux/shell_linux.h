@@ -205,6 +205,8 @@ typedef struct LinuxShell {
     uint32_t  quit_pending_mods;
     uint64_t  quit_pending_ns;
     LinuxPosts posts;
+    char      shoots[4096];
+    uint32_t  shoots_cut[4];
 } LinuxShell;
 
 static inline void ui_linux_scrub(uint8_t *buf, size_t len) {
