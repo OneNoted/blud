@@ -3,7 +3,10 @@ namespace blud.canvas
 const OPEN: ui.motion.Spring = ui.motion.Spring { duration: 0.34, bounce: 0.0 }
 const POP: u64 = 220_000_000
 const FLING: u64 = 620_000_000
-const NOTCH: u64 = 130_000_000
+const NOTCH: ui.motion.Spring = ui.motion.Spring { duration: 0.14, bounce: 0.0 }
+const REST: u64 = 50_000_000
+const CALM: f32 = 260.0
+const QUICK: f32 = 700.0
 
 pub fn soft(now: u64, start: u64, long: u64) -> f32 {
     let left = 1.0 - std.num.min(now.saturating_sub(start).to_f32() / long.to_f32(), 1.0)
@@ -12,13 +15,16 @@ pub fn soft(now: u64, start: u64, long: u64) -> f32 {
 
 priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
-priv fn phase(s: blud.State, m: Motion) -> f32 { if s.scene.world.calm { 1.0 } else { soft(s.scene.now, m.start, m.long) } }
+priv fn phase(s: blud.State, m: Motion) -> f32 { if s.scene.world.calm { 1.0 } else if m.spring is .Some(t) { t.sample(s.scene.now).x } else { soft(s.scene.now, m.start, m.long) } }
 
 pub fn eye(s: blud.State) -> Eye {
     let e = s.desk.board.eye
     let .Some(m) = s.canvas.motion else { return e }
-    m.from.mix(e, phase(s, m))
+    let now = m.from.mix(e, phase(s, m))
+    if m.from.zoom == e.zoom { now.sharp(s.pics.scale) } else { now }
 }
+
+pub fn steady(s: blud.State) -> bool { s.scene.now >= s.canvas.rest && !(s.canvas.motion is .Some(m) && m.from.zoom != s.desk.board.eye.zoom) }
 
 pub fn part(s: blud.State) -> f32 { if s.canvas.full is .Some(u) { ui.clamp01(u.part.sample(s.scene.now).x) } else { 0.0 } }
 
@@ -67,19 +73,43 @@ priv fn go(mut s: blud.State, to: Eye, move before: Vec<Place> = [], long: u64 =
     s.desk.board.eye = to
 }
 
+priv fn Motion.end(m: Motion) -> u64 { if m.spring is .Some(t) { t.end_ns() } else { m.start + m.long } }
+
+priv fn zooming(s: blud.State) -> f32 {
+    let .Some(m) = s.canvas.motion else { return 0.0 }
+    let .Some(t) = m.spring else { return 0.0 }
+    t.sample(s.scene.now).v * (s.desk.board.eye.zoom / m.from.zoom).ln()
+}
+
+priv fn glide(mut s: blud.State, to: Eye, speed: f32) {
+    let from = s.desk.board.eye
+    let far = (to.zoom / from.zoom).ln()
+    s.canvas.motion = .None
+    s.desk.board.eye = to
+    if s.scene.world.calm || far.abs() < 0.0001 { return }
+    let t = ui.motion.Track.rest(0.0)
+    t.start_from(ui.motion.Pose { x: 0.0, v: speed / far }, 1.0, .Spring(NOTCH), s.scene.now, 0.0004)
+    s.canvas.motion = .Some(Motion { start: s.scene.now, spring: .Some(t), from })
+}
+
 pub fn until(s: blud.State) -> u64 {
-    let end = if s.canvas.motion is .Some(m) { m.start + m.long } else { 0 }
+    let end = if s.canvas.motion is .Some(m) { m.end() + REST } else { s.canvas.rest }
     if s.canvas.full is .Some(u) { end = std.num.max(end, u.part.end_ns()) }
     for b in s.canvas.born { end = std.num.max(end, b.1 + POP) }
     end
 }
 
 pub fn tick(mut s: blud.State) -> bool {
-    if s.canvas.motion is .None && s.canvas.full is .None && s.canvas.born.is_empty() { return false }
     let now = s.scene.now
+    if s.canvas.rest != 0 && now >= s.canvas.rest {
+        s.canvas.rest = 0
+        return true
+    }
+    if s.canvas.motion is .None && s.canvas.full is .None && s.canvas.born.is_empty() { return false }
     let turning = s.canvas.full is .Some(u) && !u.still
     if s.canvas.motion is .None && !turning && s.canvas.born.is_empty() { return false }
-    if s.canvas.motion is .Some(m) && (now >= m.start + m.long || s.scene.world.calm) {
+    if s.canvas.motion is .Some(m) && (now >= m.end() || s.scene.world.calm) {
+        if m.from.zoom != s.desk.board.eye.zoom && !s.scene.world.calm { s.canvas.rest = now + REST }
         s.canvas.motion = .None
         s.desk.board.eye = s.desk.board.eye.sharp(s.pics.scale)
     }
@@ -207,23 +237,26 @@ pub fn wheel(mut s: blud.State, event: blud.scene.Event) -> bool {
     }
     if !zoom && !aside && s.canvas.visible.any({ p => p.at.holds(x, y) }) { return false }
     let z = table(s)
-    let (from, want) = (eye(s), s.desk.board.eye)
+    let (from, want, speed) = (eye(s), s.desk.board.eye, zooming(s))
     if !zoom || precise { stop(mut s) }
     let e = s.desk.board.eye
     s.desk.board.back = .None
     if zoom {
         let factor = (0.0 - std.num.clamp(dy, -60.0, 60.0) * (if precise { 0.01 } else { 0.004 })).exp()
-        if precise { s.desk.board.eye = s.desk.board.zoomed(e.zoom * factor, x * z, y * z) } else {
+        if precise {
+            s.desk.board.eye = s.desk.board.zoomed(e.zoom * factor, x * z, y * z)
+            s.canvas.rest = s.scene.now + REST
+        } else {
             let to = want.zoom * factor
             if (to - 1.0).abs() < 0.06 { to = 1.0 }
             s.desk.board.eye = from
-            let goal = s.desk.board.zoomed(to, x * z, y * z)
-            go(mut s, goal, [], NOTCH)
+            glide(mut s, s.desk.board.zoomed(to, x * z, y * z), speed)
         }
     } else {
         let k = 1.0 / e.zoom
         s.desk.board.eye.x += (if aside && dx == 0.0 { dy } else { dx }) * k
         if !aside { s.desk.board.eye.y += dy * k }
+        s.desk.board.eye = s.desk.board.eye.sharp(s.pics.scale)
     }
     if s.desk.board.eye != want {
         s.due.touch(s.now)
@@ -257,23 +290,33 @@ priv fn Drag.speed(d: Drag, now: u64) -> (f32, f32) {
     if took < 0.008 { (0.0, 0.0) } else { ((b.x - a.x) / took, (b.y - a.y) / took) }
 }
 
+priv fn Drag.held(d: Drag, now: u64) -> f32 {
+    if d.alt || d.remove { return 0.0 }
+    let (x, y) = d.speed(now)
+    1.0 - std.num.clamp(((x * x + y * y).sqrt() - CALM) / (QUICK - CALM), 0.0, 1.0)
+}
+
 priv fn drag(mut s: blud.State, x: f32, y: f32, alt: bool) {
     let .Some(d) = s.canvas.drag.clone() else { return }
-    let (dx, dy) = (x - d.x, y - d.y)
+    let k = std.num.max(s.pics.scale, 1.0)
+    let (dx, dy) = (((x - d.x) * k).round() / k, ((y - d.y) * k).round() / k)
     if !d.moved && dx.abs() + dy.abs() < 4.0 { return }
     d.moved = true
     d.remove = x < 0.0 && d.grip == Grip {} && d.crowd.is_empty()
+    d.by_x = dx
+    d.by_y = dy
+    d.alt = alt
+    trail(mut d, s.scene.now, x, y)
     if d.id == 0 {
-        trail(mut d, s.scene.now, x, y)
-        s.desk.board.eye = Eye { x: d.eye.x - dx / d.eye.zoom, y: d.eye.y - dy / d.eye.zoom, ..d.eye }
+        s.desk.board.eye = Eye { x: d.eye.x - dx / d.eye.zoom, y: d.eye.y - dy / d.eye.zoom, ..d.eye }.sharp(k)
         s.desk.board.back = .None
     } else if !d.crowd.is_empty() {
         for p in d.crowd { s.desk.board.put(p.id, blud.world.Spot { x: p.at.x + dx / d.eye.zoom, y: p.at.y + dy / d.eye.zoom, ..p.at }) }
     } else if d.row {
         let a = blud.world.Spot { x: d.eye.x + x / d.eye.zoom - d.old.w * 0.5, y: d.eye.y + (y - 26.0) / d.eye.zoom, ..d.old }
-        d.snap = s.desk.board.pull(Drag { old: a, ..d.clone() }, 0.0, 0.0, alt)
+        d.snap = s.desk.board.pull(Drag { old: a, ..d.clone() }, 0.0, 0.0, d.held(s.scene.now))
     } else {
-        d.snap = s.desk.board.pull(d, dx, dy, alt || d.remove)
+        d.snap = s.desk.board.pull(d, dx, dy, d.held(s.scene.now))
         s.desk.board.put(d.id, d.snap.at)
     }
     if !d.row { s.arrange() }
@@ -294,7 +337,7 @@ priv fn drop(mut s: blud.State, cancel: bool, mut cmds: ui.Cmds<blud.Msg>) {
         s.inbox.keys = false
         s.go(s.desk.session(d.id).to_owned(), true)
         s.desk.board.seek = 0
-        s.desk.board.put(d.id, d.snap.at)
+        s.desk.board.put(d.id, whole(d.snap.at))
     } else if d.id == 0 {
         s.desk.board.eye = s.desk.board.eye.sharp(s.pics.scale)
         let (vx, vy) = d.speed(s.scene.now)
@@ -304,7 +347,10 @@ priv fn drop(mut s: blud.State, cancel: bool, mut cmds: ui.Cmds<blud.Msg>) {
             go(mut s, Eye { x: e.x - vx * by, y: e.y - vy * by, ..e }, [], FLING)
         }
     } else if !d.crowd.is_empty() {
-        if d.moved { s.desk.placed(d.crowd.clone()) } else {
+        if d.moved {
+            for p in d.crowd { if s.desk.board.at(p.id) is .Some(a) { s.desk.board.put(p.id, whole(a)) } }
+            s.desk.placed(d.crowd.clone())
+        } else {
             let to = s.desk.board.whole(d.crowd, s.frame())
             s.desk.board.back = .None
             go(mut s, to)
@@ -314,7 +360,11 @@ priv fn drop(mut s: blud.State, cancel: bool, mut cmds: ui.Cmds<blud.Msg>) {
             s.desk.board.put(d.id, d.old)
             let _ = s.desk.close(d.id)
         } else if d.moved && d.old != d.snap.at {
+            let at = whole(s.desk.board.pull(d, d.by_x, d.by_y, d.held(s.scene.now)).at)
+            s.desk.board.put(d.id, at)
             s.desk.placed([Place { id: d.id, at: d.old }])
+            let e = s.desk.board.eye
+            if at != d.snap.at { go(mut s, e, [Place { id: d.id, at: d.snap.at }], 120_000_000) }
         } else if !d.moved && d.eye.zoom < FAR { s.desk.board.seek = d.id }
     }
     s.due.touch(s.now)
@@ -323,7 +373,7 @@ priv fn drop(mut s: blud.State, cancel: bool, mut cmds: ui.Cmds<blud.Msg>) {
 
 pub fn on(mut s: blud.State, move action: Act, mut cmds: ui.Cmds<blud.Msg>) {
     if !(action is .Toggle) && !s.desk.free { return }
-    if !(action is .Over(_) | .Menu { .. } | .Here) {
+    if !(action is .Over(_) | .Menu { .. } | .Here | .Make) {
         s.canvas.menu = .None
         s.canvas.next = .None
     }
@@ -368,6 +418,11 @@ pub fn on(mut s: blud.State, move action: Act, mut cmds: ui.Cmds<blud.Msg>) {
         .Here => {
             s.canvas.next = std.mem.take(mut s.canvas.menu)
             return cmds.send(.New { choose: true })
+        }
+        .Make => {
+            s.canvas.next = std.mem.take(mut s.canvas.menu)
+            cmds.send(.New { choose: true })
+            return cmds.send(.Start(.Aim(.Make)))
         }
         .Over(g) => return s.canvas.over = g
         .Move { x, y, alt } => return drag(mut s, x, y, alt)

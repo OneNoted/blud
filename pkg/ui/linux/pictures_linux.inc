@@ -1,5 +1,6 @@
 #define PLACE_BUDGET   1500000uLL
 #define LEAST_RASTER   0.6f
+#define PICTURE_REST   30000000uLL
 
 typedef struct {
     FrameUniforms frame;
@@ -9,9 +10,10 @@ typedef struct {
 struct Picture {
     uint32_t       quads, laid, glyphs;
     uint32_t       quad_cap, glyph_cap, epoch;
-    uint32_t       frame, uses;
-    bool           shared;
-    float          raster, want, x, y;
+    uint32_t       frame;
+    uint64_t       moved;
+    bool           loose, mixed, mixing;
+    float          raster, want;
     UiLaidGlyph   *text;
     TextRun       *runs;
     uint8_t       *bytes;
@@ -134,14 +136,17 @@ uint32_t ui_gpu_picture(
     return UI_IMAGE_PICTURE | (slot + 1u);
 }
 
-static void place_picture(UiGpu *g, Picture *p, float raster) {
+static bool like(float a, float b) { return fabsf(a - b) <= 0.0002f * b; }
+
+static void place_picture(UiGpu *g, Picture *p, float raster, bool loose) {
     if (p->laid > g->pics.scratch_cap) {
         free(g->pics.scratch);
         g->pics.scratch_cap = room_for(p->laid);
         g->pics.scratch = malloc((size_t)g->pics.scratch_cap * sizeof(GlyphInst));
         if (!g->pics.scratch) { g->pics.scratch_cap = 0; return; }
     }
-    p->glyphs = ui_text_place(g->text, p->text, p->laid, raster, g->pics.scratch);
+    p->glyphs = ui_text_place(g->text, p->text, p->laid, raster, loose, g->pics.scratch);
+    p->loose = loose;
     p->raster = raster;
     p->epoch = ui_text_epoch(g->text);
     if (p->glyphs) wgpuQueueWriteBuffer(g->queue, p->glyph_buf, 0, g->pics.scratch, (size_t)p->glyphs * sizeof(GlyphInst));
@@ -162,26 +167,23 @@ static void prepare_pictures(UiGpu *g, uint32_t count) {
         if (!(zoom > 0.0f) || !isfinite(zoom) || g->pics.view_count >= MAX_VIEWS) { m->image = 0u; continue; }
         if (p->fonts != ui_text_fonts(g->text)) lay_again(g, p);
         float want = g->scale * zoom;
-        float exact = fmaxf(want, LEAST_RASTER);
-        bool still = p->want == want;
-        bool lost = p->raster == 0.0f || p->epoch != ui_text_epoch(g->text);
-        float off = lost ? 1.0f : exact / p->raster;
-        if (p->frame != g->frame_ix) {
-            p->shared = p->uses > 1u;
-            p->uses = 0u;
+        bool first = p->frame != g->frame_ix;
+        if (first) {
+            if (p->want == 0.0f) p->moved = like(want, g->scale) ? 0u : g->pics.moved;
+            else if (!like(p->want, want)) p->moved = g->pics.moved = began;
+            p->mixed = p->mixing;
+            p->mixing = false;
             p->frame = g->frame_ix;
-        }
-        bool other = p->uses++ > 0u || p->shared;
-        if (lost || (off != 1.0f && !(other && off < 1.0f) && now_ns() - began < PLACE_BUDGET && (still || off > 1.45f || off < 0.69f))) {
-            place_picture(g, p, still || lost ? exact : fmaxf(exp2f(roundf(log2f(exact) * 2.0f) * 0.5f), LEAST_RASTER));
-        }
+        } else if (!like(p->want, want)) p->mixing = p->mixed = true;
+        bool lost = p->raster == 0.0f || p->epoch != ui_text_epoch(g->text);
+        bool moving = p->moved && began - p->moved < PICTURE_REST;
+        bool loose = p->mixed || want < LEAST_RASTER || moving;
+        bool fits = loose ? p->loose && want < p->raster * 1.25f && want > p->raster * 0.8f : !p->loose && like(p->raster, want);
+        if (lost || (!fits && (!moving || now_ns() - began < PLACE_BUDGET))) place_picture(g, p, want, loose);
         float x = m->rect[0] - m->uv[0] * zoom, y = m->rect[1] - m->uv[1] * zoom;
-        if (still && x == p->x && y == p->y) {
-            x = roundf(x * g->scale) / g->scale;
-            y = roundf(y * g->scale) / g->scale;
-        } else {
-            p->x = x;
-            p->y = y;
+        if (!p->loose && like(p->raster, want)) {
+            x = floorf(x * g->scale + 0.51f) / g->scale;
+            y = floorf(y * g->scale + 0.51f) / g->scale;
         }
         p->want = want;
         uint32_t view = g->pics.view_count++;
@@ -192,7 +194,7 @@ static void prepare_pictures(UiGpu *g, uint32_t count) {
     }
     for (uint32_t i = 0; i < count; i++) {
         const Picture *p = picture_at(g, g->imgs[i].image);
-        if (p && p->uses > 1u) ((ViewUniforms *)(g->pics.views + (uint32_t)g->imgs[i].uv[3] * VIEW_STRIDE))->frame.scale = p->raster;
+        if (p) ((ViewUniforms *)(g->pics.views + (uint32_t)g->imgs[i].uv[3] * VIEW_STRIDE))->frame.scale = p->raster;
     }
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, g->pics.views, (size_t)g->pics.view_count * VIEW_STRIDE);
 }

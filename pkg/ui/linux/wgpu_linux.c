@@ -78,6 +78,7 @@ typedef struct {
     Picture    *all[MAX_PICTURES];
     uint8_t    *views;
     uint32_t    view_count;
+    uint64_t    moved;
     GlyphInst  *scratch;
     uint32_t    scratch_cap;
 } Pictures;

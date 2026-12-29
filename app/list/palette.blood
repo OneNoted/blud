@@ -1,9 +1,8 @@
 namespace blud.palette
 
 pub const ROWS: u64 = 12
-pub const WIDTH: f32 = 640.0
 
-pub const ROW: f32 = 40.0
+pub const ROW: f32 = 24.0
 
 @derive(Copy, Eq, Show)
 pub enum Group { Waiting, Recent, Session, Project, Action, Agent, Message, Pull, Setting }
@@ -26,6 +25,7 @@ pub struct Entry {
     pub used: i64 = 0
     pub last: bool = false
     pub session: str = ""
+    pub message: str = ""
     pub project: str = ""
     pub agent: blud.icons.Agent = .Other
     pub host: str = ""
@@ -35,12 +35,23 @@ pub struct Entry {
 }
 
 @derive(Eq, Show)
-pub enum Act { Nothing, Changed, Run(str), Beside(str), Close }
+pub enum Act { Nothing, Changed, Run(str), Beside(str), Start(str), Create(str), Inside(str), Close }
+
+@derive(Copy, Eq, Show)
+pub enum Source { Sessions, Projects, Messages, Commands }
+
+@derive(Copy, Eq, Show)
+pub enum Motion { Next, Previous, Tab, First, Last, Page(i64), Scroll(i64), Filter(Stand), Escape, Open, Beside, New, Leave, Insert, Help }
 
 @derive(Eq)
 pub enum Event {
     Typed(str)
-    Key { key: ui.KeyIn, mods: ui.Mods }
+    Do(Motion)
+    Prefix(blud.stroke.Stroke)
+    Command(str)
+    Close
+    Rest
+    Tabs(i64)
     Press(u64)
     Wheel { dy: f32, room: u64 }
     Hold
@@ -60,6 +71,20 @@ pub struct Row {
 pub struct Palette {
     pub open: bool = false
     pub query: str = ""
+    pub desktop: bool = false
+    pub messages: bool = false
+    pub vim: bool = false
+    pub normal: bool = false
+    pub prefix: Vec<blud.stroke.Stroke> = []
+    pub help: bool = false
+    pub project: str = ""
+    pub tag: str = ""
+    pub room: u64 = ROWS
+    pub scroll: u64 = 0
+    pub tabs: u64 = 0
+    pub total: u64 = 0
+    pub preview: str = ""
+    pub due: i64 = 0
     pub chosen: u64 = 0
     pub top: u64 = 0
     pub entries: Vec<Entry> = []
@@ -116,7 +141,7 @@ pub fn stand(state: blud.session.State) -> Option<Stand> {
 
 priv fn Cut.same(a: Cut, b: Cut) -> bool { (a is .State(_) && b is .State(_)) || (a is .Agent(_) && b is .Agent(_)) || (a is .Host(_) && b is .Host(_)) || (a is .Project(_) && b is .Project(_)) }
 
-priv fn Cut.keeps(c: Cut, e: Entry) -> bool {
+pub fn Cut.keeps(c: Cut, e: Entry) -> bool {
     match c {
         .State(.Settled) => e.group is .Session
         .State(s) => !(e.group is .Session) && e.state is .Some(k) && stand(k) == .Some(s)
@@ -126,7 +151,7 @@ priv fn Cut.keeps(c: Cut, e: Entry) -> bool {
     }
 }
 
-pub fn Palette.keeps(p: Palette, e: Entry) -> bool { (if p.only is .Some(all) { e.session != "" && all.contains(e.session) } else { true }) && (p.sieve.is_empty() || (e.session != "" && p.sieve.all({ c => c.keeps(e) }))) }
+pub fn Palette.keeps(p: Palette, e: Entry) -> bool { (p.project == "" || e.project == p.project && e.session != "" && e.group is .Recent | .Waiting | .Session | .Message) && (if p.only is .Some(all) { e.session != "" && all.contains(e.session) } else { true }) && (p.sieve.is_empty() || (e.session != "" && p.sieve.all({ c => c.keeps(e) }))) }
 
 priv fn line(mut text: str) {
     for i in 0..text.len() {
@@ -363,7 +388,20 @@ priv fn leaning(g: Group) -> i64 { match g { .Waiting | .Recent => 6
     .Setting => -3
     _ => 0 } }
 
+pub fn Palette.source(p: Palette) -> Source {
+    let q = p.query.trim_view()
+    if q.starts_with("#") { .Projects } else if q.starts_with(">") { .Commands } else if p.messages { .Messages } else { .Sessions }
+}
+
+priv fn Palette.extra(mut p: Palette, move e: Entry) {
+    p.rows.push(Row { entry: p.entries.len() })
+    p.entries.push(move e)
+    p.total += 1
+}
+
 pub fn Palette.rank(mut p: Palette) {
+    p.entries.truncate(p.own)
+    p.total = 0
     let (only, rest) = split(p.query)
     let words = if only is .All { blud.query.plain(rest) } else { std.text.split_whitespace(rest) }
     let whole = std.text.join(words, " ")
@@ -372,14 +410,18 @@ pub fn Palette.rank(mut p: Palette) {
     let sc = Scratch {}
     let found: Vec<Row> = []
     let ranks: Vec<Rank> = []
+    p.rows.clear()
     let tops: [i64; 8] = [-99, -99, -99, -99, -99, -99, -99, -99]
     let newest: i64 = 0
     let top: i64 = 0
     for i in 0..p.own { if p.entries[i].session != "" { newest = std.num.max(newest, p.entries[i].used) } }
     for i in 0..p.own {
         let e = p.entries[i]
-        if !allows(only, e.group) || !p.keeps(e) || hides(e, !words.is_empty()) { continue }
+        if !allows(only, e.group) || only is .All && (p.messages || !p.keeps(e)) { continue }
+        p.total += 1
+        if only is .All && hides(e, !words.is_empty()) { continue }
         let row = Row { entry: i }
+        if words.is_empty() && p.project == "" { p.rows.push(move row); continue }
         let .Some(got) = judge(mut m, words, slots, whole, words.len() == 1 && top >= HEAD * 7 / 10, e, mut row, mut sc) else { continue }
         let k = kind(e.group)
         tops[k] = std.num.max(tops[k], got.1 + leaning(e.group))
@@ -402,7 +444,12 @@ pub fn Palette.rank(mut p: Palette) {
             b.score.cmp(a.score)
         }
     }
-    p.rows = []
+    if p.project != "" && only is .All {
+        p.extra(Entry { id: "new:", title: "new session in ${p.tag}", project: p.project.clone(), group: .Action, icon: "plus" })
+    }
+    if p.desktop && only is .Projects && ranks.is_empty() && rest != "" {
+        p.extra(Entry { id: "make:$rest", title: blud.start.offer(rest), group: .Action, icon: "folder-plus" })
+    }
     for r in ranks { p.rows.push(std.mem.replace(mut found[r.row], Row { entry: 0 })) }
 }
 
@@ -410,13 +457,18 @@ pub fn Palette.typed(mut p: Palette, move text: str) -> Act {
     if text == p.query { return .Nothing }
     let (only, rest) = split(text)
     let (was, had) = split(p.query)
+    if p.desktop && !(only is .All) && only != was {
+        p.only = .None
+        p.tips.clear()
+        p.project = ""
+        p.tag = ""
+        p.messages = false
+        p.sieve.clear()
+        p.tabs = 0
+    }
     p.query = move text
     if only == was && rest == had { return .Changed }
-    p.entries.truncate(p.own)
-    p.chosen = 0
-    p.top = 0
-    p.slack = 0.0
-    p.rank()
+    p.reset()
     .Changed
 }
 
@@ -434,51 +486,91 @@ pub fn Palette.found(mut p: Palette, asked: str, move late: Vec<Entry>) -> Act {
         flat(mut e)
         p.rows.push(Row { entry: p.entries.len(), late: true, title: blud.hunt.lit(e.title, asked) })
         p.entries.push(move e)
+        p.total += 1
     }
     if p.rows.len() == before { .Nothing } else { .Changed }
 }
 
 priv fn Palette.go(mut p: Palette, to: u64) -> Act {
-    if p.rows.is_empty() { return .Nothing }
+    if p.rows.is_empty() { p.chosen = 0; p.top = 0; return .Nothing }
     let at = std.num.min(to, p.rows.len() - 1)
     let same = at == p.chosen
     p.chosen = at
     if at < p.top { p.top = at }
-    if at >= p.top + ROWS { p.top = at + 1 - ROWS }
+    if at >= p.top + p.room { p.top = at + 1 - p.room }
     if same { .Nothing } else { .Changed }
 }
 
 priv fn Palette.run(mut p: Palette, row: u64, beside: bool) -> Act {
     if row >= p.rows.len() { return .Nothing }
-    let e = p.entries[p.rows[row].entry].clone()
-    p = Palette {}
-    if beside && e.group is .Waiting | .Recent | .Session { .Beside(e.id.clone()) } else { .Run(e.id.clone()) }
+    let e = p.entries[p.rows[row].entry]
+    if e.id == "new:" { return p.finish(.Start(e.project.clone())) }
+    if e.id.starts_with("make:") { return p.finish(.Create(e.id[5..].clone())) }
+    if p.desktop && e.group is .Project {
+        p.tabs = 0
+        p.project = e.project.clone()
+        p.tag = e.title.clone()
+        p.sieve.clear()
+        p.only = .None
+        p.messages = false
+        p.query = ""
+        p.reset()
+        return .Inside(p.project.clone())
+    }
+    let id = e.id.clone()
+    let side = beside && e.group is .Waiting | .Recent | .Session | .Message
+    p.finish(if side { .Beside(id) } else { .Run(id) })
 }
 
-pub fn Palette.key(mut p: Palette, key: ui.KeyIn, mods: ui.Mods) -> Act {
-    let plain = mods == ui.Mods {}
-    let ctrl = mods == ui.Mods { cmd: true }
-    let up = p.chosen - std.num.min(p.chosen, 1)
-    let page = p.chosen - std.num.min(p.chosen, ROWS - 1)
-    match key {
-        .Escape => {
-            p = Palette {}
-            .Close
+priv fn Palette.finish(mut p: Palette, move act: Act) -> Act {
+    p = Palette {}
+    move act
+}
+
+priv fn Palette.reset(mut p: Palette) {
+    p.chosen = 0
+    p.top = 0
+    p.slack = 0.0
+    p.scroll = 0
+    p.rank()
+}
+
+priv fn Palette.motion(mut p: Palette, m: Motion) -> Act {
+    if p.help && m is .Help | .Escape { p.help = false; p.scroll = 0; return .Changed }
+    if p.help && !(m is .Scroll(_) | .Page(_) | .Next | .Previous) { return .Nothing }
+    if p.help || m is .Scroll(_) {
+        let by = if m is .Scroll(-1) | .Page(-1) | .Previous { -1 } else { 1 }
+        let step = if m is .Previous | .Next { 1 } else { std.num.max(p.room / 2, 1).to_i64() }
+        p.scroll = std.num.max(0, p.scroll.to_i64() + by * step).to_u64()
+        return .Changed
+    }
+    match m {
+        .Escape if p.vim && !p.normal => { p.normal = true; .Changed }
+        .Escape => p.finish(.Close)
+        .Insert => { p.normal = false; .Changed }
+        .Help => { p.help = true; p.scroll = 0; .Changed }
+        .Leave => {
+            p.project = ""
+            p.tag = ""
+            p.sieve.clear()
+            p.query = "#"
+            p.reset()
+            .Changed
         }
-        .Char(ch) if ctrl && ch == 'k' => {
-            p = Palette {}
-            .Close
+        .New => {
+            let project = if p.chosen < p.rows.len() { p.entries[p.rows[p.chosen].entry].project.clone() } else { p.project.clone() }
+            p.finish(.Start(project))
         }
-        .Enter if plain || ctrl => p.run(p.chosen, ctrl)
-        .Tab if plain && !p.tips.is_empty() && p.query != "" && !p.query.ends_with(" ") => p.tip(0)
-        .Down | .Tab if plain => p.go(p.chosen + 1)
-        .Up if plain => p.go(up)
-        .Tab if mods == ui.Mods { shift: true } => p.go(up)
-        .PageDown if plain => p.go(p.chosen + ROWS - 1)
-        .PageUp if plain => p.go(page)
-        .Home if ctrl => p.go(0)
-        .End if ctrl => p.go(p.rows.len())
-        _ => .Nothing
+        .Open | .Beside => p.run(p.chosen, m is .Beside)
+        .Tab if !p.tips.is_empty() && p.query != "" && !p.query.ends_with(" ") => p.tip(0)
+        .Next | .Tab => p.go(p.chosen + 1)
+        .Previous => p.go(p.chosen.saturating_sub(1))
+        .First => p.go(0)
+        .Last => p.go(p.rows.len())
+        .Page(by) => p.go(std.num.max(0, p.chosen.to_i64() + by * std.num.max(1, p.room.to_i64() - 1)).to_u64())
+        .Filter(k) if p.source() is .Projects | .Commands => .Nothing
+        .Filter(k) => { p.tabs = 0; p.sift(.State(k)) }
+        .Scroll(_) => .Nothing
     }
 }
 
@@ -503,11 +595,17 @@ priv fn Palette.wheel(mut p: Palette, dy: f32, room: u64) -> Act {
 }
 
 pub fn Palette.take(mut p: Palette, move e: Event) -> Act {
+    if !(e is .Prefix(_)) { p.prefix.clear() }
     match move e {
         .Typed(text) => p.typed(move text)
-        .Key { key, mods } => p.key(key, mods)
+        .Prefix(k) => { p.prefix.push(k); .Changed }
+        .Command(id) => p.finish(.Run("a:$id"))
+        .Do(m) => p.motion(m)
+        .Close => p.finish(.Close)
+        .Rest => .Nothing
+        .Tabs(by) => { p.tabs = std.num.clamp(p.tabs.to_i64() + by, 0, p.cuts.len().saturating_sub(1).to_i64()).to_u64(); .Changed }
         .Press(row) => p.run(row, false)
-        .Wheel { dy, room } => p.wheel(dy, room)
+        .Wheel { dy, room } => if p.help { p.motion(if dy < 0.0 { .Previous } else { .Next }) } else { p.wheel(dy, room) }
         .Hold => .Nothing
         .Sift(c) => p.sift(c)
         .Tip(n) => p.tip(n)
@@ -522,19 +620,19 @@ priv fn Palette.tip(mut p: Palette, n: u64) -> Act {
 pub fn narrow(mut s: blud.State) {
     if !s.palette.open { return }
     let q = s.palette.query.clone()
-    let changed = s.palette.entries.len() > s.palette.own
-    s.palette.entries.truncate(s.palette.own)
-    while !s.palette.entries.is_empty() && s.palette.entries[s.palette.entries.len() - 1].id.starts_with("v:") {
-        let _ = s.palette.entries.try_pop()
-        changed = true
-    }
+    if s.palette.desktop && q.trim_view().starts_with("#") { return }
+    let changed = false
     let add: Vec<Entry> = []
     blud.ports.entries(s, mut add, q)
-    if !add.is_empty() {
+    if !add.is_empty() || s.palette.own > 0 && s.palette.entries[s.palette.own - 1].id.starts_with("v:") {
+        s.palette.entries.truncate(s.palette.own)
+        while !s.palette.entries.is_empty() && s.palette.entries[s.palette.entries.len() - 1].id.starts_with("v:") {
+            let _ = s.palette.entries.try_pop()
+        }
         s.palette.entries.append_move(move add)
+        s.palette.own = s.palette.entries.len()
         changed = true
     }
-    s.palette.own = s.palette.entries.len()
     if q.trim().starts_with(">") || q.trim().starts_with("#") {
         if s.palette.only.is_some() { changed = true }
         s.palette.only = .None
@@ -560,17 +658,70 @@ pub fn Palette.sift(mut p: Palette, c: Cut) -> Act {
     let had = p.sieve.contains(c)
     p.sieve.retain { o => !o.same(c) }
     if !had { p.sieve.push(c.clone()) }
-    p.entries.truncate(p.own)
-    p.chosen = 0
-    p.top = 0
-    p.slack = 0.0
-    p.rank()
+    p.reset()
     .Changed
 }
 
-pub fn field(root: ui.Id) -> ui.Id { root.child("palette").child("place").child("panel").child("query") }
+pub fn field(root: ui.Id) -> ui.Id { root.child("palette").child("place").child("panel").child("prompt").child("query") }
 
 pub fn Palette.hold<M>(p: Palette, mut cmds: ui.Cmds<M>, root: ui.Id) { if p.open { cmds.focus(field(root)) } }
+
+pub fn show(mut s: blud.State, source: Source, words: str, mut cmds: ui.Cmds<blud.Msg>) {
+    blud.start.hide(mut s)
+    s.palette = s.search()
+    s.palette.messages = source is .Messages
+    if source is .Messages { s.palette.rank() }
+    let _ = s.palette.typed(match source { .Projects => "#", .Commands => ">", _ => words.clone() })
+    if words != "" { narrow(mut s) }
+    blud.menu.ask_past(mut s)
+    s.work.hunt.done = ""
+    watch(mut s)
+    s.palette.hold(mut cmds, ui.key("root"))
+}
+
+pub fn refresh(mut s: blud.State) {
+    let old = std.mem.replace(mut s.palette, Palette {})
+    let choice = if old.chosen < old.rows.len() { old.entries[old.rows[old.chosen].entry].id.clone() } else { "" }
+    let hits = [old.entries[r.entry].clone() for r in old.rows if r.late]
+    let fresh = s.search()
+    old.entries = std.mem.take(mut fresh.entries)
+    old.own = old.entries.len()
+    old.cuts = std.mem.take(mut fresh.cuts)
+    old.rank()
+    s.palette = move old
+    narrow(mut s)
+    if !hits.is_empty() { let _ = s.palette.found(s.palette.asks(), move hits) }
+    let at = s.palette.rows.find_index({ r => s.palette.entries[r.entry].id == choice }) ?? 0
+    let _ = s.palette.go(at)
+    watch(mut s)
+}
+
+pub fn watch(mut s: blud.State) {
+    if !s.palette.open || s.hand.on { return }
+    let p = s.palette
+    let id = if s.w >= WIDE && !p.help && p.chosen < p.rows.len() { p.entries[p.rows[p.chosen].entry].id.clone() } else { "" }
+    if id == p.preview { return }
+    s.palette.preview = move id
+    s.palette.scroll = 0
+    s.palette.due = if previewing(s) is .Some(e) && !blud.peek.read(s, e.session) { s.now + 150 } else { 0 }
+}
+
+pub fn previewing(s: blud.State) -> Option<view Entry> {
+    let p = s.palette
+    if !p.open || p.preview == "" || p.chosen >= p.rows.len() { return .None }
+    let at = p.rows[p.chosen].entry
+    let e = p.entries[at]
+    if e.session == "" || e.group is .Message || s.guest(e.host) { return .None }
+    p.entries.get_view(at)
+}
+
+pub fn waiting(s: blud.State) -> bool { s.palette.open && s.palette.due > 0 }
+
+pub fn rested(mut s: blud.State) {
+    if !waiting(s) || s.now < s.palette.due { return }
+    s.palette.due = 0
+    blud.peek.tend(mut s)
+}
 
 test "a slip of the finger still finds it" {
     assert slips("setings", "settings") == .Some(8) && slips("migrte", "migrate") == .Some(7) && slips("teh", "the") is .None

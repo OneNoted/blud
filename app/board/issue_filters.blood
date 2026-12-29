@@ -1,0 +1,141 @@
+namespace blud.issues
+
+priv const ROW: f32 = 72.0
+
+priv fn list_at(s: blud.State) -> f32 {
+    let p = s.issues.panels[0]
+    if p.list() { s.issues.at } else if !p.trail.is_empty() && p.trail[0].0 == "list" { p.trail[0].1 } else { 0.0 }
+}
+
+priv fn set_list_at(mut s: blud.State, at: f32) {
+    if s.issues.panels[0].list() { s.issues.at = at }
+    else if !s.issues.panels[0].trail.is_empty() { s.issues.panels[0].trail[0] = ("list",at) }
+}
+
+priv fn status(s: blud.State) -> str {
+    if s.hand.on { return "all" }
+    for t in blud.query.read(s.issues.query.text) {
+        if t.key is .Is && !t.not {
+            if t.want is "open" | "closed" | "all" { return t.want.clone() }
+            if t.want != "mine" { return "all" }
+        }
+    }
+    let state = s.issues.filter.state
+    if state is "closed" | "all" { state.clone() } else { "open" }
+}
+
+priv fn visible(s: blud.State) -> Vec<u64> {
+    let filter = s.issues.filter
+    let terms = blud.query.read(s.issues.query.text)
+    if filter.words != "" {
+        terms.retain { t => !(t.key is .Any) || t.not || t.want.starts_with("label:") || t.want.starts_with("assignee:") }
+    }
+    if !terms.any({ t => t.key is .Is && !t.not && t.want != "mine" }) && filter.state != "" {
+        terms.push(blud.query.Term { key: .Is,want: filter.state.clone() })
+    }
+    let ids: Vec<u64> = []
+    for i in 0..s.issues.list.len() {
+        let e = s.issues.list[i]
+        if !s.host_at(e.ref.far).may("orchestration:read") { continue }
+        if filter.hidden.get_view_str(e.ref.far) is .Some(ids) && ids.contains(e.ref.project) { continue }
+        if filter.project != "" && (filter.project != e.ref.project || filter.far != e.ref.far) { continue }
+        if filter.labels.any({ label => !e.labels.contains(label) }) { continue }
+        if filter.assignee != "" && !e.people.contains(filter.assignee) { continue }
+        if filter.author != "" && filter.author != e.author { continue }
+        if filter.host != "" && filter.host != e.ref.host { continue }
+        if matches(e,terms,s.named(e.ref.far)) { ids.push(i) }
+    }
+    ids
+}
+
+priv fn step(mut s: blud.State, by: i64) {
+    let ids = visible(s)
+    if ids.is_empty() { return }
+    let from = ids.find_index { i => s.issues.list[i].ref == s.issues.selected }
+    let to = if from is .Some(i) { std.num.clamp(i.to_i64()+by,0,ids.len().to_i64()-1).to_u64() } else { 0u64 }
+    s.issues.selected = s.issues.list[ids[to]].ref.clone()
+    let w = blud.hub.inner(s)
+    let room = if split(s.issues.panels[0],w) { left_width(w) } else { w }
+    let h = std.num.max(ROW,blud.hub.sight(s).h-toolbar(s,room).y)
+    let top = to.to_f32()*ROW
+    set_list_at(mut s,std.num.clamp(list_at(s),std.num.max(0.0,top+ROW-h),top))
+}
+
+priv fn find(mut s: blud.State, text: str) {
+    let words = std.text.join([t.want.clone() for t in blud.query.read(text) if t.key is .Any && !t.not && !t.want.starts_with("label:") && !t.want.starts_with("assignee:")]," ")
+    s.issues.filter.words = if words.len() <= 200 { words } else { "" }
+    s.due.touch(s.now)
+    reload(mut s)
+}
+
+priv fn choose(mut s: blud.State, key: str, value: str) {
+    s.issues.panels[0].menu = ""
+    s.issues.searching = false
+    s.issues.selected = Ref {}
+    set_list_at(mut s,0.0)
+    s.due.touch(s.now)
+    match key {
+        "view" => {
+            let item = s.issues.views.get_cloned_str(value) ?? return
+            s.issues.filter = item.filter.clone()
+            s.issues.query = blud.composer.Draft.of(item.query)
+        }
+        "forget" => { let _ = s.issues.views.shift_remove(value); return }
+        "show" => s.issues.filter.hidden = Map.new()
+        "hide" => {
+            let pair = std.json.decode<Vec<str>>(value) ?? return
+            if pair.len() != 2 { return }
+            let ids = s.issues.filter.hidden.get_cloned_str(pair[0]) ?? []
+            if ids.contains(pair[1]) { ids.retain { id => id != pair[1] } }
+            else { ids.push(pair[1].clone()) }
+            s.issues.filter.hidden.insert(pair[0].clone(),ids)
+            s.issues.filter.project = ""
+        }
+        "project" => {
+            let pair = std.json.decode<Vec<str>>(value) ?? ["",""]
+            if pair.len() != 2 { return }
+            s.issues.filter.hidden = Map.new()
+            s.issues.filter.far = pair[0].clone()
+            s.issues.filter.project = pair[1].clone()
+        }
+        "label" => if s.issues.filter.labels.contains(value) {
+            s.issues.filter.labels.retain { name => name != value }
+        } else if s.issues.filter.labels.len() < 20 && value != "" { s.issues.filter.labels.push(value.clone()) }
+        "author" => { s.issues.filter.author = value.clone(); return }
+        "assignee" => s.issues.filter.assignee = value.clone()
+        "host" => s.issues.filter.host = value.clone()
+        "sort" => s.issues.filter.order = value.clone()
+        "involvement" => s.issues.filter.who = value.clone()
+        "state" => {
+            s.issues.filter.state = value.clone()
+            let words = blud.query.cut(s.issues.query.text)
+            words.retain { w => !blud.query.read(w).any({ t => t.key is .Is && !t.not }) }
+            s.issues.query = blud.composer.Draft.of(std.text.join(words," "))
+        }
+        "query" => { s.issues.query = blud.composer.Draft.of(""); s.issues.filter.words = "" }
+        _ => { s.issues.query = blud.composer.Draft.of(""); s.issues.filter = Filters {} }
+    }
+    let query = s.issues.query.text.clone()
+    find(mut s,query)
+}
+
+pub fn current(s: blud.State) -> View {
+    View { filter: s.issues.filter.clone(),query: s.issues.query.text.clone() }
+}
+
+priv fn filter_choices(mut s: blud.State) {
+    let scopes: Vec<Ref> = []
+    for feed in s.issues.feeds {
+        if s.issues.filter.project != "" && s.issues.filter.far != feed.far { continue }
+        for r in feed.scopes {
+            if s.issues.filter.hidden.get_view_str(r.far) is .Some(ids) && ids.contains(r.project) { continue }
+            if s.issues.filter.project != "" && r.project != s.issues.filter.project { continue }
+            if s.issues.filter.host != "" && r.host != s.issues.filter.host { continue }
+            scopes.push(r.clone())
+        }
+    }
+    for r in scopes {
+        let call = blud.commands.read("issues.candidates") { mut w => put(mut w,r) }
+        ask(mut s,Due { method: "choices",ref: r.clone() },move call)
+    }
+}

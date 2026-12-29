@@ -9,7 +9,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 ## What it feels like
 
 - **You know who needs you.** The list puts every request on top with a red stamp, and you can approve or answer it right there. Below are results you haven't read, with their first sentence, and what is being worked on right now.
-- **You find it by typing.** `Ctrl K` goes to the search box above the list. Write a few letters, also with a typing slip, or combine filters: `project:web is:waiting`, `by:codex has:pr since:monday`. It suggests what may follow, `Tab` takes one, and a minus in front leaves something out. What you used lately comes first, branches, agents and messages are searched as well, and accents do not matter.
+- **You find it by typing.** `Ctrl K` opens the finder. Type `#` for projects or `>` for commands. Write a few letters, also with a typing slip, or combine filters: `project:web is:waiting`, `by:codex has:pr since:monday`. It suggests what may follow, `Tab` takes one, and a minus in front leaves something out. What you used lately comes first, branches, agents and messages are searched as well, and accents do not matter.
 - **You tell things apart before you read.** Each row shows its project's icon, the kind of agent, the branch, the pull request with its checks, and the lines changed. Your own messages stand on the right in the project's colour. Group the list by project, and give a project an icon that T3 Code shows as well.
 - **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first. Words you typed and didn't send are offered on your phone.
 - **All your computers are in one list.** Connect another machine that runs T3 Code with a pairing link, or with one press when the two are already linked there. Its sessions stand beside your own and do everything yours do: start, answer, terminal, files, changes, pictures. Put them side by side or on the same canvas. When a machine is off, its panes say so and your messages wait for it.
@@ -142,7 +142,7 @@ Download the `.apk` from the [latest release](https://github.com/OneNoted/blud/r
 
 | | |
 |---|---|
-| `Ctrl K` | Search the list. `Enter` opens a session, `Ctrl Enter` opens it beside the one you read, as dragging it there does |
+| `Ctrl K` | Open the finder. `Enter` opens a session or goes into a project. `Ctrl Enter` opens a session beside the one you read. `Ctrl O` starts a session in the selected project. `?` shows the keys |
 | `Ctrl N` | Start a session |
 | `Alt A`, `Alt D` | Go to the longest wait, or the oldest unread result |
 | `Alt Y`, `Alt N` | Approve or decline, also from the changes beside the conversation. With agents open that is the one you read. `Alt 1` to `Alt 9` pick an answer, `Page Up` and `Page Down` read a long command. A question never takes the reply box while you write: `Enter` still sends your message, and `Alt Y` gives the box to the question |
@@ -162,7 +162,7 @@ Download the `.apk` from the [latest release](https://github.com/OneNoted/blud/r
 
 | | |
 |---|---|
-| `Ctrl Shift K` | Search messages, projects and actions |
+| `Ctrl Shift K` | Open the finder from anywhere |
 | `Ctrl 1` to `Ctrl 3` | Go to a pane |
 | `Alt Q` | Close the pane and leave the session running |
 | `Alt S`, `Alt Shift S`, `Alt Z` | Settle the session, snooze it, or undo. A row in the list has the same buttons when you point at it |

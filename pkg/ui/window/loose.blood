@@ -1,58 +1,88 @@
 namespace ui.engine
 
-@derive(Copy)
-struct RunMotion {
-    x: f32 = 0.0
-    y: f32 = 0.0
-    byte_len: u32 = 0
-    size_milli: u16 = 0
-    face: u8 = 0
-    auto_loose: bool = false
+pub const RUN_RESIZING: f32 = 2.0
+const AHEAD: u64 = 48
+const RESIZE_REST: u64 = 30_000_000
+
+@derive(Copy, Eq, Show)
+struct RunShape {
+    byte_len: u32
+    size_milli: u16
+    face: u8
+    resizing: bool = false
 }
 
-fn RunMotion.of(r: TextRun) -> RunMotion {
-    let at = r.rect.to_array()
-    let x = match r.align & 3 { 1 => at[0] + at[2] * 0.5, 2 => at[0] + at[2], _ => at[0] }
-    let one_line = (r.align & RUN_TRIM_CAP) != 0 || at[3] <= r.size_milli.to_f32() / 16.0 * RUN_WRAP_HEIGHT_RATIO
-    RunMotion { x, y: if one_line { at[1] + at[3] * 0.5 } else { at[1] }, byte_len: r.byte_len, size_milli: r.size_milli, face: r.face }
+fn RunShape.of(r: TextRun) -> RunShape { RunShape { byte_len: r.byte_len, size_milli: r.size_milli, face: r.face } }
+
+priv fn alike(a: Vec<RunShape>, i: u64, b: Vec<RunShape>, k: u64) -> bool { i < a.len() && k < b.len() && a[i].byte_len == b[k].byte_len && a[i].face == b[k].face }
+
+priv fn twice(a: Vec<RunShape>, i: u64, b: Vec<RunShape>, k: u64) -> bool { alike(a, i, b, k) && (i + 1 == a.len() || k + 1 == b.len() || alike(a, i + 1, b, k + 1)) }
+
+fn resized(mut now: Vec<RunShape>, was: Vec<RunShape>) -> bool {
+    let k: u64 = 0
+    let any = false
+    let new: Vec<u64> = []
+    for i in 0..now.len() {
+        if !alike(now, i, was, k) {
+            let gone: u64 = 1
+            while gone < AHEAD && !twice(now, i, was, k + gone) { gone += 1 }
+            let came: u64 = 1
+            while came < AHEAD && !twice(now, i + came, was, k) { came += 1 }
+            if gone >= came || gone == AHEAD {
+                if came == AHEAD { k += 1 }
+                new.push(i)
+                continue
+            }
+            k += gone
+        }
+        now[i].resizing = now[i].size_milli != was[k].size_milli
+        any = any || now[i].resizing
+        k += 1
+    }
+    for i in new { now[i].resizing = any }
+    any
 }
-
-priv fn RunMotion.same_words(m: RunMotion, was: RunMotion) -> bool { m.byte_len == was.byte_len && m.size_milli == was.size_milli && m.face == was.face }
-
-priv fn RunMotion.moved(m: RunMotion, was: RunMotion) -> bool { (m.x - was.x).abs() > 0.0001 || (m.y - was.y).abs() > 0.0001 }
 
 namespace ui
 
-fn Window.restore_auto_loose(mut sh: Window) {
-    if std.mem.replace(mut sh.loose_applied, false) && !sh.runs_fresh && sh.last_runs.len() == sh.fb.runs.len() {
-        for i in 0..sh.last_runs.len() {
-            let was = sh.last_runs[i]
-            let r = sh.fb.runs[i]
-            let now = ui.engine.RunMotion.of(r)
-            if was.auto_loose && r.loose == 1.0 && now.same_words(was) && now.x == was.x && now.y == was.y { sh.fb.runs[i] = ui.engine.TextRun { loose: 0.0, ..r } }
+fn Window.free_letters(mut sh: Window, now_ns: u64, active: bool) {
+    if std.mem.take(mut sh.runs_fresh) {
+        let shapes = [ui.engine.RunShape.of(r) for r in sh.fb.runs]
+        if ui.engine.resized(mut shapes, sh.last_runs) { sh.resized_ns = now_ns } else {
+            let same = shapes.len() == sh.last_runs.len()
+            for i in 0..shapes.len() { shapes[i].resizing = same && sh.last_runs[i].resizing }
         }
+        sh.last_runs = move shapes
     }
+    sh.freed = active && sh.resized_ns > 0 && now_ns < sh.resized_ns + ui.engine.RESIZE_REST
+    if sh.freed { sh.loosen(ui.engine.RUN_RESIZING) }
 }
 
-fn Window.sync_moving_run_loose(mut sh: Window, active: bool) {
-    sh.restore_auto_loose()
-    let n = sh.fb.runs.len()
-    let fresh = std.mem.replace(mut sh.runs_fresh, false)
-    let paired = sh.last_runs.len() == n
-    if !active && !fresh && !sh.has_auto_loose && paired { return }
-    let any = false
-    for i in 0..n {
-        let r = sh.fb.runs[i]
-        let now = ui.engine.RunMotion.of(r)
-        if active && paired && r.loose == 0.0 && r.shift.to_array() == [0.0, 0.0] {
-            let was = sh.last_runs[i]
-            now.auto_loose = now.same_words(was) && (now.moved(was) || !fresh && was.auto_loose && now.x == was.x && now.y == was.y)
-            if now.auto_loose { sh.fb.runs[i] = ui.engine.TextRun { loose: 1.0, ..r } }
-            any = any || now.auto_loose
-        }
-        if i < sh.last_runs.len() { sh.last_runs[i] = now } else { sh.last_runs.push(now) }
-    }
-    sh.last_runs.truncate(n)
-    sh.has_auto_loose = any
-    sh.loose_applied = any
+fn Window.fix_letters(mut sh: Window) { if std.mem.take(mut sh.freed) { sh.loosen(0.0) } }
+
+priv fn Window.loosen(mut sh: Window, loose: f32) {
+    for i in 0..std.num.min(sh.last_runs.len(), sh.fb.runs.len()) { if sh.last_runs[i].resizing { sh.fb.runs[i].loose = loose } }
+}
+
+namespace ui.engine
+
+priv fn shapes(all: [(u32, u16)]) -> Vec<ui.engine.RunShape> { [ui.engine.RunShape { byte_len: a.0, size_milli: a.1, face: 0u8 } for a in all] }
+
+test "letters are free only while their size changes" {
+    let was = shapes([(4, 200), (9, 200), (7, 200), (12, 200)])
+    let moved = was.clone()
+    assert !ui.engine.resized(mut moved, was) && !moved.any({ r => r.resizing })
+    let zoomed = shapes([(4, 200), (9, 214), (7, 214), (12, 214)])
+    assert ui.engine.resized(mut zoomed, was)
+    assert [r.resizing for r in zoomed] == [false, true, true, true]
+}
+
+test "words that come or go while zooming leave the others paired" {
+    let was = shapes([(4, 200), (9, 200), (7, 200), (12, 200), (5, 200)])
+    let came = shapes([(4, 200), (30, 214), (9, 214), (7, 214), (12, 214), (5, 200)])
+    assert ui.engine.resized(mut came, was)
+    assert [r.resizing for r in came] == [false, true, true, true, true, false]
+    let gone = shapes([(4, 200), (12, 214), (5, 200)])
+    assert ui.engine.resized(mut gone, was)
+    assert [r.resizing for r in gone] == [false, true, false]
 }

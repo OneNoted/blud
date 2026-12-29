@@ -183,9 +183,20 @@ fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     return out;
 }
 
+fn dots(q: QuadInst, pt: vec2<f32>, dev: f32) -> vec4<f32> {
+    let gap = q.rect.z / f16x4(q.border).x;
+    let at = round((pt - q.rect.xy) / gap);
+    var spot = q.rect.xy + at * gap;
+    if (q.kind == 66u) { spot = floor(spot / dev + 0.51) * dev; }
+    let cov = clamp(0.5 + (f16x4(q.radii).x - length(pt - spot)) / dev, 0.0, 1.0);
+    let main = all(floor(at * 0.5) * 2.0 == at);
+    return select(f16x4(q.fill), f16x4(q.second_ink), main) * cov;
+}
+
 @fragment
 fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
+    let dev = max(fwidth(in.pt.x), 1e-6);
     let fill = f16x4(q.fill);
     let aa = 0.5 / max(u.scale, 1.0);
     var clip_cov = u.view.w;
@@ -197,15 +208,19 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     } else if (clipped(q.clip, in.pt)) {
         discard;
     }
+    if (q.kind > 64u) { return dots(q, in.pt, dev) * clip_cov; }
     let half_sz = q.rect.zw * 0.5;
-    let p = in.pt - (q.rect.xy + half_sz);
+    let p = in.pt - (q.rect.xy + half_sz) + 0.01 * dev;
     let r4 = f16x4(q.radii);
     let rad = quad_corner_radius(p, r4);
     let max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
     let d = sdf_rrect(p, half_sz, rad);
     var fill_cov = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
     if (max_rad <= 0.01) {
-        fill_cov = select(0.0, 1.0, abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y);
+        let hard = select(vec2<f32>(0.0), vec2<f32>(1.0), abs(p) <= half_sz);
+        let soft = clamp((min(half_sz, p + 0.5 * dev) - max(-half_sz, p - 0.5 * dev)) / dev, vec2<f32>(0.0), vec2<f32>(1.0));
+        let cov = select(hard, soft, q.rect.zw < vec2<f32>(select(0.0, 3.0 * dev, u.view.z != 1.0)));
+        fill_cov = cov.x * cov.y;
     }
     var out_col = vec4<f32>(0.0);
     let shadow = f16x4(q.shadow);
@@ -246,10 +261,39 @@ fn unit_quad(vid: u32) -> vec2<f32> {
     return vec2<f32>(f32((0x1Au >> vid) & 1u), f32((0x34u >> vid) & 1u));
 }
 
+fn grown_glyph(g: GlyphInst, o: vec2<f32>) -> GlyphVOut {
+    let texels = unpack2x16float(g.uv_size) * 2048.0;
+    let by = -unpack2x16float(g.size) / max(texels, vec2<f32>(1.0));
+    var out: GlyphVOut;
+    out.cell = o * (texels + 1.0) - 0.5;
+    out.pt = (g.pos + out.cell * by) / max(u.scale, 1e-4);
+    out.pos = to_ndc(out.pt);
+    out.uv = unpack2x16float(g.uv_pos) * 2048.0 + out.cell;
+    out.color = f16x4(g.color);
+    out.clip_ix = g.clip_ix;
+    out.frac = vec2<f32>(-1.0);
+    out.size = texels;
+    return out;
+}
+
+fn atlas_tap(at: vec2<f32>, low: vec2<f32>, high: vec2<f32>) -> f32 {
+    let p = clamp(at, low, high) - 0.5;
+    let part = fract(p);
+    let four = textureGather(0, atlas, atlas_samp, (floor(p) + 1.0) / 2048.0);
+    return mix(mix(four.w, four.z, part.x), mix(four.x, four.y, part.x), part.y);
+}
+
+fn atlas_shrunk(at: vec2<f32>, wide: vec2<f32>, low: vec2<f32>, high: vec2<f32>) -> f32 {
+    let by = max(wide - 1.0, vec2<f32>(0.0)) * 0.29;
+    return 0.25 * (atlas_tap(at - by, low, high) + atlas_tap(at + by, low, high)
+        + atlas_tap(at + vec2<f32>(by.x, -by.y), low, high) + atlas_tap(at + vec2<f32>(-by.x, by.y), low, high));
+}
+
 @vertex
 fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> GlyphVOut {
     let g = glyphs[iid];
     let o = unit_quad(vid);
+    if (unpack2x16float(g.size).x < 0.0) { return grown_glyph(g, o); }
     let px0 = floor(g.pos);
     let frac = g.pos - px0;
     let grow = ceil(frac);
@@ -305,6 +349,7 @@ fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
 @fragment
 fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     var coverage_scale = u.view.w;
+    let wide = fwidth(in.cell);
     let pol = in.clip_ix >> 30u;
     let slot = in.clip_ix & 0xFFFFu;
     if (slot < arrayLength(&clips)) {
@@ -319,7 +364,11 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
     }
-    var cov = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
+    var cov = 0.0;
+    if (in.frac.x < 0.0) {
+        let low = in.uv - in.cell;
+        cov = atlas_shrunk(in.uv, wide, low - 0.5, low + in.size + 0.5);
+    } else { cov = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r; }
     if (in.frac.x > 0.0 || in.frac.y > 0.0) {
         let texel = 1.0 / vec2<f32>(textureDimensions(atlas));
         let here = step(in.cell, in.size);

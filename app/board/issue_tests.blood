@@ -166,11 +166,14 @@ test "changing the server filter ignores old replies and withdrawing a computer 
     let s = example()
     press(mut s,.Browse("mentioned"))
     assert s.out.any { x => x is .Fly { payload,.. } && payload.contains("mentioned") }
+    let old = s.issues.pending[0].clone()
     press(mut s,.Browse("search first part"))
     assert s.out.any { x => x is .Fly { payload,.. } && payload.contains("first part") }
-    let old = s.issues.pending[0].clone()
     heard(mut s,old,sample("issues.list","{}",s.issues.sample),"","")
     assert s.issues.list.is_empty()
+    reply(mut s)
+    assert s.issues.list.len() == 1
+    press(mut s,.Browse(""))
     reply(mut s)
     s.far = [blud.hosts.Post { id: "other", name: "bamboo", net: .Open }]
     load(mut s,"other",false)
@@ -204,4 +207,276 @@ test "an added account binds the selected project, primary scope and additional 
     let .Fly { tag,payload,.. } = s.out[0] else { return assert false }
     let b = sub(std.json.Cursor.new(payload),"binding")
     assert tag == "issueTrackers.bindProject" && f(b,"accountId") == "other" && f(b,"scope") == "PLAN" && blud.pulls.names(b,"additionalScopes") == ["FIX"]
+}
+
+test "a repeated issue replaces its row and a second project on the same repo remains selectable" {
+    let s = example()
+    let first = sample_row(0,false,s.issues.sample)
+    let other = first.replace(r#""projectId":"api""#,r#""projectId":"fork""#)
+    let updated = first.replace("Resume","Restart")
+    listing(mut s.issues.feeds[0],Due { method: "list", extra: "page" },std.json.Cursor.new("{\"entries\":[$updated,$other]}"))
+    collect(mut s)
+    assert s.issues.list.len() == 13
+    assert s.issues.list.any { e => e.ref.project == "api" && e.title.starts_with("Restart") }
+    assert s.issues.feeds[0].scopes.any { r => r.project == "fork" }
+}
+
+test "a late continuation cannot replace refreshed cursors" {
+    let s = example()
+    s.issues.feeds[0].cursors = r#"{"github.com harbour/api":"old"}"#
+    press(mut s,.Next)
+    let old = s.issues.pending[0].clone()
+    press(mut s,.Refresh)
+    heard(mut s,s.issues.pending[s.issues.pending.len()-2].clone(),"{}","","")
+    heard(mut s,old,r#"{"entries":[],"nextCursors":{"github.com harbour/api":"stale"}}"#,"","")
+    reply(mut s)
+    assert !s.issues.feeds[0].cursors.contains("stale")
+}
+
+test "switching filters twice retires the first read even when the words match" {
+    let s = example()
+    press(mut s,.Browse("mentioned"))
+    let old = s.issues.pending[0].clone()
+    press(mut s,.Browse("authored"))
+    press(mut s,.Browse("mentioned"))
+    heard(mut s,old,sample("issues.list","{}",s.issues.sample),"","")
+    assert s.issues.list.is_empty()
+}
+
+test "a partial failure survives another scope paging and an assigned failure is visible" {
+    let s = example()
+    listing(mut s.issues.feeds[0],Due { method: "list",extra: "a" },std.json.Cursor.new(r#"{"errors":[{"projectTitle":"broken","message":"offline"}]}"#))
+    listing(mut s.issues.feeds[0],Due { method: "list",extra: "b" },std.json.Cursor.new("{}"))
+    assert s.issues.feeds[0].trouble.contains("broken")
+    press(mut s,.Refresh)
+    let d = s.issues.pending[1].clone()
+    heard(mut s,d,"","timeout","","timeout")
+    reply(mut s)
+    assert s.issues.feeds[0].trouble.contains("no answer") && !s.issues.list.is_empty()
+}
+
+test "older comments cannot duplicate current comments or leak across a refresh" {
+    let s = reading()
+    s.issues.panels[0].cursor = "a"
+    press(mut s,.Next)
+    heard(mut s,s.issues.pending[0].clone(),r#"{"comments":[{"id":"c1"},{"id":"old"}],"nextCursor":"b"}"#,"","")
+    assert s.issues.panels[0].older.len() == 1
+    press(mut s,.Next)
+    let d = s.issues.pending[0].clone()
+    press(mut s,.Refresh)
+    s.issues.panels[0].cursor = "b"
+    heard(mut s,d,r#"{"comments":[{"id":"stale"}]}"#,"","")
+    assert s.issues.panels[0].older.len() == 1
+}
+
+test "a stale candidate failure does not replace the current search" {
+    let s = reading()
+    press(mut s,.Go("assignees"))
+    reply(mut s)
+    press(mut s,.Text("a"))
+    press(mut s,.Extra("search","a"))
+    let old = s.issues.pending[0].clone()
+    press(mut s,.Text("ac"))
+    heard(mut s,old,"","timeout","","timeout")
+    assert s.issues.panels[0].note == ""
+}
+
+test "creating from a scrolled list and returning restores its position" {
+    let s = example()
+    press(mut s,.Scroll(260.0,400.0))
+    press(mut s,.Go("new"))
+    press(mut s,.Read(s.issues.feeds[0].scopes[0].clone()))
+    reply(mut s)
+    press(mut s,.Back)
+    assert s.issues.panels[0].screen == "new"
+    press(mut s,.Back)
+    assert s.issues.at == 260.0
+}
+
+test "changing an issue refreshes every open copy and preserves the reading position" {
+    let s = reading()
+    s.issues.panels.push(s.issues.panels[0].clone())
+    s.issues.panels[1].owner = 42
+    press(mut s,.Scroll(320.0,600.0))
+    press(mut s,.Go("states"))
+    press(mut s,.State("Closed"))
+    reply(mut s)
+    assert s.issues.at == 320.0
+    assert s.issues.pending.any { d => d.owner == 42 && d.method == "detail" }
+}
+
+test "empty descriptions and hidden instructions leave a readable issue" {
+    let s = reading()
+    for body in ["","<!-- hidden\nfield -->"] {
+        s.issues.sample.insert("318 body",body.clone())
+        press(mut s,.Refresh)
+        reply(mut s)
+        let b = page(s,s.issues.panels[0],320.0)
+        assert b.paper.words.any { t => t.words == "no description" }
+        assert !b.paper.words.any { t => t.words.contains("hidden") }
+    }
+}
+
+test "narrow code and long words stay in the issue" {
+    let s = reading()
+    let long = "abcçdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+    s.issues.sample.insert("318 body","$long\n\n```ts\n$long\n```\n\n| key | value |\n| --- | --- |\n| 1 | $long |\n\n- [x] done")
+    press(mut s,.Refresh)
+    reply(mut s)
+    let b = page(s,s.issues.panels[0],260.0)
+    for t in b.paper.words { assert t.x + blud.type.wide(t.words,s.look.letters,t.face)*t.size*0.6 <= 261.0 }
+}
+
+test "the list and a tab keep their own positions while commenting" {
+    let s = reading()
+    let cmds = ui.Cmds.new<blud.Msg>()
+    s.issues.panels.push(s.issues.panels[0].clone())
+    s.issues.panels[1].owner = 42
+    on(mut s,.At(42,.Scroll(260.0,400.0)),mut cmds)
+    on(mut s,.At(42,.Go("comment")),mut cmds)
+    assert s.issues.panels[1].at == 260.0
+    assert s.issues.at == 0.0 && !split(s.issues.panels[1],1200.0)
+}
+
+test "typing again immediately retires a slow search before the debounce" {
+    let s = example()
+    press(mut s,.Query("first"))
+    press(mut s,.Find("first"))
+    let old = s.issues.pending[0].clone()
+    press(mut s,.Query("first part label:bug"))
+    heard(mut s,old,sample("issues.list","{}",s.issues.sample),"","")
+    assert s.issues.list.is_empty()
+    press(mut s,.Find("first part label:bug"))
+    reply(mut s)
+    assert visible(s).len() == 1
+}
+
+test "server filters retain their scope, sort and search on the next page" {
+    let s = example()
+    press(mut s,.Choose("project",r#"["","api"]"#))
+    press(mut s,.Choose("sort","created"))
+    press(mut s,.Choose("label","bug"))
+    press(mut s,.Choose("state","all"))
+    press(mut s,.Query("resume by:acacia"))
+    press(mut s,.Find("resume by:acacia"))
+    reply(mut s)
+    s.issues.feeds[0].cursors = r#"{"github.com harbour/api":"next"}"#
+    press(mut s,.MoreRows)
+    let .Fly { payload,.. } = s.out[0] else { return assert false }
+    let c = std.json.Cursor.new(payload)
+    assert f(c,"state") == "all" && f(c,"sort") == "created" && f(c,"projectId") == "api"
+    assert f(c,"query") == "resume" && blud.pulls.names(c,"labels") == ["bug"]
+    assert f(sub(c,"cursors"),"github.com harbour/api") == "next" && !yes(c,"refresh")
+}
+
+test "list navigation keeps the filter and scroll through a resize and a refresh" {
+    let s = example()
+    press(mut s,.Query("label:bug"))
+    press(mut s,.Step(1))
+    press(mut s,.Step(1))
+    press(mut s,.ListScroll(91.0,200.0))
+    press(mut s,.Select)
+    reply(mut s)
+    assert s.issues.panels[0].ref.key == "314"
+    assert split(s.issues.panels[0],1000.0) && !split(s.issues.panels[0],999.0)
+    press(mut s,.Refresh)
+    reply(mut s)
+    press(mut s,.Back)
+    assert s.issues.at == 91.0 && s.issues.query.text == "label:bug"
+}
+
+test "tracker colours have readable contrast and code examples keep comment syntax" {
+    for theme in [blud.look.Theme.Light,.Dark] {
+        let l = blud.look.Look.of(theme)
+        for color in ["ffffff","#091010","abc123","nothex",""] {
+            let pair = tint(l,color)
+            assert blud.look.contrast(pair.0,pair.1) >= 4.5
+        }
+    }
+    assert description("one<!-- hidden -->two `<!-- shown -->`") == "onetwo `<!-- shown -->`"
+}
+
+test "the split list reserves separate hit targets for the session and the issue" {
+    let s = example()
+    let b = issue_rows(s,434.0,500.0)
+    let a = b.paper.spots[0]
+    let z = b.paper.spots[1]
+    assert a.msg is .Issue(.At(_,.Read(_))) && z.msg is .Issue(.At(_,.Session(_)))
+    assert a.at.x+a.at.w <= z.at.x
+    assert b.paper.spots.len() < s.issues.list.len()
+}
+
+test "multiple labels can be combined and removed separately" {
+    let s = example()
+    press(mut s,.Choose("label","bug"))
+    press(mut s,.Choose("label","docs"))
+    let .Fly { payload,.. } = s.out[s.out.len()-1] else { return assert false }
+    assert blud.pulls.names(std.json.Cursor.new(payload),"labels") == ["bug","docs"]
+}
+
+test "hidden projects stay local to their computer and go into the listing" {
+    let s = example()
+    press(mut s,.Choose("hide",r#"["","api"]"#))
+    let .Fly { payload,.. } = s.out[0] else { return assert false }
+    assert blud.pulls.names(std.json.Cursor.new(payload),"excludeProjectIds") == ["api"]
+    reply(mut s)
+    assert !visible(s).any { i => s.issues.list[i].ref.project == "api" }
+}
+
+test "a saved view restores its search and filters only on the same host" {
+    let s = example()
+    s.host.id = "home"
+    press(mut s,.Query("by:acacia"))
+    press(mut s,.Choose("label","bug"))
+    press(mut s,.Go("save view"))
+    press(mut s,.Text("triage"))
+    press(mut s,.Send)
+    let held = blud.pulls.kept(s)
+    let next = example()
+    next.host.id = "home"
+    next.pulls_page.held = held.clone()
+    blud.pulls.recall(mut next)
+    press(mut next,.Choose("clear",""))
+    press(mut next,.Choose("view","triage"))
+    assert next.issues.query.text == "by:acacia"
+    assert toolbar(next,900.0).paper.spots.any { x => x.says == "clear bug" }
+    let other = example()
+    other.host.id = "away"
+    other.pulls_page.held = held
+    blud.pulls.recall(mut other)
+    press(mut other,.Choose("view","triage"))
+    assert other.issues.query.text == ""
+}
+
+test "choosing updated sorts by date across assignments until cleared" {
+    let s = example()
+    press(mut s,.Menu("sort"))
+    let items = options(s,s.issues.panels[0])
+    press(mut s,items[0].op.clone())
+    reply(mut s)
+    assert s.issues.list[1].ref.key == "317"
+    assert toolbar(s,900.0).paper.spots.any { x => x.says == "clear updated" }
+    press(mut s,.Choose("sort",""))
+    reply(mut s)
+    assert s.issues.list[1].ref.key == "314"
+}
+
+test "the issue tab keeps its back button below the conversation strip" {
+    provide { std.sys.Host } {
+        let s = blud.rig.full(1440.0,1000.0,false)
+        let id = s.desk.focused() ?? 0
+        let p = reading().issues.panels[0].clone()
+        p.owner = id
+        p.trail = []
+        s.issues.panels.push(move p)
+        blud.panes.choose(mut s,id,.Issue)
+        s.arrange()
+        let r = blud.rig.Rig.of(move s)
+        r.say(.Issue(.At(id,.Go("comment"))))
+        let pane = r.s.panes.visible[0]
+        let .Some(back) = r.w.seen().find({ x => x.name == "back" && x.sort is .Button }) else { return assert false }
+        assert back.at.y >= pane.detail.y+blud.host.tall(r.s)
+        r.press(back.at.x+14.0,back.at.y+14.0)
+        assert r.s.issues.panels[1].screen == "detail"
+    }
 }
