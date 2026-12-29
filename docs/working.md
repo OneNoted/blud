@@ -7,7 +7,7 @@ What the code cannot tell you. Everything else: `blood map 'app/usage/usage.bloo
 | See a phone screen | `tools/preview/look.sh SCRIPT OUTDIR` |
 | Desktop | `blood build --dev desktop.main -o dist/blud`; `BLUD_DEMO=1` opens made-up sessions |
 | Phone | `sh android/build.sh --fast` |
-| Before a commit | `blood test app android line desktop pkg/vt & sh android/check.sh && wait $!` |
+| Before a commit | `blood test app android line desktop pkg/vt pkg/tint & sh android/check.sh && wait $!` |
 | Dead code | `blood lint --dead --entry desktop.main --entry gauge.main --entry preview.main --entry drive.main` |
 | Frame times | `blood --slot gauge build tools/gauge --symbols -o dist/gauge-sym`, `dist/gauge-sym replay DIR`; on a phone `adb logcat \| grep blud`, where `drawn for` must stop when nothing moves |
 
@@ -20,7 +20,7 @@ What the code cannot tell you. Everything else: `blood map 'app/usage/usage.bloo
 - Measure text with `blud.type`, never by counting characters. After changing a font: `uv run --with fonttools python tools/letters.py assets/fonts app/look/letters.blood`.
 - Scrolling is made in `pkg/ui/linux/scroll_flow.h`: one step per shown frame. App code only gets small deltas.
 
-`app/` holds the state and what happens to it, its folders the parts: `list` the list and search, `talk` a conversation, `write` the box and new sessions, `stage` panes, canvas and what else fills the room, `work` changes, files, git and terminals, `board` pull requests, issues and scheduled tasks, `usage`, `hub` the one window for everything that isn't a conversation, `look` type, colours and icons, `net` the way to T3 Code, `helm` the command `blud`.
+`app/` holds the state and what happens to it, its folders the parts: `list` the list and search, `talk` a conversation, `write` the box and new sessions, `stage` panes, canvas and what else fills the room, `work` changes, files, git and terminals, `board` pull requests, issues and scheduled tasks, `usage`, `hub` the one window for everything that isn't a conversation, `look` type, colours and icons, `net` the way to T3 Code, `helm` the command `blud`. `pkg/tint` colours code: one table per language in `langs.blood`, one line at a time, nothing kept but where the line before ended.
 
 A page of the window is a list of `blud.parts.Part`. A setting is one line in `blud.catalog.own`, or in `RULES` when T3 Code keeps it: the page, the search, the command list, `blud set` and the phone all read it from there. A new page is a line in `DOORS`.
 

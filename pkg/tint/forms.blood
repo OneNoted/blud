@@ -1,0 +1,447 @@
+namespace tint
+
+fn Lexer.opens(l: Lexer, b: [u8], i: u64, n: u64) -> bool {
+    let j = i + 1
+    while j < n && (part(b[j]) || b[j] == '.' || b[j] == '-' || b[j] == ':') { j += 1 }
+    let c = at(b, skip(b, j, n), n)
+    if c == ',' || c == '=' || starts(b, skip(b, j, n), n, "extends ") { return false }
+    !(c == '>' && at(b, j + 1, n) == '(') && l.top.to_u64() + 1 < DEEP
+}
+
+fn Lexer.tagged(mut l: Lexer, b: [u8], i: u64, n: u64, mut out: Vec<Run>) -> u64 {
+    let ends = at(b, i + 1, n) == '/'
+    let j = if ends { i + 2 } else { i + 1 }
+    put(mut out, j, .Plain)
+    let from = j
+    while j < n && (part(b[j]) || b[j] == '.' || b[j] == '-' || b[j] == ':') { j += 1 }
+    put(mut out, j, if from < j && b[from] >= 'A' && b[from] <= 'Z' { .Type } else { .Keyword })
+    let _ = l.enter(Frame { mode: .Tag, quote: if ends { 1 } else { 0 } })
+    l.mark = name_of(b, from, j)
+    j
+}
+
+priv fn name_of(b: [u8], from: u64, to: u64) -> u32 {
+    for k in [("script", 1u32), ("style", 2)] { if to - from == (k.0).len() && starts(b, from, to, k.0) { return k.1 } }
+    if to - from <= 5 && holds(" br hr img input link meta area base col embed param track wbr ", b[from..to], true) { 3 } else { 0 }
+}
+
+fn Lexer.tag(mut l: Lexer, b: [u8], i: u64, n: u64, mut out: Vec<Run>) -> u64 {
+    let c = b[i]
+    let html = LANGS[l.lang].way is .Markup
+    if blank(c) {
+        let to = skip(b, i, n)
+        space(mut out, to)
+        return to
+    }
+    if c == '>' || c == '/' && at(b, i + 1, n) == '>' {
+        let ends = l.now.quote == 1
+        let alone = c == '/' || html && l.mark == 3
+        let to = i + (if c == '/' { 2 } else { 1 })
+        put(mut out, to, .Plain)
+        l.leave()
+        if !html {
+            if ends {
+                if l.now.mode is .Words {
+                    if l.now.depth > 1 { l.now.depth -= 1 } else { l.leave() }
+                }
+            } else if !alone { if l.now.mode is .Words { l.now.depth += 1 } else { let _ = l.enter(Frame { mode: .Words, depth: 1 }) } }
+            l.last = .Value
+        } else if !ends && !alone && (l.mark == 1 || l.mark == 2) {
+            l.host = l.lang
+            l.lang = place(if l.mark == 1 { "ts" } else { "css" })
+            l.fence = l.mark.to_u8()
+            l.now = Frame {}
+            l.top = 0
+            l.mark = 0
+            l.last = .None
+            l.guest(b[..n], n, mut out, to)
+            return n
+        }
+        l.mark = 0
+        return to
+    }
+    if c == '"' || c == '\'' {
+        let j = i + 1
+        while j < n && b[j] != c { j += 1 }
+        put(mut out, std.num.min(j + 1, n), .Text)
+        return std.num.min(j + 1, n)
+    }
+    if c == '{' && !html {
+        put(mut out, i + 1, .Var)
+        let _ = l.enter(Frame { depth: 1 })
+        l.last = .None
+        return i + 1
+    }
+    if part(c) || c == ':' || c == '@' || c == '#' {
+        let j = i + 1
+        while j < n && (part(b[j]) || has("-:.@", b[j])) { j += 1 }
+        put(mut out, j, .Call)
+        return j
+    }
+    put(mut out, i + 1, .Plain)
+    i + 1
+}
+
+fn Lexer.words(mut l: Lexer, k: Lang, b: [u8], i: u64, n: u64, mut out: Vec<Run>) -> u64 {
+    let html = k.way is .Markup
+    let j = i
+    while j < n && b[j] != '<' && !(b[j] == '{' && !html) && !(b[j] == '&' && html) { j += 1 }
+    put(mut out, j, .Plain)
+    if j >= n { return n }
+    if html && starts(b, j, n, "<!--") {
+        let _ = l.enter(Frame { mode: .Note, depth: 1 })
+        put(mut out, j + 4, .Comment)
+        return j + 4
+    }
+    if b[j] == '&' {
+        let e = j + 1
+        while e < n && (part(b[e]) || b[e] == '#') { e += 1 }
+        if at(b, e, n) == ';' { put(mut out, e + 1, .Number); return e + 1 }
+        put(mut out, j + 1, .Plain)
+        return j + 1
+    }
+    if b[j] == '{' {
+        put(mut out, j + 1, .Var)
+        let _ = l.enter(Frame { depth: 1 })
+        l.last = .None
+        return j + 1
+    }
+    let two = at(b, j + 1, n)
+    if two == '!' || two == '?' {
+        while j < n && b[j] != '>' { j += 1 }
+        put(mut out, std.num.min(j + 1, n), .Info)
+        return std.num.min(j + 1, n)
+    }
+    if letter(two) || two == '/' || two == '>' { return l.tagged(b, j, n, mut out) }
+    put(mut out, j + 1, .Plain)
+    j + 1
+}
+
+fn Lexer.guest(mut l: Lexer, b: [u8], n: u64, mut out: Vec<Run>, from: u64 = 0) {
+    let host = LANGS[l.host].way
+    if host is .Markdown {
+        let j = skip(b, 0, n)
+        if at(b, j, n) == l.fence && thrice(b, j, n) && skip(b, j + 3, n) >= n {
+            l = Lexer { lang: l.host }
+            return put(mut out, n, .Info)
+        }
+    } else if host is .Config {
+        let j = skip(b, 0, n)
+        if j < n && j <= l.fence.to_u64() {
+            l = Lexer { lang: l.host }
+            return l.config(b, 0, n, mut out)
+        }
+    } else {
+        let end = from
+        while end < n && !(b[end] == '<' && at(b, end + 1, n) == '/' && small(at(b, end + 2, n)) == 's') { end += 1 }
+        if end < n {
+            if end > from { l.span(b, from, end, mut out) }
+            l = Lexer { lang: l.host, now: Frame { mode: .Words } }
+            return l.run(b, end, n, mut out)
+        }
+    }
+    if from >= n { return }
+    if l.lang == 0 { return put(mut out, n, if host is .Config { .Text } else { .Plain }) }
+    l.span(b, from, n, mut out)
+    l.rest()
+}
+
+fn Lexer.config(mut l: Lexer, b: [u8], from: u64, n: u64, mut out: Vec<Run>) {
+    let k = LANGS[l.lang]
+    if !(l.now.mode is .Code) || l.top > 0 { return l.run(b, from, n, mut out) }
+    let yaml = !has(k.notes, ';')
+    let i = skip(b, from, n)
+    if i > 0 { space(mut out, i) }
+    if i >= n { return }
+    let indent = i
+    if !yaml && b[i] == '[' { let c = noted_from(k, b, i, n); put(mut out, c, .Type); return put(mut out, n, .Comment) }
+    if yaml && starts(b, i, n, "---") { return put(mut out, n, .Info) }
+    while yaml && at(b, i, n) == '-' && (blank(at(b, i + 1, n)) || i + 1 == n) {
+        put(mut out, i + 1, .Var)
+        i = skip(b, i + 1, n)
+        space(mut out, i)
+    }
+    if i >= n || noted(k, b, i, n) { return put(mut out, n, .Comment) }
+    let j = i
+    let q = if b[i] == '"' || b[i] == '\'' { b[i] } else { 0 }
+    if q != 0 {
+        j += 1
+        while j < n && b[j] != q { j += 1 }
+        j = std.num.min(j + 1, n)
+    } else { while j < n && (part(b[j]) || has("-./$*@+<", b[j]) || !yaml && b[j] == '"') { j += 1 } }
+    let sep = skip(b, j, n)
+    let key = j > i && (if yaml { at(b, sep, n) == ':' && (sep + 1 >= n || blank(b[sep + 1])) } else { at(b, sep, n) == '=' })
+    if key {
+        put(mut out, j, .Call)
+        put(mut out, sep + 1, .Plain)
+        let v = skip(b, sep + 1, n)
+        if v > sep + 1 { space(mut out, v) }
+        if yaml && v < n && (b[v] == '|' || b[v] == '>') {
+            put(mut out, n, .Var)
+            l.host = l.lang
+            l.lang = if holds(" run script command before_script after_script args entrypoint ", b[i..j], false) { place("sh") } else { 0 }
+            l.fence = std.num.min(indent, 250).to_u8()
+            return
+        }
+        i = v
+    }
+    if i >= n { return }
+    if !yaml || has("\"'[{&*!", b[i]) { return l.run(b, i, n, mut out) }
+    let end = noted_from(k, b, i, n)
+    let stop = end
+    while stop > i && blank(b[stop - 1]) { stop -= 1 }
+    put(mut out, end, scalar(k, b[i..stop]))
+    put(mut out, n, .Comment)
+}
+
+priv fn scalar(k: Lang, w: [u8]) -> Tone {
+    if holds(k.fixed, w, false) { return .Number }
+    if w.is_empty() || !(digit(w[0]) || w[0] == '-' && w.len() > 1 && digit(w[1])) { return .Plain }
+    for c in w { if !(part(c) || c == '.' || c == '-' || c == ':' || c == '+') { return .Plain } }
+    .Number
+}
+
+priv fn noted_from(k: Lang, b: [u8], i: u64, n: u64) -> u64 {
+    let j = i
+    while j < n && !(j > 0 && blank(b[j - 1]) && noted(k, b, j, n)) { j += 1 }
+    j
+}
+
+priv fn hash(b: [u8], i: u64, n: u64) -> u32 {
+    let h: u32 = 2166136261
+    for k in i..n { h = (h ^ b[k].to_u32()).wrapping_mul(16777619) }
+    if h == 0 { 1 } else { h }
+}
+
+fn Lexer.shell(mut l: Lexer, k: Lang, b: [u8], i: u64, n: u64, mut out: Vec<Run>) -> u64 {
+    let c = b[i]
+    if blank(c) {
+        let to = skip(b, i, n)
+        space(mut out, to)
+        return to
+    }
+    let first = l.starts
+    l.starts = false
+    if noted(k, b, i, n) && (i == 0 || blank(b[i - 1]) || b[i - 1] == ';') { put(mut out, n, .Comment); return n }
+    if first && c == '$' && blank(at(b, i + 1, n)) { l.last = .None; put(mut out, i + 1, .Info); return i + 1 }
+    if c == '\'' || c == '"' {
+        let _ = l.enter(Frame { mode: .Quote, quote: c, thick: true, holed: c == '"', depth: 0 })
+        l.last = .Word
+        put(mut out, i + 1, .Text)
+        return l.wrapped(b, i + 1, n, mut out)
+    }
+    if c == '$' { return l.dollar(b, i, n, mut out) }
+    if c == '<' && at(b, i + 1, n) == '<' && at(b, i + 2, n) != '<' {
+        let j = i + 2
+        while j < n && (b[j] == '-' || b[j] == '~' || blank(b[j])) { j += 1 }
+        put(mut out, j, .Plain)
+        let q = if at(b, j, n) == '\'' || at(b, j, n) == '"' { j += 1; b[j - 1] } else { 0 }
+        let e = j
+        while e < n && part(b[e]) { e += 1 }
+        if e > j { l.mark = hash(b, j, e) }
+        let to = if q != 0 && at(b, e, n) == q { e + 1 } else { e }
+        put(mut out, to, .Var)
+        return std.num.max(to, i + 2)
+    }
+    if has("|&;(){}`!", c) {
+        if l.top > 0 && c == '(' { l.now.depth += 1 }
+        if l.top > 0 && c == ')' && l.now.depth > 0 {
+            l.now.depth -= 1
+            if l.now.depth == 0 {
+                put(mut out, i + 1, .Var)
+                l.leave()
+                l.last = .Word
+                return if l.now.mode is .Quote { l.wrapped(b, i + 1, n, mut out) } else { i + 1 }
+            }
+        }
+        put(mut out, i + 1, .Plain)
+        l.last = if c == ')' || c == '}' { .Word } else { .None }
+        return i + 1
+    }
+    let j = i
+    while j < n && !blank(b[j]) && !has("|&;()`\"'$<>", b[j]) {
+        if b[j] == '\\' { j += 1 }
+        if b[j - (if j == n { 1 } else { 0 })] == '=' && l.last is .None { break }
+        j += 1
+    }
+    j = std.num.min(j, n)
+    if j == i {
+        put(mut out, i + 1, .Plain)
+        return i + 1
+    }
+    let w = b[i..j]
+    if l.last is .None {
+        if at(b, j, n) == '=' && letter(c) { put(mut out, j, .Var); put(mut out, j + 1, .Plain); l.last = .Word; return j + 1 }
+        if holds(k.words, w, k.fold) {
+            put(mut out, j, .Keyword)
+            l.last = if holds(" exit return break continue shift unset for case select function export local readonly declare typeset unset set source from arg env label expose volume user workdir copy add ", w, true) { .Word } else { .None }
+            return j
+        }
+        l.last = .Word
+        if k.fold && at(b, j - 1, j) == ':' { put(mut out, j, .Call); return j }
+        put(mut out, j, if c == '-' { .Number } else if c == '[' { .Plain } else { .Call })
+        return j
+    }
+    put(mut out, j, if c == '-' && w.len() > 1 { .Number } else if holds(" in do then as ", w, k.fold) { .Keyword } else { .Plain })
+    if holds(" do then ", w, false) { l.last = .None }
+    j
+}
+
+fn Lexer.wrapped(mut l: Lexer, b: [u8], from: u64, n: u64, mut out: Vec<Run>) -> u64 {
+    let (q, holed) = (l.now.quote, l.now.holed)
+    let j = from
+    while j < n {
+        if b[j] == '\\' && holed { j += 2; continue }
+        if b[j] == q {
+            put(mut out, j + 1, .Text)
+            l.leave()
+            return j + 1
+        }
+        if b[j] == '$' && holed && (part(at(b, j + 1, n)) || at(b, j + 1, n) == '{' || at(b, j + 1, n) == '(') {
+            put(mut out, j, .Text)
+            j = l.dollar(b, j, n, mut out)
+            if !(l.now.mode is .Quote) { return j }
+            continue
+        }
+        j += 1
+    }
+    put(mut out, n, .Text)
+    n
+}
+
+fn Lexer.dollar(mut l: Lexer, b: [u8], i: u64, n: u64, mut out: Vec<Run>) -> u64 {
+    let two = at(b, i + 1, n)
+    if two == '(' {
+        put(mut out, i + 2, .Var)
+        if l.enter(Frame { depth: 1 }) { l.last = .None }
+        return i + 2
+    }
+    let j = i + 1
+    if two == '{' {
+        let deep: u64 = 0
+        while j < n {
+            if b[j] == '{' { deep += 1 } else if b[j] == '}' { deep -= 1 }
+            j += 1
+            if deep == 0 { break }
+        }
+    } else if letter(two) { while j < n && part(b[j]) { j += 1 } } else if j < n { j += 1 }
+    put(mut out, j, .Var)
+    l.last = .Word
+    j
+}
+
+fn Lexer.css(mut l: Lexer, b: [u8], i: u64, n: u64, mut out: Vec<Run>) -> u64 {
+    let c = b[i]
+    if blank(c) {
+        let to = skip(b, i, n)
+        space(mut out, to)
+        return to
+    }
+    if starts(b, i, n, "/*") {
+        let _ = l.enter(Frame { mode: .Note, depth: 1 })
+        put(mut out, i + 2, .Comment)
+        return i + 2
+    }
+    if starts(b, i, n, "//") && (i == 0 || b[i - 1] != ':') { put(mut out, n, .Comment); return n }
+    if c == '"' || c == '\'' {
+        let j = i + 1
+        while j < n && b[j] != c { j += if b[j] == '\\' { 2 } else { 1 } }
+        put(mut out, std.num.min(j + 1, n), .Text)
+        return std.num.min(j + 1, n)
+    }
+    if c == '{' || c == '}' || c == ';' {
+        if c == '{' { l.now.depth += 1 } else if c == '}' && l.now.depth > 0 { l.now.depth -= 1 }
+        l.starts = true
+        put(mut out, i + 1, .Plain)
+        return i + 1
+    }
+    let j = i + 1
+    while j < n && (part(b[j]) || b[j] == '-') { j += 1 }
+    let first = l.starts
+    if first {
+        let e = j
+        while e < n && b[e] != '{' && b[e] != ';' && b[e] != '}' { e += 1 }
+        let picks = at(b, e, n) == '{' || l.now.depth == 0 && !(c == '-' || c == '$' || c == '@') || has(".#&:>+~*[", c)
+        if !picks || c == '@' { l.starts = false }
+        if c == '@' || c == '$' || starts(b, i, n, "--") { put(mut out, j, if c == '@' { .Keyword } else { .Var }); return j }
+        if picks {
+            put(mut out, j, if c == '.' || c == '#' { .Type } else if c == ':' { .Var } else if letter(c) { .Keyword } else { .Plain })
+            return j
+        }
+        put(mut out, j, .Call)
+        return j
+    }
+    if digit(c) || (c == '.' || c == '-') && digit(at(b, i + 1, n)) || c == '#' {
+        while j < n && (part(b[j]) || b[j] == '.' || b[j] == '%') { j += 1 }
+        put(mut out, j, .Number)
+        return j
+    }
+    if starts(b, i, n, "--") || c == '$' || c == '@' { put(mut out, j, .Var); return j }
+    if c == '!' { put(mut out, j, .Keyword); return j }
+    if letter(c) { put(mut out, j, if at(b, j, n) == '(' { .Call } else { .Plain }); return j }
+    put(mut out, i + 1, .Plain)
+    i + 1
+}
+
+fn Lexer.markdown(mut l: Lexer, b: [u8], from: u64, n: u64, mut out: Vec<Run>) {
+    let k = LANGS[l.lang]
+    if l.now.mode is .Note {
+        let to = l.note(k, b, from, n, mut out)
+        return if to < n { put(mut out, n, .Plain) }
+    }
+    let i = skip(b, from, n)
+    if i > 0 { space(mut out, i) }
+    if i >= n { return }
+    let c = b[i]
+    if (c == '`' || c == '~') && thrice(b, i, n) {
+        let j = skip(b, i + 3, n)
+        let e = j
+        while e < n && (part(b[e]) || has("+#-", b[e])) { e += 1 }
+        put(mut out, n, .Info)
+        l.host = l.lang
+        l.fence = c
+        l.lang = 0
+        for x in 1..LANGS.len() { if e > j && holds(LANGS[x].names, b[j..e], true) { l.lang = x.to_u8() } }
+        l.starts = true
+        return
+    }
+    if c == '#' { return put(mut out, n, .Head) }
+    if c == '>' { return put(mut out, n, .Comment) }
+    if starts(b, i, n, "<!--") {
+        let _ = l.enter(Frame { mode: .Note, depth: 1 })
+        put(mut out, i + 4, .Comment)
+        let to = l.note(k, b, i + 4, n, mut out)
+        return if to < n { put(mut out, n, .Plain) }
+    }
+    let j = i
+    while digit(at(b, j, n)) { j += 1 }
+    if (c == '-' || c == '*' || c == '+') && blank(at(b, i + 1, n)) || j > i && at(b, j, n) == '.' && blank(at(b, j + 1, n)) {
+        put(mut out, j + 1, .Keyword)
+        i = j + 1
+    }
+    while i < n {
+        let e = i + 1
+        if b[i] == '`' {
+            while e < n && b[e] != '`' { e += 1 }
+            put(mut out, std.num.min(e + 1, n), if e < n { .Text } else { .Plain })
+            i = std.num.min(e + 1, n)
+        } else if starts(b, i, n, "**") {
+            e += 1
+            while e < n && !starts(b, e, n, "**") { e += 1 }
+            put(mut out, std.num.min(e + 2, n), if e < n { .Head } else { .Plain })
+            i = std.num.min(e + 2, n)
+        } else if b[i] == '(' && i > 0 && b[i - 1] == ']' {
+            while e < n && b[e] != ')' { e += 1 }
+            put(mut out, std.num.min(e + 1, n), .Call)
+            i = std.num.min(e + 1, n)
+        } else {
+            while e < n && b[e] != '`' && b[e] != '*' && b[e] != '(' { e += 1 }
+            put(mut out, e, .Plain)
+            i = e
+        }
+    }
+}
+
+priv fn diff(b: [u8], n: u64, mut out: Vec<Run>) {
+    put(mut out, n, if starts(b, 0, n, "+++") || starts(b, 0, n, "---") || starts(b, 0, n, "diff ") || starts(b, 0, n, "index ") { .Info } else if b[0] == '+' { .Plus } else if b[0] == '-' { .Minus } else if b[0] == '@' { .Var } else { .Plain })
+}
