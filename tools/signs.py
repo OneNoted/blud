@@ -4,7 +4,7 @@ from fontTools.ttLib import TTFont
 font, info, out, code = sys.argv[1:5]
 SIGNS = """talk:message-square agent:bot pull:git-pull-request merged:git-merge closed:git-pull-request-closed draft:git-pull-request-draft issue:circle-dot solved:circle-check file:file-text diff:file-diff folder:folder
 web:globe terminal:terminal branch:git-branch tree:folder-tree up:arrow-up down:arrow-down server:server computer:monitor phone:smartphone cloud:cloud gone:wifi-off done:check failed:x busy:loader waits:clock asks:circle-alert
-paused:pause stopped:square shield:shield-check half_shield:shield-half auto_shield:shield-ellipsis open_shield:shield-off mind:brain enter:corner-down-left steps:list-todo eye:eye link:link users:users limit:gauge queue:list-end quote:quote back:arrow-left plan:map""".split()
+paused:pause stopped:square shield:shield-check half_shield:shield-half auto_shield:shield-ellipsis open_shield:shield-off mind:brain enter:corner-down-left steps:list-todo eye:eye link:link users:users limit:gauge queue:list-end quote:quote back:arrow-left plan:map columns:columns-2 commit:git-commit-horizontal more:chevron-down again:rotate-ccw""".split()
 names = json.load(open(info))
 points = {n: int(names[i]["encodedCode"].strip("\\"), 16) for n, i in (s.split(":") for s in SIGNS)}
 f = TTFont(font)
