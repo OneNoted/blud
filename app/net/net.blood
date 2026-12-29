@@ -71,6 +71,7 @@ priv struct Sending {
 }
 
 priv struct Batch {
+    odd: bool = false
     reset: bool = false
     projects: Vec<blud.session.Project> = []
     gone_projects: Vec<str> = []
@@ -429,7 +430,7 @@ priv fn Talk.chunk(mut t: Talk, request: u64, values: std.json.Cursor) fails { s
         return
     }
     if request == t.config {
-        let _ = try t.config_items(values)
+        if (try t.config_items(values)).is_err() { t.notes.push(.Odd("settings")) }
         t.ack(request)
         return
     }
@@ -486,6 +487,7 @@ priv fn Talk.config_items(mut t: Talk, values: std.json.Cursor) fails { std.json
 
 priv fn Talk.flush(mut t: Talk, mut b: Batch) {
     let done = std.mem.replace(mut b, Batch {})
+    if done.odd { t.notes.push(.Odd("session or project updates")) }
     if !done.reset && done.touched.is_empty() && done.projects.is_empty() && done.gone_projects.is_empty() { return }
     let sessions: Vec<blud.session.Session> = Vec.with_capacity(done.touched.len())
     let gone: Vec<str> = []
@@ -495,15 +497,15 @@ priv fn Talk.flush(mut t: Talk, mut b: Batch) {
     t.notes.push(.Sessions { reset: done.reset, projects: done.projects, sessions, gone, gone_projects: done.gone_projects })
 }
 
-priv fn read_project(c: std.json.Cursor) -> blud.session.Project {
+priv fn read_project(mut b: Batch, c: std.json.Cursor) -> blud.session.Project {
     let p = blud.session.Project {}
-    let _ = try p.absorb(c)
+    if (try p.absorb(c)).is_err() { b.odd = true }
     p
 }
 
-priv fn read_session(c: std.json.Cursor) -> blud.session.Session {
+priv fn read_session(mut b: Batch, c: std.json.Cursor) -> blud.session.Session {
     let s = blud.session.Session {}
-    let _ = try s.absorb(c)
+    if (try s.absorb(c)).is_err() { b.odd = true }
     s
 }
 
@@ -536,17 +538,17 @@ priv fn Talk.replace_all(mut t: Talk, mut b: Batch, snapshot: std.json.Cursor) f
     b = Batch { reset: true }
     let each = blud.thread.items(snapshot, "projects")?
     while each.next_elem()? is .Some(p) {
-        let project = read_project(p)
+        let project = read_project(mut b, p)
         if !project.id.is_empty() { b.projects.push(move project) }
     }
     let each = blud.thread.items(snapshot, "threads")?
-    while each.next_elem()? is .Some(s) { t.keep(mut b, read_session(s)) }
+    while each.next_elem()? is .Some(s) { let x = read_session(mut b, s); t.keep(mut b, move x) }
     t.cursor = snapshot.u64_or("snapshotSequence", 0)?
 }
 
-priv fn Talk.patch(mut t: Talk, id: str, change: std.json.Cursor) -> bool {
+priv fn Talk.patch(mut t: Talk, mut b: Batch, id: str, change: std.json.Cursor) -> bool {
     let .Some(i) = t.sessions.index_of_str_opt(id) else { return false }
-    t.sessions.with_value_mut(i) { mut s => let _ = try s.absorb(change) }
+    t.sessions.with_value_mut(i) { mut s => if (try s.absorb(change)).is_err() { b.odd = true } }
     true
 }
 
@@ -571,17 +573,17 @@ priv fn Talk.shell_items(mut t: Talk, values: std.json.Cursor) fails { std.json.
         if at <= t.cursor { continue }
         let active = item.str_or("location", "active")? == "active"
         match kind {
-            "project.updated" => b.keep_project(read_project(item.field("project")?))
+            "project.updated" => { let p = read_project(mut b, item.field("project")?); b.keep_project(move p) }
             "project.removed" => b.drop_project(item.field("projectId")?.as_str()?)
             "thread.updated" => {
-                let s = read_session(item.field("thread")?)
+                let s = read_session(mut b, item.field("thread")?)
                 if active { t.keep(mut b, move s) } else { t.lose(mut b, s.id) }
             }
             "thread.patched" => {
                 let id = item.field("threadId")?.as_str()?
                 if !active {
                     t.lose(mut b, id)
-                } else if t.patch(id, item.field("patch")?) {
+                } else if t.patch(mut b, id, item.field("patch")?) {
                     let _ = b.touched.insert_str_view(id)
                 } else if t.renewals < 3 {
                     t.renewals += 1
@@ -609,7 +611,7 @@ priv fn Talk.thread_items(mut t: Talk, i: u64, values: std.json.Cursor) fails { 
             if at <= t.watched[i].cursor { continue }
             t.watched[i].strikes = 0
         }
-        let event = if whole_thread { blud.thread.decode(item)? } else { blud.thread.decode(item) ?? .None }
+        let event = if whole_thread { blud.thread.decode(item)? } else { blud.thread.decode(item) ?? { t.notes.push(.Odd("messages")); .None } }
         if move event is .Some(e) && !(e is .Passed(_)) { items.push(move e) }
         if at > 0 { t.watched[i].cursor = at }
     }
