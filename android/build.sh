@@ -9,7 +9,7 @@ out=$root/dist/android
 key=${BLUD_KEYSTORE:-$out/debug.keystore}
 pass=${BLUD_KEYSTORE_PASS:-android}
 id=${BLUD_ID:-io.github.onenoted.blud}
-debug= fast=
+debug= fast="--opt s"
 for want in "$@"; do
     case $want in
         --debug) debug=--debug-mode ;;
