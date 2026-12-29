@@ -1,6 +1,8 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <malloc.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include "ui_linux.h"
 #include "../ui_utf8.h"
 #include "../ui_inbox.h"
@@ -1171,6 +1173,27 @@ double __wrap_hypot(double a, double b) { return hypot_before(a, b); }
 
 uint64_t blood_ui_lean(void) {
     return (uint64_t)(mallopt(M_ARENA_MAX, 2) & mallopt(M_MMAP_THRESHOLD, 256 * 1024) & mallopt(M_TRIM_THRESHOLD, 1024 * 1024));
+}
+
+uint64_t blood_ui_lost(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s && s->gpu && ui_gpu_lost(s->gpu) ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_log(const uint8_t *path, uint64_t len) {
+    struct stat now, none;
+    char to[1024], old[1032];
+    if (len == 0 || len >= sizeof(to) || fstat(2, &now) != 0 || stat("/dev/null", &none) != 0 || now.st_rdev != none.st_rdev || !S_ISCHR(now.st_mode)) return 0uLL;
+    memcpy(to, path, (size_t)len);
+    to[len] = '\0';
+    snprintf(old, sizeof(old), "%s.old", to);
+    struct stat was;
+    if (stat(to, &was) == 0 && was.st_size > 0) rename(to, old);
+    int fd = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return 0uLL;
+    bool ok = dup2(fd, 2) == 2;
+    close(fd);
+    return ok ? 1uLL : 0uLL;
 }
 
 uint64_t blood_ui_frame_busy(uint64_t host) {

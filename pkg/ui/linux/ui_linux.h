@@ -116,6 +116,7 @@ uint32_t ui_gpu_picture(UiGpu *g, uint32_t id, const QuadInst *quads, uint32_t q
 UiText  *ui_gpu_text(UiGpu *g);
 bool     ui_gpu_save_png(UiGpu *g, const char *path, const uint32_t cut[4]);
 bool     ui_gpu_aside(UiGpu *g, bool on);
+bool     ui_gpu_lost(const UiGpu *g);
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
 void     ui_gpu_destroy(UiGpu *g);
 

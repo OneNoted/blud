@@ -344,6 +344,8 @@ static bool is_device_lost(const UiGpu *g) {
     return g && g->device_lost && atomic_load_explicit(&g->device_lost->lost, memory_order_acquire);
 }
 
+bool ui_gpu_lost(const UiGpu *g) { return is_device_lost(g); }
+
 static void mark_device_lost(UiGpu *g) {
     if (g && g->device_lost) atomic_store_explicit(&g->device_lost->lost, true, memory_order_release);
 }
