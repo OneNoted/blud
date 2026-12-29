@@ -5,7 +5,7 @@ What the code cannot tell you. Everything else: `blood map 'app/usage/usage.bloo
 | After an edit | `blood check` |
 | The part you change | `blood test app/usage/usage_tests.blood`, for the phone `blood test android -k WORD` |
 | See a phone screen | `tools/preview/look.sh SCRIPT OUTDIR` |
-| Check desktop scenes without a desktop | `tools/preview/desk.sh` runs all seven. Pass any of `reply away vim-away search vim-search picker new` to select scenes. |
+| See any desktop page | `tools/preview/desk.sh issues`, or after any steps in the words of the `blud` command: `tools/preview/desk.sh 'typed: open issues; press search; type words'`. Without words it draws every page and scene, checks them, and prints the pictures that changed. |
 | Desktop | `blood build --dev desktop.main -o dist/blud`; `BLUD_DEMO=1` opens made-up sessions |
 | Phone | `sh android/build.sh --fast` |
 | Dead code | `blood lint --dead --entry desktop.main --entry gauge.main --entry preview.main --entry preview.desk.main --entry drive.main` |
