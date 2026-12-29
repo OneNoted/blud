@@ -3,9 +3,18 @@ namespace app
 struct Desk {
     s: blud.State
     inbox: std.sync.Channel<blud.scene.Event> = std.sync.Channel.new(1024)
+    stirred: bool = false
+    tended: u64 = 0
 }
 
-priv fn Desk.catch_up(mut d: Desk) { while d.inbox.try_recv() is .Ok(e) { d.s.scene_event(e) } }
+const LULL: u64 = 250_000_000
+
+priv fn Desk.catch_up(mut d: Desk) {
+    while d.inbox.try_recv() is .Ok(e) {
+        d.stirred = true
+        d.s.scene_event(e)
+    }
+}
 
 impl ui.App<blud.Msg> for Desk {
     fn draw(d: Desk, mut v: ui.View<blud.Msg>) {
@@ -15,6 +24,7 @@ impl ui.App<blud.Msg> for Desk {
         }
     }
     fn on(mut d: Desk, move msg: blud.Msg, mut cmds: ui.Cmds<blud.Msg>) {
+        d.stirred = true
         d.catch_up()
         blud.on(mut d.s, move msg, mut cmds)
         d.s.scene.lives = d.s.lives()
@@ -102,6 +112,7 @@ priv fn tend(mut s: blud.State, visible: bool) {
     blud.slash.tend(mut s)
     blud.start.tend(mut s)
     blud.watch.tend(mut s)
+    s.dig()
     blud.stream.tend(mut s)
     blud.visits.tend(mut s)
     blud.here.tend(mut s)
@@ -125,7 +136,8 @@ priv fn glide(mut s: blud.State, mut r: ui.app.Runner<blud.Msg>, fresh: bool) ne
     let glides = now < s.until()
     let rest = !glides && !s.alive_writes() && !s.held() && !moved
     let soft = rest || (!led && !s.held() && now >= s.led_until())
-    let pace = if s.here.visible { s.thrift.pace(glides) } else { 1000 }
+    let pace = if s.here.visible { s.thrift.pace(glides, s.alive_writes()) } else { 1000 }
+    r.naps_until = 0
     if soft { let _ = blud.here.Eyes.pace(r.win.host_handle(), pace) }
     let runs = lights(s)
     if s.desk.free && (moved || !rest || fresh || s.scene.framed) {
@@ -150,6 +162,7 @@ priv fn glide(mut s: blud.State, mut r: ui.app.Runner<blud.Msg>, fresh: bool) ne
             s.scene.framed = false
             if s.desk.free || !r.win.repaint(mut r.scene, s.every_mark(now, runs)) { r.scene.invalidate() }
         }
+        if sparks { r.naps_until = (s.ink.shown + pace) * 1_000_000 }
         s.trace_feet(r.win, r.scene)
         return
     }
@@ -157,6 +170,7 @@ priv fn glide(mut s: blud.State, mut r: ui.app.Runner<blud.Msg>, fresh: bool) ne
         s.scene.stirred = moved
         r.scene.tick_ns = 0
         r.scene.calm_ns = now + blud.scene.CALM
+        r.naps_until = (s.ink.shown + pace) * 1_000_000
         return
     }
     s.ink.shown = s.ink.now
@@ -430,6 +444,40 @@ priv fn turn(h: Hands, mut d: Desk, mut r: ui.app.Runner<blud.Msg>) -> bool need
     true
 }
 
+priv fn attend(h: Hands, mut d: Desk, mut r: ui.app.Runner<blud.Msg>, began: i64) needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, blud.here.Eyes } {
+    if d.s.usage.ledger.shelf is .Asked {
+        blud.ledger.open(mut d.s, if h.live { std.sys.Fs.read_text(blud.memory.beside("costs.txt")) ?? "" } else { "" })
+        blud.usage.work(mut d.s, true)
+        r.scene.invalidate()
+    }
+    if std.mem.replace(mut d.s.usage.ledger.dirty, false) && h.live { let _ = h.costs.try_send(d.s.usage.ledger.write()) }
+    land(mut d, mut r)
+    carry(mut d, mut r)
+    if std.mem.replace(mut d.s.sheet.called, false) { r.send(mut d, .Start(.Recall)) }
+    if h.live { listen(h, mut d, mut r) } else {
+        d.s.here.see(blud.here.Eyes.suspended(r.win.host_handle()) == 0, d.s.now)
+        blud.work.tend(mut d.s)
+        blud.pulls.desktop(mut d.s)
+        if d.s.film.on { blud.demo.roll(mut d.s, wall() - began) }
+    }
+    if !h.live {
+        h.link.attach(r.win.host_handle())
+        for n in move h.link.drain() { d.s.hear(move n) }
+    }
+    if d.s.sized { steering(mut d, mut r) }
+    calls(mut d, mut r)
+    pictures(mut d.s, mut r)
+    let told = d.s.read.tells
+    h.perform(mut d.s, mut r)
+    if d.s.newer.leaves { return }
+    if d.s.seek_on() || d.s.read.tells != told { r.scene.invalidate() }
+    let points = d.s.pointer()
+    r.win.set_cursor(if points is .Default && r.scene.over_button() { .Pointer } else { points })
+    if d.s.sized { r.win.set_title(blud.tell.title(d.s)) }
+    r.scene.prefer(if d.s.ink.still { .Reduced } else { .Full })
+    if d.s.spare == "" { d.s.spare = blud.commands.new_id() ?? "" }
+}
+
 pub fn run(h: Hands, move memory: blud.memory.Memory, light: bool, fonts: str) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, blud.here.Eyes } {
     let d = Desk { s: begin(h.live, light, move memory) }
     defer std.sync.Channel.release(move d.inbox)
@@ -449,37 +497,13 @@ pub fn run(h: Hands, move memory: blud.memory.Memory, light: bool, fonts: str) -
     while turn(h, mut d, mut r) {
         turns += 1
         if picture != "" && turns > 60 { return r.win.screenshot(picture) }
-        if d.s.usage.ledger.shelf is .Asked {
-            blud.ledger.open(mut d.s, if h.live { std.sys.Fs.read_text(blud.memory.beside("costs.txt")) ?? "" } else { "" })
-            blud.usage.work(mut d.s, true)
-            r.scene.invalidate()
+        let still = r.still() && !std.mem.replace(mut d.stirred, false) && !d.s.film.on && ready
+        if still && r.naps() { continue }
+        if !still || !d.s.scene.sparks || d.s.scene.now >= d.tended + LULL {
+            d.tended = d.s.scene.now
+            attend(h, mut d, mut r, began)
+            if d.s.newer.leaves { break }
         }
-        if std.mem.replace(mut d.s.usage.ledger.dirty, false) && h.live { let _ = h.costs.try_send(d.s.usage.ledger.write()) }
-        land(mut d, mut r)
-        carry(mut d, mut r)
-        if std.mem.replace(mut d.s.sheet.called, false) { r.send(mut d, .Start(.Recall)) }
-        if h.live { listen(h, mut d, mut r) } else {
-            d.s.here.see(blud.here.Eyes.suspended(r.win.host_handle()) == 0, d.s.now)
-            blud.work.tend(mut d.s)
-            blud.pulls.desktop(mut d.s)
-            if d.s.film.on { blud.demo.roll(mut d.s, wall() - began) }
-        }
-        if !h.live {
-            h.link.attach(r.win.host_handle())
-            for n in move h.link.drain() { d.s.hear(move n) }
-        }
-        if d.s.sized { steering(mut d, mut r) }
-        calls(mut d, mut r)
-        pictures(mut d.s, mut r)
-        let told = d.s.read.tells
-        h.perform(mut d.s, mut r)
-        if d.s.newer.leaves { break }
-        if d.s.seek_on() || d.s.read.tells != told { r.scene.invalidate() }
-        let points = d.s.pointer()
-        r.win.set_cursor(if points is .Default && r.scene.over_button() { .Pointer } else { points })
-        if d.s.sized { r.win.set_title(blud.tell.title(d.s)) }
-        r.scene.prefer(if d.s.ink.still { .Reduced } else { .Full })
-        if d.s.spare == "" { d.s.spare = blud.commands.new_id() ?? "" }
         let scale = r.win.scale()
         d.s.pics.scale = scale
         if d.s.sized && ready {
