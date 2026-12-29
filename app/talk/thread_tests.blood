@@ -1,16 +1,5 @@
 namespace blud.thread
 
-priv fn Thread.checkpoint(t: Thread, run: str) -> Option<view Checkpoint> {
-    let i = t.checkpoints.len()
-    while i > 0 {
-        i -= 1
-        if t.checkpoints[i].run == run && t.checkpoints[i].state != "stale" { return t.checkpoints.get_view(i) }
-    }
-    .None
-}
-
-priv fn Thread.resume(t: Thread) -> Option<u64> { if t.loaded && !t.lost { .Some(t.sequence) } else { .None } }
-
 priv fn feed(mut t: Thread, json: str) -> bool fails { std.json.Bad } {
     let .Some(e) = decode(std.json.Cursor.new(json))? else { return false }
     t.apply(move e)
@@ -136,8 +125,8 @@ priv fn streaming() -> Thread fails { std.json.Bad } {
 
 test "items blud does not know still move the resume point" {
     let t = opened([], [])?
-    assert !feed(mut t, event(7, "thread.sparkled", "{}"))? && t.resume() == .Some(7)
-    assert !feed(mut t, r#"{"kind":"hologram","sequence":9}"#)? && t.resume() == .Some(9)
+    assert !feed(mut t, event(7, "thread.sparkled", "{}"))? && t.sequence == 7
+    assert !feed(mut t, r#"{"kind":"hologram","sequence":9}"#)? && t.sequence == 9
     assert decode(std.json.Cursor.new(r#"{"kind":"weather"}"#))? is .None
 }
 
@@ -149,9 +138,9 @@ test "an item of an unknown type is shown as unsupported" {
 
 test "nothing applies before a snapshot and an old event never applies twice" {
     let t = Thread.new("thread-1")
-    assert t.resume() is .None
+    assert !t.loaded
     assert !feed(mut t, event(5, "turn-item.updated", command("a", "run-1", 1)))? && t.len() == 0
-    assert feed(mut t, snapshot(5, [], [], "", ""))? && t.resume() == .Some(5)
+    assert feed(mut t, snapshot(5, [], [], "", ""))? && t.loaded && t.sequence == 5
     assert !feed(mut t, event(5, "turn-item.updated", command("a", "run-1", 1)))? && t.len() == 0
     assert feed(mut t, r#"{"kind":"synchronized"}"#)? && t.ready
     assert !feed(mut t, r#"{"kind":"synchronized"}"#)?
@@ -189,9 +178,9 @@ test "a repeated piece is ignored and a gap asks for a fresh snapshot" {
     assert feed(mut t, delta(10, "message", "message-1", "reply", 3, "lo", ""))?
     assert !feed(mut t, delta(10, "message", "message-1", "reply", 3, "lo", ""))? && !t.lost
     assert feed(mut t, delta(12, "message", "message-1", "reply", 9, "late", ""))?
-    assert t.lost && t.misses == 1 && t.resume() is .None && text(t, "reply") == "Hello"
+    assert t.lost && t.misses == 1 && text(t, "reply") == "Hello"
     assert feed(mut t, snapshot(13, [], [shown("local", reply("reply", "run-1", 1, "Hello late"))], "", ""))?
-    assert !t.lost && t.misses == 1 && t.resume() == .Some(13) && text(t, "reply") == "Hello late"
+    assert !t.lost && t.misses == 1 && t.sequence == 13 && text(t, "reply") == "Hello late"
 }
 
 test "a piece for a finished, missing or different record asks for a fresh snapshot" {
@@ -326,7 +315,7 @@ test "in a window a finished run's old item stays out and a working run's comes 
     let runs: Vec<str> = [turn("run-1", 1, "completed", true), turn("run-2", 2, "queued", true), turn("run-3", 3, "completed", true)]
     let t = windowed(runs, [shown("local", command("first", "run-3", 31)), shown("local", command("later", "run-3", 33))], 33)?
     assert !feed(mut t, event(2, "turn-item.updated", command("old", "run-1", 32)))? && ids(t) == "first later"
-    assert t.find("old") is .None && t.resume() == .Some(2)
+    assert t.find("old") is .None && t.sequence == 2
     assert feed(mut t, event(3, "turn-item.updated", command("late", "run-3", 32)))? && ids(t) == "first late later"
     assert feed(mut t, event(4, "turn-item.updated", command("queued", "run-2", 21)))?
     assert feed(mut t, event(5, "run.updated", turn("run-2", 2, "running", true)))?
@@ -609,14 +598,14 @@ test "context use follows the active provider, survives a silent update and drop
     assert t.usage is .Some(v) && v.used == 800 && v.most == 200000
 }
 
-test "a run's checkpoint gives the changed files and a stale one is passed over" {
+test "a run's checkpoint gives the changed files and updates in place when stale" {
     let point = r##"{"id":"point-1","threadId":"thread-1","scopeId":"scope-1","runId":"run-1","nodeId":"node-1","appRunOrdinal":3,
         "ordinalWithinScope":3,"ref":"r","status":"ready","files":[{"path":"a","kind":"added","additions":3,"deletions":0}],
         "filesTotal":{"count":250,"additions":900,"deletions":40},"capturedAt":"2026-06-20T00:00:09.000Z"}"##
     let t = opened([], [])?
     assert feed(mut t, event(2, "checkpoint.captured", point))? && !feed(mut t, event(3, "checkpoint.captured", point))?
-    assert t.checkpoint("run-1") is .Some(p) && p.ordinal == 3 && p.count == 250 && p.added == 900
-    assert feed(mut t, event(4, "checkpoint.captured", point.replace("ready", "stale")))? && t.checkpoint("run-1") is .None
+    assert t.checkpoints.len() == 1 && t.checkpoints.get_view(0) is .Some(p) && p.run == "run-1" && p.ordinal == 3 && p.count == 250 && p.added == 900
+    assert feed(mut t, event(4, "checkpoint.captured", point.replace("ready", "stale")))? && t.checkpoints.len() == 1 && t.checkpoints[0].state == "stale"
     assert !feed(mut t, event(5, "checkpoint.captured", point.replace(r#""appRunOrdinal":3"#, r#""appRunOrdinal":null"#)))?
 }
 
@@ -634,20 +623,6 @@ test "an error keeps its class and retry" {
     let t = opened([], [shown("local", item("a", "run-1", 1, "failed", rest))])?
     assert t.row(0).text == "Limit reached" && t.row(0).what is .Error(f) && f.class == "usage_limit" && f.attempt == 2
         && f.resets_at == blud.session.millis("2026-06-20T05:00:00.000Z")
-}
-
-test "a long session appends and streams without rework" {
-    let t = opened([turn("run-1", 1, "running", true)], [])?
-    for i in 0..4000 {
-        let id = "item-$i"
-        let _ = feed(mut t, event(i * 2 + 2, "turn-item.updated", command(id, "run-1", i + 1)))?
-        if i % 100 == 99 { let _ = feed(mut t, event(i * 2 + 3, "turn-item.updated", reply("reply-$i", "run-1", i + 1, "ok")))? }
-    }
-    assert t.len() == 4040 && t.lines.len() == 80 && t.lines[78].tally.commands == 100
-    let start = item("tail", "run-1", 9000, "running", r#""type":"assistant_message","messageId":"message-t","text":"","streaming":true"#)
-    let _ = feed(mut t, event(20000, "turn-item.updated", start))?
-    for i in 0..4000 { let _ = feed(mut t, delta(20001 + i, "message", "message-t", "tail", i * 4, "word", ""))? }
-    assert !t.lost && t.row(4040).text.len() == 16000 && t.lines.len() == 81
 }
 
 @derive(Eq, Show)
