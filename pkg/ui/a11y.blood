@@ -52,17 +52,9 @@ pub struct Sem {
     role: ui.engine.Role
     label_at: u32
     label_len: u32
-    label: u64
     value_at: u32
     value_len: u32
-    value: u64
     flags: u8
-    bounds: ui.Rect
-}
-
-priv fn same_sem(a: ui.engine.Sem, b: ui.engine.Sem) -> bool {
-    a.parent == b.parent && a.role == b.role && a.label == b.label && a.value == b.value && a.flags == b.flags
-        && a.bounds == b.bounds
 }
 
 priv fn text_hash(bytes: Vec<u8>, at: u32, len: u32) -> u64 {
@@ -104,20 +96,8 @@ pub fn SemTree.find(t: ui.engine.SemTree, id: ui.Id) -> Option<u64> {
     }
 }
 
-priv fn swap_trees(mut a: ui.engine.Access) {
-    let old = move a.was
-    a.was = move a.curr
-    a.curr = move old
-}
-
 priv fn put_text(mut t: ui.engine.SemTree, from: Vec<u8>, at: u32, len: u32) -> (u32, u32) {
     pack_bytes(mut t.bytes, from, at, len)
-}
-
-pub struct TreeUpdate { nodes: Vec<ui.engine.Sem>, removed: Vec<ui.Id>, focus: Option<ui.Id> }
-
-pub fn TreeUpdate.is_empty(u: ui.engine.TreeUpdate) -> bool {
-    u.nodes.len() == 0 && u.removed.len() == 0 && u.focus is .None
 }
 
 @derive(Copy)
@@ -172,8 +152,6 @@ priv struct A11yStackFrame {
 
 pub struct Access {
     curr: ui.engine.SemTree
-    was: ui.engine.SemTree
-    update: ui.engine.TreeUpdate
     overlays: Vec<ui.engine.OverlayBackdrop> = []
     priv vis_text: Vec<A11yVisibleText> = []
     priv pending_names: Vec<A11yPendingName> = []
@@ -181,7 +159,7 @@ pub struct Access {
     priv active_stacks: Vec<A11yStackFrame> = []
     focus: ui.Id
     voice: ui.Id
-    diffs: u64
+    built: bool
     marks: u64 = 0
     vis_sig: u64 = 0
     moving: bool = false
@@ -189,7 +167,7 @@ pub struct Access {
     scroll_clock: u64 = 0
 }
 
-pub fn Access.new() -> ui.engine.Access { ui.engine.Access { curr: ui.engine.SemTree.new(), was: ui.engine.SemTree.new(), update: ui.engine.TreeUpdate { nodes: [], removed: [], focus: .None }, focus: ui.Id.none(), voice: ui.Id.none(), diffs: 0 } }
+pub fn Access.new() -> ui.engine.Access { ui.engine.Access { curr: ui.engine.SemTree.new(), focus: ui.Id.none(), voice: ui.Id.none(), built: false } }
 
 priv fn role_of(k: ui.engine.Kind, clickable: bool) -> Option<ui.engine.Role> {
     if clickable { return .Some(.Button) }
@@ -392,8 +370,6 @@ priv struct A11yOriginFrame {
     priv id: ui.Id = ui.Id { bits: 0u64 }
     priv node: u32 = 0u32
     priv end: u32 = 0u32
-    priv x: f32 = 0.0
-    priv y: f32 = 0.0
 }
 
 priv struct A11yOriginStack {
@@ -415,7 +391,7 @@ priv fn a11y_emitted_ancestor_overflow(
     ids: Vec<ui.Id>,
     p: u32,
     origins: view A11yOriginStack,
-) -> (ui.Id, ui.Rect) {
+) -> ui.Id {
     let has_top = origins.sp > 0u64
     let stop_node = if has_top { origins.frames[origins.sp - 1u64].node } else { ui.NO_NODE }
     let base = origins.overflow_base
@@ -423,7 +399,7 @@ priv fn a11y_emitted_ancestor_overflow(
     while cur != ui.NO_NODE {
         if has_top && cur == stop_node {
             let top = origins.frames[origins.sp - 1u64]
-            return (top.id, ui.Rect.new(top.x, top.y, 0.0, 0.0))
+            return top.id
         }
         let cu = cur.to_u64()
         if cu >= decl.id.len() { break }
@@ -449,16 +425,16 @@ priv fn a11y_emitted_ancestor_overflow(
             }
             let r = a11y_local_area(decl, shown, cu, in_scroll, in_inner_clip)
             if r.w > 0.0 && r.h > 0.0 {
-                return (cid, ui.Rect.new(r.x, r.y, 0.0, 0.0))
+                return cid
             }
         }
         cur = decl.parent[cu]
     }
     if has_top {
         let top = origins.frames[origins.sp - 1u64]
-        (top.id, ui.Rect.new(top.x, top.y, 0.0, 0.0))
+        top.id
     } else {
-        (ui.Id.none(), ui.Rect.zero())
+        ui.Id.none()
     }
 }
 
@@ -627,14 +603,13 @@ priv fn resolve_pending_names(src: Vec<u8>, n_nodes: u64, mut a: ui.engine.Acces
             a.curr.nodes[pn.sem_ix.to_u64()] = ui.engine.Sem {
                 label_at: start
                 label_len: llen
-                label: text_hash(a.curr.bytes, start, llen)
                 ..sem
             }
         }
     }
 }
 
-priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a: ui.engine.Access) -> u64 {
+priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, mut a: ui.engine.Access) -> u64 {
     clear_tree(mut a.curr)
     a.vis_text.clear()
     a.pending_names.clear()
@@ -649,7 +624,6 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
     let inner_clip_until: u64 = 0
     let clips = A11yClipStack {}
     let origins = A11yOriginStack {}
-    let saw_voice = false
     let disabled_until: u64 = 0
     let m: u64 = 0
     for i in 0..decl.len() {
@@ -781,14 +755,14 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         if role is .Some(value) {
             let p = decl.parent[i]
             let r = area
-            let (sem_parent, o) = if p == ui.NO_NODE {
-                (ui.Id.none(), ui.Rect.zero())
+            let sem_parent = if p == ui.NO_NODE {
+                ui.Id.none()
             } else if i >= origins.overflow_until {
                 if origins.sp > 0u64 {
                     let top = origins.frames[origins.sp - 1u64]
-                    (top.id, ui.Rect.new(top.x, top.y, 0.0, 0.0))
+                    top.id
                 } else {
-                    (ui.Id.none(), ui.Rect.zero())
+                    ui.Id.none()
                 }
             } else {
                 a11y_emitted_ancestor_overflow(decl, shown, a.curr.ids, p, origins)
@@ -799,7 +773,6 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             let final_role = if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
             let (vstart, vcopied) = if vlen == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, vat, vlen) }
             let id = decl.id[i]
-            if id == voice { saw_voice = true }
             a.curr.ids.push(id)
             a.curr.nodes.push(ui.engine.Sem {
                 id
@@ -807,12 +780,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 role: final_role
                 label_at: lat
                 label_len: llen
-                label: text_hash(a.curr.bytes, lat, llen)
                 value_at: vstart
                 value_len: vcopied
-                value: if vcopied == 0u32 { std.hash.FNV_BASIS } else { text_hash(decl.bytes, vat, vcopied) }
                 flags
-                bounds: ui.Rect { x: r.x - o.x, y: r.y - o.y, w: r.w, h: r.h }
             })
             let sem_ix = a.curr.nodes.len() - 1u64
             let has_children = decl.end[i].to_u64() > i + 1u64
@@ -857,7 +827,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 if i < origins.overflow_until {
                     if end > origins.overflow_until { origins.overflow_until = end }
                 } else if origins.sp < A11Y_ORIGIN_CAP {
-                    origins.frames[origins.sp] = A11yOriginFrame { id, node: i.to_u32(), end: decl.end[i], x: r.x, y: r.y }
+                    origins.frames[origins.sp] = A11yOriginFrame { id, node: i.to_u32(), end: decl.end[i] }
                     origins.sp = origins.sp + 1u64
                 } else {
                     origins.overflow_until = end
@@ -878,43 +848,6 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
     resolve_pending_names(decl.bytes, decl.len(), mut a)
     seal(mut a.curr)
     vis
-}
-
-priv fn diff(mut a: ui.engine.Access) {
-    let anchor = false
-    let next: u64 = 0
-    let matched: u64 = 0
-    let broke = false
-    for s in a.curr.nodes {
-        let .Some(i) = a.was.find(s.id) else {
-            a.update.nodes.push(s)
-            anchor = true
-            continue
-        }
-        if i < next {
-            a.update.nodes.clear()
-            for node in a.curr.nodes { a.update.nodes.push(node) }
-            broke = true
-            break
-        }
-        if anchor || i >= a.was.nodes.len() || !same_sem(a.was.nodes[i], s) { a.update.nodes.push(s) }
-        anchor = false
-        next = i + 1
-        matched += 1
-    }
-    if !broke && matched == a.was.ids.len() { return }
-    for k in 0..a.was.ids.len() {
-        let id = a.was.ids[k]
-        if a.curr.find(id) is .None && a.was.find(id) is .Some(first) && first == k {
-            a.update.removed.push(id)
-        }
-    }
-}
-
-pub fn Access.begin(mut a: ui.engine.Access) {
-    a.update.nodes.clear()
-    a.update.removed.clear()
-    a.update.focus = Option<ui.Id>.None
 }
 
 fn mark_signature(decl: Decl) -> u64 {
@@ -952,17 +885,12 @@ pub fn Access.sync(mut a: ui.engine.Access, decl: ui.engine.Decl, shown: ui.engi
     if forced || visibility_signature(decl, shown, a.overlays) != a.vis_sig {
         a.marks = marks
         a.scroll_clock = eph.scroll_clock
-        swap_trees(mut a)
-        let vis = build(decl, shown, eph.voice, mut a)
+        let vis = build(decl, shown, mut a)
         a.vis_sig = vis
-        diff(mut a)
         a.voice = eph.voice
-        a.diffs = a.diffs + 1
+        a.built = true
     }
-    if eph.focus != a.focus {
-        a.update.focus = Option<ui.Id>.Some { value: eph.focus }
-        a.focus = eph.focus
-    }
+    a.focus = eph.focus
 }
 
 priv fn pack_bytes(mut dst: Vec<u8>, src: Vec<u8>, at: u32, len: u32) -> (u32, u32) {
