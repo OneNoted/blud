@@ -96,24 +96,61 @@ priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoErro
     std.sys.Fs.write_all(fd, text)?
 }
 
-pub fn keep(path: str, jobs: std.sync.Channel<Job>, hub: blud.far.Hub, troubles: std.sync.Channel<std.sys.IoError>) needs { std.sys.Fs, blud.link.UiWake } {
+priv fn stored(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .Some("") } else { .None }
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn resume(path: str, mut k: Index) -> bool needs { std.sys.Fs } {
+    k = Index {}
+    let text = stored(path) ?? return false
+    if k.start(text) is .Some(kept) { return (try blud.memory.save(path, kept)).is_ok() }
+    true
+}
+
+priv fn complete(path: str, before: u64, text: str) -> bool needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound && before == 0 => []
+        std.sys.IoError { .. } => return false
+    }
+    if bytes.len() < before || bytes.len() - before > text.len() { return false }
+    for i in before..bytes.len() { if bytes[i] != text.byte(i - before) { return false } }
+    let old = std.bytes.to_str(bytes[..before]) ?? return false
+    (try blud.memory.save(path, "$old$text")).is_ok()
+}
+
+priv fn retry(jobs: std.sync.Channel<Job>, hub: blud.far.Hub, attempt: () -> bool) -> bool needs { std.sys.Clock, blud.link.UiWake } {
+    blud.memory.retry({ => jobs.is_closed() }, { => hub.tell(.Unsaved(.Speeds)) }, attempt)
+}
+
+pub fn keep(path: str, jobs: std.sync.Channel<Job>, hub: blud.far.Hub) -> bool needs { std.sys.Fs, std.sys.Clock, blud.link.UiWake } {
     let k = Index {}
-    let saved: Option<str> = try {
-        .Some(std.sys.Fs.read_text(path)?)
-    } catch {
-        std.sys.IoError { kind, .. } if kind is .NotFound => .None
-        std.Malformed { .. } => return
-        e => { let _ = troubles.try_send(e); return }
-    }
-    if saved is .Some(text) && k.start(text) is .Some(kept) {
-        if (try blud.memory.save(path, kept)) is .Err(e) { let _ = troubles.try_send(e); return }
-    }
+    if !retry(jobs, hub, { => resume(path, mut k) }) { return false }
     while (try jobs.recv()).ok() is .Some(job) {
         match job {
-            .Keep(answers) => if (try append(path, k.add(answers))) is .Err(e) { let _ = troubles.try_send(e) }
-            .Read => hub.tell(.Speed(read(std.sys.Fs.read_text(path) ?? "")))
+            .Keep(answers) => {
+                let before = k.size
+                let text = k.add(answers)
+                let first = true
+                let saved = retry(jobs, hub) {
+                    if std.mem.replace(mut first, false) { (try append(path, text)).is_ok() }
+                    else { complete(path, before, text) }
+                }
+                if !saved { return false }
+            }
+            .Read => {
+                let got = retry(jobs, hub) {
+                    let text = stored(path) ?? return false
+                    hub.tell(.Speed(read(text)))
+                    true
+                }
+                if !got { return false }
+            }
         }
     }
+    true
 }
 
 pub fn record(mut s: blud.State, i: u64) {

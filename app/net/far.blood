@@ -10,10 +10,12 @@ pub struct Computer {
 }
 
 pub enum News {
+    Unsaved(blud.memory.Saving)
     Speed(Vec<blud.pace.Point>)
     Near(blud.near.Note)
     Port { target: blud.ports.Target, url: str, result: Result<u16, blud.ports.Trouble> }
     Known(Vec<Computer>)
+    Forgotten { name: str, local: bool, remote: bool }
     Note { host: str, note: blud.link.Note }
     Joined { serial: u64, host: str }
     Barred { serial: u64, why: str }
@@ -127,14 +129,14 @@ priv enum Job {
     Net { run: std.sync.Shared<Run>, places: blud.auth.Places }
     Forward { run: std.sync.Shared<Run>, fd: std.os.Fd, token: str, port: u16, access: Option<blud.computers.Access>, generation: u64 }
     Pair { serial: u64, invite: line.pairing.Invite }
-    Revoke(blud.computers.Access)
+    Revoke { access: blud.computers.Access, local: bool }
     Renew { run: std.sync.Shared<Run>, access: blud.computers.Access, generation: u64 }
 }
 
 priv enum Done {
     Preview { target: blud.ports.Target, serial: u64, url: str, result: Result<(), blud.ports.Trouble> }
     Free
-    Revoked
+    Revoked { name: str, local: bool, remote: bool }
     Paired { serial: u64, result: Result<blud.computers.Access, blud.computers.Trouble> }
     Renewed { generation: u64, result: Result<blud.computers.Access, blud.door.Broken> }
 }
@@ -160,7 +162,7 @@ priv fn discard(move job: Job) needs { std.sys.Poll, std.sys.Net } {
             release(move run)
         }
         .Renew { run, .. } => release(move run)
-        .Near { .. } | .Pair { .. } | .Revoke(_) => {}
+        .Near { .. } | .Pair { .. } | .Revoke { .. } => {}
     }
 }
 
@@ -171,7 +173,7 @@ priv fn enqueue(q: Queue, move job: Job) needs { std.sys.Poll, std.sys.Net } {
     }
 }
 
-priv fn work(q: Queue, device: blud.computers.Device, local: blud.auth.Places, hub: Hub)
+priv fn work(q: Queue, device: blud.computers.Device, home: blud.auth.Places, hub: Hub)
     needs {
         std.sys.Unix, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, blud.seal.Native, std.sys.Fs, std.sys.Process,
         std.tasks.Tasks, blud.link.UiWake, blud.road.Road
@@ -180,7 +182,7 @@ priv fn work(q: Queue, device: blud.computers.Device, local: blud.auth.Places, h
         let job = q.jobs.recv() ?? return
         if q.stop.load(.SeqCst) != 0 { discard(move job); continue }
         let done: Done = match move job {
-            .Near { job, here, known } => nearby_work(move job, here, known, local, hub, device, q.stop)
+            .Near { job, here, known } => nearby_work(move job, here, known, home, hub, device, q.stop)
             .Preview { target, serial, url, access, stop, client } => {
                 let result = stop.with { flag =>
                     try blud.door.preview(flag, client, access, device, target.port) {
@@ -202,12 +204,12 @@ priv fn work(q: Queue, device: blud.computers.Device, local: blud.auth.Places, h
                 release(move run)
                 .Free
             }
-            .Revoke(access) => {
-                blud.door.forget(access, device, q.stop)
-                .Revoked
+            .Revoke { access, local } => {
+                let remote = (try blud.door.forget(access, device, q.stop)).is_ok()
+                .Revoked { name: access.host.name, local, remote }
             }
             .Pair { serial, invite } => {
-                let result = try blud.door.pair(invite, blud.computers.here(local), device, q.stop)
+                let result = try blud.door.pair(invite, blud.computers.here(home), device, q.stop)
                 invite.code.zeroize()
                 .Paired { serial, result }
             }
@@ -320,6 +322,14 @@ priv fn Fleet.add(mut f: Fleet, hub: Hub, serial: u64, move input: Result<line.p
     }
 }
 
+priv fn forget(hub: Hub, places: blud.auth.Places, mut all: Vec<Computer>, id: str) -> bool needs { std.sys.Fs, blud.link.UiWake } {
+    all.retain { h => h.id != id }
+    let removed = try blud.computers.forget(places, id)
+    let stored = try blud.computers.store(places, all)
+    hub.tell(.Known(all.clone()))
+    removed.is_ok() && stored.is_ok()
+}
+
 priv fn Fleet.orders(mut f: Fleet, hub: Hub, places: blud.auth.Places, q: Queue) -> bool
     needs { blud.link.UiWake, std.sys.ProcSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, blud.seal.Native } {
     while !hub.orders.is_closed() {
@@ -334,18 +344,21 @@ priv fn Fleet.orders(mut f: Fleet, hub: Hub, places: blud.auth.Places, q: Queue)
                 credential.zeroize()
             }
             .Forget(id) => {
-                if !f.all.any({ h => h.id == id }) { continue }
-                if f.busy < f.limit && blud.computers.access(places, id) is .Some(a) {
-                    f.busy += 1
-                    f.revoking += 1
-                    enqueue(q, .Revoke(a))
+                let .Some(i) = f.all.find_index({ h => h.id == id }) else {
+                    hub.tell(.Forgotten { name: id, local: true, remote: false })
+                    continue
                 }
+                let name = f.all[i].name.clone()
+                let access = blud.computers.access(places, id)
                 while f.listeners.find_index({ l => l.target.far == id }) is .Some(k) { close_port(mut f, k) }
                 f.remove(id, places)
                 blud.door.tidy(q.idle, id)
-                f.all.retain { h => h.id != id }
-                blud.computers.forget(places, id)
-                changed(hub, places, f.all, id)
+                let local = forget(hub, places, mut f.all, id)
+                if f.busy < f.limit && move access is .Some(a) {
+                    f.busy += 1
+                    f.revoking += 1
+                    enqueue(q, .Revoke { access: move a, local })
+                } else { hub.tell(.Forgotten { name, local, remote: false }) }
             }
         }
     }
@@ -371,7 +384,10 @@ priv fn Fleet.finish(mut f: Fleet, hub: Hub, places: blud.auth.Places, q: Queue)
                 f.previews -= 1
                 port_done(mut f, hub, target, serial, url, result)
             }
-            .Revoked => { f.revoking -= 1 }
+            .Revoked { name, local, remote } => {
+                f.revoking -= 1
+                hub.tell(.Forgotten { name: name.clone(), local, remote })
+            }
             .Paired { serial, result } => {
                 let added = try {
                     let access = match result { .Ok(a) => a.clone(), .Err(e) => fail e.clone() }
@@ -468,9 +484,8 @@ pub fn serve(hub: Hub, places: blud.auth.Places)
                 .Port(_) => {}
                 .Join { serial, .. } | .Take { serial, .. } => hub.tell(.Barred { serial, why: why.clone() })
                 .Forget(id) => {
-                    all.retain { h => h.id != id }
-                    blud.computers.forget(places, id)
-                    changed(hub, places, all, id)
+                    let local = forget(hub, places, mut all, id)
+                    hub.tell(.Forgotten { name: id, local, remote: false })
                 }
                 .Ask { host, .. } => hub.tell(.Note { host: host.clone(), note: .Refused { why: why.clone() } })
             }
