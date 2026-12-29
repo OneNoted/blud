@@ -81,20 +81,22 @@ Just looking? `BLUD_DEMO=1 blud` opens it with made-up sessions and doesn't need
 
 ## For agents
 
-`blud help` explains itself. An agent, or you in a terminal, can see and steer the window that is open:
+`blud help` explains itself. An agent, or you in a terminal, can open anything in the window that is on your screen, and see and press everything in it:
 
 ```sh
+blud open "fix login"                  # a session: by its title, its id or a T3 Code link
+blud open "fix login" changes right    # its changes, beside what is already there
+blud open src/auth.ts:18               # a file, picture, film or web page
+blud open settings                     # any page of blud
 blud here                              # what you look at: session, file, selection
-blud sessions is:waiting               # who needs you, with the same filters as the search
-blud open "fix login" right            # show a session beside the others
-blud new "write the notes" --project web --model sonnet
-blud wait "write the notes" && blud read "write the notes" --last 1
-blud show src/auth.ts:18               # a file, picture or page beside the conversation
-cat plan.md | blud show - --title Plan
 blud look                              # everything on screen, each thing with a ref
 blud press @k3f                        # or by name: blud press "new session"
+blud type "looks good" --enter
 blud shot screen.png
+blud do "see all projects"             # anything from the command list
 ```
+
+It starts, reads, answers and sorts sessions too (`new`, `read`, `say`, `answer`, `wait`), and `cat plan.md | blud show -` puts a page beside the conversation.
 
 `--json` answers in JSON, `blud watch` prints a line for everything that happens, and `blud help api` describes the socket behind it. In Blood, the package [`steer`](pkg/steer/steer.blood) speaks it.
 
@@ -112,7 +114,7 @@ git clone https://github.com/OneNoted/blud
 cd blud
 sh tools/setup.sh
 blood pkg fetch
-BLOOD_CC="$PWD/vendor/wgpu/bin/clang" blood build desktop.main -o dist/blud
+BLOOD_CC="$PWD/vendor/wgpu/bin/clang" blood build --opt s desktop.main -o dist/blud
 dist/blud
 ```
 
