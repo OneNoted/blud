@@ -1,0 +1,161 @@
+namespace blud.start
+
+@derive(Copy, Eq, Show)
+pub enum Aim { Any, Make, Folder, Clone, Base }
+
+pub const MADE: str = "made"
+pub const OPENED: str = "opened"
+pub const INTO: str = "into"
+pub const CLONED: str = "cloned"
+pub const KEPT: str = "kept"
+const FOLDS: [(str, str); 8] = [("a", "àáâãäåāăą"), ("c", "çćč"), ("e", "èéêëēėęě"), ("i", "ìíîïīį"), ("n", "ñńň"), ("o", "òóôõöøōő"), ("u", "ùúûüūůű"), ("y", "ýÿ")]
+const RULE: str = "addProjectBaseDirectory"
+
+priv fn chosen_root(s: blud.State, far: str) -> str { (try std.json.Cursor.new(s.host_at(far).rules.get_cloned_str(RULE) ?? "\"\"").as_str()).ok() ?? "" }
+
+pub fn root(s: blud.State, far: str) -> str {
+    let own = chosen_root(s, far).trim()
+    if own != "" { return if own.starts_with("/") || own.starts_with("~") { own } else { "~/$own" } }
+    if s.offers_at(far).fresh != "" { s.offers_at(far).fresh.clone() } else { "~" }
+}
+
+pub fn scaffolds(s: blud.State, far: str) -> bool { chosen_root(s, far).trim() == "" && s.offers_at(far).fresh != "" }
+
+pub fn slug(name: str) -> str {
+    let out = ""
+    for c in std.text.lower(name).chars() {
+        let plain = std.text.from_scalar(c)
+        for f in FOLDS { if f.1.contains(plain) { plain = f.0.clone() } }
+        if plain.len() == 1 && std.text.is_ascii_alnum(plain.byte(0)) { out.push(plain) } else if out != "" && !out.ends_with("-") { out.push("-") }
+        if out.len() >= 64 { break }
+    }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out == "" { "project" } else { out }
+}
+
+priv fn place(folder: str, name: str) -> str { if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+
+priv fn path_like(q: str) -> bool { q.starts_with("/") || q.starts_with("~") || q.starts_with("./") }
+
+pub fn address(q: str) -> str {
+    if q.contains(" ") || q == "" { return "" }
+    if q.starts_with("https://") || q.starts_with("http://") || q.starts_with("ssh://") || q.starts_with("git@") { return if q.split("/").len() > 1 && !q.ends_with("/") { q.clone() } else { "" } }
+    let parts = q.split("/")
+    if parts.len() != 2 || parts[0] == "" || parts[1] == "" || path_like(q) || parts[0].contains(".") || parts[0].contains(":") { return "" }
+    "https://github.com/$q${if q.ends_with(".git") { "" } else { ".git" }}"
+}
+
+priv fn repository(url: str) -> str {
+    let parts = url.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.ends_with(".git") { name[..name.len() - 4].clone() } else { name }
+}
+
+priv fn near(s: blud.State, query: str) -> Vec<Row> {
+    let dates = Map.new<str, i64>()
+    for x in s.sessions {
+        let at = std.num.max(std.num.max(x.visited, x.sent_at), std.num.max(x.started, x.finished))
+        if at > (dates.get_cloned_str(x.project) ?? 0) { dates.insert(x.project.clone(), at) }
+    }
+    for p in s.projects { if p.made > (dates.get_cloned_str(p.id) ?? 0) { dates.insert(p.id.clone(), p.made) } }
+    let out: Vec<Row> = []
+    for p in s.projects {
+        if p.archived || s.guest(p.host) || p.folder == s.offers.scratch && p.folder != "" { continue }
+        if query == "" && p.host != s.sheet.far { continue }
+        let on = if s.far.is_empty() || query == "" { "" } else { " on ${if p.host == "" { "this computer" } else { s.named(p.host) }}" }
+        out.push(Row { id: p.id.clone(), label: p.title.clone(), note: "${short(blud.hosts.bare(p.folder))}$on", why: if p.host == "" || s.up(p.host) { "" } else { "not connected" }, on: p.id == s.sheet.project })
+    }
+    out.sort_by { a, b => (dates.get_cloned_str(b.id) ?? 0).cmp(dates.get_cloned_str(a.id) ?? 0) }
+    narrow(move out, query)
+}
+
+priv fn folders(s: blud.State, q: str, base: bool) -> Vec<Row> {
+    let f = s.work.project
+    let out: Vec<Row> = []
+    let here = if q.len() > 1 && q.ends_with("/") { q[..q.len() - 1].clone() } else { q.clone() }
+    let stands = q.ends_with("/") || q == "~" || f.folders.any({ p => p == here || p.ends_with("/${blud.ways.name_of(here)}") })
+    let known = f.text == q && f.asking == ""
+    if base && here != "" { out.push(Row { of: KEPT, id: here.clone(), label: "put new projects here", note: short(here) }) } else if stands && known && here != "~" && here != "" && here != "/" { out.push(Row { of: OPENED, id: here.clone(), label: "open ${blud.ways.name_of(here)}", note: short(here) }) }
+    let all = [p.clone() for p in f.folders if !blud.ways.name_of(p).starts_with(".")]
+    for p in f.folders { if blud.ways.name_of(p).starts_with(".") { all.push(p.clone()) } }
+    for p in all { if known && !(stands && p == here) { out.push(Row { of: INTO, id: p.clone(), label: blud.ways.name_of(p), note: short(p) }) } }
+    if !base && !stands && known && q.contains("/") && blud.ways.name_of(here) != "" { out.push(Row { of: MADE, id: here.clone(), label: "create the folder ${blud.ways.name_of(here)}", note: short(here) }) }
+    out
+}
+
+priv fn finds(s: blud.State, query: str) -> Vec<Row> {
+    let q = query.trim()
+    let aim = s.sheet.aim
+    let far = s.sheet.far.clone()
+    if aim is .Folder | .Base || path_like(q) && !(aim is .Clone) { return folders(s, q, aim is .Base) }
+    let out: Vec<Row> = if aim is .Any { near(s, q) } else { [] }
+    let from = address(q)
+    if from != "" && !(aim is .Make) { out.push(Row { of: CLONED, id: from.clone(), label: "clone ${repository(from)}${if s.work.project.retry && s.work.project.remote == from { " again" } else { "" }}", note: "into ${short(place(root(s, far), repository(from)))}" }) } else if q != "" && !(aim is .Clone) && !out.any({ r => std.text.lower(r.label) == std.text.lower(q) }) { out.push(Row { of: MADE, id: q.clone(), label: "create $q", note: "in ${short(place(root(s, far), slug(q)))}" }) }
+    out
+}
+
+priv fn hunt(mut s: blud.State, text: str) {
+    let .Some(m) = s.sheet.menu.clone() else { return }
+    let q = text.trim()
+    if !s.work.project.busy && text != m.query && !(s.work.project.retry && address(q) == s.work.project.remote) { s.work.project.note = ""; s.work.project.retry = false }
+    s.sheet.trouble = ""
+    if s.sheet.aim is .Folder | .Base || path_like(q) { blud.projects.peek(mut s, s.sheet.far.clone(), q) }
+    m.query = text.clone()
+    m.rows = rows(s, .Project, q)
+    m.aim()
+    s.sheet.menu = .Some(m)
+}
+
+pub fn heed(mut s: blud.State) {
+    if !s.sheet.open || s.hand.on { return }
+    if s.sheet.menu is .Some(m) && m.slot is .Project {
+        let at = m.at
+        let next = Menu { rows: rows(s, .Project, m.query.trim()), ..m.clone() }
+        next.aim()
+        if m.moved && at < next.rows.len() { next.at = at }
+        s.sheet.menu = .Some(next)
+    }
+    s.sheet.shelf = near(s, "")
+}
+
+pub fn toward(mut s: blud.State, aim: Aim) {
+    s.sheet.trouble = ""
+    s.sheet.aim = aim
+    show(mut s, .Project)
+    let words = match aim { .Folder => "~/", .Base => short(root(s, s.sheet.far)), _ => "" }
+    if words != "" { hunt(mut s, if words.ends_with("/") { words } else { "$words/" }) }
+}
+
+fn enters(s: blud.State) -> bool { !s.hand.on && s.sheet.menu is .Some(m) && m.slot is .Project && m.at < m.rows.len() && m.rows[m.at].of == INTO }
+
+priv fn sought(mut s: blud.State, r: Row) -> bool {
+    let far = s.sheet.far.clone()
+    match r.of {
+        "made" => { if path_like(r.id) { blud.projects.begin(mut s, blud.projects.Form { far, mode: .Make, text: r.id.clone(), git: true }) } else { blud.projects.make(mut s, far, r.id.clone()) } }
+        "opened" => blud.projects.begin(mut s, blud.projects.Form { far, text: r.id.clone() })
+        "cloned" => blud.projects.begin(mut s, blud.projects.Form { far, mode: .Clone, remote: r.id.clone(), text: place(root(s, far), repository(r.id)) })
+        "into" => hunt(mut s, "${r.id}/")
+        "kept" => {
+            blud.projects.base(mut s, far, r.id.clone())
+            toward(mut s, .Any)
+        }
+        _ => {}
+    }
+    false
+}
+
+pub fn loose(mut s: blud.State) {
+    if s.offers.scratch == "" || !(s.net is .Open) || s.sheet.scratch is .Some(_) { return }
+    s.sheet.scratch = .Some("")
+    s.sheet.menu = .None
+    blud.work.ask(mut s, .Scratch)
+}
+
+pub fn elsewhere(mut s: blud.State, far: str) {
+    s.sheet.far = far.clone()
+    let to = landing(s, far)
+    if to != "" && s.up(far) && far != s.far_by(s.sheet.project) { aim(mut s, to); keep(mut s) }
+    s.sheet.aim = .Any
+    s.sheet.shelf = near(s, "")
+    show(mut s, .Project)
+}

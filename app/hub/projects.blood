@@ -7,7 +7,7 @@ pub enum Mode { Folder, Make, Clone, Rename, Remove }
 pub enum Act { Add, On(str), Edit(str), Choose(Mode), Path(str), Into(str), Remote(str), Submit, Cancel, Close, Scroll(f32) }
 
 @derive(Copy, Eq, Show)
-pub enum Task { Browse, Create, Rename, Remove, Clone, Cancel, Retry }
+pub enum Task { Browse, Create, Rename, Remove, Clone, Cancel, Retry, New, Init, Base }
 
 @derive(Eq, Show)
 pub struct Job {
@@ -17,6 +17,7 @@ pub struct Job {
     pub name: str = ""
     pub remote: str = ""
     pub create: bool = false
+    pub git: bool = false
     pub confirmed: Option<Vec<str>> = .None
     pub now: i64 = 0
 }
@@ -41,7 +42,11 @@ pub struct Form {
     pub done: str = ""
     pub confirmed: Option<Vec<str>> = .None
     pub checking_clone: bool = false
+    pub git: bool = false
+    pub quiet: bool = false
 }
+
+pub fn Form.shows(f: Form) -> bool { f.open && !f.quiet }
 
 pub fn Form.editing(f: Form) -> bool { f.mode is .Rename | .Remove }
 
@@ -58,6 +63,9 @@ pub fn Form.label(f: Form) -> str {
 pub fn call(j: Job) -> blud.commands.Call needs { std.sys.Random } fails { std.os.Errno } {
     match j.task {
         .Browse => blud.commands.read("filesystem.browse") { mut w => w.field_str("partialPath", j.path) }
+        .New => blud.commands.read("projects.createNew") { mut w => w.field_str("name", j.name) }
+        .Init => blud.commands.read("vcs.init") { mut w => w.field_str("cwd", j.path) }
+        .Base => blud.commands.Call { tag: "server.updateSettings", payload: "{\"patch\":{\"addProjectBaseDirectory\":${blud.live.quote(j.path)}}}" }
         .Cancel | .Retry => blud.commands.read(if j.task is .Cancel { "projectClone.cancel" } else { "projectClone.retry" }) { mut w => w.field_str("projectId", j.id) }
         .Clone => blud.commands.read("projectClone.start") { mut w =>
             w.field_str("projectId", j.id)
@@ -138,7 +146,7 @@ priv fn submit(mut s: blud.State) {
     let f = s.work.project.clone()
     let path = f.text.trim()
     if path == "" { return s.work.project.note = if f.editing() { "enter a name" } else { "enter a folder" } }
-    let name = if f.editing() { path.clone() } else { blud.ways.name_of(std.path.normalize(path)) }
+    let name = if f.editing() { path.clone() } else if f.title != "" { f.title.clone() } else { blud.ways.name_of(std.path.normalize(path)) }
     if !f.editing() && !f.retry {
         let known = existing(s, path, f.far)
         if known != "" { return finish(mut s, known) }
@@ -154,7 +162,7 @@ priv fn submit(mut s: blud.State) {
         .Clone => if f.retry { .Retry } else { .Clone }
         _ => .Create
     }
-    let job = Job { task, confirmed: f.confirmed.clone(), id: s.work.project.id.clone(), name, path: std.path.normalize(path), remote: f.remote.trim(), create: f.mode is .Make, now: s.now }
+    let job = Job { task, confirmed: f.confirmed.clone(), id: s.work.project.id.clone(), name, path: std.path.normalize(path), remote: f.remote.trim(), create: f.mode is .Make, git: f.git, now: s.now }
     s.work.project.busy = true
     s.work.project.checking_clone = false
     s.work.project.retry = false
@@ -163,7 +171,39 @@ priv fn submit(mut s: blud.State) {
     blud.work.ask(mut s, .Project(job), f.far)
 }
 
+pub fn peek(mut s: blud.State, far: str, path: str) {
+    if s.work.project.busy || s.work.project.open && s.work.project.text == path && s.work.project.far == far { return }
+    let asking = if s.work.project.far == far { s.work.project.asking.clone() } else { "" }
+    s.work.project = Form { open: true, quiet: true, far: far.clone(), text: path.clone(), asking }
+    browse(mut s)
+}
+
+pub fn begin(mut s: blud.State, f: Form) {
+    if s.work.project.busy { return }
+    if !(f.mode is .Clone && s.work.project.retry && s.work.project.remote == f.remote) { s.work.project = Form { open: true, quiet: true, ..f.clone() } }
+    submit(mut s)
+}
+
+pub fn make(mut s: blud.State, far: str, name: str) {
+    if s.work.project.busy { return }
+    if !blud.start.scaffolds(s, far) { return begin(mut s, Form { far: far.clone(), mode: .Make, title: name.clone(), git: true, text: "${blud.start.root(s, far)}/${blud.start.slug(name)}" }) }
+    s.work.project = Form { open: true, quiet: true, far: far.clone(), title: name.clone(), busy: s.up(far), note: if s.up(far) { "creating" } else if far == "" { "connect first, then try again" } else { "${s.named(far)} is not connected" } }
+    if s.up(far) { blud.work.ask(mut s, .Project(Job { task: .New, name: name.clone() }), far.clone()) }
+}
+
+pub fn base(mut s: blud.State, far: str, path: str) {
+    let raw = blud.live.quote(path)
+    if s.peer(far) is .Some(i) { s.far[i].host.rules.insert("addProjectBaseDirectory", raw) } else { s.host.rules.insert("addProjectBaseDirectory", raw) }
+    s.work.project = Form {}
+    blud.work.ask(mut s, .Project(Job { task: .Base, path: path.clone() }), far.clone())
+}
+
 pub fn on(mut s: blud.State, a: Act) {
+    if a is .Add && !s.hand.on && s.moves.adding.thread == "" {
+        s.hub.page = .None
+        blud.start.open(mut s, false)
+        return blud.start.toward(mut s, .Any)
+    }
     if a is .Close { if !s.hand.on { s.moves.adding = blud.moves.Panel {} }; s.work.project.open = false; return }
     if s.moves.adding.thread != "" && a is .On(_) | .Add | .Edit(_) { return }
     if s.work.project.busy {
@@ -240,7 +280,11 @@ pub fn heard(mut s: blud.State, j: Job, body: str, tag: str, why: str) {
         if s.work.project.busy || !s.work.project.open { return }
         if s.work.project.text.trim() != j.path { return browse(mut s) }
         if why != "" || (try listed(mut s, body)).is_err() { s.work.project.note = "cannot list this folder, check the path and access" }
-        return
+        return blud.start.heed(mut s)
+    }
+    if j.task is .Base | .Init {
+        if why != "" { s.sheet.trouble = blud.start.first(why) }
+        return if j.task is .Init { blud.start.again(mut s) }
     }
     if j.id != s.work.project.id || !s.work.project.busy { return }
     if why != "" {
@@ -259,6 +303,17 @@ pub fn heard(mut s: blud.State, j: Job, body: str, tag: str, why: str) {
         return
     }
     let c = std.json.Cursor.new(body)
+    if j.task is .New {
+        let (id, path) = (c.str_or("projectId", "") ?? "", c.str_or("workspaceRoot", "") ?? "")
+        if id == "" { s.work.project.busy = false; s.work.project.note = "could not confirm the change, try again"; return }
+        if !s.projects.any({ p => p.id == id }) {
+            s.projects.push(blud.session.Project { id: id.clone(), title: j.name.clone(), made: s.now, host: s.work.project.far.clone(), folder: blud.hosts.key(s.work.project.far, path) })
+            s.refresh()
+        }
+        finish(mut s, id)
+        s.sheet.trouble = c.str_or("commitError", "") ?? ""
+        return
+    }
     if j.task is .Cancel | .Retry {
         if !(c.bool_or("applied", false) ?? false) { s.work.project.note = "clone is no longer available"; s.work.project.busy = false; s.work.project.cloning = false }
         return
@@ -272,7 +327,10 @@ pub fn heard(mut s: blud.State, j: Job, body: str, tag: str, why: str) {
     else if s.projects.find_index({ x => x.id == id }) is .Some(i) { s.projects[i] = move p }
     else { s.projects.push(move p) }
     s.refresh()
+    let far = s.work.project.far.clone()
+    let root = if s.projects.find_index({ x => x.id == id }) is .Some(i) { blud.hosts.bare(s.projects[i].folder).clone() } else { j.path.clone() }
     finish(mut s, if j.task is .Create { id } else { "" })
+    if j.task is .Create && j.git { blud.work.ask(mut s, .Project(Job { task: .Init, path: root }), far) }
 }
 
 pub fn progress(mut s: blud.State, body: str) fails { std.json.Bad } {
@@ -296,6 +354,7 @@ pub fn progress(mut s: blud.State, body: str) fails { std.json.Bad } {
                 s.work.project.busy = false
                 s.work.project.retry = true
                 s.work.project.cloning = false
+                blud.start.heed(mut s)
             }
             _ => {
                 let stage = c.str_or("stage", "connecting")?
