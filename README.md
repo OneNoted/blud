@@ -195,4 +195,4 @@ The desktop app is Linux only. The Android app is new and comes as a download, n
 
 ## Reading the code
 
-blud is written in [Blood](https://blood-lang.org). Start with [panes.blood](app/stage/panes.blood), which places the sessions and their tabs, then [ink.blood](app/look/ink.blood), which draws the stamps and comets, and [net.blood](app/net/net.blood), which talks to T3 Code. The phone app is in [android](android), and [line](line) is how it stays connected, or finds its way back. `blood test app line android` runs the tests.
+blud is written in [Blood](https://blood-lang.org). Start with [panes.blood](app/stage/panes.blood), which places the sessions and their tabs, then [ink.blood](app/look/ink.blood), which draws the stamps and comets, and [net.blood](app/net/net.blood), which talks to T3 Code. The phone app is in [android](android), and [line](line) is how it stays connected, or finds its way back. `blood test app line android pkg/moat` runs the tests.
