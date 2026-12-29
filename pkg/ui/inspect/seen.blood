@@ -14,6 +14,8 @@ pub struct Seen {
     pub focus: bool = false
     pub at: ui.Rect
     pub deep: u64 = 0
+    pub away: f32 = 0.0
+    pub port: ui.Rect = ui.Rect.zero()
 }
 
 priv fn worded(words: str) -> str {
@@ -21,8 +23,6 @@ priv fn worded(words: str) -> str {
     for c in words.chars() { if !(c >= 0xe000 && c <= 0xf8ff) { out.push(std.text.from_scalar(c)) } }
     out
 }
-
-priv fn trimmed(words: str) -> str { worded(words).trim() }
 
 priv fn meet(a: ui.Rect, b: ui.Rect) -> ui.Rect {
     let (x, y) = (std.num.max(a.x, b.x), std.num.max(a.y, b.y))
@@ -42,7 +42,13 @@ priv fn spell(mut all: Vec<(str, ui.Rect)>) {
         let twice = (end - i) % 2 == 0
         for k in i..end { if twice && (k - i) % 2 == 1 && all[k].0 != all[k - 1].0 { twice = false } }
         let word = ""
-        for k in i..end { if !twice || (k - i) % 2 == 0 { word.push(all[k].0) } }
+        let past: f32 = all[i].1.x
+        for k in i..end {
+            if twice && (k - i) % 2 == 1 { continue }
+            if all[k].1.x > past + 2.5 { word.push(" ") }
+            word.push(all[k].0)
+            past = all[k].1.x + all[k].1.w
+        }
         let last = all[end - 1].1
         all[i] = (word, ui.Rect { w: last.x + last.w - all[i].1.x, ..all[i].1 })
         for _ in i + 1..end { let _ = all.try_remove(i + 1) }
@@ -63,60 +69,98 @@ priv fn lined(mut all: Vec<(str, ui.Rect)>) {
 
 priv struct Owner { row: u64, end: u64 }
 
+priv struct Port { at: ui.Rect, end: u64 }
+
+priv struct Signs { label: str = "", value: str = "", field: bool = false, flips: bool = false, dialog: bool = false, hears: bool = false, flags: u8 = 0, bare: bool = false }
+
+priv fn said(d: ui.engine.Decl, at: u32, len: u32) -> str { worded(std.text.from_utf8_lossy(d.bytes[at.to_u64()..(at + len).to_u64()])) }
+
+priv fn signs(d: ui.engine.Decl, mut from: u64, i: u64) -> Signs {
+    let out = Signs {}
+    while from < d.marks.len() && d.marks[from].node.to_u64() < i { from += 1 }
+    let q = from
+    while q < d.marks.len() && d.marks[q].node.to_u64() == i {
+        let m = d.marks[q]
+        q += 1
+        out.flips = out.flips || m.is_switch
+        out.dialog = out.dialog || m.is_dialog
+        out.hears = out.hears || m.input_handler
+        out.bare = out.bare || m.decorative
+        out.flags = out.flags | m.flags
+        if m.value_len > 0 { out.value = said(d, m.value_at, m.value_len).trim() }
+        if m.field_label is .Some((at, len)) {
+            out.field = true
+            out.label = said(d, at, len).trim()
+        }
+    }
+    out
+}
+
 pub fn Scene.seen<Msg>(w: ui.Scene<Msg>) -> Vec<ui.Seen> {
     let d = w.slab.v.decl
     let shown = w.slab.shown
     let tree = ui.engine.Access.new()
     tree.sync(d, shown, w.eph, true)
-    let words = tree.curr.name_bytes()
     let painted = [i for i in 0..d.paint_texts.len()]
     painted.sort_by { a, b => if d.paint_texts[a].node == d.paint_texts[b].node { a.cmp(b) } else { d.paint_texts[a].node.cmp(d.paint_texts[b].node) } }
-    let next: u64 = 0
+    let (next, mark): (u64, u64) = (0, 0)
     let out: Vec<ui.Seen> = []
     let owners: Vec<Owner> = []
+    let ports: Vec<Port> = []
+    let bare: u64 = 0
     let glass = ui.Rect { x: 0.0, y: 0.0, w: w.slab.v.vw, h: w.slab.v.vh }
     for i in 0..std.num.min(d.len(), shown.presented.len()) {
         while next < painted.len() && d.paint_texts[painted[next]].node.to_u64() < i { next += 1 }
         while !owners.is_empty() && owners[owners.len() - 1].end <= i { let _ = owners.try_pop() }
-        let .Some(sem) = tree.node(d.id[i]) else { continue }
-        let at = meet(meet(shown.presented[i], shown.clip[i]), glass)
-        if at.w < 1.0 || at.h < 1.0 { continue }
-        let label = trimmed(std.text.from_utf8_lossy(words[sem.label_at.to_u64()..(sem.label_at + sem.label_len).to_u64()]))
-        let value = trimmed(std.text.from_utf8_lossy(words[sem.value_at.to_u64()..(sem.value_at + sem.value_len).to_u64()]))
-        let hears = d.marks.any({ m => m.node.to_u64() == i && m.input_handler })
-        let sort: Option<ui.Sort> = match sem.role {
-            .TextField => .Some(.Field)
-            .Switch => .Some(.Switch)
-            .Dialog => .Some(.Dialog)
-            .Button => .Some(.Button)
-            _ => if value != "" && d.msg[i] is .None && !hears { .Some(.Area) } else if hears && at.h <= 240.0 { .Some(.Button) } else { .None }
+        while !ports.is_empty() && ports[ports.len() - 1].end <= i { let _ = ports.try_pop() }
+        let g = signs(d, mut mark, i)
+        if g.bare { bare = std.num.max(bare, d.end[i].to_u64()) }
+        let whole = shown.presented[i]
+        let away: f32 = 0.0
+        let clip = if shown.clip[i].w <= 0.0 && shown.clip[i].h <= 0.0 { glass } else { shown.clip[i] }
+        let at = meet(meet(whole, clip), glass)
+        if tree.node(d.id[i]) is .None || at.w < 1.0 || at.h < 1.0 {
+            if ports.is_empty() || i < bare || whole.h < 1.0 || shown.alpha[i] <= 0.0 { continue }
+            let p = ports[ports.len() - 1].at
+            if whole.y + whole.h > p.y && whole.y < p.y + p.h { continue }
+            away = whole.y + whole.h * 0.5 - p.y - p.h * 0.5
+            at = whole
         }
+        if d.kind[i] is .Scroll {
+            ports.push(Port { at, end: d.end[i].to_u64() })
+            continue
+        }
+        let port = if ports.is_empty() { glass } else { ports[ports.len() - 1].at }
+        let pressed = d.msg[i] is .Some(_)
+        let sort: Option<ui.Sort> = if g.field { .Some(.Field) } else if g.flips { .Some(.Switch) } else if g.dialog { .Some(.Dialog) } else if pressed || d.kind[i] is .Button { .Some(.Button) } else if g.value != "" && !g.hears { .Some(.Area) } else if g.hears && at.h <= 240.0 { .Some(.Button) } else { .None }
         if sort is .Some(k) {
-            out.push(ui.Seen { id: d.id[i], sort: k, name: if k is .Field { label.clone() } else { "" }, says: value, on: sem.flags & ui.CHECKED != 0, off: sem.flags & ui.DISABLED != 0, focus: w.eph.focus == d.id[i], at, deep: owners.len() })
+            out.push(ui.Seen { id: d.id[i], sort: k, name: g.label.clone(), says: g.value.clone(), on: g.flags & ui.CHECKED != 0, off: g.flags & ui.DISABLED != 0, focus: w.eph.focus == d.id[i], at, deep: owners.len(), away, port })
             owners.push(Owner { row: out.len() - 1, end: d.end[i].to_u64() })
         }
         let texts: Vec<(str, ui.Rect)> = []
-        if d.kind[i] is .Text && d.text_len[i] > 0 { texts.push((worded(std.text.from_utf8_lossy(d.bytes[d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64()])), at)) }
+        if d.text_len[i] > 0 && !g.field { texts.push((said(d, d.text_at[i], d.text_len[i]), at)) }
         while next < painted.len() && d.paint_texts[painted[next]].node.to_u64() == i {
             let t = d.paint_texts[painted[next]]
             next += 1
-            let r = meet(ui.Rect { x: shown.presented[i].x + t.x + t.shift_x, y: shown.presented[i].y + t.y + t.shift_y, w: t.w, h: t.h }, shown.clip[i])
-            if t.color_a > 0.02 && r.w >= 1.0 && r.h >= 1.0 { texts.push((worded(std.text.from_utf8_lossy(d.bytes[t.byte_off.to_u64()..(t.byte_off + t.byte_len).to_u64()])), r)) }
+            let r = ui.Rect { x: whole.x + t.x + t.shift_x, y: whole.y + t.y + t.shift_y, w: t.w, h: t.h }
+            if away == 0.0 { r = meet(r, clip) }
+            if t.color_a > 0.02 && r.w >= 1.0 && r.h >= 1.0 { texts.push((said(d, t.byte_off, t.byte_len), r)) }
         }
         spell(mut texts)
         lined(mut texts)
         for n in 0..texts.len() {
             let t = (texts[n].0.trim(), texts[n].1)
             if t.0 == "" { continue }
+            if !owners.is_empty() && out[owners[owners.len() - 1].row].sort is .Area && std.text.lower(t.0) == std.text.lower(out[owners[owners.len() - 1].row].says) { continue }
             if !owners.is_empty() && !(out[owners[owners.len() - 1].row].sort is .Dialog | .Area) {
                 let k = owners[owners.len() - 1].row
                 if out[k].sort is .Field { out[k].says = t.0.clone() } else { out[k].name = if out[k].name == "" { t.0.clone() } else { "${out[k].name} ${t.0}" } }
-            } else { out.push(ui.Seen { id: if n == 0 { d.id[i] } else { d.id[i].child("text $n") }, sort: .Text, name: t.0.clone(), at: t.1, deep: owners.len() }) }
+            } else { out.push(ui.Seen { id: if n == 0 && sort is .None { d.id[i] } else { d.id[i].child("text $n") }, sort: .Text, name: t.0.clone(), at: t.1, deep: owners.len(), away, port }) }
         }
     }
     for s in mut out {
         if s.name == "" && !(s.sort is .Field) { s.name = std.mem.take(mut s.says) }
-        if s.says == s.name { s.says = "" }
+        if std.text.lower(s.name).contains(std.text.lower(s.says)) { s.says = "" }
     }
     out
 }

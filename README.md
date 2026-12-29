@@ -28,7 +28,9 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **You know what you have left.** `Ctrl U` shows what your agents used and cost over a day, a week, a month or a quarter, by model, provider or day, sorted by any column, and the limits of every account, when they reset and whether they run out before that. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
 - **You set up your agents here too.** Sign in to Claude, Codex and the others, install and update them, turn them on or off, or add a second account. Next to it are T3 Code's own settings, in plain words: permissions, worktrees, branches, limits. For every computer you connected, on the desktop and on the phone.
 - **Agents can show you things.** Pictures, films, diagrams and maths sit in the message that brings them, and a page an agent publishes is live inside its session. The browser and the Android device it shares with you float in a small window, which you can move, enlarge, take over and give back.
+- **Agents can use it too.** Anything you can do in blud, an agent can do from its shell with `blud`: see the screen, open and answer sessions, put a plan or a file beside the conversation, press any button. You see its hand move, with its name on it, and it waits while you type. [More below](#for-agents).
 - **You choose the letters.** Take a normal font such as Inter, Geist or Atkinson Hyperlegible for everything you read, and a monospaced one for code. Or one monospaced font for both, and on the desktop also any you have installed. The text size goes up and down in small steps. It all changes at once, on your phone as well.
+- **It is made for bad connections.** On one bar of signal the phone shows everything it knows at once and fetches only what changed. A conversation it has never seen comes without what it can do without, and pictures out of sight wait until the line is good.
 - **It keeps itself current.** When a new version is out, blud says so and tells you what changed. On the phone one press installs it.
 - **It's a real desktop app.** One small program, drawn on your GPU. A browser runs only while a page is on screen, shut off from your files, cookies and home network.
 
@@ -76,6 +78,29 @@ blud
 To add another computer, click this computer's name at the bottom of the list. blud lists the ones it finds in your SSH config and Tailscale, and connects one with a press if T3 Code runs there. It contacts none of them before that. Or paste a pairing link. blud talks to the other computer directly over https, Tailscale or your own network, with a key that never leaves this machine. The same page links two computers. It says what a link allows before you make one, and nothing is linked until you choose.
 
 Just looking? `BLUD_DEMO=1 blud` opens it with made-up sessions and doesn't need T3 Code.
+
+## For agents
+
+`blud help` explains itself. An agent, or you in a terminal, can see and steer the window that is open:
+
+```sh
+blud here                              # what you look at: session, file, selection
+blud sessions is:waiting               # who needs you, with the same filters as the search
+blud open "fix login" right            # show a session beside the others
+blud new "write the notes" --project web --model sonnet
+blud wait "write the notes" && blud read "write the notes" --last 1
+blud show src/auth.ts:18               # a file, picture or page beside the conversation
+cat plan.md | blud show - --title Plan
+blud look                              # everything on screen, each thing with a ref
+blud press @k3f                        # or by name: blud press "new session"
+blud shot screen.png
+```
+
+`--json` answers in JSON, `blud watch` prints a line for everything that happens, and `blud help api` describes the socket behind it. In Blood, the package [`steer`](pkg/steer/steer.blood) speaks it.
+
+<img src="docs/hand.webp" alt="An agent from another session puts its plan beside the conversation, its pointer carries its icon and name">
+
+To let your agents know, put a line in your `AGENTS.md`: "`blud help` shows how to see and steer the window I work in." An agent can't answer the requests of its own session or give itself more rights, and you can turn all of it off in the settings.
 
 <details>
 <summary>Build it yourself</summary>
