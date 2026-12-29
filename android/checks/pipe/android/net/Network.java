@@ -12,7 +12,10 @@ public class Network {
 
     public Network(InetAddress... all) { this.all = all; }
 
-    public InetAddress[] getAllByName(String host) throws UnknownHostException { return all; }
+    public InetAddress[] getAllByName(String host) throws UnknownHostException {
+        if (all.length == 0) throw new UnknownHostException(host);
+        return all;
+    }
 
     public void bindSocket(Socket one) throws IOException { bound.incrementAndGet(); }
 }

@@ -44,7 +44,6 @@ public final class LinesCheck {
         }
         if (!fault.get(0).equals("java.lang.IllegalStateException")) bad++;
         byte[] tomb = { 48, 7, 82, 15, 18, 7, 'S', 'I', 'G', 'S', 'E', 'G', 'V', 34, 4, 'M', 'A', 'P', 'E', (byte)130, 1, 27, 8, 7, 18, 23, 34, 21, 8, 16, 34, 4, 'd', 'r', 'a', 'w', 40, 8, 50, 9, '/', 'a', '/', 'b', 'l', 'u', 'd', '.', 's', 'o' };
-        tomb[33 + 2] = (byte)tomb[35];
         List<String> native_ = Lines.tomb(tomb);
         if (!native_.get(0).equals("signal SIGSEGV MAPE")) {
             bad++;

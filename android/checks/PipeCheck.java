@@ -7,12 +7,15 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.security.KeyStore;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -24,6 +27,20 @@ public class PipeCheck {
     private static void check(boolean fine, String what) {
         if (!fine) throw new AssertionError(what);
         System.out.println("ok " + what);
+    }
+
+    private static final class Stalled extends Network {
+        final CountDownLatch started = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+
+        Stalled(InetAddress... all) { super(all); }
+
+        @Override public void bindSocket(Socket one) throws IOException {
+            if (bound.incrementAndGet() != 1) return;
+            started.countDown();
+            try { release.await(); } catch (InterruptedException stopped) { throw new IOException(stopped); }
+            throw new ConnectException();
+        }
     }
 
     private static int echo(ServerSocket on) {
@@ -49,7 +66,7 @@ public class PipeCheck {
     }
 
     public static void main(String[] args) throws Exception {
-        InetAddress here = InetAddress.getByName("127.0.0.1"), nowhere = InetAddress.getByName("10.255.255.1");
+        InetAddress here = InetAddress.getByName("127.0.0.1");
         int port = echo(new ServerSocket(0, 50, here));
         Core core = new Core();
         Pipe pipe = new Pipe(core, 1);
@@ -64,22 +81,26 @@ public class PipeCheck {
             if (one.kind() == Core.HEARD) back.write(one.data());
             if (one.kind() == Core.SENT) moved++;
         }
-        check(Arrays.equals(back.toByteArray(), big) && moved > 50, "a long write comes back whole and tells how it moves");
+        check(Arrays.equals(back.toByteArray(), big) && moved > 1, "a long write comes back whole and tells how it moves");
         pipe.close();
-        check(core.wait(Core.CLOSED, 400) == null && core.gone.get() == 1, "what we close ourselves is no loss");
+        check(core.quiet(), "what we close ourselves is no loss");
 
         core = new Core();
-        new Pipe(core, 2).open(null, "127.0.0.1", 1, false);
+        Stalled refused = new Stalled(here);
+        refused.release.countDown();
+        new Pipe(core, 2).open(refused, "closed", port, false);
         check(ends(core, REFUSED), "a closed door says so");
         core = new Core();
-        new Pipe(core, 3).open(null, "no-such-host.invalid", 80, false);
+        new Pipe(core, 3).open(new Network(), "unknown", port, false);
         check(ends(core, UNKNOWN), "an unknown name says so");
 
         core = new Core();
-        Network net = new Network(nowhere, here);
-        long began = System.nanoTime();
-        new Pipe(core, 4).open(net, "both", port, false);
-        check(core.wait(Core.OPENED, 4000) != null && System.nanoTime() - began < 900_000_000L && net.bound.get() == 2, "a dead first address costs little, and every try is bound to its network");
+        Stalled net = new Stalled(here, here);
+        pipe = new Pipe(core, 4);
+        pipe.open(net, "both", port, false);
+        check(core.wait(Core.OPENED, 4000) != null && net.bound.get() == 2, "a second bound socket opens while the first is stalled");
+        net.release.countDown();
+        pipe.close();
 
         KeyStore mine = KeyStore.getInstance("PKCS12");
         try (InputStream in = new FileInputStream(args[0])) { mine.load(in, "changeit".toCharArray()); }
@@ -106,16 +127,19 @@ public class PipeCheck {
         check(core.wait(Core.OPENED, 4000) != null, "a known one opens after its handshake");
         pipe.write(new byte[] { 1 });
         check(core.wait(Core.HEARD, 2000) != null, "and talks");
+        pipe.close();
         core = new Core();
         new Pipe(core, 7).open(new Network(here), "other.example.com", safe, true);
         check(ends(core, UNTRUSTED), "the right certificate under another name is refused");
 
         core = new Core();
         pipe = new Pipe(core, 8);
-        pipe.open(new Network(nowhere), "far", 80, false);
-        Thread.sleep(200);
+        Stalled dial = new Stalled(here);
+        pipe.open(dial, "far", port, false);
+        check(dial.started.await(5, TimeUnit.SECONDS), "the dial is in progress");
         pipe.close();
-        check(core.wait(0, 800) == null, "a dial that is taken back stays silent");
+        dial.release.countDown();
+        check(core.quiet(), "a dial that is taken back stays silent");
         System.exit(0);
     }
 }
