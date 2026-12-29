@@ -231,9 +231,13 @@ pub struct Row {
     pub source: str = ""
     pub card: Vec<blud.card.Card> = []
     pub sizes: Vec<(str, u32, u32)> = []
+    pub later: Option<Later> = .None
     priv order: u64 = 0
     priv units: u64 = 0
 }
+
+@derive(Eq, Show)
+pub struct Later { pub cursor: str, pub count: u64 }
 
 @derive(Copy, Eq, Show)
 pub struct Tally {
@@ -514,6 +518,7 @@ pub struct Snapshot {
 
 pub struct Page {
     priv after: str = ""
+    priv within: str = ""
     priv rows: Vec<Row> = []
     priv agents: Vec<Agent> = []
     priv cards: Vec<Agent> = []
@@ -558,6 +563,7 @@ pub enum Event {
     Change { sequence: u64, change: Change }
     Delta(Delta)
     Older(Page)
+    Glimpse(Box<Snapshot>)
     Synced
     Passed(u64)
 }
@@ -623,7 +629,7 @@ pub fn Event.sequence(e: Event) -> Option<u64> {
         .Change { sequence, .. } => .Some(sequence)
         .Delta(d) => .Some(d.sequence)
         .Passed(n) => .Some(n)
-        .Older(_) | .Synced => .None
+        .Older(_) | .Glimpse(_) | .Synced => .None
     }
 }
 
@@ -1292,6 +1298,7 @@ priv fn read_row(c: std.json.Cursor, whole: bool) -> Option<Row> fails { std.jso
     if r.begun == 0 && r.state.over() { r.begun = time(c, "updatedAt")? }
     r.fill(kind, c, whole)?
     r.units = utf16(r.text)
+    if object(c, "deferredWork")? is .Some(d) { r.later = .Some(Later { cursor: word(d, "cursor")?, count: number(d, "itemCount")?.saturating_sub(1) }) }
     .Some(r)
 }
 
@@ -1623,6 +1630,25 @@ priv fn read_snapshot(c: std.json.Cursor) -> Snapshot fails { std.json.Bad } {
     s
 }
 
+pub fn glimpse(p: std.json.Cursor) -> Event fails { std.json.Bad } {
+    let s = Snapshot { setup: read_setup(p.field("thread")?)? }
+    let each = items(p, "runs")?
+    while each.next_elem()? is .Some(e) { s.runs.push(read_run(e)?) }
+    let each = items(p, "messages")?
+    while each.next_elem()? is .Some(m) {
+        let role = word(m, "role")?
+        let kind = if role == "user" { "user_message" } else if role == "assistant" { "assistant_message" } else { continue }
+        let id = word(m, "id")?
+        let r = Row { id: "turn-item:${if id.starts_with("message:") { id[8..].clone() } else { "message:$id" }}", run: word(m, "runId")?, order: s.rows.len() + 1, state: .Completed, begun: time(m, "createdAt")? }
+        r.ended = r.begun
+        r.fill(kind, m, false)?
+        r.link = id
+        r.units = utf16(r.text)
+        s.rows.push(move r)
+    }
+    .Glimpse(Box.new(move s))
+}
+
 priv fn Snapshot.read_queue(mut s: Snapshot, p: std.json.Cursor) fails { std.json.Bad } {
     let wanted: Set<str> = Set.new()
     for r in s.runs {
@@ -1713,6 +1739,7 @@ priv fn read_delta(c: std.json.Cursor, sequence: u64) -> Option<Delta> fails { s
 pub fn decode(c: std.json.Cursor) -> Option<Event> fails { std.json.Bad } {
     let kind = word(c, "kind")?
     if kind == "synchronized" { return .Some(.Synced) }
+    if kind == "glimpse" { return .Some(glimpse(c.field("projection")?)?) }
     if kind == "snapshot" { return .Some(.Snapshot(Box.new(read_snapshot(c)?))) }
     let .Some(sequence) = count(c, "sequence")? else { return .None }
     if kind == "text-delta" {
@@ -1727,8 +1754,8 @@ pub fn decode(c: std.json.Cursor) -> Option<Event> fails { std.json.Bad } {
     .Some(.Passed(sequence))
 }
 
-pub fn read_page(c: std.json.Cursor, after: str) -> Event fails { std.json.Bad } {
-    let p = Page { after: after.clone(), cursor: word(c, "nextCursor")?, older: flag(c, "hasMoreHistory", false)? }
+pub fn read_page(c: std.json.Cursor, after: str, within: str = "") -> Event fails { std.json.Bad } {
+    let p = Page { after: after.clone(), within: within.clone(), cursor: word(c, "nextCursor")?, older: flag(c, "hasMoreHistory", false)? }
     let each = items(c, "items")?
     while each.next_elem()? is .Some(shown) {
         let item = shown.field("item")?
@@ -1760,6 +1787,7 @@ pub struct Thread {
     pub id: str = ""
     pub folder: str = ""
     pub loaded: bool = false
+    pub glimpsed: bool = false
     pub ready: bool = false
     pub lost: bool = false
     pub gone: bool = false
@@ -1790,6 +1818,7 @@ pub struct Thread {
     priv rows: Vec<Row> = []
     priv spots: Vec<Spot> = []
     priv shown: Vec<u64> = []
+    priv held: Vec<str> = []
     priv row_at: Map<str, u64> = Map.new()
     priv ask_at: Map<str, u64> = Map.new()
     priv card_at: Map<str, u64> = Map.new()
@@ -1956,7 +1985,9 @@ pub fn Thread.sets_up(t: Thread, run: str) -> Option<i64> {
 
 priv fn chore(r: Row) -> bool { r.sets_up() && !r.failed() }
 
-priv fn empty(r: Row) -> bool { chore(r) || (r.what is .You(_) | .Reply(_) | .Thought) && r.files.is_empty() && blank(r.text) }
+pub fn Row.idles(r: Row) -> bool { chore(r) }
+
+priv fn empty(r: Row) -> bool { r.later is .None && (chore(r) || (r.what is .You(_) | .Reply(_) | .Thought) && r.files.is_empty() && blank(r.text)) }
 
 priv fn Thread.handed(t: Thread, r: Row) -> bool {
     let .Tool(k) = r.what else { return false }
@@ -2758,6 +2789,7 @@ priv fn Thread.load(mut t: Thread, move s: Snapshot) {
         n.spots[at].placed = true
         if n.wish_of(at) is .Some(own) && n.shown.find_index({ k => k == own }) is .Some(k) { n.shown.insert(k, at) ?? () } else { n.shown.push(at) }
     }
+    n.held = [r.id.clone() for r in n.rows if r.later is .Some(_)]
     for pos in 0..n.shown.len() { n.fold(pos) }
     for i in 0..n.lines.len() {
         let old: Option<Line> = .None
@@ -2773,10 +2805,49 @@ priv fn Thread.load(mut t: Thread, move s: Snapshot) {
     t = move n
 }
 
+pub fn Thread.held_back(t: Thread) -> Vec<str> { t.held.clone() }
+
+priv fn Thread.dig(mut t: Thread, page: Page) -> bool {
+    let .Some(at) = t.row_at.get_cloned(page.within) else { return false }
+    let .Some(l) = t.rows[at].later.clone() else { return false }
+    if l.cursor != page.after { return false }
+    let got: u64 = 0
+    for r in page.rows { if !t.row_at.contains(r.id) { got += 1 } }
+    let more = page.older && page.cursor != "" && l.count > got
+    t.rows[at].later = if more { .Some(Later { cursor: page.cursor.clone(), count: l.count - got }) } else { .None }
+    t.rows[at].rev = t.tick()
+    if !more {
+        t.held.retain { id => id != page.within }
+        if t.spots[at].placed && !t.visible(at) { t.lift(at) }
+    }
+    true
+}
+
+priv fn Thread.catch_up(mut t: Thread, move s: Snapshot) {
+    for r in move s.runs { let _ = t.take_run(move r) }
+    let last: u64 = 0
+    for r in t.rows { if !r.inherited { last = std.num.max(last, r.order) } }
+    for row in move s.rows {
+        let r = move row
+        r.order = if t.row_at.get_cloned(r.id) is .Some(at) { t.rows[at].order } else {
+            last += 1
+            last
+        }
+        let _ = t.put(move r)
+    }
+    for at in 0..t.rows.len() { if t.rows[at].state.busy() && t.run(t.rows[at].run) is .Some(run) && !run.state.busy() {
+        t.rows[at].state = .Completed
+        t.touch(at)
+    } }
+    t.refold(0)
+}
+
 priv fn Thread.prepend(mut t: Thread, move page: Page) -> bool {
-    if page.after != t.cursor || !t.loaded { return false }
-    t.cursor = page.cursor.clone()
-    t.older = page.older
+    if !t.loaded || (if page.within == "" { page.after != t.cursor } else { !t.dig(page) }) { return false }
+    if page.within == "" {
+        t.cursor = page.cursor.clone()
+        t.older = page.older
+    }
     for a in move page.agents {
         let known = t.agent_at.get_cloned(a.id) is .Some(i) && !t.agents[i].thin
         if !known { let _ = t.take_agent(move a) }
@@ -2978,6 +3049,13 @@ pub fn Thread.apply(mut t: Thread, move e: Event) -> bool {
             return true
         }
         .Older(p) => return t.prepend(move p)
+        .Glimpse(s) => {
+            if t.ready { return false }
+            let part = move s
+            if t.loaded { t.catch_up(part.take()) } else { t.load(part.take()) }
+            t.glimpsed = true
+            return true
+        }
         .Synced => {
             let first = !t.ready
             t.ready = true
