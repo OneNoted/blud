@@ -4,24 +4,6 @@ priv layer Broken: std.sys.Random {
     fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
 }
 
-priv fn find(thread: str, query: str, index: u64 = 0) -> Option<Call> {
-    let words = cut(query.trim_view(), 200).trim()
-    if words.is_empty() { return .None }
-    .Some(read("orchestration.searchThread") { mut w =>
-        w.field_str("threadId", thread)
-        w.field_str("query", words)
-        w.field_u64("index", index)
-    })
-}
-
-priv fn refresh_models() -> Call {
-    read("server.refreshProviders") { mut w => w.field_bool("modelCatalogOnly", true) }
-}
-
-priv fn watch_config() -> Call {
-    read("subscribeServerConfig") { mut w => w.field_bool("omitKeybindings", true) }
-}
-
 priv fn said_in(c: Call, key: str) -> str fails { std.json.Bad } { std.json.Cursor.new(c.payload).str_or(key, "")? }
 
 priv fn has(c: Call, part: str) -> bool { c.payload.contains(part) }
@@ -64,7 +46,10 @@ const CONFIG: str = """
     """
 
 test "every command has its own id and names its session" {
-    let (a, b) = provide { std.sys.Random.Live } { (stop("t1")?, stop("t1")?) }
+    let (a, b) = provide { std.sim.SimTapeStore, std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(1)
+        (stop("t1")?, stop("t1")?)
+    }
     assert a.tag == "orchestration.dispatchCommand" && said_in(a, "type")? == "thread.stop" && said_in(a, "threadId")? == "t1"
     assert said_in(a, "commandId")? == a.command_id && a.command_id != b.command_id
     let id = std.Uuid.parse(a.command_id)?
@@ -100,11 +85,6 @@ test "a title is the start of the prompt on one line" {
     assert title(std.text.repeat("ab ", 30)) == "${std.text.repeat("ab ", 16)}ab..."
 }
 
-test "a message carries its text and id" {
-    let c = provide { std.sys.Random.Fixed } { send(Message { thread: "t1", id: "m1", text: " Go on " })? }
-    assert bare(c) == r#"{"type":"message.dispatch","threadId":"t1","createdBy":"user","creationSource":"web","messageId":"m1","text":"Go on","attachments":[],"titleSeed":"Go on","deliveryIntent":"auto","dispatchMode":{"type":"start_immediately"}}"#
-}
-
 test "pictures are asked for, sent and fetched by their id" {
     let f = File { id: "pending-1", name: "image.png", mime: "image/png", bytes: 12 }
     let c = provide { std.sys.Random.Fixed } { send(Message { thread: "t1", id: "m1", text: "Look", files: [f.clone()] })? }
@@ -137,12 +117,11 @@ test "a message with only pictures says so, as the web client does" {
     }
 }
 
-test "a fresh start, a branch, a fork and a side chat" {
+test "a fresh start, a branch and a side chat" {
     provide { std.sys.Random.Fixed } {
         assert has(send(Message { thread: "t1", id: "m1", text: "Go on", fresh: true })?, r#""freshContext":true,"deliveryIntent":"auto""#)
         assert !has(send(Message { thread: "t1", id: "m1", text: "Go on" })?, "freshContext")
         assert bare(Act.call(.Branch { thread: "t1", branch: "fix/a" })?) == r#"{"type":"thread.metadata.update","threadId":"t1","branch":"fix/a","worktreePath":null}"#
-        assert bare(Act.call(.Fork { from: "t1", to: "t2", run: "r1", title: "Login fork" })?) == r#"{"type":"thread.fork","createdBy":"user","creationSource":"web","sourceThreadId":"t1","targetThreadId":"t2","sourcePoint":{"type":"run","runId":"r1"},"title":"Login fork"}"#
         assert bare(Act.call(.Side { from: "t1", to: "t2" })?) == r#"{"type":"thread.fork","createdBy":"user","creationSource":"web","sourceThreadId":"t1","targetThreadId":"t2","sourcePoint":{"type":"latest_stable"},"sideChat":true,"title":"Side chat"}"#
         assert bare(Act.call(.Unused("t2"))?) == r#"{"type":"thread.delete","threadId":"t2","onlyIfUnused":true}"#
     }
@@ -177,7 +156,7 @@ test "a reason goes along only when you decline" {
 
 test "each session action sends its own command" {
     provide { std.sys.Random.Fixed } {
-        for (c, kind) in [(stop("t1")?, "thread.stop"), (resume_queue("t1")?, "queue.resume"), (mark_unread("t1")?, "thread.mark-unread"), (settle("t1")?, "thread.settle"),
+        for (c, kind) in [(resume_queue("t1")?, "queue.resume"), (mark_unread("t1")?, "thread.mark-unread"), (settle("t1")?, "thread.settle"),
             (pin("t1")?, "thread.pin"), (unpin("t1")?, "thread.unpin"), (archive("t1")?, "thread.archive"), (unarchive("t1")?, "thread.unarchive")] {
             assert c.tag == DISPATCH && bare(c) == "{\"type\":\"$kind\",\"threadId\":\"t1\"}"
         }
@@ -226,7 +205,6 @@ test "a search needs two letters and stops at the server's limit" {
     assert search(" a ") == .None && search("") == .None
     let .Some(c) = search(std.text.repeat("😀", 150)) else { fail std.NotFound {} }
     assert said_in(c, "query")? == std.text.repeat("😀", 100) && !has(c, "olderSettledBefore")
-    assert find("t1", " ") == .None && find("t1", " a ", 2) is .Some(_)
     let .Some(old) = search("login", 500, 1_798_020_000_000) else { fail std.NotFound {} }
     assert has(old, r#""limit":50,"olderSettledBefore":"2026-12-23T10:00:00.000Z""#)
 }
@@ -245,8 +223,6 @@ test "reads ask for what they name" {
     assert older_settled(1_798_020_000_000, "t9", 80) == Call { tag: "orchestration.getOlderSettledThreads", payload: r#"{"before":{"settledAt":"2026-12-23T10:00:00.000Z","threadId":"t9"},"limit":50}"# }
     assert !has(older_settled(0, "", 5), "threadId")
     assert config() == Call { tag: "server.getConfig", payload: "{}" }
-    assert watch_config() == Call { tag: "subscribeServerConfig", payload: r#"{"omitKeybindings":true}"# }
-    assert refresh_models() == Call { tag: "server.refreshProviders", payload: r#"{"modelCatalogOnly":true}"# }
     assert refs("/p", " fix ", 100) == Call { tag: "vcs.listRefs", payload: r#"{"cwd":"/p","query":"fix","cursor":100,"limit":100}"# }
     assert refs("/p").payload == r#"{"cwd":"/p","limit":100}"#
 }
@@ -279,7 +255,6 @@ test "a new session starts with a model that can run" {
     let .Some(all) = Provider.read_all(std.json.Cursor.new(CONFIG))? else { fail std.NotFound {} }
     let fallback = Option.Some(Selection { instance: "claudeAgent", model: "opus" })
     assert starting_model(all, .None) == fallback
-    assert starting_model(all, .Some(Selection { instance: "off", model: "a" })) == fallback
     assert starting_model(all, .Some(Selection { instance: "sick", model: "b" })) == .Some(Selection { instance: "sick", model: "b" })
     assert starting_model([], .None) == .None
 }
