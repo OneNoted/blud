@@ -17,11 +17,6 @@ struct AndroidImages;
 struct BloodAndroidFonts;
 
 typedef struct BloodAndroidRendererOps {
-    BloodAndroidRenderer *(*create)(
-        ANativeWindow *window,
-        uint32_t width_px,
-        uint32_t height_px,
-        float scale);
     void (*resize)(
         BloodAndroidRenderer *r,
         uint32_t width_px,
@@ -55,7 +50,6 @@ typedef struct BloodAndroidRendererOps {
         uint32_t face,
         float out[4]);
     uint64_t (*dropped_frames)(BloodAndroidRenderer *r);
-    void (*on_activity_create)(JavaVM *vm);
     void (*set_fonts)(BloodAndroidRenderer *r, struct BloodAndroidFonts *fonts);
     void (*set_images)(BloodAndroidRenderer *r, const struct AndroidImages *images);
 } BloodAndroidRendererOps;
@@ -67,8 +61,6 @@ typedef struct BloodAndroidRendererOps {
 #define BLOOD_ANDROID_EXPORT
 #endif
 #endif
-
-BLOOD_ANDROID_EXPORT void blood_android_set_renderer_ops(const BloodAndroidRendererOps *ops);
 
 #ifdef __cplusplus
 }

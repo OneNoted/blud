@@ -12,7 +12,6 @@ static jlong view_open(JNIEnv *env, jclass cls, jobject context, jbyteArray stat
     (void)cls;
     BloodAndroidHost *s = calloc(1, sizeof(*s));
     if (!s) return 0;
-    s->ui_thread = pthread_self();
     s->renderer_ops = *blood_android_vulkan_renderer_ops();
     s->encoded = encoded;
     s->translucent = translucent;
@@ -57,7 +56,7 @@ static void view_close(JNIEnv *env, jclass cls, jlong token) {
     (*env)->DeleteGlobalRef(env, s->fonts.context);
     blood_android_pin(s);
     s->destroy_pending = true;
-    (void)blood_android_unpin(s);
+    blood_android_unpin(s);
     view_check_trap();
 }
 
@@ -124,7 +123,7 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
         blood_android_borrow_remove(slot, s->handle, s);
         view_check_trap();
         if (s->retry) flags |= BLOOD_ANDROID_REQ_WANTS_FRAME;
-        (void)blood_android_unpin(s);
+        blood_android_unpin(s);
     }
     if (bytes) (*env)->ReleaseByteArrayElements(env, text, bytes, JNI_ABORT);
     return (jint)flags;

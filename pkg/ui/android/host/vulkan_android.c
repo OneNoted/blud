@@ -177,20 +177,10 @@ _Static_assert(BLOOD_VK_FRAMES == BLOOD_VK_TEXT_FRAMES, "frame slot count mismat
 
 static pthread_mutex_t g_vk_jvm_mu = PTHREAD_MUTEX_INITIALIZER;
 static JavaVM *g_vk_jvm = NULL;
-static bool g_vk_jvm_explicit = false;
 
 BLOOD_ANDROID_EXPORT void blood_android_vulkan_set_jvm(JavaVM *vm) {
     pthread_mutex_lock(&g_vk_jvm_mu);
     g_vk_jvm = vm;
-    g_vk_jvm_explicit = true;
-    pthread_mutex_unlock(&g_vk_jvm_mu);
-}
-
-static void blood_vk_on_activity_create(JavaVM *vm) {
-    pthread_mutex_lock(&g_vk_jvm_mu);
-    if (!g_vk_jvm_explicit && g_vk_jvm == NULL && vm != NULL) {
-        g_vk_jvm = vm;
-    }
     pthread_mutex_unlock(&g_vk_jvm_mu);
 }
 
@@ -1625,19 +1615,13 @@ static void blood_vk_set_images(BloodAndroidRenderer *r, const AndroidImages *im
     r->images = images;
 }
 
-static BloodAndroidRenderer *blood_vk_create(ANativeWindow *w, uint32_t width, uint32_t height, float scale) {
-    return blood_android_vulkan_create_view(w, width, height, scale, false, false);
-}
-
 static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
-    .create = blood_vk_create,
     .resize = blood_vk_resize,
     .destroy = blood_vk_destroy,
     .present = blood_vk_present,
     .measure_text = blood_vk_measure_text,
     .font_metrics = blood_vk_font_metrics,
     .dropped_frames = blood_vk_dropped_frames,
-    .on_activity_create = blood_vk_on_activity_create,
     .set_fonts = blood_vk_set_fonts,
     .set_images = blood_vk_set_images,
 };
