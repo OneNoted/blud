@@ -1,0 +1,204 @@
+namespace vim
+
+priv fn slot(reg: u32) -> u32 { if reg >= 'A' && reg <= 'Z' { reg + 32 } else { reg } }
+
+priv fn save(mut v: Vim, s: str, span: Span, reg: u32, yank: bool) {
+    if reg == '_' { return }
+    let text = s[span.lo..span.hi].clone()
+    if span.lines { text.push("\n") }
+    let value = Register { text: move text, lines: span.lines }
+    if reg != '"' {
+        if reg != slot(reg) && v.bank.lookup(slot(reg)) is .Some(old) {
+            value.text = "${old.text}${value.text}"
+            value.lines = old.lines || value.lines
+        }
+        v.bank.insert(slot(reg), value.clone())
+    }
+    if !yank && (span.lines || value.text.contains("\n")) {
+        let i: u32 = '9'
+        while i > '1' {
+            if v.bank.lookup(i - 1) is .Some(old) { v.bank.insert(i, old.clone()) }
+            i -= 1
+        }
+        v.bank.insert('1', value.clone())
+    } else if reg == '"' {
+        v.bank.insert(if yank { '0' } else { '-' }, value.clone())
+    }
+    v.bank.insert('"', value.clone())
+    v.clip = .Some(move value)
+}
+
+priv fn changed(s: str, lo: u64, hi: u64, with: str) -> str {
+    let out = s[0..lo].clone()
+    out.push(with)
+    out.push(s[hi..])
+    out
+}
+
+priv fn edit(s: str, lo: u64, hi: u64, move with: str, pos: u64) -> Act {
+    let out = changed(s, lo, hi, with)
+    .Edit { from: lo, to: hi, with: move with, caret: normal(out, boundary(out, pos)) }
+}
+
+priv fn enter(mut v: Vim, s: str, lo: u64, hi: u64, move with: str, pos: u64) -> Act {
+    v.mode = .Insert
+    v.start = pos
+    if lo == hi && with.is_empty() { return .Go { caret: pos, mark: pos } }
+    let out = changed(s, lo, hi, with)
+    .Edit { from: lo, to: hi, with: move with, caret: boundary(out, pos) }
+}
+
+priv fn open_line(mut v: Vim, s: str, p: u64, above: bool) -> Act {
+    let start = home(s, p)
+    let indent: view str = s[start..trim(s, start)]
+    if above { return enter(mut v, s, start, start, "$indent\n", start + indent.len()) }
+    let e = tail(s, p)
+    enter(mut v, s, e, e, "\n$indent", e + 1 + indent.len())
+}
+
+priv fn repeat_text(s: str, n: u64) -> str {
+    if s.is_empty() { return "" }
+    std.text.repeat(s, std.num.min(n, std.num.max(1, 16777216 / s.len())))
+}
+
+priv fn paste(mut v: Vim, s: str, p: u64, c: Command, selected: Option<Span>) -> Act {
+    let .Some(value) = v.bank.lookup(slot(c.reg)) else { return .Nothing }
+    if value.text.is_empty() { return .Nothing }
+    let before = c.key == 'P'
+    let lo = if before || end(s, p) { p } else { next(s, p) }
+    let hi = lo
+    let with = repeat_text(value.text, count(c))
+    let start = lo
+    let lines = value.lines
+    if selected is .Some(span) {
+        if !before { save(mut v, s, span, '"', false) }
+        lo = span.lo
+        hi = span.hi
+        start = lo
+        if span.lines {
+            lines = true
+            if with.ends_with("\n") { with = with[0..with.len() - 1].clone() }
+        } else if lines {
+            with = "\n$with"
+            start += 1
+        }
+    } else if lines {
+        lo = if before { home(s, p) } else { tail(s, p) }
+        hi = lo
+        start = lo
+        if !with.ends_with("\n") { with.push("\n") }
+        if !before {
+            with = "\n${with[0..with.len() - 1]}"
+            start += 1
+        }
+    }
+    let out = changed(s, lo, hi, with)
+    let stop = lo + with.len()
+    let caret = if lines { first(out, start) } else if with.contains("\n") { lo } else { prev(out, stop) }
+    if c.g {
+        caret = stop
+        if lines && !before {
+            caret = if stop < out.len() { next(out, stop) } else { home(out, stop) }
+        }
+    }
+    .Edit { from: lo, to: hi, with: move with, caret: normal(out, boundary(out, caret)) }
+}
+
+priv fn join(s: str, p: u64, n: u64) -> Act {
+    let lo = tail(s, p)
+    let hi = lo
+    let out = ""
+    let caret = lo
+    let blank = lo == home(s, lo) || space(s, prev(s, lo))
+    for _ in 1..std.num.max(n, 2) {
+        if hi >= s.len() { return .Nothing }
+        let start = trim(s, next(s, hi))
+        caret = lo + out.len()
+        if !blank && !end(s, start) && at(s, start) != ')' { out.push(" ") }
+        hi = tail(s, start)
+        out.push(s[start..hi])
+        if hi > start { blank = space(s, prev(s, hi)) }
+    }
+    edit(s, lo, hi, move out, caret)
+}
+
+priv fn shift(v: Vim, s: str, p: u64, span: Span, right: bool) -> Act {
+    let amount = std.num.clamp(v.shift, 1, 256)
+    let lo = home(s, span.lo)
+    let hi = tail(s, if span.lines || span.hi == lo { span.hi } else { prev(s, span.hi) })
+    let i = lo
+    let out = ""
+    while i < hi {
+        let start = trim(s, i)
+        let size = column(s, start)
+        if !end(s, i) {
+            let width = if right { size + amount } else { size - std.num.min(size, amount) }
+            out.push(std.text.repeat("\t", width / 8))
+            out.push(std.text.repeat(" ", width % 8))
+        }
+        let e = std.num.min(hi, down(s, i))
+        out.push(s[start..e])
+        i = e
+    }
+    let caret = across(out, 0, column(s, p))
+    edit(s, lo, hi, move out, lo + caret)
+}
+
+priv fn replace(s: str, span: Span, op: u32, arg: u32, step: bool, selected: bool, start: u64) -> Act {
+    let out = ""
+    let i = span.lo
+    let last: u64 = 0
+    while i < span.hi {
+        last = out.len()
+        let j = next(s, i)
+        if op == 'r' && !end(s, i) { out.push_scalar(arg) }
+        else {
+            for c in s[i..j].chars() {
+                let lower = std.text.lower_char(c)
+                if op == 'u' || (op == '~' && lower != c) { out.push_char(lower) }
+                else { out.push_char(std.text.upper_char(c)) }
+            }
+        }
+        i = j
+    }
+    let caret = span.lo + (if step { out.len() } else if op == 'r' && !selected { last } else { start - span.lo })
+    edit(s, span.lo, span.hi, move out, caret)
+}
+
+priv fn operate(mut v: Vim, s: str, p: u64, c: Command, target: Span, fixed: bool) -> Act {
+    let op = c.op
+    let span = target
+    if fixed && op != 'y' { return .Nothing }
+    if op == 'd' && !visual(c.selection) && !span.lines && span.hi > span.lo && end(s, trim(s, span.hi)) {
+        let start = home(s, span.lo)
+        if span.lo <= trim(s, start) && home(s, span.hi) > start && s.byte(span.hi - 1) != '\n' {
+            span = line_span(s, span.lo, span.hi)
+        }
+    }
+    let lo = span.lo
+    let hi = span.hi
+    if hi < lo || (hi == lo && !span.lines && op != 'c') { return .Nothing }
+    let object = c.key == 'i' || c.key == 'a'
+    let start = if span.lines && !visual(c.selection) && !object { across(s, lo, column(s, p)) } else { lo }
+    match op {
+        '>' | '<' => { return shift(v, s, p, span, op == '>') }
+        'u' | 'U' | '~' | 'r' => {
+            let pos = if span.lines && c.key == c.op { first(s, lo) } else { start }
+            return replace(s, span, op, c.arg, false, true, pos)
+        }
+        'd' | 'y' | 'c' => {}
+        _ => { return .Nothing }
+    }
+    if hi > lo || span.lines { save(mut v, s, span, c.reg, op == 'y') }
+    if op == 'y' { return .Go { caret: start, mark: start } }
+    if op == 'c' {
+        let start = if span.lines { trim(s, lo) } else { lo }
+        return enter(mut v, s, start, hi, "", start)
+    }
+    if !span.lines { return edit(s, lo, hi, "", lo) }
+    let a = if hi == s.len() { prev(s, lo) } else { lo }
+    let b = next(s, hi)
+    let out = changed(s, a, b, "")
+    let caret = across(out, home(out, a), if object && c.arg != 'p' { 0 } else { column(s, p) })
+    .Edit { from: a, to: b, with: "", caret }
+}

@@ -1,0 +1,185 @@
+namespace vim
+
+priv fn check_row(before: str, keys: str, after: str, reg: str) -> bool {
+    let v = Vim { mode: .Normal }
+    let s = before.replace("|", "")
+    let caret = before.find("|") ?? 0
+    let mark = caret
+    let ctrl = false
+    for ch in keys.chars() {
+        if ch == '⌃' {
+            ctrl = true
+            continue
+        }
+        let k: Key = if ctrl { .Ctrl(ch) } else if ch == '⎋' { .Escape } else { .Char(ch) }
+        ctrl = false
+        let act = v.key(Text { text: s, caret, mark }, k, false)
+        match act {
+            .Go { caret: p, mark: a } => {
+                caret = p
+                mark = a
+            }
+            .Edit { from, to, with, caret: p } => {
+                s = changed(s, from, to, with)
+                caret = p
+                mark = p
+            }
+            .Pass if v.mode == .Insert => {
+                let one = std.text.from_scalar(ch)
+                s = changed(s, caret, caret, one)
+                caret += one.len()
+                mark = caret
+            }
+            _ => {}
+        }
+    }
+    let got = changed(s, caret, caret, "|")
+    let value = v.bank.lookup('"') ?? Register { text: "" }
+    if got == after && value.text == reg { return true }
+    dbg("$keys [$before] got [$got] want [$after] reg [${value.text}] want [$reg]")
+    false
+}
+
+test "text, caret and unnamed register agree with clean Neovim" {
+    let misses: u64 = 0
+    for row in CASES {
+        if !check_row(row.0, row.1, row.2, row.3) { misses += 1 }
+    }
+    assert misses == 0
+}
+
+priv fn roll(mut seed: u64, n: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (seed >> 33) % n
+}
+
+priv fn check_point(s: str, p: u64) {
+    assert p <= s.len() && s.is_char_boundary(p)
+    assert p == 0 || std.text.next_grapheme(s, std.text.prev_grapheme(s, p)) == p
+}
+
+test "every key leaves whole graphemes, even when the host changes the buffer between keys" (seed: u64) {
+    let rng = seed
+    let bits = ["x", "hi", " ", "\n", "á", "🐈‍⬛", "💪🏾", "日本", "🇫🇮", "\t", "\r\n", "[]", "(", ")", "<b>", "</b>", "'", "\"", "\\", ".", "!", "{}", "\n\n", "́"]
+    let special: [Key; 21] = [.Escape, .Enter, .Ctrl('u'), .Ctrl('d'), .Ctrl('w'), .Ctrl('r'), .Ctrl('b'), .Ctrl('f'), .Ctrl('['), .Tab, .Backspace, .Delete, .Left, .Right, .Up, .Down, .Home, .End, .PageUp, .PageDown, .Char(std.u32.MAX)]
+    let keys = "1230hjklwbeWEB^$$g_G{}()fFtT;,%*#nNdcy><uU~DCYxXsSrJpPiaIAoOvV.\"'[]<>/?"
+    let modes: [Mode; 4] = [.Normal, .Lines, .Visual, .Insert]
+    for mode in modes {
+        let v = Vim { mode }
+        for _ in 0..8u64 {
+            let s = ""
+            for _ in 0..roll(mut rng, 20) { s.push(bits[roll(mut rng, bits.len())]) }
+            for _ in 0..32u64 {
+                let t = Text { text: s, caret: roll(mut rng, s.len() + 1), mark: roll(mut rng, s.len() + 1) }
+                let k: Key = if roll(mut rng, 5) == 0 { special[roll(mut rng, special.len())] } else { .Char(keys.byte(roll(mut rng, keys.len())).to_u32()) }
+                let fixed = roll(mut rng, 4) == 0
+                let act = v.key(t, k, fixed)
+                assert !fixed || !(act is .Edit { .. })
+                if act is .Ask { .. } { act = v.search(t, "x", fixed) }
+                match act {
+                    .Edit { from, to, with, caret } => {
+                        assert !fixed && from <= to
+                        check_point(s, from)
+                        check_point(s, to)
+                        check_point(changed(s, from, to, with), caret)
+                    }
+                    .Go { caret, mark } => {
+                        check_point(s, mark)
+                        check_point(s, caret)
+                    }
+                    .Write(p) => { check_point(s, p) }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+test "pending keys and host commands" {
+    let v = Vim { mode: .Normal }
+    let t = Text { text: "one two", caret: 0, mark: 0 }
+    for k in "2d".chars() { assert v.key(t, .Char(k), false) == .Wait }
+    assert v.showing() == "2d"
+    let _ = v.key(t, .Escape, false)
+    for k in "\"a".chars() { assert v.key(t, .Char(k), false) == .Wait }
+    assert v.showing() == "\"a"
+    assert v.key(t, .Char('y'), true) == .Wait
+    let _ = v.key(t, .Char('w'), true)
+    assert v.taken() == .Some(Register { text: "one " })
+    assert v.taken().is_none()
+    assert v.key(t, .Char('g'), false) == .Wait
+    assert v.showing() == "g"
+    for k in "zzmq@HML".chars() { assert v.key(t, .Char(k), false) == .Pass }
+    assert v.showing() == ""
+    assert v.key(t, .Char('A'), true) == .Write(7)
+    assert v.key(t, .Char('x'), true) == .Nothing
+    assert v.key(t, .Char('3'), false) == .Wait
+    assert v.key(t, .Char('u'), false) == .Undo(3)
+    assert v.key(t, .Ctrl('r'), false) == .Redo(1)
+    v.set('+', Register { text: "!" })
+    for k in "\"+".chars() { assert v.key(t, .Char(k), false) == .Wait }
+    assert v.key(t, .Char('P'), false) == .Edit { from: 0, to: 0, with: "!", caret: 0 }
+}
+
+test "literal search wraps, reverses and supports an operator" {
+    let v = Vim { mode: .Normal }
+    let t = Text { text: "hi hi hi", caret: 0, mark: 0 }
+    assert v.key(t, .Char('?'), false) == .Ask { back: true }
+    assert v.search(t, "hi", false) == .Go { caret: 6, mark: 6 }
+    assert v.key(t, .Char('N'), false) == .Go { caret: 3, mark: 3 }
+    assert v.key(t, .Char('d'), false) == .Wait
+    assert v.key(t, .Char('/'), false) == .Ask { back: false }
+    assert v.search(t, "", false) == .Edit { from: 0, to: 3, with: "", caret: 0 }
+}
+
+test "local motions on a long line" {
+    let s = std.text.repeat("one two 🌈 ", 10000)
+    let v = Vim { mode: .Normal }
+    let t = Text { text: s, caret: 65000, mark: 65000 }
+    for _ in 0..1000u64 {
+        assert v.key(t, .Char('w'), false) == .Go { caret: 65004, mark: 65004 }
+        assert v.key(t, .Left, false) == .Go { caret: 64999, mark: 64999 }
+    }
+}
+
+test "insert starts at the host caret and repeats only what was typed" {
+    let v = Vim {}
+    let t = Text { text: "abc", caret: 3, mark: 3 }
+    assert v.key(t, .Char('x'), false) == .Pass
+    let done = Text { text: "abcx", caret: 4, mark: 4 }
+    assert v.key(done, .Ctrl('['), false) == .Go { caret: 3, mark: 3 }
+    assert v.key(Text { text: "abcx", caret: 3, mark: 3 }, .Char('.'), false) == .Edit { from: 3, to: 3, with: "x", caret: 3 }
+}
+
+test "half pages remember the count and keep the desired column" {
+    let v = Vim { mode: .Normal, visible: 6 }
+    let s = std.text.repeat("abc\n", 12)
+    let t = Text { text: s, caret: 18, mark: 18 }
+    assert v.key(t, .Ctrl('d'), false) == .Go { caret: 30, mark: 30 }
+    assert v.key(t, .Ctrl('u'), false) == .Go { caret: 6, mark: 6 }
+    assert v.key(t, .Ctrl('f'), false) == .Go { caret: 34, mark: 34 }
+    assert v.key(t, .Ctrl('b'), false) == .Go { caret: 2, mark: 2 }
+    assert v.key(t, .Char('2'), false) == .Wait
+    assert v.key(t, .Ctrl('d'), false) == .Go { caret: 26, mark: 26 }
+    assert v.key(t, .Ctrl('u'), false) == .Go { caret: 10, mark: 10 }
+}
+
+test "moving, replacing and deleting keep a cluster whole" {
+    for one in ["é", "🐈‍⬛", "👨‍👩‍👧‍👦", "🇸🇪", "🤸🏽‍♀️", "가", "日"] {
+        assert check_row("a|${one}b", "l", "a${one}|b", "")
+        assert check_row("a${one}|b", "h", "a|${one}b", "")
+        assert check_row("a|${one}b", "x", "a|b", one)
+        assert check_row("a|${one}b", "rX", "a|Xb", "")
+    }
+    let v = Vim {}
+    let t = Text { text: "!\r\ń", caret: 3, mark: 3 }
+    assert v.key(t, .Ctrl('w'), false) == .Edit { from: 1, to: 3, with: "", caret: 0 }
+}
+
+test "the black hole leaves the last delete alone and line registers rotate" {
+    assert check_row("|abc", "x\"_xP", "|ac", "a")
+    assert check_row("|one\ntwo\nthree", "dddd\"2P", "|one\nthree", "two\n")
+    assert check_row("|one\ntwo\nthree", "ddx\"1P", "|one\nwo\nthree", "t")
+    assert check_row("|one\ntwo\nthree", "ddx\"-P", "|two\nthree", "t")
+    assert check_row("|abc", "\"*yl\"*p", "a|abc", "a")
+}

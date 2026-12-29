@@ -1,0 +1,134 @@
+namespace blud.pace
+
+const LIMIT: u64 = 4_194_304
+pub const FILE: str = "speed.txt"
+
+@derive(Eq)
+pub enum Job { Keep(Vec<Answer>), Read }
+
+pub struct Index {
+    seen: Map<str, u64> = Map.new()
+    after: i64 = 0
+    size: u64 = 0
+}
+
+priv fn safe(word: str) -> bool { !word.contains("\t") && !word.contains("\n") && !word.contains("\r") }
+
+priv fn line(a: Answer) -> str {
+    "${a.at}\t${a.computer}\t${a.session}\t${a.turn}\t${a.model}\t${a.provider}\t${a.effort}\t${a.output}\t${a.reasoning}\t${a.context}\t${a.writing}\t${a.first}\t${a.whole}\t${a.tools}\t${a.exact}\n"
+}
+
+pub fn Index.add(mut k: Index, answers: Vec<Answer>) -> str {
+    let text = ""
+    for a in answers {
+        if a.at <= k.after || !safe(a.computer) || !safe(a.session) || !safe(a.turn) || !safe(a.model) || !safe(a.provider) || !safe(a.effort) { continue }
+        let id = "${a.computer}\t${a.session}\t${a.turn}"
+        if k.seen.get_cloned(id) == .Some(a.output) { continue }
+        let row = line(a)
+        if k.size + row.len() > LIMIT { break }
+        k.seen.insert(id, a.output)
+        k.size += row.len()
+        text.push(row)
+    }
+    text
+}
+
+pub fn Index.start(mut k: Index, text: str, limit: u64 = LIMIT) -> Option<str> {
+    let rows = text.lines()
+    let trim = !rows.is_empty() && text.len() >= limit * 3 / 4
+    if trim { rows.sort() }
+    let from: u64 = 0
+    let size = text.len()
+    if trim {
+        while size > limit / 2 && from < rows.len() {
+            size = size.saturating_sub(rows[from].len() + 1)
+            from += 1
+        }
+    }
+    for i in from..rows.len() {
+        let row = rows[i]
+        if row.starts_with("after\t") { k.after = std.num.parse_i64(row[6..]) ?? 0; continue }
+        let stamp = row.find("\t") ?? continue
+        let host = row.find_from("\t", stamp + 1) ?? continue
+        let session = row.find_from("\t", host + 1) ?? continue
+        let turn = row.find_from("\t", session + 1) ?? continue
+        let words = row.split("\t")
+        k.seen.insert(row[stamp + 1..turn].clone(), if words.len() > 7 { std.num.parse_u64(words[7]) ?? 0 } else { 0 })
+    }
+    k.size = size
+    if !trim || from == 0 { return .None }
+    let last = rows[from - 1]
+    k.after = std.num.max(k.after, std.num.parse_i64(last[..last.find("\t") ?? 0]) ?? 0)
+    let kept = "after\t${k.after}\n"
+    for i in from..rows.len() { if !rows[i].starts_with("after\t") { kept.push(rows[i]); kept.push("\n") } }
+    k.size = kept.len()
+    .Some(kept)
+}
+
+pub struct Point { pub at: i64, pub computer: str, pub model: str, pub provider: str, pub rate: f64, pub first: i64, pub exact: bool }
+
+pub fn read(text: str) -> Vec<Point> {
+    let all: Vec<Point> = []
+    let known: Map<str, u64> = Map.new()
+    for row in text.lines() {
+        let v = row.split("\t")
+        if v.len() != 15 { continue }
+        let at = std.num.parse_i64(v[0]) ?? continue
+        let output = std.num.parse_u64(v[7]) ?? continue
+        let exact = v[14] == "true"
+        let ms = std.num.parse_i64(v[if exact { 10 } else { 12 }]) ?? continue
+        let first = std.num.parse_i64(v[11]) ?? continue
+        if ms <= 0 || output == 0 || first < 0 { continue }
+        let one = Point { at, computer: v[1].clone(), model: v[4].clone(), provider: v[5].clone(), rate: output.to_f64() * 1000.0 / ms.to_f64(), first, exact }
+        let id = "${v[1]}\t${v[2]}\t${v[3]}"
+        if known.get_cloned_str(id) is .Some(n) { all[n] = one; continue }
+        known.insert(id, all.len())
+        all.push(one)
+    }
+    all
+}
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if text == "" { return }
+    if !std.sys.Fs.exists(path)? { return blud.memory.save(path, text)? }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    std.sys.Fs.write_all(fd, text)?
+}
+
+pub fn keep(path: str, jobs: std.sync.Channel<Job>, hub: blud.far.Hub, troubles: std.sync.Channel<std.sys.IoError>) needs { std.sys.Fs, blud.link.UiWake } {
+    let k = Index {}
+    let saved: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => .None
+        std.Malformed { .. } => return
+        e => { let _ = troubles.try_send(e); return }
+    }
+    if saved is .Some(text) && k.start(text) is .Some(kept) {
+        if (try blud.memory.save(path, kept)) is .Err(e) { let _ = troubles.try_send(e); return }
+    }
+    while (try jobs.recv()).ok() is .Some(job) {
+        match job {
+            .Keep(answers) => if (try append(path, k.add(answers))) is .Err(e) { let _ = troubles.try_send(e) }
+            .Read => hub.tell(.Speed(read(std.sys.Fs.read_text(path) ?? "")))
+        }
+    }
+}
+
+pub fn record(mut s: blud.State, i: u64) {
+    if !s.tiles[i].thread.pace.dirty { return }
+    let far = s.far_of(s.tiles[i].session)
+    let host = if far != "" { far } else { s.host.id.clone() }
+    let all = s.tiles[i].thread.measure(host)
+    if all.is_empty() { return }
+    for a in all {
+        if !a.exact || a.letters == 0 { continue }
+        let ratio = a.letters.to_f64() / a.output.to_f64()
+        s.usage.learnt.insert(a.model.clone(), ratio)
+        if s.tiles[i].thread.run(a.turn) is .Some(r) && r.model != a.model { s.usage.learnt.insert(r.model.clone(), ratio) }
+    }
+    s.tiles[i].flow.stir()
+    s.out.push(.Speed(.Keep(move all)))
+    if s.usage.open && s.usage.spending { s.out.push(.Speed(.Read)) }
+}

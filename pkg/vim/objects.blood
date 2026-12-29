@@ -1,0 +1,258 @@
+namespace vim
+
+@derive(Copy)
+priv struct Span { lo: u64, hi: u64, lines: bool = false }
+
+priv fn line_span(s: str, a: u64, b: u64) -> Span {
+    Span { lo: home(s, std.num.min(a, b)), hi: tail(s, std.num.max(a, b)), lines: true }
+}
+
+priv fn pair(c: u32) -> (u32, u32) {
+    match c {
+        '(' | ')' | 'b' => ('(', ')')
+        '[' | ']' => ('[', ']')
+        '{' | '}' | 'B' => ('{', '}')
+        '<' | '>' => ('<', '>')
+        _ => (0, 0)
+    }
+}
+
+priv fn partner(s: str, p: u64, left: u32, right: u32, back: bool) -> Option<u64> {
+    let i = p
+    let level: u64 = 0
+    while i < s.len() {
+        let c = at(s, i)
+        if c == left { level += 1 }
+        if c == right {
+            if level == 0 { return .Some(i) }
+            level -= 1
+        }
+        if back && i == 0 { break }
+        i = if back { prev(s, i) } else { next(s, i) }
+    }
+    .None
+}
+
+priv fn percent(s: str, p: u64) -> Option<u64> {
+    let i = p
+    while !end(s, i) {
+        let c = at(s, i)
+        let (a, b) = pair(c)
+        if a != 0 && a != '<' {
+            if c == a { return partner(s, next(s, i), a, b, false) }
+            if c == b && i > 0 { return partner(s, prev(s, i), b, a, true) }
+        }
+        i = next(s, i)
+    }
+    .None
+}
+
+priv fn block(s: str, p: u64, key: u32, around: bool, n: u64) -> Option<Span> {
+    let (a, b) = pair(key)
+    if a == 0 { return .None }
+    let i = p
+    if at(s, p) == b && p > 0 { i = prev(s, p) }
+    let left = partner(s, i, b, a, true)
+    if left.is_none() {
+        while !end(s, i) && at(s, i) != a { i = next(s, i) }
+        if at(s, i) == a { left = .Some(i) }
+    }
+    let .Some(open) = left else { return .None }
+    let lo = open
+    for _ in 1..n {
+        if lo == 0 { return .None }
+        let .Some(outer) = partner(s, prev(s, lo), b, a, true) else { return .None }
+        lo = outer
+    }
+    let .Some(hi) = partner(s, next(s, lo), a, b, false) else { return .None }
+    if around { return .Some(Span { lo, hi: next(s, hi) }) }
+    lo = next(s, lo)
+    if end(s, lo) && lo < hi { lo = next(s, lo) }
+    if a == '{' && lo < home(s, hi) && trim(s, home(s, hi)) == hi {
+        return .Some(line_span(s, lo, prev(s, home(s, hi))))
+    }
+    .Some(Span { lo, hi })
+}
+
+priv fn quotes(s: str, p: u64, key: u32, around: bool, n: u64) -> Option<Span> {
+    let i = home(s, p)
+    let start: Option<u64> = .None
+    while !end(s, i) {
+        if at(s, i) == '\\' {
+            i = next(s, i)
+            if !end(s, i) { i = next(s, i) }
+            continue
+        }
+        if at(s, i) == key {
+            if start is .Some(lo) {
+                if i >= p {
+                    if around {
+                        let after = next(s, i)
+                        let hi = trim(s, after)
+                        return .Some(Span { lo: if after == hi { untrim(s, lo) } else { lo }, hi })
+                    }
+                    if n > 1 { return .Some(Span { lo, hi: next(s, i) }) }
+                    return .Some(Span { lo: next(s, lo), hi: i })
+                }
+                start = .None
+            } else { start = .Some(i) }
+        }
+        i = next(s, i)
+    }
+    .None
+}
+
+priv struct Tag { lo: u64, hi: u64, name: str }
+
+priv fn tags(s: str, p: u64, around: bool, n: u64) -> Option<Span> {
+    let stack: Vec<Tag> = []
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < s.len() {
+        if at(s, i) != '<' {
+            i = next(s, i)
+            continue
+        }
+        let lo = i
+        i = next(s, i)
+        let close = at(s, i) == '/'
+        if close { i = next(s, i) }
+        let start = i
+        while i < s.len() && !end(s, i) && !space(s, i) && at(s, i) != '>' && at(s, i) != '/' { i = next(s, i) }
+        let name: view str = s[start..i]
+        let quote: u32 = 0
+        while i < s.len() {
+            let c = at(s, i)
+            if quote != 0 {
+                if c == quote { quote = 0 }
+            } else if c == '\'' || c == '"' { quote = c } else if c == '>' { break }
+            i = next(s, i)
+        }
+        if i >= s.len() { break }
+        let single = at(s, prev(s, i)) == '/'
+        i = next(s, i)
+        if single || name.is_empty() || name.starts_with("!") || name.starts_with("?") { continue }
+        if !close {
+            stack.push(Tag { lo, hi: i, name: name.to_owned() })
+        } else {
+            while !stack.is_empty() {
+                let .Some(tag) = (try stack.pop()).ok() else { break }
+                if tag.name != name { continue }
+                if tag.lo <= p && i > p {
+                    depth += 1
+                    if depth == n {
+                        if around { return .Some(Span { lo: tag.lo, hi: i }) }
+                        return .Some(Span { lo: tag.hi, hi: lo })
+                    }
+                }
+                break
+            }
+        }
+    }
+    .None
+}
+
+priv fn paragraph(s: str, p: u64, back: bool) -> u64 {
+    let i = home(s, p)
+    let blank = end(s, i)
+    while true {
+        if back && i == 0 { return 0 }
+        if !back && tail(s, i) == s.len() { return s.len() }
+        i = if back { up(s, i) } else { down(s, i) }
+        if !end(s, i) { blank = false } else if !blank { return i }
+    }
+    i
+}
+
+priv fn paragraphs(s: str, p: u64, around: bool, n: u64) -> Span {
+    let lo = home(s, p)
+    let hi = lo
+    let blank = end(s, lo)
+    while lo > 0 && end(s, up(s, lo)) == blank { lo = up(s, lo) }
+    for k in 0..n {
+        if around && end(s, hi) {
+            while end(s, hi) && hi < s.len() { hi = down(s, hi) }
+        }
+        let white = end(s, hi)
+        while tail(s, hi) < s.len() && end(s, down(s, hi)) == white { hi = down(s, hi) }
+        if around && !blank {
+            while tail(s, hi) < s.len() && end(s, down(s, hi)) { hi = down(s, hi) }
+        }
+        if tail(s, hi) == s.len() { break }
+        if k + 1 < n { hi = down(s, hi) }
+    }
+    if around && !end(s, hi) {
+        while lo > 0 && end(s, up(s, lo)) { lo = up(s, lo) }
+    }
+    line_span(s, lo, hi)
+}
+
+priv fn sentence(s: str, p: u64) -> u64 {
+    let i = p
+    if empty(s, i) {
+        while empty(s, i) && i < s.len() { i = next(s, i) }
+        return trim(s, i)
+    }
+    while i < s.len() {
+        if empty(s, i) { break }
+        let c = at(s, i)
+        i = next(s, i)
+        if c != '.' && c != '!' && c != '?' { continue }
+        while at(s, i) == '"' || at(s, i) == '\'' || at(s, i) == ')' || at(s, i) == ']' { i = next(s, i) }
+        if end(s, i) { return trim(s, next(s, i)) }
+        if space(s, i) { return trim(s, i) }
+    }
+    i
+}
+
+priv fn prior(s: str, p: u64) -> u64 {
+    let i: u64 = 0
+    while i < p {
+        let j = sentence(s, i)
+        if j >= p || j <= i { break }
+        i = j
+    }
+    i
+}
+
+priv fn words(s: str, p: u64, big: bool, around: bool, n: u64) -> Span {
+    let lo = run_start(s, p, big)
+    let hi = lo
+    let white = space(s, p)
+    for k in 0..n {
+        if end(s, hi) {
+            if k == 0 && !around { break }
+            hi = trim(s, next(s, hi))
+            while around && hi < s.len() && end(s, hi) { hi = trim(s, next(s, hi)) }
+        }
+        if around { hi = trim(s, hi) }
+        hi = run_end(s, hi, big)
+        if around && (k + 1 < n || !white) {
+            let e = trim(s, hi)
+            if e == hi && k + 1 == n && untrim(s, lo) != home(s, lo) { lo = untrim(s, lo) }
+            hi = e
+        }
+        if hi >= s.len() { break }
+    }
+    Span { lo, hi }
+}
+
+priv fn object(s: str, p: u64, c: Command, n: u64) -> Option<Span> {
+    let around = c.key == 'a'
+    match c.arg {
+        'w' | 'W' => .Some(words(s, p, c.arg == 'W', around, n))
+        'p' => .Some(paragraphs(s, p, around, n))
+        's' => {
+            let lo = prior(s, next(s, p))
+            let hi = lo
+            for _ in 0..n {
+                if hi >= s.len() { break }
+                hi = if space(s, hi) { trim(s, hi) } else if around { sentence(s, hi) } else { untrim(s, sentence(s, hi)) }
+            }
+            .Some(Span { lo, hi })
+        }
+        '"' | '\'' | 96 => quotes(s, p, c.arg, around, n)
+        't' => tags(s, p, around, n)
+        _ => block(s, p, c.arg, around, n)
+    }
+}

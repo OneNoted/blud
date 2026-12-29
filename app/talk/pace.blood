@@ -1,0 +1,195 @@
+namespace blud.pace
+
+@derive(Eq, Show)
+pub struct Count {
+    pub node: str = ""
+    pub model: str = ""
+    pub complete: bool = false
+    pub reasoning: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Mark { pub at: i64 = 0, pub words: str = "", pub tip: str = "" }
+
+@derive(Eq, Show)
+pub struct Book {
+    pub dirty: bool = true
+    pub last: Option<u64> = .None
+    pub latest: Mark = Mark {}
+    pub done: Map<str, Mark> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct Pulse {
+    start: i64 = 0
+    end: i64 = 0
+    letters: u64 = 0
+    before: Vec<(i64, i64)> = []
+}
+
+pub fn Pulse.add(mut p: Pulse, at: i64, more: u64, earlier: i64) {
+    if at <= 0 { return }
+    if p.end == 0 && earlier > 0 && earlier < at { p.before.push((earlier, at)) }
+    if p.end > 0 && at - p.end > 2000 {
+        p.before.push((p.start, p.end))
+        p.start = 0
+        p.letters = 0
+    }
+    if p.start == 0 { p.start = at }
+    p.end = std.num.max(p.end, at)
+    p.letters += more
+}
+
+@derive(Eq, Show)
+pub struct Answer {
+    pub at: i64
+    pub computer: str
+    pub session: str
+    pub turn: str
+    pub model: str
+    pub provider: str
+    pub effort: str
+    pub output: u64
+    pub reasoning: u64
+    pub context: u64
+    pub writing: i64
+    pub first: i64
+    pub whole: i64
+    pub tools: i64
+    pub exact: bool
+    pub letters: u64
+}
+
+pub fn Answer.rate(a: Answer) -> f64 {
+    a.output.to_f64() * 1000.0 / (if a.exact { a.writing } else { a.whole }).to_f64()
+}
+
+pub fn seconds(ms: i64) -> str {
+    let n = ms.saturating_add(50) / 100
+    if n == 0 && ms > 0 { "<0.1 s" } else if n % 10 == 0 { "${n / 10} s" } else { "${n / 10}.${n % 10} s" }
+}
+
+pub fn speed(n: f64, exact: bool) -> str {
+    let prefix = if exact { "" } else { "~" }
+    if n < 0.5 { "${prefix}<1 tok/s" } else { "$prefix${n.round().to_u64()} tok/s" }
+}
+
+pub fn Answer.mark(a: Answer) -> Mark {
+    let words = speed(a.rate(), a.exact)
+    let how = if a.exact { "" } else { " · ${seconds(a.whole)} whole turn" }
+    Mark { at: a.at, words: words.clone(), tip: "$words · ${a.output} tokens · ${seconds(a.writing)} writing · ${seconds(a.first)} to first word$how" }
+}
+
+@derive(Copy)
+priv struct Edge { at: i64, pen: i64, tool: i64 }
+
+pub struct Parts {
+    pub run: u64 = 0
+    skip: bool = false
+    model: str = ""
+    output: u64 = 0
+    reasoning: u64 = 0
+    context: u64 = 0
+    thought: u64 = 0
+    letters: u64 = 0
+    first: i64 = 0
+    edges: Vec<Edge> = []
+}
+
+pub fn own(run: blud.thread.Run, node: str) -> bool { node == "" || run.node == "" || node == run.node }
+
+pub fn writes(r: blud.thread.Row) -> bool { !r.inherited && r.what is .Thought | .Reply(_) | .Plan && !(r.what is .Reply(.Shown)) }
+
+pub fn Parts.count(mut p: Parts, run: blud.thread.Run, c: Count, output: u64, context: u64) {
+    if !own(run, c.node) { return }
+    if !c.complete || output == 0 || (p.model != "" && c.model != "" && p.model != c.model) { p.skip = true }
+    if c.model != "" { p.model = c.model.clone() }
+    p.output += output
+    p.reasoning += c.reasoning
+    p.context = context
+}
+
+priv fn Parts.span(mut p: Parts, run: blud.thread.Run, from: i64, to: i64, writing: bool) {
+    let a = std.num.max(from, run.begun)
+    let b = std.num.min(to, run.ended)
+    if from <= 0 || a > run.ended { return }
+    if writing && (p.first == 0 || a < p.first) { p.first = a }
+    if b <= a { return }
+    let pen: i64 = if writing { 1 } else { 0 }
+    p.edges.push(Edge { at: a, pen, tool: 1 - pen })
+    p.edges.push(Edge { at: b, pen: -pen, tool: pen - 1 })
+}
+
+pub fn Parts.take(mut p: Parts, run: blud.thread.Run, r: blud.thread.Row, units: u64) {
+    if r.inherited || !own(run, r.node) { return }
+    if r.later is .Some(_) || blud.turn.quiet_stop(r) { p.skip = true }
+    if !writes(r) {
+        if r.what.steps() { p.span(run, r.begun, r.ended, false) }
+        return
+    }
+    if r.text == "" { return }
+    if r.live { p.skip = true }
+    p.letters += units
+    if r.what is .Thought { p.thought += units }
+    if r.pulse.start == 0 { return p.span(run, r.begun, r.ended, true) }
+    for k in r.pulse.before { p.span(run, k.0, k.1, true) }
+    p.span(run, r.pulse.start, r.pulse.end, true)
+}
+
+pub fn finish(move p: Parts, run: blud.thread.Run, computer: str, session: str) -> Option<Answer> {
+    if p.skip || p.output == 0 || p.first == 0 || !(run.state is .Completed) || run.begun <= 0 || run.ended <= run.begun { return .None }
+    p.edges.sort_by { a, b => a.at.cmp(b.at) }
+    let writing: i64 = 0
+    let tools: i64 = 0
+    let pen: i64 = 0
+    let tool: i64 = 0
+    let at = run.begun
+    for e in p.edges {
+        if tool > 0 { tools += e.at - at } else if pen > 0 { writing += e.at - at }
+        at = e.at
+        pen += e.pen
+        tool += e.tool
+    }
+    let exact = writing > 0 && (p.reasoning == 0 || p.thought > 0) && p.output.to_f64() <= writing.to_f64() * 3.0
+    .Some(Answer {
+        at: run.ended, computer: computer.clone(), session: session.clone(), turn: run.id.clone()
+        model: if p.model != "" { p.model } else { run.model.clone() }, provider: run.provider.clone(), effort: run.effort.clone()
+        output: p.output, reasoning: p.reasoning, context: p.context, writing, tools, exact
+        first: p.first - run.begun, whole: run.ended - run.begun, letters: p.letters
+    })
+}
+
+pub struct Live {
+    pub next: i64 = 0
+    pub words: str = ""
+    id: str = ""
+    start: i64 = 0
+    samples: Vec<(i64, u64)> = []
+}
+
+pub fn Live.sample(mut l: Live, now: i64, t: blud.thread.Thread, learnt: Map<str, f64>) {
+    if now < l.next { return }
+    l.next = now + 1000
+    l.words = ""
+    let .Some(r) = t.writing() else { l.samples.clear(); return }
+    let p = r.pulse
+    if l.id != r.id || l.start != p.start {
+        l.id = r.id.clone()
+        l.start = p.start
+        l.samples.clear()
+        l.samples.push((p.start, 0))
+    }
+    if !l.samples.is_empty() && l.samples[l.samples.len() - 1].1 >= p.letters { return }
+    l.samples.retain { v => v.0 >= p.end - 4000 }
+    l.samples.push((p.end, p.letters))
+    let (at, letters) = l.samples[0]
+    if p.end - at < 500 { return }
+    let .Some(run) = t.run(r.run) else { return }
+    let ratio = learnt.get_cloned_str(run.model) ?? 4.0
+    let rate = (p.letters - letters).to_f64() * 1000.0 / ratio / (p.end - at).to_f64()
+    if rate <= 3000.0 {
+        let words = speed(rate, false)
+        for _ in words.len()..11 { l.words.push(" ") }
+        l.words.push(words)
+    }
+}

@@ -22,9 +22,11 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **You look through the project.** `Alt F` shows its files as a tree, finds them by name or by what is in them, and quotes the lines you choose.
 - **Pull requests, issues and schedules share a page.** `Ctrl Shift P` opens it. Pull requests and issues of all your projects are listed with yours first. Read, comment, review and merge, or start a session on an issue, and the list says that one is on it.
 - **You can say "later".** Write what an agent should do and when, as you would say it: tomorrow morning, friday at 9, every weekday, or when a web address is called. The list reads like a day plan. Right click the send button, or hold it on the phone, to schedule what you just typed.
+- **You never need the mouse.** Turn on Vim keys in the settings and blud works like Neovim: `Esc` for normal mode, `Ctrl H J K L` between the list, the conversation, the reply box and the page beside it, `v` and `y` to take text along, and a leader that shows what can follow. The keys are LazyVim's where it has one.
+- **You change any key, and so can an agent.** Keys and settings are lines in `~/.config/blud/config`, such as `bind <leader>gd tab.changes`. A change applies at once, a mistake is named with its line, and `blud config undo` takes it back.
 - **You read what changed beside the conversation.** `Alt E` shows this session's changes, the last turn's, everything uncommitted, the whole branch or one commit, in one column or side by side. Click a line and what you say about it goes into your reply with its file and line. Commit, push, pull and open a pull request from the same place. A commit takes only what this session changed, unless you tick more, and says what it will do first.
 - **You see the whole crew.** `Alt G` lists a session's sub-agents beside the conversation: the ones that need you, the ones at work with what they do right now, and the finished ones with what they said. Press one to read it, answer it and talk to it. `Esc` goes back to the list.
-- **You see what a session used.** A small bar under each session shows how full its context is. Press it for the tokens and the cost so far, with the main agent and its helpers apart, and one more press shows which helper used what.
+- **You see what a session used.** A small bar under each session shows how full its context is. Press it for the tokens and the cost so far, with the main agent and its helpers apart, and one more press shows which helper used what. While an agent writes you see how fast, and the usage page compares your models by it.
 - **You know what you have left.** `Ctrl U` shows what your agents used and cost over a day, a week, a month or a quarter, by model, provider or day, sorted by any column, and the limits of every account, when they reset and whether they run out before that. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
 - **Everything else is one window.** What needs you now, pull requests, issues, scheduled tasks, usage, computers, projects, agents and every setting are pages of the same window. Type, and it finds any of them on any page, and you change it right there. A computer has a page of its own, with its load, its address, its settings and every device that is signed in to it.
 - **You set up your agents here too.** Sign in to Claude, Codex and the others, install and update them, turn them on or off, or add a second account. Next to it are T3 Code's own settings, in plain words: permissions, worktrees, branches, limits. For every computer you connected, on the desktop and on the phone.
@@ -95,6 +97,8 @@ blud press @k3f                        # or by name: blud press "new session"
 blud type "looks good" --enter
 blud shot screen.png
 blud do "see all projects"             # anything from the command list
+blud keys files                        # which key does what, and what the action is called
+blud bind "<leader>gd" tab.changes     # change a key. blud config undo takes it back
 ```
 
 It starts, reads, answers and sorts sessions too (`new`, `read`, `say`, `answer`, `wait`), and `cat plan.md | blud show -` puts a page beside the conversation.

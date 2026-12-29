@@ -7,7 +7,7 @@ What the code cannot tell you. Everything else: `blood map 'app/usage/usage.bloo
 | See a phone screen | `tools/preview/look.sh SCRIPT OUTDIR` |
 | Desktop | `blood build --dev desktop.main -o dist/blud`; `BLUD_DEMO=1` opens made-up sessions |
 | Phone | `sh android/build.sh --fast` |
-| Before a commit | `blood test app android line desktop pkg/vt pkg/tint & sh android/check.sh && wait $!` |
+| Before a commit | `blood test app android line desktop pkg/vt pkg/tint pkg/vim & sh android/check.sh && wait $!` |
 | Dead code | `blood lint --dead --entry desktop.main --entry gauge.main --entry preview.main --entry drive.main` |
 | Frame times | `blood --slot gauge build tools/gauge --symbols -o dist/gauge-sym`, `dist/gauge-sym replay DIR`; on a phone `adb logcat \| grep blud`, where `drawn for` must stop when nothing moves |
 

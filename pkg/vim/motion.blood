@@ -1,0 +1,163 @@
+namespace vim
+
+@derive(Copy)
+priv struct Motion { pos: u64, inclusive: bool = false, lines: bool = false }
+
+priv fn visual(mode: Mode) -> bool { mode == .Visual || mode == .Lines }
+
+priv fn go(v: Vim, t: Text, pos: u64) -> Act {
+    let i = if v.mode == .Visual { pos } else { normal(t.text, pos) }
+    .Go { caret: i, mark: if visual(v.mode) { boundary(t.text, t.mark) } else { i } }
+}
+
+priv fn count(c: Command) -> u64 { std.num.min(1000000, std.num.max(1, c.before) * std.num.max(1, c.count)) }
+
+priv fn find_char(mut v: Vim, s: str, p: u64, c: Command) -> Option<Motion> {
+    let again = c.key == ';' || c.key == ','
+    if !again {
+        v.find = c.key
+        v.target = c.arg
+    }
+    if v.find == 0 { return .None }
+    let back = (v.find == 'F' || v.find == 'T') != (c.key == ',')
+    let till = v.find == 't' || v.find == 'T'
+    let i = p
+    if again && till && count(c) == 1 { i = advance(s, i, 1, back) }
+    for _ in 0..count(c) {
+        while true {
+            if back && (i == 0 || s.byte(i - 1) == '\n') { return .None }
+            i = if back { prev(s, i) } else { next(s, i) }
+            if end(s, i) { return .None }
+            if at(s, i) == v.target { break }
+        }
+    }
+    if till { i = if back { next(s, i) } else { prev(s, i) } }
+    .Some(Motion { pos: i, inclusive: !back })
+}
+
+priv fn hit(v: Vim, s: str, p: u64) -> bool {
+    let hi = p + v.needle.len()
+    if hi > s.len() || !std.text.matches_at(s, p, v.needle) || boundary(s, hi) != hi { return false }
+    if !v.whole { return true }
+    let k = kind(s, p, false)
+    (p == 0 || kind(s, prev(s, p), false) != k) && kind(s, hi, false) != k
+}
+
+priv fn seek(v: Vim, s: str, p: u64, back: bool, n: u64) -> Option<Motion> {
+    if v.needle.is_empty() || s.is_empty() { return .None }
+    let i = p
+    let left = n
+    let first = s.len()
+    while left > 0 {
+        let start = i
+        while true {
+            i = if back { prev(s, if i == 0 { s.len() } else { i }) } else if i >= s.len() { 0 } else { next(s, i) }
+            if hit(v, s, i) { break }
+            if i == start || (back && start == s.len() && i == 0) { return .None }
+        }
+        left -= 1
+        if first == s.len() { first = i }
+        else if i == first { left %= n - left - 1 }
+    }
+    .Some(Motion { pos: i })
+}
+
+priv fn move_to(mut v: Vim, s: str, p: u64, c: Command) -> Option<Motion> {
+    let n = count(c)
+    let k = c.key
+    let counted = c.before != 0 || c.count != 0
+    let i = p
+    let inclusive = false
+    if c.ctrl {
+        let half = k == 'd' || k == 'u'
+        let page = std.num.clamp(v.visible, 3, 1000000)
+        if half && counted { v.scroll = std.num.min(page, n) }
+        let amount = if !half { (page - 2) * n } else if v.scroll > 0 { v.scroll } else { page / 2 }
+        let col = v.column ?? column(s, p)
+        v.column = .Some(col)
+        i = across(s, rows(s, p, k == 'u' || k == 'b', amount), col)
+        return .Some(Motion { pos: i, lines: true })
+    }
+    if k == 'j' || k == 'k' || k == 'G' || k == 'g' || (k == '%' && counted) {
+        let col = v.column ?? column(s, p)
+        v.column = .Some(col)
+        if k == 'j' || k == 'k' {
+            i = rows(s, p, k == 'k', n)
+            if i == home(s, p) { return .None }
+        } else if k == '%' {
+            if n > 100 { return .None }
+            let total: u64 = 1
+            for b in s.chars() { if b == '\n' { total += 1 } }
+            i = rows(s, 0, false, (total * n + 99) / 100 - 1)
+        } else {
+            i = if k == 'G' && !counted { home(s, s.len()) } else { rows(s, 0, false, n - 1) }
+        }
+        return .Some(Motion { pos: across(s, i, col), lines: true })
+    }
+    v.column = .None
+    match k {
+        'h' | 'l' => { i = advance(s, p, n, k == 'h') }
+        '0' => { i = home(s, p) }
+        '^' => { i = first(s, p) }
+        '$' | '_' => {
+            i = tail(s, rows(s, p, false, n - 1))
+            if k == '_' {
+                let b = untrim(s, i)
+                i = if b == home(s, i) { b } else { prev(s, b) }
+                inclusive = true
+            } else { v.column = .Some(std.u64.MAX) }
+        }
+        'w' | 'W' | 'e' | 'E' | 'b' | 'B' => {
+            if c.g && p == 0 { return .None }
+            inclusive = k == 'e' || k == 'E'
+            let change = c.op == 'c' && (k == 'w' || k == 'W') && kind(s, p, false) != 0
+            for step in 0..n {
+                let last = step + 1 == n
+                let j = if change && last { run_end(s, i, k == 'W') } else { word(s, i, k, c.g, last && c.op != 0) }
+                if j == i { break }
+                i = j
+            }
+        }
+        '(' | ')' | '{' | '}' => {
+            for _ in 0..n {
+                let j = match k {
+                    '(' => prior(s, i)
+                    ')' => sentence(s, i)
+                    _ => paragraph(s, i, k == '{')
+                }
+                if j == i { break }
+                i = j
+            }
+        }
+        'f' | 'F' | 't' | 'T' | ';' | ',' => { return find_char(mut v, s, p, c) }
+        '%' => {
+            let .Some(to) = percent(s, p) else { return .None }
+            i = to
+            inclusive = true
+        }
+        '*' | '#' => {
+            i = trim(s, p)
+            if end(s, i) { return .None }
+            let lo = run_start(s, i, false)
+            v.needle = s[lo..run_end(s, i, false)].clone()
+            v.whole = kind(s, i, false) == 1
+            v.back = k == '#'
+            return seek(v, s, lo, v.back, n)
+        }
+        'n' | 'N' => { return seek(v, s, p, v.back != (k == 'N'), n) }
+        _ => { return .None }
+    }
+    .Some(Motion { pos: i, inclusive })
+}
+
+priv fn range(s: str, p: u64, m: Motion) -> Span {
+    let lo = std.num.min(p, m.pos)
+    let hi = std.num.max(p, m.pos)
+    if m.lines { return line_span(s, lo, hi) }
+    if m.inclusive { hi = next(s, hi) }
+    else if hi > lo && s.byte(hi - 1) == '\n' {
+        hi = prev(s, hi)
+        if lo <= trim(s, home(s, lo)) { return line_span(s, lo, hi) }
+    }
+    Span { lo, hi }
+}

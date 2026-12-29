@@ -233,6 +233,8 @@ pub struct Row {
     pub sizes: Vec<(str, u32, u32)> = []
     pub later: Option<Later> = .None
     priv order: u64 = 0
+    pub node: str = ""
+    pub pulse: blud.pace.Pulse = blud.pace.Pulse {}
     priv units: u64 = 0
 }
 
@@ -385,6 +387,11 @@ pub struct Run {
     pub begun: i64 = 0
     pub ended: i64 = 0
     pub spend: Spend = Spend {}
+    pub node: str = ""
+    pub attempt: str = ""
+    pub model: str = ""
+    pub provider: str = ""
+    pub effort: str = ""
     priv place: u64 = 0
 }
 
@@ -480,6 +487,7 @@ pub struct Meter {
     priv run: str = ""
     priv usage: Option<Usage> = .None
     priv spend: Spend = Spend {}
+    priv count: blud.pace.Count = blud.pace.Count {}
     priv resets: bool = false
 }
 
@@ -1289,6 +1297,7 @@ priv fn read_row(c: std.json.Cursor, whole: bool) -> Option<Row> fails { std.jso
     let r = Row {
         id
         run: word(c, "runId")?
+        node: word(c, "nodeId")?
         order: number(c, "ordinal")?
         state: State.parse(word(c, "status")?)
         begun: time(c, "startedAt")?
@@ -1393,12 +1402,22 @@ priv fn read_run(c: std.json.Cursor) -> Run fails { std.json.Bad } {
     let r = Run {
         id: word(c, "id")?
         ordinal: number(c, "ordinal")?
+        node: word(c, "rootNodeId")?
+        attempt: word(c, "activeAttemptId")?
+        provider: word(c, "providerInstanceId")?
         state: blud.session.Run.parse(word(c, "status")?)
         message: word(c, "userMessageId")?
         held: flag(c, "queueHeld", false)?
         asked: time(c, "requestedAt")?
         begun: time(c, "startedAt")?
         ended: time(c, "completedAt")?
+    }
+    if object(c, "modelSelection")? is .Some(m) {
+        r.model = word(m, "model")?
+        let each = items(m, "options")?
+        while each.next_elem()? is .Some(o) {
+            if word(o, "id")? is "reasoningEffort" | "effort" && o.opt_field("value")? is .Some(v) { r.effort = spoken(v)? }
+        }
     }
     r.place = count(c, "queuePosition")? ?? r.ordinal
     r
@@ -1478,7 +1497,11 @@ priv fn read_usage(c: std.json.Cursor, at: i64) -> Usage fails { std.json.Bad } 
 priv fn read_meter(c: std.json.Cursor) -> Meter fails { std.json.Bad } {
     let m = Meter { ordinal: number(c, "ordinal")?, id: word(c, "id")?, provider: word(c, "providerThreadId")?, attempt: word(c, "runAttemptId")? }
     if object(c, "tokenUsage")? is .Some(u) { m.usage = .Some(read_usage(u, time(u, "updatedAt")?)?) }
+    m.count.node = word(c, "nodeId")?
+    m.count.model = word(c, "model")?
     if object(c, "turnTokenUsage")? is .Some(u) {
+        m.count.complete = word(u, "usageStatus")? == "complete" && !flag(u, "localCommand", false)?
+        m.count.reasoning = number(u, "reasoningTokens")?
         m.spend = Spend {
             input: number(u, "inputTokens")?
             cached: number(u, "cachedInputTokens")?
@@ -1831,6 +1854,7 @@ pub struct Thread {
     priv superseded: Set<str> = Set.new()
     priv halted: Set<str> = Set.new()
     priv providers: Map<str, Usage> = Map.new()
+    pub pace: blud.pace.Book = blud.pace.Book {}
     priv meters: Vec<Meter> = []
     priv todos: Vec<Todo> = []
     priv said: Vec<Said> = []
@@ -2329,6 +2353,7 @@ priv fn Thread.put(mut t: Thread, move row: Row) -> bool {
     }
     keep_output(mut r, t.rows[at])
     keep_thought(mut r, t.rows[at])
+    r.pulse = t.rows[at].pulse.clone()
     r.inherited = t.rows[at].inherited
     r.source = t.rows[at].source.clone()
     r.rev = t.rows[at].rev
@@ -2405,6 +2430,7 @@ priv fn Thread.take_run(mut t: Thread, move run: Run) -> bool {
     let at = t.runs.len()
     if t.run_at.get_cloned(id) is .Some(i) {
         r.spend = t.runs[i].spend
+        if r.node == "" && r.attempt == t.runs[i].attempt { r.node = t.runs[i].node.clone() }
         if r == t.runs[i] { return false }
         was_held = held(t.runs[i])
         was_busy = t.runs[i].state.busy()
@@ -2451,6 +2477,10 @@ priv fn Thread.settle_todos(mut t: Thread) {
 }
 
 priv fn Thread.take_attempt(mut t: Thread, move a: Attempt) -> bool {
+    if !a.superseded && a.node != "" && t.run_at.get_cloned(a.run) is .Some(i) {
+        let r = t.runs[i]
+        if r.node == "" && (r.attempt == "" || r.attempt == a.id) { t.runs[i].node = a.node.clone() }
+    }
     let known = t.attempts.contains(a.id)
     if !known {
         t.attempts.insert(a.id.clone(), a.run.clone())
@@ -2713,6 +2743,7 @@ priv fn Thread.adopt(mut t: Thread, move row: Row, old: Thread) -> u64 {
     t.dress(mut r)
     if old.row_at.get_cloned(r.id) is .Some(i) {
         keep_output(mut r, old.rows[i])
+        r.pulse = old.rows[i].pulse.clone()
         r.rev = old.rows[i].rev
         let same = r == old.rows[i]
         if same && r.what is .Agent { same = t.agent(r.link) is .Some(a) && a.rev <= old.rev }
@@ -2803,6 +2834,50 @@ priv fn Thread.load(mut t: Thread, move s: Snapshot) {
     let _ = n.renew_queue()
     let _ = n.renew_todo()
     t = move n
+}
+
+pub fn Thread.measure(mut t: Thread, computer: str) -> Vec<blud.pace.Answer> {
+    t.pace.dirty = false
+    let turns: Map<str, u64> = Map.new()
+    let parts: Vec<blud.pace.Parts> = []
+    for i in 0..t.runs.len() {
+        let r = t.runs[i]
+        if !(r.state is .Completed) { let _ = t.pace.done.remove(r.id); continue }
+        if t.pace.done.contains(r.id) { continue }
+        turns.insert(r.id.clone(), parts.len())
+        parts.push(blud.pace.Parts { run: i })
+    }
+    if !parts.is_empty() {
+        for m in t.meters {
+            let at = turns.get_cloned(m.run) ?? continue
+            let run = t.runs[parts[at].run]
+            if run.attempt != "" && run.attempt != m.attempt { continue }
+            parts[at].count(run, m.count, m.spend.output, if m.usage is .Some(u) { u.used } else { 0 })
+        }
+        for r in t.rows {
+            let at = turns.get_cloned(r.run) ?? continue
+            parts[at].take(t.runs[parts[at].run], r, r.units)
+        }
+    }
+    let out: Vec<blud.pace.Answer> = []
+    for p in move parts {
+        let i = p.run
+        let .Some(a) = blud.pace.finish(move p, t.runs[i], computer, t.id) else { continue }
+        t.pace.done.insert(a.turn.clone(), a.mark())
+        out.push(move a)
+    }
+    t.pace.latest = blud.pace.Mark {}
+    for m in t.pace.done.values_view() { if m.at > t.pace.latest.at { t.pace.latest = m.clone() } }
+    out
+}
+
+pub fn Thread.writing(t: Thread) -> Option<view Row> {
+    let at = t.pace.last?
+    let r = t.rows[at]
+    if !r.live || !blud.pace.writes(r) { return .None }
+    let run = t.live()?
+    if run.id != r.run || !blud.pace.own(run, r.node) { return .None }
+    t.rows.get_view(at)
 }
 
 pub fn Thread.held_back(t: Thread) -> Vec<str> { t.held.clone() }
@@ -2916,9 +2991,16 @@ priv fn Thread.stream(mut t: Thread, move d: Delta) -> bool {
     if placed { untally(mut t.lines[line].tally, t.rows[at]) }
     let rev = t.tick()
     t.rows[at].text.push(d.text)
-    t.rows[at].units += utf16(d.text)
+    let more = utf16(d.text)
+    t.rows[at].units += more
+    if more > 0 {
+        let earlier = if d.offset == 0 { 0 } else { t.rows[at].begun }
+        t.rows[at].pulse.add(d.at, more, earlier)
+        t.pace.last = .Some(at)
+    }
     t.rows[at].rev = rev
     if d.done {
+        if t.run(t.rows[at].run) is .Some(turn) && turn.state is .Completed { t.pace.dirty = true }
         t.rows[at].live = false
         t.rows[at].state = .Completed
         t.rows[at].ended = d.at
@@ -3048,7 +3130,7 @@ pub fn Thread.apply(mut t: Thread, move e: Event) -> bool {
             t.load(whole.take())
             return true
         }
-        .Older(p) => return t.prepend(move p)
+        .Older(p) => { t.pace.dirty = true; return t.prepend(move p) }
         .Glimpse(s) => {
             if t.ready { return false }
             let part = move s
@@ -3067,6 +3149,8 @@ pub fn Thread.apply(mut t: Thread, move e: Event) -> bool {
         }
         .Change { change, .. } => {
             if !t.fresh(sequence ?? 0) { return false }
+            if change is .Meter(m) && m.spend.output > 0 { let _ = t.pace.done.remove(m.run) }
+            if change is .Run(_) | .Attempt(_) || change is .Meter(m) && m.spend.output > 0 || change is .Item(row) && row.state.over() && t.run(row.run) is .Some(r) && r.state is .Completed { t.pace.dirty = true }
             t.take(move change)
         }
         .Delta(d) => {

@@ -1,0 +1,177 @@
+namespace vim
+
+priv fn remember(mut v: Vim, t: Text) {
+    v.visual = v.mode
+    v.anchor = t.mark
+    v.head = t.caret
+    v.mode = .Normal
+}
+
+priv fn selection(s: str, a: u64, b: u64, mode: Mode) -> Span {
+    if mode == .Lines { return line_span(s, a, b) }
+    Span { lo: std.num.min(a, b), hi: next(s, std.num.max(a, b)) }
+}
+
+priv fn describe(mut c: Command, t: Text, mode: Mode) {
+    c.selection = mode
+    let a = std.num.min(t.caret, t.mark)
+    let b = std.num.max(t.caret, t.mark)
+    let i = a
+    while i < b {
+        if at(t.text, i) == '\n' {
+            c.height += 1
+            c.length = 0
+        } else { c.length += 1 }
+        i = next(t.text, i)
+    }
+}
+
+priv fn selected(mut v: Vim, t: Text, c: Command, fixed: bool) -> Act {
+    let s: view str = t.text
+    let p = t.caret
+    let mark = t.mark
+    let caret = p
+    if fixed && c.key != 'y' && c.key != 'Y' { return .Nothing }
+    if visual(v.mode) { remember(mut v, t) }
+    else {
+        mark = p
+        let start = if c.height == 0 { p } else { rows(s, p, false, c.height) }
+        caret = normal(s, advance(s, start, c.length, false))
+    }
+    let span = selection(s, mark, caret, c.selection)
+    if c.key == 'p' || c.key == 'P' {
+        return paste(mut v, s, p, c, .Some(span))
+    }
+    if c.key == 'J' {
+        return join(s, span.lo, c.height + 1)
+    }
+    let cmd = c
+    cmd.op = match c.key {
+        'x' | 'D' | 'X' => 'd'
+        's' | 'C' | 'S' => 'c'
+        'Y' => 'y'
+        _ => c.key
+    }
+    if c.key == 'D' || c.key == 'X' || c.key == 'C' || c.key == 'S' || c.key == 'Y' {
+        span = line_span(s, mark, caret)
+    }
+    operate(mut v, s, p, cmd, span, fixed)
+}
+
+priv fn motion(mut v: Vim, t: Text, c: Command, fixed: bool) -> Act {
+    let s: view str = t.text
+    let p = t.caret
+    if c.key == 'i' || c.key == 'a' {
+        let .Some(span) = object(s, p, c, count(c)) else { return .Nothing }
+        if visual(v.mode) {
+            v.mode = if span.lines { .Lines } else { .Visual }
+            let caret = if span.hi <= span.lo { span.lo } else { prev(s, span.hi) }
+            return .Go { caret, mark: span.lo }
+        }
+        return operate(mut v, s, p, c, span, fixed)
+    }
+    if c.op != 0 && c.key == c.op && !c.ctrl {
+        return operate(mut v, s, p, c, line_span(s, p, rows(s, p, false, count(c) - 1)), fixed)
+    }
+    let .Some(m) = move_to(mut v, s, p, c) else { return .Nothing }
+    if c.op != 0 { return operate(mut v, s, p, c, range(s, p, m), fixed) }
+    go(v, t, m.pos)
+}
+
+priv fn action(mut v: Vim, t: Text, c: Command, fixed: bool) -> Act {
+    let s: view str = t.text
+    let p = t.caret
+    let k = c.key
+    let n = count(c)
+    if visual(c.selection) { return selected(mut v, t, c, fixed) }
+    if c.ctrl && k == 'r' { return if fixed { .Nothing } else { .Redo(n) } }
+    if c.ctrl || c.op != 0 || (visual(v.mode) && (k == 'i' || k == 'a')) { return motion(mut v, t, c, fixed) }
+    if c.g && k == 'v' {
+        if !visual(v.visual) { return .Nothing }
+        let mode = v.visual
+        let mark = boundary(s, v.anchor)
+        let caret = boundary(s, v.head)
+        if visual(v.mode) { remember(mut v, t) }
+        v.mode = mode
+        return .Go { caret, mark }
+    }
+    if k == 'v' || k == 'V' {
+        let mode: Mode = if k == 'v' { .Visual } else { .Lines }
+        if v.mode == mode {
+            remember(mut v, t)
+            return go(v, t, p)
+        }
+        let mark = if visual(v.mode) { t.mark } else { p }
+        v.mode = mode
+        let caret = if mode == .Lines { across(s, rows(s, p, false, n - 1), column(s, p)) } else { advance(s, p, n - 1, false) }
+        return .Go { caret, mark }
+    }
+    if visual(v.mode) && k == 'o' { return .Go { caret: t.mark, mark: p } }
+    let cmd = c
+    match k {
+        'i' | 'I' | 'a' | 'A' | 'o' | 'O' => {
+            let start = match k {
+                'i' if c.g => boundary(s, v.resume)
+                'I' => trim(s, home(s, p))
+                'a' => advance(s, p, 1, false)
+                'A' => tail(s, p)
+                _ => p
+            }
+            if fixed { return .Write(start) }
+            if k == 'o' || k == 'O' { return open_line(mut v, s, p, k == 'O') }
+            return enter(mut v, s, start, start, "", start)
+        }
+        'D' | 'C' | 'Y' => {
+            cmd.op = if k == 'C' { 'c' } else if k == 'D' { 'd' } else { 'y' }
+            cmd.key = '$'
+            return motion(mut v, t, cmd, fixed)
+        }
+        'S' => {
+            cmd.op = 'c'
+            cmd.key = 'c'
+            return motion(mut v, t, cmd, fixed)
+        }
+        'u' | 'x' | 'X' | 's' | 'r' | '~' | 'p' | 'P' | 'J' => {}
+        _ => { return motion(mut v, t, c, fixed) }
+    }
+    if fixed { return .Nothing }
+    if k == 'u' { return .Undo(n) }
+    if k == 'J' { return join(s, p, n) }
+    if k == 'p' || k == 'P' { return paste(mut v, s, p, c, .None) }
+    let to = advance(s, p, n, k == 'X')
+    let span = Span { lo: std.num.min(p, to), hi: std.num.max(p, to) }
+    if k == 'r' || k == '~' {
+        if to == p { return .Nothing }
+        if k == 'r' && std.text.grapheme_count(s[p..to]) < n { return .Nothing }
+        if k == 'r' && c.arg == '\n' { return edit(s, p, to, "\n", p + 1) }
+        return replace(s, span, k, c.arg, k == '~', false, p)
+    }
+    cmd.op = if k == 's' { 'c' } else { 'd' }
+    operate(mut v, s, p, cmd, span, fixed)
+}
+
+priv fn perform(mut v: Vim, t: Text, cmd: Command, fixed: bool) -> Act {
+    let c = cmd
+    let again = c.key == '.' && !c.ctrl && c.op == 0
+    if again {
+        if fixed || (v.last.key == 0 && v.last.op == 0) { return .Nothing }
+        c = v.last
+        if cmd.count > 0 {
+            c.count = cmd.count
+            c.before = 0
+        }
+        if cmd.reg != '"' { c.reg = cmd.reg }
+    } else if visual(v.mode) && !c.ctrl {
+        match c.key {
+            'd' | 'y' | 'c' | 's' | 'x' | 'X' | 'S' | 'C' | 'D' | 'Y' | 'u' | 'U' | '~' | '>' | '<' | 'p' | 'P' | 'J' | 'r' => describe(mut c, t, v.mode)
+            _ => {}
+        }
+    }
+    let act = action(mut v, t, c, fixed)
+    if act is .Edit { .. } || v.mode == .Insert {
+        v.column = .None
+        v.last = c
+        if again { return replay(mut v, t.text, c, act) }
+    }
+    act
+}
