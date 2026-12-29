@@ -26,6 +26,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **You see the whole crew.** `Alt G` lists a session's sub-agents beside the conversation: the ones that need you, the ones at work with what they do right now, and the finished ones with what they said. Press one to read it, answer it and talk to it. `Esc` goes back to the list.
 - **You see what a session used.** A small bar under each session shows how full its context is. Press it for the tokens and the cost so far, with the main agent and its helpers apart, and one more press shows which helper used what.
 - **You know what you have left.** `Ctrl U` shows what your agents used and cost over a day, a week, a month or a quarter, by model, provider or day, sorted by any column, and the limits of every account, when they reset and whether they run out before that. Close to a limit, the reply box and the model list say so. The numbers are T3 Code's own.
+- **Everything else is one window.** What needs you now, pull requests, issues, scheduled tasks, usage, computers, projects, agents and every setting are pages of the same window. Type, and it finds any of them on any page, and you change it right there. A computer has a page of its own, with its load, its address, its settings and every device that is signed in to it.
 - **You set up your agents here too.** Sign in to Claude, Codex and the others, install and update them, turn them on or off, or add a second account. Next to it are T3 Code's own settings, in plain words: permissions, worktrees, branches, limits. For every computer you connected, on the desktop and on the phone.
 - **Agents can show you things.** Pictures, films, diagrams and maths sit in the message that brings them, and a page an agent publishes is live inside its session. The browser and the Android device it shares with you float in a small window, which you can move, enlarge, take over and give back.
 - **Agents can use it too.** Anything you can do in blud, an agent can do from its shell with `blud`: see the screen, open and answer sessions, put a plan or a file beside the conversation, press any button. You see its hand move, with its name on it, and it waits while you type. [More below](#for-agents).
@@ -48,7 +49,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 
 `Alt O` shows every project on one page, where you can answer, pin, settle and drag sessions between groups.
 
-<img src="docs/projects.webp" alt="Every project on one page, with what needs you, what is done and what is being worked on">
+<img src="docs/projects.webp" alt="The overview, with what needs you, what is being worked on and what is done, beside the load of three computers, the limits that are left and the next scheduled tasks">
 
 T3 Code still runs the agents, so you can close blud whenever you like and nothing stops. A message you send while the connection is down waits above the reply box and goes when it is back, also after a restart.
 
@@ -188,4 +189,4 @@ The desktop app is Linux only. The Android app is new and comes as a download, n
 
 ## Reading the code
 
-blud is written in [Blood](https://blood-lang.org). Start with [panes.blood](app/panes.blood), which places the sessions and their tabs, then [ink.blood](app/ink.blood), which draws the stamps and comets, and [net.blood](app/net.blood), which talks to T3 Code. The phone app is in [android](android), and [line](line) is how it stays connected, or finds its way back. `blood test app line android` runs the tests.
+blud is written in [Blood](https://blood-lang.org). Start with [panes.blood](app/stage/panes.blood), which places the sessions and their tabs, then [ink.blood](app/look/ink.blood), which draws the stamps and comets, and [net.blood](app/net/net.blood), which talks to T3 Code. The phone app is in [android](android), and [line](line) is how it stays connected, or finds its way back. `blood test app line android` runs the tests.

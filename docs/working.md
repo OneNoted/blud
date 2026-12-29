@@ -1,9 +1,9 @@
-What the code cannot tell you. Everything else: `blood map 'app/usage.blood'`, `blood show blud.usage.page`.
+What the code cannot tell you. Everything else: `blood map 'app/usage/usage.blood'`, `blood show blud.usage.page`.
 
 | When | Command |
 |---|---|
 | After an edit | `blood check` |
-| The part you change | `blood test app/usage_tests.blood`, for the phone `blood test android -k WORD` |
+| The part you change | `blood test app/usage/usage_tests.blood`, for the phone `blood test android -k WORD` |
 | See a phone screen | `tools/preview/look.sh SCRIPT OUTDIR` |
 | Desktop | `blood build --dev desktop.main -o dist/blud`; `BLUD_DEMO=1` opens made-up sessions |
 | Phone | `sh android/build.sh --fast` |
@@ -17,7 +17,11 @@ What the code cannot tell you. Everything else: `blood map 'app/usage.blood'`, `
 - A second checkout: `tools/tree.sh add NAME`, later `tools/tree.sh drop NAME`. `cannot read safe package tree`: `blood pkg fetch`.
 - The compiler refuses most often: a borrowed view that is kept (`.clone()`), a parameter that is stored without `move`, `.None` and `[]` without a type, a name that exists in another file of the namespace.
 - `Shell.java` and `shell.blood`, `Core.java` and `core.blood` share numbers. `android/orders_tests.blood` compares them.
-- Measure text with `blud.type`, never by counting characters. After changing a font: `uv run --with fonttools python tools/letters.py assets/fonts app/letters.blood`.
+- Measure text with `blud.type`, never by counting characters. After changing a font: `uv run --with fonttools python tools/letters.py assets/fonts app/look/letters.blood`.
 - Scrolling is made in `pkg/ui/linux/scroll_flow.h`: one step per shown frame. App code only gets small deltas.
+
+`app/` holds the state and what happens to it, its folders the parts: `list` the list and search, `talk` a conversation, `write` the box and new sessions, `stage` panes, canvas and what else fills the room, `work` changes, files, git and terminals, `board` pull requests, issues and scheduled tasks, `usage`, `hub` the one window for everything that isn't a conversation, `look` type, colours and icons, `net` the way to T3 Code, `helm` the command `blud`.
+
+A page of the window is a list of `blud.parts.Part`. A setting is one line in `blud.catalog.own`, or in `RULES` when T3 Code keeps it: the page, the search, the command list, `blud set` and the phone all read it from there. A new page is a line in `DOORS`.
 
 Short names: `line/` keeps the phone connected, `far` is another computer, `sides` the other computers on the phone, `lent` something from one, `tend` the regular tick, `peek` the first sentence of a result, `ask` a request from an agent, `hunt` and `palette` search everywhere, `seek` inside a session, `things` its links, pictures and files, `alive` and `light` what an agent does now, `camp` one agent's accounts, `Paper` a drawn page, `brow` the phone's top bar, `hold` its keyboard, `glass` a browser or device an agent shares. `NAME_paint` draws what `NAME` decides, `android/` draws the phone.

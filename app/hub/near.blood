@@ -1,0 +1,214 @@
+namespace blud.near
+
+@derive(Eq, Show)
+pub struct Target {
+    pub host: str
+    pub port: u16 = 0
+}
+
+@derive(Eq, Show)
+pub struct Tunnel {
+    pub target: Target
+    pub at: line.route.Address
+}
+
+@derive(Eq, Show)
+pub struct Row {
+    pub target: Target
+    pub names: Vec<str>
+    pub dns: str = ""
+    pub used: bool = false
+    pub config: bool = false
+}
+
+@derive(Eq)
+pub enum Act { Look, Switch, More, Filter(str), Connect(Target) }
+
+@derive(Eq)
+pub enum Job {
+    Look(u64)
+    Save(bool)
+    Pair { serial: u64, row: Row, home: str }
+}
+
+pub enum Note {
+    Found { serial: u64, rows: Vec<Row>, why: str = "" }
+    Known { serial: u64, id: str }
+}
+
+pub struct Near {
+    pub off: bool = false
+    pub rows: Vec<Row> = []
+    pub looking: u64 = 0
+    pub why: str = ""
+    pub filter: str = ""
+    pub more: bool = false
+    pub busy: Option<Target> = .None
+    pub failed: Option<Target> = .None
+    pub error: str = ""
+    pub warning: str = ""
+    known: Map<str, str> = Map.new()
+}
+
+pub fn Target.name(t: Target) -> str { if t.port == 0 { t.host.clone() } else { "[${t.host}]:${t.port}" } }
+
+priv fn setting(p: blud.auth.Places) -> blud.auth.Places {
+    blud.auth.Places { token: std.path.join(std.path.parent(p.token) ?? "", "near"), ..p.clone() }
+}
+
+pub fn restore(mut s: blud.State, p: blud.auth.Places) needs { std.sys.Fs } {
+    s.near.off = (blud.auth.token(setting(p)) ?? .Some("off")) is .Some("off")
+}
+
+pub fn dispatch(mut s: blud.State, hub: blud.far.Hub, job: Job) needs { std.sys.Env, std.sys.Fs } {
+    if job is .Save(off) {
+        if (try blud.auth.keep(setting(blud.auth.Places.find()), if off { "off" } else { "on" })).is_err() {
+            s.near.warning = "couldn’t save this choice. check that blud can write to its state folder"
+        }
+    } else { hub.ask(.Near { job: job.clone(), here: std.sys.Env.hostname() ?? "" }) }
+}
+
+priv fn look(mut s: blud.State) {
+    if !s.saves || s.hand.on || !s.hub.machines() || s.near.off || s.near.looking != 0 || s.near.busy.is_some() { return }
+    let serial = s.ticket()
+    s.near.looking = serial
+    s.near.why = ""
+    s.out.push(.Near(.Look(serial)))
+}
+
+pub fn page(mut s: blud.State) {
+    s.near.looking = 0
+    s.near.rows = []
+    s.near.more = false
+    s.near.filter = ""
+    s.near.why = ""
+    s.near.failed = .None
+    s.near.error = ""
+    look(mut s)
+}
+
+pub fn remember(mut s: blud.State, all: Vec<blud.far.Computer>) {
+    for h in all {
+        if h.ssh is .Some(t) { s.near.known.insert(t.target.name(), h.id.clone()) }
+    }
+}
+
+priv fn matches(row: Row, name: str) -> bool { name != "" && row.names.contains(std.text.ascii_lower_str(name)) }
+
+const FORGES: [str; 9] = ["github.com", "gist.github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "git.sr.ht", "ssh.dev.azure.com", "aur.archlinux.org"]
+
+priv fn hidden(s: blud.State, row: Row) -> bool {
+    if FORGES.any({ f => f == row.target.host }) { return true }
+    if s.near.known.get_view_str(row.target.name()) is .Some(id) { return s.host.id == id || s.peer(id).is_some() }
+    if matches(row, s.own.name) { return true }
+    for p in s.far {
+        if matches(row, p.name) || matches(row, p.own.name) { return true }
+        for way in p.ways { if (try line.route.Address.read(way)) is .Ok(a) && matches(row, a.host) { return true } }
+    }
+    false
+}
+
+pub fn on(mut s: blud.State, move act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    if s.hand.on || !s.saves || !s.hub.machines() { return }
+    s.tip.hush()
+    match move act {
+        .Switch if s.near.busy.is_none() => {
+            s.near.off = !s.near.off
+            s.near.warning = ""
+            s.out.push(.Near(.Save(s.near.off)))
+            page(mut s)
+        }
+        .Look => look(mut s)
+        .Filter(words) => s.near.filter = words.clone()
+        .More => s.near.more = !s.near.more
+        .Connect(t) if !s.near.off && s.connect.serial == 0 && s.near.looking == 0 => {
+            let i = s.near.rows.find_index({ r => r.target == t }) ?? return
+            if hidden(s, s.near.rows[i]) { return }
+            let serial = s.ticket()
+            s.connect.serial = serial
+            s.near.busy = .Some(t.clone())
+            s.near.failed = .None
+            s.near.error = ""
+            s.out.push(.Near(.Pair { serial, row: s.near.rows[i].clone(), home: s.host.id.clone() }))
+        }
+        _ => {}
+    }
+}
+
+pub fn finish(mut s: blud.State, why: str) -> bool {
+    let .Some(t) = s.near.busy.take() else { return false }
+    if why != "" { s.near.failed = .Some(t); s.near.error = why.clone() }
+    if s.near.rows.is_empty() { look(mut s) }
+    true
+}
+
+pub fn learn(mut s: blud.State, move note: Note) {
+    match move note {
+        .Found { serial, rows, why } if serial == s.near.looking && !s.near.off && s.hub.machines() => {
+            s.near.looking = 0
+            s.near.rows = rows.clone()
+            s.near.why = why.clone()
+        }
+        .Known { serial, id } if serial == s.connect.serial => {
+            if s.near.busy is .Some(t) { s.near.known.insert(t.name(), id.clone()) }
+            blud.connect.finish(mut s, serial, "")
+            s.near.why = if id == s.host.id { "that’s this computer" } else { "that computer is already on your list" }
+        }
+        _ => {}
+    }
+}
+
+pub fn unavailable(hub: blud.far.Hub, job: Job) needs { blud.link.UiWake } {
+    let why = "check that blud can read its device key"
+    match job {
+        .Look(serial) => hub.tell(.Near(.Found { serial, rows: [], why }))
+        .Pair { serial, .. } => hub.tell(.Barred { serial, why })
+        .Save(_) => {}
+    }
+}
+
+priv fn shown(s: blud.State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let terms = blud.query.read(s.near.filter)
+    for i in 0..s.near.rows.len() {
+        let row = s.near.rows[i]
+        if !hidden(s, row) && terms.all({ t => t.not != row.names.any({ n => n.contains(t.want) }) }) { out.push(i) }
+    }
+    out
+}
+
+pub fn parts(s: blud.State) -> Vec<blud.parts.Part> {
+    let out: Vec<blud.parts.Part> = []
+    if !s.saves || s.hand.on { return out }
+    let n = s.near
+    out.push(.Head("near you"))
+    out.push(.Flag { name: "look in ssh and tailscale", says: if n.looking != 0 { "looking" } else { "finds computers this one can reach" }, on: !n.off, act: .Near(.Switch), live: n.busy.is_none() })
+    if n.warning != "" { out.push(.Say { words: n.warning.clone(), tone: .Bad }) }
+    if n.off { return out }
+    if n.why != "" { out.push(.Say { words: n.why.clone() }) }
+    let list = shown(s)
+    if list.len() > FEW || n.filter != "" { out.push(.Field { to: .Near, label: "filter by name", words: n.filter.clone() }) }
+    if list.is_empty() && n.looking == 0 && n.why == "" { out.push(.Say { words: if n.filter != "" { "nothing is called ${n.filter}" } else { "nothing found" } }) }
+    for i in 0..list.len() {
+        if !n.more && i == FEW { break }
+        let row = n.rows[list[i]]
+        let name = row.target.name()
+        let busy = n.busy is .Some(t) && t == row.target
+        let failed = n.failed is .Some(t) && t == row.target
+        let act: blud.Msg = .Near(.Connect(row.target.clone()))
+        out.push(.Thing {
+            key: "near $name"
+            mark: .Host(.Server)
+            name: name.clone()
+            says: if busy { "connecting" } else if failed { n.error.clone() } else if row.config || row.used { "ssh" } else { "tailscale" }
+            tone: if busy { .Busy } else if failed { .Bad } else { .Plain }
+            button: if !busy && s.connect.serial == 0 && n.looking == 0 { .Some(blud.parts.Button { words: if failed { "try again" } else { "connect" }, act: act.clone() }) } else { .None }
+            act
+            leads: false
+        })
+    }
+    if list.len() > FEW { out.push(.Buttons([blud.parts.Button { words: if n.more { "show less" } else { "${list.len() - FEW} more" }, act: .Near(.More) }])) }
+    out
+}
+
+const FEW: u64 = 5

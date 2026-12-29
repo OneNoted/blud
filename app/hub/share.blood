@@ -1,0 +1,409 @@
+namespace blud.share
+
+const LABEL: str = "blud on a phone"
+pub const PLATE: f32 = 300.0
+const QUIET: u64 = 4
+const LINE: f32 = 20.0
+const STAYS: i64 = 1_800
+const PATIENT: i64 = 12_000
+
+pub enum News {
+    Made { serial: u64, id: str, code: str, until: i64, tunnel: str, far: str = "" }
+    Nowhere(u64)
+    Refused { serial: u64, why: str }
+}
+
+@derive(Eq)
+pub enum Stage { Making, Shown, Arriving(i64), Joined { who: str, until: i64 }, Ended, Nowhere, Failed(str) }
+
+@derive(Copy, Eq, Show)
+pub enum Act { Open, Shut, Fresh, Other, Copy, Pick(u64) }
+
+pub struct Share {
+    pub open: bool = false
+    pub stage: Stage = .Making
+    pub code: Option<blud.qr.Code> = .None
+    pub until: i64 = 0
+    pub home: bool = false
+    pub copied: bool = false
+    pub name: str = ""
+    pub far: str = ""
+    targets: Vec<str> = []
+    done: Vec<str> = []
+    last: str = ""
+    offered: Vec<line.route.Address> = []
+    safe: Vec<line.route.Address> = []
+    plain: Vec<line.route.Address> = []
+    secret: str = ""
+    id: str = ""
+    serial: u64 = 0
+    known: Set<str> = Set.new()
+}
+
+priv fn loops(a: line.route.Address) -> bool { a.loopback() || a.host is "0.0.0.0" | "[::]" }
+
+pub fn read_offers(c: std.json.Cursor) -> Vec<line.route.Address> fails { std.json.Bad } {
+    let out: Vec<line.route.Address> = []
+    let .Some(list) = c.opt_field("directEndpoints")? else { return out }
+    let each = list
+    while each.next_elem()? is .Some(one) { if (try line.route.Address.read(one.str_or("httpBaseUrl", "")?)) is .Ok(a) && !loops(a) && !out.contains(a) { out.push(a) } }
+    out
+}
+
+pub fn hear(mut s: blud.State, part: str) {
+    let c = std.json.Cursor.new(part)
+    if s.share.far == "" && (try c.opt_field("environment")) is .Ok(.Some(e)) { s.share.name = line.pairing.tidy(e.str_or("label", "") ?? "", 60) }
+    if (try c.opt_field("directEndpoints")) is .Ok(.Some(_)) { s.share.offered = read_offers(c) ?? [] }
+}
+
+priv fn endpoints(s: blud.State) -> Vec<line.route.Address> {
+    if s.share.far == "" { return s.share.offered.clone() }
+    let i = s.peer(s.share.far) ?? return []
+    let p = s.far[i]
+    let all = p.host.endpoints.clone()
+    for url in p.ways {
+        if blud.connect.address(url) is .Some(a) && !loops(a) && !all.contains(a) { all.push(a.clone()) }
+    }
+    all
+}
+
+pub fn reachable(s: blud.State) -> bool { !endpoints(s).is_empty() }
+
+priv fn env(s: blud.State) -> str { if s.share.far == "" { s.host.id.clone() } else { s.share.far.clone() } }
+
+priv fn revoke(mut s: blud.State, id: str, far: str) {
+    if far == "" { s.out.push(.Uninvite(id.clone())) }
+    else { s.out.push(.UninviteAt { id: id.clone(), far: far.clone() }) }
+}
+
+priv fn rank(a: line.route.Address) -> u64 {
+    match a.reach() {
+        .Far => 0
+        .Mesh => 1
+        .Near => 2
+    }
+}
+
+pub fn sorted(tunnel: str, offered: Vec<line.route.Address>, safe: bool) -> Vec<line.route.Address> {
+    let all: Vec<line.route.Address> = []
+    if tunnel != "" && (try line.route.Address.read("https://$tunnel")) is .Ok(a) { all.push(a) }
+    for a in offered { if !all.contains(a) { all.push(a.clone()) } }
+    let out = [a.clone() for a in all if a.for_pairing() == safe]
+    out.sort_by { a, b => rank(a).cmp(rank(b)) }
+    out
+}
+
+pub fn Share.ways(x: Share) -> Vec<line.route.Address> { if x.home || x.safe.is_empty() { x.plain.clone() } else { x.safe.clone() } }
+
+pub fn Share.two(x: Share) -> bool { !x.safe.is_empty() && !x.plain.is_empty() }
+
+pub fn Share.link(x: Share, env: str) -> str { if x.secret == "" { "" } else { line.pairing.Invite { environment: env.clone(), name: x.name.clone(), addresses: x.ways(), code: x.secret.clone() }.link() } }
+
+pub fn Share.reach(x: Share) -> (str, bool) {
+    let all = x.ways()
+    if all.is_empty() { return ("", false) }
+    let mesh = all.any { a => a.reach() is .Mesh }
+    if !all[0].for_pairing() { return (if mesh && all.any({ a => a.reach() is .Near }) { "works on this home network and over Tailscale" } else if mesh { "works while your phone is on Tailscale" } else { "works on this home network only" }, true) }
+    if !(all[0].reach() is .Far) { return ("works wherever your phone is on Tailscale", false) }
+    (if all[0].host.starts_with("prod-") { "works anywhere, through T3 Connect" } else { "works anywhere" }, false)
+}
+
+priv fn Share.draw_code(mut x: Share, env: str) {
+    let link = x.link(env)
+    x.code = if link == "" { .None } else { blud.qr.encode(std.bytes.of_str(link), .Middle) }
+    link.zeroize()
+}
+
+priv fn forget(mut s: blud.State) {
+    s.share.secret.zeroize()
+    s.share.secret = ""
+    if std.mem.replace(mut s.share.code, .None) is .Some(had) {
+        let c = had
+        c.wipe()
+    }
+}
+
+priv fn take_back(mut s: blud.State) {
+    let id = std.mem.take(mut s.share.id)
+    if id != "" && s.share.stage is .Shown { revoke(mut s, id, s.share.far.clone()) }
+    forget(mut s)
+}
+
+priv fn make(mut s: blud.State) {
+    take_back(mut s)
+    s.share.serial += 1
+    s.share.stage = .Making
+    s.share.copied = false
+    if s.share.far != "" {
+        if !s.up(s.share.far) { s.share.stage = .Failed("reconnect this computer, then try again"); return }
+        if !blud.bonds.protected(s, s.share.far) { s.share.stage = .Failed("connect over https or tailscale to get a code for this computer"); return }
+    }
+    s.out.push(.Invite { serial: s.share.serial, reachable: reachable(s), far: s.share.far.clone() })
+}
+
+priv fn pick(mut s: blud.State, at: u64) {
+    if at >= s.share.targets.len() { return }
+    take_back(mut s)
+    s.share.far = s.share.targets[at].clone()
+    if s.share.far != "" || s.own.name != "" || s.share.targets.len() > 1 { s.share.name = blud.bonds.label(s, s.share.far) }
+    s.share.home = false
+    s.share.known.clear()
+    make(mut s)
+}
+
+priv fn panel_id() -> ui.Id { blud.hub.focus() }
+
+pub fn on(mut s: blud.State, act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    match act {
+        .Open => {
+            s.palette.open = false
+            s.share.open = true
+            s.share.targets = []
+            if s.up("") { s.share.targets.push("") }
+            for p in s.far { if p.net is .Open { s.share.targets.push(p.id.clone()) } }
+            if s.share.targets.is_empty() { s.share.targets.push("") }
+            s.share.done.clear()
+            s.share.last = ""
+            pick(mut s, 0)
+            cmds.focus(panel_id())
+        }
+        .Pick(i) => {
+            if !s.share.open || i >= s.share.targets.len() || s.share.targets[i] == s.share.far { return }
+            s.share.last = ""
+            pick(mut s, i)
+            cmds.focus(panel_id())
+        }
+        .Fresh => {
+            make(mut s)
+            cmds.focus(panel_id())
+        }
+        .Other => {
+            s.share.home = !s.share.home
+            s.share.copied = false
+            s.share.draw_code(env(s))
+        }
+        .Copy => {
+            if !(s.share.stage is .Shown) { return }
+            s.out.push(.Copy(s.share.link(env(s))))
+            s.share.copied = true
+        }
+        .Shut => {
+            shut(mut s)
+            s.settle_in(mut cmds)
+        }
+    }
+}
+
+pub fn shut(mut s: blud.State) {
+    take_back(mut s)
+    s.share.open = false
+    s.share.far = ""
+    s.share.serial += 1
+}
+
+pub fn learn(mut s: blud.State, move n: News) {
+    match move n {
+        .Made { serial, id, code, until, tunnel, far } => {
+            if serial != s.share.serial || !s.share.open || far != s.share.far {
+                code.zeroize()
+                return revoke(mut s, id, far)
+            }
+            s.share.id = id
+            s.share.secret = code
+            s.share.until = until
+            let all = endpoints(s)
+            s.share.safe = sorted(tunnel, all, true)
+            s.share.plain = sorted(tunnel, all, false)
+            s.share.stage = .Shown
+            s.share.draw_code(env(s))
+        }
+        .Nowhere(serial) => { if serial == s.share.serial { s.share.stage = .Nowhere } }
+        .Refused { serial, why } => { if serial == s.share.serial { s.share.stage = .Failed(why) } }
+    }
+}
+
+priv fn named(client: std.json.Cursor) -> str fails { std.json.Bad } {
+    let label = client.str_or("label", "")?
+    let os = client.str_or("os", "")?
+    if label == LABEL { return "your phone" }
+    if label == "" { return if os == "" { "a phone" } else { os } }
+    if os == "" || label.contains(os) { label } else { "$label on $os" }
+}
+
+priv fn read_event(mut s: blud.State, one: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(one)
+    let p = c.field("payload")?
+    match c.field("type")?.as_str()? {
+        "snapshot" => {
+            s.share.known.clear()
+            let each = p.field("clientSessions")?
+            while each.next_elem()? is .Some(x) { let _ = s.share.known.insert(x.field("sessionId")?.as_str()?) }
+        }
+        "pairingLinkRemoved" => {
+            if s.share.stage is .Shown && p.field("id")?.as_str()? == s.share.id {
+                s.share.id = ""
+                forget(mut s)
+                s.share.stage = if s.now >= s.share.until { .Ended } else { .Arriving(s.now + PATIENT) }
+            }
+        }
+        "clientUpserted" => {
+            if !s.share.known.insert(p.field("sessionId")?.as_str()?) || !(s.share.stage is .Arriving(_)) { return }
+            let client = p.field("client")?
+            if s.share.targets.len() > 1 && client.str_or("deviceType", "")? != "mobile" && client.str_or("os", "")? != "Android" && client.str_or("label", "")? != LABEL { return }
+            s.share.stage = .Joined { who: named(client)?, until: s.now + STAYS }
+        }
+        _ => {}
+    }
+}
+
+pub fn heard(mut s: blud.State, items: Vec<str>) { for one in items { let _ = try read_event(mut s, one) } }
+
+pub fn next(s: blud.State) -> i64 {
+    if !s.share.open { return 0 }
+    match s.share.stage {
+        .Shown => s.now + 1000 - s.now % 1000
+        .Arriving(until) => until
+        .Joined { until, .. } => until
+        _ => 0
+    }
+}
+
+pub fn tend(mut s: blud.State) -> bool {
+    if !s.share.open { return false }
+    match s.share.stage {
+        .Shown if s.now >= s.share.until => {
+            s.share.id = ""
+            forget(mut s)
+            s.share.stage = .Ended
+        }
+        .Arriving(until) if s.now >= until => s.share.stage = .Ended
+        .Joined { until, .. } if s.now >= until => {
+            let far = s.share.far.clone()
+            if !s.share.done.contains(far) { s.share.done.push(far.clone()) }
+            if s.share.targets.find_index({ id => !s.share.done.contains(id) }) is .Some(i) {
+                s.share.last = blud.bonds.label(s, far)
+                pick(mut s, i)
+                return false
+            }
+            shut(mut s)
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+pub fn left(ms: i64) -> str {
+    let n = std.num.max(ms, 0) / 1000
+    if n >= 120 { "${(n + 30) / 60} minutes" } else if n >= 60 { "1 min ${n - 60} s" } else { "$n s" }
+}
+
+pub fn plate(mut v: ui.View<blud.Msg>, s: blud.State) {
+    let paper = ui.Color.from_rgb(0xffffff, 1.0)
+    let ink = ui.Color.from_rgb(0x0a0a0a, 1.0)
+    let shown = s.share.code is .Some(_)
+    v.stack("plate", ui.Box { w: .Fixed(PLATE), h: .Fixed(PLATE), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(if shown { paper } else { s.look.raised }), radius: 6.0, clip_children: true }) }) { mut v =>
+        if s.share.code is .Some(c) {
+            let unit = (PLATE * 2.0 / (c.size + QUIET * 2).to_f32()).floor() / 2.0
+            let from = ((PLATE - unit * c.size.to_f32()) * 0.5).floor()
+            v.describe(0, "a code for your phone's camera")
+            for r in c.runs() { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: from + r.0.to_f32() * unit, y: from + r.1.to_f32() * unit, w: r.2.to_f32() * unit, h: unit }, fill: ink }) }
+            return
+        }
+        let (words, color) = match s.share.stage {
+            .Making => ("making a code", s.look.quiet)
+            .Arriving(_) => ("a phone is connecting", s.look.amber)
+            .Joined { who, .. } => ("$who is connected", s.look.plus)
+            .Ended => ("this code has ended", s.look.quiet)
+            .Nowhere => ("no phone can reach this computer yet", s.look.red)
+            .Failed(_) => ("no code was made", s.look.red)
+            .Shown => ("the link is too long for a code. copy it instead", s.look.red)
+        }
+        v.col("says", ui.Box { w: .Fixed(PLATE), h: .Fixed(PLATE), align: .Center, justify: .Center }) { mut v => blud.work.lines(mut v, "t", words, PLATE - 48.0, blud.look.TEXT, color, s.look.letters) }
+    }
+}
+
+pub fn parts(s: blud.State) -> Vec<blud.parts.Part> {
+    let out: Vec<blud.parts.Part> = []
+    let x = s.share
+    let list = x.targets
+    if list.len() > 1 {
+        let at = list.find_index({ id => id == x.far }) ?? 0
+        let before = if x.last == "" { "" } else { "${x.last} is connected. now " }
+        out.push(.Say { words: "$before${blud.bonds.label(s, x.far)}, ${at + 1} of ${list.len()}. a phone connects to each computer once" })
+        out.push(.Buttons([blud.parts.Button { words: "${blud.bonds.label(s, list[i])}${if x.done.contains(list[i]) { ", done" } else { "" }}", act: .Share(.Pick(i)), main: i == at } for i in 0..list.len()]))
+    }
+    out.push(.Plate)
+    match x.stage {
+        .Shown => {
+            let (reach, bare) = x.reach()
+            out.push(.Say { words: "open blud on your phone and scan this, or use the phone's own camera" })
+            out.push(.Say { words: "$reach. works once, for ${left(x.until - s.now)} more" })
+            if bare { out.push(.Say { words: "not encrypted. others on the network can read along", tone: .Bad }) }
+            let ways: Vec<blud.parts.Button> = [blud.parts.Button { words: if x.copied { "copied" } else { "copy the link instead" }, act: .Share(.Copy) }, blud.parts.Button { words: "new code", act: .Share(.Fresh) }]
+            if x.two() { ways.push(blud.parts.Button { words: if x.home { "use the encrypted way" } else { "use the home network instead" }, act: .Share(.Other) }) }
+            out.push(.Buttons(ways))
+        }
+        .Ended | .Nowhere | .Failed(_) => {
+            out.push(.Say { words: match x.stage { .Nowhere => "turn on T3 Connect in t3 code's settings, or let it be reached on your network, then try again", .Failed(why) => why.clone(), _ => "a code works once, and only for a few minutes" } })
+            out.push(.Buttons([blud.parts.Button { words: if x.stage is .Ended { "make a new code" } else { "try again" }, act: .Share(.Fresh), main: true }]))
+        }
+        _ => {}
+    }
+    out
+}
+
+pub const SAMPLE: str = "SAMPLE7CODE2"
+
+pub fn sample(mut s: blud.State, serial: u64) {
+    if s.share.name == "" { s.share.name = "acacia" }
+    if s.share.offered.is_empty() { s.share.offered = [line.route.Address { host: "192.168.1.4", port: 3773, tls: false }] }
+    learn(mut s, .Made { serial, id: "sample", code: SAMPLE.clone(), until: s.now + 300_000, tunnel: "prod-0123456789abcdef.example.com", far: s.share.far.clone() })
+}
+
+pub struct Trouble { pub why: str }
+
+priv fn read_made(body: str) -> (str, str, i64) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    (c.field("id")?.as_str()?, c.field("credential")?.as_str()?, blud.session.millis(c.str_or("expiresAt", "")?))
+}
+
+pub fn wish(rights: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("label", LABEL)
+        w.field_array("scopes") { mut w =>
+            for one in blud.auth.SCOPES { if rights.contains(one) { w.str(one) } }
+            if rights.contains("relay:read") { w.str("relay:read") }
+        }
+    }
+    w.finish()
+}
+
+pub fn post(places: blud.auth.Places, path: str, body: str, far: str = "") -> http.ClientResponse needs { std.sys.Fs, http.Client } fails { Trouble } {
+    let p = places.of_far(far)
+    let at = try { blud.auth.port(p)? } catch { blud.auth.Trouble { why } => fail Trouble { why: why.clone() } }
+    let held = try { blud.auth.token(p)? } catch { blud.auth.Trouble { why } => fail Trouble { why: why.clone() } }
+    let .Some(token) = held else { fail Trouble { why: "blud is not paired with T3 Code yet." } }
+    let options = http.RequestOptions { bearer: .Some(token), headers: [("Content-Type", "application/json")] }
+    try { http.Client.post("http://127.0.0.1:$at$path", .Bytes(std.bytes.of_str(body)), options)? } catch { _ => fail Trouble { why: "T3 Code could not be reached." } }
+}
+
+pub fn invite(places: blud.auth.Places, serial: u64, reachable: bool, far: str = "") -> News needs { std.sys.Fs, http.Client } fails { Trouble } {
+    let p = places.of_far(far)
+    let tunnel = blud.auth.tunnel(p)
+    if tunnel == "" && !reachable { return .Nowhere(serial) }
+    let rights = (try { blud.auth.rights(p)? } catch { blud.auth.Trouble { why } => fail Trouble { why: why.clone() } }) ?? []
+    if !rights.contains("access:write") { fail Trouble { why: "blud's sign-in may not make codes. pair with t3 code again, then try once more" } }
+    let r = post(p, "/api/auth/pairing-token", wish(rights))?
+    if r.status != 200 { fail Trouble { why: "T3 Code did not make a code (${r.status})." } }
+    let said = r.text() ?? fail Trouble { why: "T3 Code answered in an unknown way." }
+    let made = try read_made(said)
+    said.zeroize()
+    let .Ok((id, code, until)) = made else { fail Trouble { why: "T3 Code answered in an unknown way." } }
+    .Made { serial, id, code, until, tunnel, far: far.clone() }
+}
+
+pub fn expel(p: blud.auth.Places, id: str, far: str) needs { std.sys.Fs, http.Client } { let _ = try post(p.of_far(far), "/api/auth/clients/revoke", "{\"sessionId\":${std.json.encode(id)}}") }
+
+pub fn uninvite(p: blud.auth.Places, id: str, far: str = "") needs { std.sys.Fs, http.Client } { let _ = try post(p.of_far(far), "/api/auth/pairing-links/revoke", "{\"id\":${std.json.encode(id)}}") }
