@@ -22,45 +22,6 @@ typedef __n128 blood_f32x4;
 #error "blood_f32x4 requires Clang, GCC, or MSVC ARM64 vector ABI support"
 #endif
 #endif
-typedef struct A11yNode {
-    uint64_t id;
-    uint64_t parent;
-    float x;
-    float y;
-    float w;
-    float h;
-    uint32_t label_at;
-    uint32_t label_len;
-    uint32_t value_at;
-    uint32_t value_len;
-    uint32_t pos_in_set;
-    uint32_t set_size;
-    uint8_t role;
-    uint8_t flags;
-    uint16_t reserved;
-    uint32_t pad;
-} A11yNode;
-_Static_assert(sizeof(A11yNode) == 64, "A11yNode: size");
-_Static_assert(_Alignof(A11yNode) == 8, "A11yNode: align");
-_Static_assert(offsetof(A11yNode, id) == 0, "A11yNode.id: offset");
-_Static_assert(offsetof(A11yNode, parent) == 8, "A11yNode.parent: offset");
-_Static_assert(offsetof(A11yNode, x) == 16, "A11yNode.x: offset");
-_Static_assert(offsetof(A11yNode, y) == 20, "A11yNode.y: offset");
-_Static_assert(offsetof(A11yNode, w) == 24, "A11yNode.w: offset");
-_Static_assert(offsetof(A11yNode, h) == 28, "A11yNode.h: offset");
-_Static_assert(offsetof(A11yNode, label_at) == 32, "A11yNode.label_at: offset");
-_Static_assert(offsetof(A11yNode, label_len) == 36, "A11yNode.label_len: offset");
-_Static_assert(offsetof(A11yNode, value_at) == 40, "A11yNode.value_at: offset");
-_Static_assert(offsetof(A11yNode, value_len) == 44, "A11yNode.value_len: offset");
-_Static_assert(offsetof(A11yNode, pos_in_set) == 48, "A11yNode.pos_in_set: offset");
-_Static_assert(offsetof(A11yNode, set_size) == 52, "A11yNode.set_size: offset");
-_Static_assert(offsetof(A11yNode, role) == 56, "A11yNode.role: offset");
-_Static_assert(offsetof(A11yNode, flags) == 57, "A11yNode.flags: offset");
-_Static_assert(offsetof(A11yNode, reserved) == 58, "A11yNode.reserved: offset");
-_Static_assert(offsetof(A11yNode, pad) == 60, "A11yNode.pad: offset");
-
-typedef A11yNode UiA11yNode;
-
 _Static_assert(sizeof(size_t) == sizeof(uint64_t), "WindowHost slice lengths require 64-bit size_t");
 
 extern uint64_t blood_ui_now_ns(void);
