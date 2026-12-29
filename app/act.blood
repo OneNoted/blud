@@ -160,25 +160,25 @@ pub fn State.dispatch(mut s: State, home: str, text: str, shots: Vec<blud.attach
     s.due.touch(s.now)
 }
 
-pub fn State.unsent(mut s: State, p: blud.attach.Parcel, tag: str, why: str) {
+pub fn State.unsent(mut s: State, p: blud.attach.Parcel, err: blud.Fault) {
     blud.going.drop(mut s, p.id)
     let to = blud.moves.continuation(s, p.home)
-    if to == p.home { return s.restore_send(p, tag, why) }
-    s.restore_send(blud.attach.Parcel { home: to.clone(), ..p.clone() }, tag, why)
+    if to == p.home { return s.restore_send(p, err) }
+    s.restore_send(blud.attach.Parcel { home: to.clone(), ..p.clone() }, err)
     blud.attach.moved(mut s, to)
 }
 
-priv fn State.restore_send(mut s: State, p: blud.attach.Parcel, tag: str, why: str) {
+priv fn State.restore_send(mut s: State, p: blud.attach.Parcel, err: blud.Fault) {
     let at = s.tiles.find_index { t => t.session == p.home }
     if p.fresh && at is .Some(i) { s.tiles[i].aside.fresh = true }
     let typed = if at is .Some(i) { if s.tiles[i].asking.owner == "" { s.tiles[i].draft.full() } else { s.tiles[i].asking.kept.clone() } } else { s.drafts.get_cloned_str(p.home) ?? "" }
     let text = if typed.trim() == "" { p.text.clone() } else if p.text == "" { typed } else { "${p.text}\n\n$typed" }
     if at is .Some(i) { if s.tiles[i].asking.owner == "" { s.tiles[i].draft = blud.composer.Draft.of(text) } else { s.tiles[i].asking.kept = text.clone() } }
     if text != "" { s.drafts.insert(p.home.clone(), text) }
-    if tag == "lost" || tag == "timeout" { blud.doubt.keep(mut s, p) }
-    let said = blud.start.first(why)
-    if tag == "back" { return blud.attach.put_back(mut s, p.home, p.shots, "") }
-    blud.attach.put_back(mut s, p.home, p.shots, if tag == "lost" || tag == "timeout" { "$said, so check whether it arrived before you send it again" } else { said })
+    if err.fate is .Unknown { blud.doubt.keep(mut s, p) }
+    let said = blud.start.first(err.reason())
+    if err.fate is .Back { return blud.attach.put_back(mut s, p.home, p.shots, "") }
+    blud.attach.put_back(mut s, p.home, p.shots, if err.fate is .Unknown { "$said, so check whether it arrived before you send it again" } else { said })
 }
 
 pub fn State.keep_draft(mut s: State, i: u64) {
@@ -859,103 +859,72 @@ pub fn State.uncover(mut s: State) -> bool {
     s.pages.big != ""
 }
 
-priv fn State.answered(mut s: State, move want: Want, body: str, far: str) {
+priv fn State.answered(mut s: State, move want: Want, said: Reply, far: str) {
     match move want {
-        .Links(serial) => blud.connect.reply(mut s, serial, body, "", far)
-        .Launch(sent) => blud.start.started(mut s, sent)
-        .Refs { project, query } => blud.start.learned(mut s, project, query, body)
+        .Links(serial) => blud.connect.reply(mut s, serial, said, far)
+        .Launch(sent) => match said { .Ok(_) => blud.start.started(mut s, sent), .Err(e) => blud.start.refused(mut s, sent, e) }
+        .Refs { project, query } => match said { .Ok(body) => blud.start.learned(mut s, project, query, body), .Err(e) => blud.start.unread(mut s, project, query, e.reason()) }
         .Item { session, item } => {
             let .Some(i) = s.tiles.find_index { t => t.session == session } else { return }
-            let row = try blud.thread.read_item(std.json.Cursor.new(body))
-            if move row is .Ok(.Some(r)) {
-                let short = r.more
-                if s.tiles[i].thread.fill(move r) {
-                    if short { let _ = s.tiles[i].flow.facts.gone.insert(item.clone()) }
-                    if s.tiles[i].flow.is_open(s.tiles[i].thread, item) { s.tiles[i].flow.turns(item) }
-                    s.follow(i)
+            if said is .Err(_) { let _ = s.tiles[i].flow.facts.lost.insert(item) }
+            else {
+                let row = try blud.thread.read_item(std.json.Cursor.new(said.body()))
+                if move row is .Ok(.Some(r)) {
+                    let short = r.more
+                    if s.tiles[i].thread.fill(move r) {
+                        if short { let _ = s.tiles[i].flow.facts.gone.insert(item.clone()) }
+                        if s.tiles[i].flow.is_open(s.tiles[i].thread, item) { s.tiles[i].flow.turns(item) }
+                        s.tiles[i].flow.stir()
+                        return s.follow(i)
+                    }
                 }
-                return
+                let _ = s.tiles[i].flow.facts.gone.insert(item)
             }
-            let _ = s.tiles[i].flow.facts.gone.insert(item)
             s.tiles[i].flow.stir()
             s.follow(i)
         }
-        .Change(_) | .Quiet | .Star | .Face { .. } | .Told { .. } => {}
-        .Past => { let _ = blud.menu.heard_past(mut s, body, far) }
-        .Older(w) => blud.older.heard(mut s, w, body)
-        .Called(at) => { let _ = blud.menu.heard_past(mut s, body, at) }
-        .Send(p) => blud.attach.let_go(mut s, p.shots)
-        .Relaunch(_) => {}
-        .Place(shot) => blud.attach.placed(mut s, shot, body, far)
-        .Asset(key) => blud.attach.found(mut s, key, body, far)
-        .Before { thread, acts, sends } => blud.before.next(mut s, thread, acts, sends)
-        .Report(far) => blud.here.heard(mut s, far)
-        .Visit { .. } => {}
-        .Fork(c) => blud.slash.forked(mut s, c.clone())
-        .Side(c) => blud.slash.sent(mut s, c.clone())
-        .Feedback(session) => blud.slash.thanked(mut s, session, body)
-        .Page(a) => blud.pages.answered(mut s, a, body, far)
-        .Ask(due) => {
-            blud.ask.heard(mut s, due, body)
-            if due.what is .Move(thread) { blud.moves.accepted(mut s, thread, body) }
+        .Change(a) => if said is .Err(e) { blud.menu.refused(mut s, move a, e) }
+        .Quiet => {}
+        .Star => if said is .Err(e) { blud.picker.unstarred(mut s, e.reason(), far) }
+        .Face { project, was } => if said is .Err(e) { blud.dresser.refused(mut s, project, was, e.reason()) }
+        .Told { tile, words } => if said is .Err(e) { s.read.tell(tile, "$words: ${blud.start.first(e.reason())}") }
+        .Past => if said is .Ok(body) { let _ = blud.menu.heard_past(mut s, body, far) }
+        .Older(w) => if said is .Ok(body) { blud.older.heard(mut s, w, body) }
+        .Called(at) => if said is .Ok(body) { let _ = blud.menu.heard_past(mut s, body, at) }
+        .Send(p) => match said { .Ok(_) => blud.attach.let_go(mut s, p.shots), .Err(e) => s.unsent(p, e) }
+        .Relaunch(f) => if said is .Err(e) { blud.start.unborn(mut s, f, e) }
+        .Place(shot) => match said {
+            .Ok(body) => blud.attach.placed(mut s, shot, body, far)
+            .Err(e) => blud.attach.stick(mut s, shot, "it could not be uploaded: ${blud.start.first(e.reason())}", e.disconnected())
         }
-        .Terminal { key, job } => blud.terminal.result(mut s, key, job, "")
-        .Work(job) => blud.work.heard(mut s, job, body, far)
-        .Bond(due) => blud.bonds.heard(mut s, move due, body, "", far)
-        .Machine(id) => blud.machines.heard(mut s, id, body)
-        .Move(due) => blud.moves.heard(mut s, move due, body, "", far)
-        .Port(due) => blud.ports.heard(mut s, move due, body, "", far)
-        .Loan(due) => blud.loans.heard(mut s, move due, body, "", far)
-        .Left(due) => blud.left.heard(mut s, move due, body, "", far)
-        .Issue(due) => blud.issues.heard(mut s, move due, body, "", far)
-        .Timed(due) => blud.timed.heard(mut s, move due, body, "", far)
-        .Setup(due) => blud.setup.heard(mut s, due, body, "")
-        .Tally(due) => blud.tally.heard(mut s, move due, body, "", far)
-        .Ledger(due) => blud.ledger.heard(mut s, move due, body, "", far)
-    }
-}
-
-priv fn State.refused(mut s: State, move want: Want, tag: str, why: str, far: str) {
-    match move want {
-        .Links(serial) => blud.connect.reply(mut s, serial, "", why, far)
-        .Machine(_) => {}
-        .Launch(sent) => blud.start.refused(mut s, sent, tag, why)
-        .Refs { project, query } => blud.start.unread(mut s, project, query, why)
-        .Item { session, item } => {
-            let .Some(i) = s.tiles.find_index { t => t.session == session } else { return }
-            let _ = s.tiles[i].flow.facts.lost.insert(item)
-            s.tiles[i].flow.stir()
-            s.follow(i)
+        .Asset(key) => match said { .Ok(body) => blud.attach.found(mut s, key, body, far), .Err(_) => blud.attach.lose(mut s, key) }
+        .Before { thread, acts, sends } => match said { .Ok(_) => blud.before.next(mut s, thread, acts, sends), .Err(e) => blud.before.refused(mut s, sends, e) }
+        .Report(at) => match said { .Ok(_) => blud.here.heard(mut s, at), .Err(_) => blud.here.missed(mut s, at) }
+        .Visit { session, first, query } => if said is .Err(_) { blud.visits.missed(mut s, session, first, query) }
+        .Fork(c) => match said { .Ok(_) => blud.slash.forked(mut s, move c), .Err(e) => blud.slash.lost(mut s, move c, e) }
+        .Side(c) => match said { .Ok(_) => blud.slash.sent(mut s, move c), .Err(e) => blud.slash.unsent(mut s, move c, e) }
+        .Feedback(session) => match said { .Ok(body) => blud.slash.thanked(mut s, session, body), .Err(e) => blud.slash.unthanked(mut s, session, e.reason()) }
+        .Page(a) => match said { .Ok(body) => blud.pages.answered(mut s, a, body, far), .Err(e) => blud.pages.refused(mut s, a, e) }
+        .Ask(due) => match said {
+            .Err(e) => blud.ask.refused(mut s, due, e)
+            .Ok(body) => {
+                blud.ask.heard(mut s, due, body)
+                if due.what is .Move(thread) { blud.moves.accepted(mut s, thread, body) }
+            }
         }
-        .Change(a) => blud.menu.refused(mut s, a, tag, why)
-        .Past | .Older(_) | .Called(_) | .Quiet => {}
-        .Face { project, was } => blud.dresser.refused(mut s, project, was, why)
-        .Star => blud.picker.unstarred(mut s, why, far)
-        .Told { tile, words } => s.read.tell(tile, "$words: ${blud.start.first(why)}")
-        .Send(p) => s.unsent(p, tag, why)
-        .Relaunch(f) => blud.start.unborn(mut s, f, tag, why)
-        .Place(shot) => blud.attach.stick(mut s, shot, "it could not be uploaded: ${blud.start.first(why)}", tag is "lost" | "offline" | "timeout")
-        .Asset(key) => blud.attach.lose(mut s, key)
-        .Before { sends, .. } => blud.before.refused(mut s, sends, tag, why)
-        .Report(far) => blud.here.missed(mut s, far)
-        .Visit { session, first, query } => blud.visits.missed(mut s, session, first, query)
-        .Fork(c) => blud.slash.lost(mut s, c.clone(), tag, why)
-        .Side(c) => blud.slash.unsent(mut s, c.clone(), tag, why)
-        .Feedback(session) => blud.slash.unthanked(mut s, session, why)
-        .Page(a) => blud.pages.refused(mut s, a, tag, why)
-        .Ask(due) => blud.ask.refused(mut s, due, tag, why)
-        .Terminal { key, job } => blud.terminal.result(mut s, key, job, why)
-        .Work(job) => blud.work.refused(mut s, job, tag, why, far)
-        .Bond(due) => blud.bonds.heard(mut s, move due, "", why, far)
-        .Move(due) => blud.moves.heard(mut s, move due, "", why, far)
-        .Port(due) => blud.ports.heard(mut s, move due, "", why, far)
-        .Loan(due) => blud.loans.heard(mut s, move due, "", if tag is "lost" | "timeout" | "offline" { tag } else { why }, far)
-        .Left(due) => blud.left.heard(mut s, move due, "", why, far)
-        .Issue(due) => blud.issues.heard(mut s, move due, "", why, far, tag)
-        .Timed(due) => blud.timed.heard(mut s, move due, "", why, far)
-        .Setup(due) => blud.setup.heard(mut s, due, "", if why == "" { "t3 code could not do that" } else { why })
-        .Tally(due) => blud.tally.heard(mut s, move due, "", why, far)
-        .Ledger(due) => blud.ledger.heard(mut s, move due, "", if why == "" { "lost" } else { why }, far)
+        .Terminal { key, job } => blud.terminal.result(mut s, key, job, said)
+        .Work(job) => blud.work.heard(mut s, job, said, far)
+        .Machine(id) => if said is .Ok(body) { blud.machines.heard(mut s, id, body) }
+        .Bond(due) => blud.bonds.heard(mut s, move due, said, far)
+        .Move(due) => blud.moves.heard(mut s, move due, said, far)
+        .Port(due) => blud.ports.heard(mut s, move due, said, far)
+        .Loan(due) => blud.loans.heard(mut s, move due, said, far)
+        .Left(due) => blud.left.heard(mut s, move due, said, far)
+        .Issue(due) => blud.issues.heard(mut s, move due, said, far)
+        .Timed(due) => blud.timed.heard(mut s, move due, said, far)
+        .Setup(due) => blud.setup.heard(mut s, due, said)
+        .Tally(due) => blud.tally.heard(mut s, move due, said, far)
+        .Ledger(due) => blud.ledger.heard(mut s, move due, said, far)
     }
 }
 
@@ -971,7 +940,7 @@ pub fn State.hear(mut s: State, move note: blud.link.Note, computer: Computer) {
     let far = computer.id().to_owned()
     if far != "" && s.peer(far) is .None { return }
     if note is .Held { id, .. } && s.streams.held.any({ h => h.id == id && h.what is .Terminal { .. } | .Terminals(_) }) { return s.learn(move note, far) }
-    if note is .Reply { ticket, .. } && s.asked.get_view(ticket) is .Some(.Terminal { .. }) { return s.learn(move note, far) }
+    if note is .Reply { ticket, said: .Ok(_) } && s.asked.get_view(ticket) is .Some(.Terminal { .. }) { return s.learn(move note, far) }
     s.sorted = false
     s.scene.told_of = true
     let was = blud.lanes.at_hand(s)
@@ -1117,52 +1086,43 @@ priv fn State.learn(mut s: State, move note: blud.link.Note, far: str) {
             blud.hosts.gather(mut s)
             if s.sessions.any({ x => x.route.trip.phase is .Moved }) { s.refresh(); s.arrange() }
         }
-        .Reply { ticket, body } => {
-            let _ = s.toward.remove(RequestId { ticket })
-            blud.flight.lands(mut s, ticket)
-            if s.asked.remove(ticket) is .Some(want) {
-                if blud.doubt.carries(want) { s.due.touch(s.now) }
-                let wipe = want is .Links(_)
-                s.answered(want, body, far)
-                if wipe { body.zeroize() }
-                return
-            }
-            if !s.families.contains(ticket) { return }
-            s.families.retain { t => t != ticket }
-            for x in move blud.lanes.family(body) {
-                if far != "" { blud.hosts.bring(far, mut x) }
-                if s.session(x.id) is .Some(i) { if x.kin is .Agent && x.updated >= s.sessions[i].updated { s.sessions[i] = x.clone() } } else { s.sessions.push(x.clone()) }
-            }
-            s.refresh()
-            s.arrange()
-        }
-        .Failure { ticket, tag, why } => {
-            if tag == "pair" {
+        .Reply { ticket, said } => {
+            if ticket == 0 && said is .Err(e) && e.tag == "pair" {
                 s.host.hushed = false
-                s.host.trouble = move why
+                s.host.trouble = e.reason().to_owned()
                 return s.arrange()
             }
             let _ = s.toward.remove(RequestId { ticket })
             blud.flight.lands(mut s, ticket)
             if s.asked.remove(ticket) is .Some(want) {
                 if blud.doubt.carries(want) { s.due.touch(s.now) }
-                return s.refused(want, tag, why, far)
+                let wipe = want is .Links(_)
+                s.answered(want, said, far)
+                if wipe && move said is .Ok(body) { body.zeroize() }
+                return
             }
             if s.families.contains(ticket) {
                 s.families.retain { t => t != ticket }
-                return
+                let .Ok(body) = said else { return }
+                for x in move blud.lanes.family(body) {
+                    if far != "" { blud.hosts.bring(far, mut x) }
+                    if s.session(x.id) is .Some(i) { if x.kin is .Agent && x.updated >= s.sessions[i].updated { s.sessions[i] = move x } } else { s.sessions.push(move x) }
+                }
+                s.refresh()
+                return s.arrange()
             }
+            let .Err(e) = said else { return }
             for c in mut s.crews { c.halting = [] }
             let .Some(t) = s.desk.focused() else { return }
             if s.tile_at(t) is .Some(i) {
-                if s.tiles[i].thread.loaded { blud.menu.failed(mut s, t, why) } else { s.tiles[i].trouble = move why }
+                if s.tiles[i].thread.loaded { blud.menu.failed(mut s, t, e.reason()) } else { s.tiles[i].trouble = e.reason().to_owned() }
             }
         }
         .Shot(n) => blud.attach.learn(mut s, move n)
         .Rung(id) => s.bell.wanted = move id
         .Answered { note, act } => blud.tell.picked(mut s, note, act)
         .Held { id, fresh, items } => blud.stream.heard(mut s, id, fresh, items)
-        .Over { id, tag, why } => blud.stream.over(mut s, id, tag, why)
+        .Over { id, said } => blud.stream.over(mut s, id, said)
         .Rights(all) => {
             if s.peer(far) is .Some(i) { s.far[i].host.rights = .Some(move all) } else { s.host.rights = .Some(move all) }
             blud.usage.rights(mut s, far)
