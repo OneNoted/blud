@@ -1112,22 +1112,28 @@ uint64_t ui_gpu_render_scene(
     if (fb_cn) text_key = mix_bytes(text_key, clips, (size_t)fb_cn * sizeof(ClipRect));
     bool same_text = !fresh && text_key == g->text_key;
     g->text_key = 0u;
-    if (same_text) {
-        cn = g->text_clips;
-        base_g = g->text_glyphs[0];
-        ov_g = g->text_glyphs[1];
-    } else do {
-        cn = fb_cn;
-        base_g = shape_layer_glyphs(g->text, runs, run_count, text_bytes, text_len, false,
-            g->glyphs, 0u, g->clips, &cn, fb_cn, base_max_band, base_g_mask, base_g_first, base_g_count);
-        ov_g = shape_layer_glyphs(g->text, runs, run_count, text_bytes, text_len, true,
-            g->glyphs, base_g, g->clips, &cn, fb_cn, ov_max_band, ov_g_mask, ov_g_first, ov_g_count);
-    } while (!fresh && (fresh = ui_text_begin_frame(g->text)));
-    uint32_t gn = base_g + ov_g;
-    g->text_clips = cn;
-    g->text_glyphs[0] = base_g;
-    g->text_glyphs[1] = ov_g;
-    prepare_pictures(g, in_n);
+    uint32_t gn;
+    for (;;) {
+        if (same_text) {
+            cn = g->text_clips;
+            base_g = g->text_glyphs[0];
+            ov_g = g->text_glyphs[1];
+        } else do {
+            cn = fb_cn;
+            base_g = shape_layer_glyphs(g->text, runs, run_count, text_bytes, text_len, false,
+                g->glyphs, 0u, g->clips, &cn, fb_cn, base_max_band, base_g_mask, base_g_first, base_g_count);
+            ov_g = shape_layer_glyphs(g->text, runs, run_count, text_bytes, text_len, true,
+                g->glyphs, base_g, g->clips, &cn, fb_cn, ov_max_band, ov_g_mask, ov_g_first, ov_g_count);
+        } while (!fresh && (fresh = ui_text_begin_frame(g->text)));
+        gn = base_g + ov_g;
+        g->text_clips = cn;
+        g->text_glyphs[0] = base_g;
+        g->text_glyphs[1] = ov_g;
+        prepare_pictures(g, in_n);
+        if (fresh || !ui_text_begin_frame(g->text)) break;
+        fresh = true;
+        same_text = false;
+    }
     uint32_t upload_cn = cn;
     if (cn < g->prev_clip_count) {
         memset(g->clips + cn, 0, (size_t)(g->prev_clip_count - cn) * sizeof(ClipRect));
