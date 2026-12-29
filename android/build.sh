@@ -44,11 +44,39 @@ sed "s/io\.github\.onenoted\.blud\.attic/$id.attic/" "$here/AndroidManifest.xml"
 "$tools/aapt2" link $debug -o base.apk -I "$jar" --manifest AndroidManifest.xml --rename-manifest-package "$id" --java gen -A assets -0 ttf \
     --min-sdk-version 28 --target-sdk-version 36 --version-code "${BLUD_BUILD:-1}" --version-name "${BLUD_VERSION:-0.1.0}" res.zip
 find gen "$here/java" "$root/pkg/ui/android/java" -name '*.java' > sources
-javac -nowarn -XDsuppressNotes -Xlint:-options -source 17 -target 17 -classpath "$jar:$reader" -d classes @sources
-unzip -q "$reader" 'com/google/zxing/*' -d zxing
-for part in aztec datamatrix maxicode multi oned pdf417 qrcode/encoder qrcode/QRCodeWriter.class MultiFormatReader.class MultiFormatWriter.class; do rm -rf "zxing/com/google/zxing/$part"; done
-find classes zxing -name '*.class' > found
-"$tools/d8" --release --min-api 28 --lib "$jar" --output apk @found
+
+compile_dex() {
+    javac -nowarn -XDsuppressNotes -Xlint:-options -source 17 -target 17 -classpath "$jar:$reader" -d classes @sources
+    unzip -q "$reader" 'com/google/zxing/*' -d zxing
+    for part in aztec datamatrix maxicode multi oned pdf417 qrcode/encoder qrcode/QRCodeWriter.class MultiFormatReader.class MultiFormatWriter.class; do rm -rf "zxing/com/google/zxing/$part"; done
+    find classes zxing -name '*.class' > found
+    "$tools/d8" --release --min-api 28 --lib "$jar" --output apk @found
+}
+
+if [ "$fast" = --dev ] && [ -f "$tools/lib/d8.jar" ]; then
+    {
+        javac -version > versions 2>&1
+        java -version >> versions 2>&1
+        sha256sum versions
+        sha256sum "$here/build.sh" "$jar" "$reader" "$tools/d8" "$tools/lib/d8.jar"
+        xargs -d '\n' sha256sum < sources
+    } > dex.inputs
+    if [ -f "$out/classes.dex" ]; then
+        cp dex.inputs current
+        sha256sum "$out/classes.dex" >> current
+    fi
+    if cmp -s current "$out/dex.inputs"; then
+        cp "$out/classes.dex" apk/
+    else
+        compile_dex
+        cp apk/classes.dex "$out/classes.dex"
+        sha256sum "$out/classes.dex" >> dex.inputs
+        mv dex.inputs "$out/dex.inputs"
+    fi
+else
+    compile_dex
+fi
+
 cp base.apk full.apk
 (cd apk && zip -q -0 ../full.apk lib/arm64-v8a/libblud.so && zip -q ../full.apk classes.dex)
 "$tools/zipalign" -f -P 16 4 full.apk aligned.apk
