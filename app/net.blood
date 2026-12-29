@@ -15,6 +15,9 @@ const ANSWER_WITHIN: u64 = 60 * SECOND
 const STEADY_AFTER: u64 = 30 * SECOND
 const TRIES: u64 = 5
 const RESENDS: u64 = 5
+const LONGEST_REFUSAL: u64 = 1_048_576
+const BROKE: str = "T3 Code broke off the connection."
+const PACKS: str = "Sec-WebSocket-Extensions"
 const ENDURING: [str; 2] = ["message.dispatch", "runtime-request.respond"]
 pub const OFFLINE: str = "blud is not connected to T3 Code."
 pub const LAUNCH: str = "orchestration.launchThread"
@@ -139,7 +142,7 @@ priv fn Talk.ask_thread(mut t: Talk, i: u64) {
     let w = t.watched[i].clone()
     let from = if w.cursor > 0 { ",\"afterSequence\":${w.cursor}" } else { "" }
     let deltas = if w.restarts < 2 { ",\"acceptTextDeltas\":true" } else { "" }
-    let payload = "{\"threadId\":${blud.live.quote(w.id)},\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true$deltas$from}"
+    let payload = "{\"threadId\":${blud.live.quote(w.id)},\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true,\"acceptCompactTurnItems\":true$deltas$from}"
     let request = t.request(THREAD, payload)
     t.watched[i].request = request
 }
@@ -689,23 +692,56 @@ priv fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Option<u64> needs
     }
 }
 
-priv fn push_out(fd: std.os.Fd, mut c: http.WsClient, mut t: Talk) -> bool
+priv struct Pipe {
+    reader: line.http.Reader = line.http.Reader.new(LONGEST_REFUSAL)
+    socket: Option<line.socket.Socket> = .None
+    owed: std.bytes.Bytes
+}
+
+priv fn Pipe.push(mut c: Pipe, kind: line.socket.Kind, payload: [u8]) needs { std.sys.Random } fails { Broken } {
+    let framed: Vec<u8> = []
+    line.socket.frame(mut framed, kind, payload, mask()?)
+    c.owed.push_bytes(framed)
+}
+
+priv fn push_out(fd: std.os.Fd, mut c: Pipe, mut t: Talk) -> bool
     needs { std.sys.Net, std.sys.Random } fails { Broken } {
-    for text in t.out {
-        let m = mask()?
-        c.send_text(text, m) ?? fail Broken { why: "The connection to T3 Code closed." }
+    if c.socket is .Some(_) {
+        for text in t.out { c.push(.Text, text)? }
+        for text in mut t.out { text.zeroize() }
+        t.out.clear()
     }
-    for text in mut t.out { text.zeroize() }
-    t.out.clear()
-    while c.has_pending_reply() {
-        let m = mask()?
-        let _ = c.encode_next_reply(m)
-    }
-    while c.has_tx() {
-        let .Some(n) = write_some(fd, c.tx_view())? else { return false }
-        c.consume_tx(n)
+    while !c.owed.is_empty() {
+        let .Some(n) = write_some(fd, c.owed)? else { return false }
+        c.owed.consume(n)
     }
     true
+}
+
+priv fn Pipe.hear(mut c: Pipe, bytes: [u8], nonce: [u8; 16], mut t: Talk) -> Option<End> needs { std.sys.Random } fails { Broken, Barred } {
+    if c.socket is .Some(_) { return c.talk(bytes, mut t)? }
+    c.reader.take(bytes)
+    let .Some(r) = c.reader.next() ?? fail Broken { why: BROKE } else { return .None }
+    if r.status != 101 { return .Some(refusal(r.status)) }
+    c.socket = .Some(line.socket.Socket.open(r, nonce, BIGGEST) ?? fail Broken { why: BROKE })
+    t.opened()
+    c.talk(c.reader.rest(), mut t)?
+}
+
+priv fn Pipe.talk(mut c: Pipe, bytes: [u8], mut t: Talk) -> Option<End> needs { std.sys.Random } fails { Broken, Barred } {
+    let said: Vec<line.socket.Heard> = []
+    let .Some(s) = move std.mem.replace(mut c.socket, .None) else { return .None }
+    let fine = (try s.hear(bytes, mut said)) is .Ok(_)
+    c.socket = .Some(move s)
+    for one in said {
+        match one {
+            .Text(text) => t.hear(text)?
+            .Ping(p) => c.push(.Pong, p)?
+            .Closed(_) => return .Some(.Closed("T3 Code closed the connection."))
+            .Pong => {}
+        }
+    }
+    if fine { .None } else { fail Broken { why: BROKE } }
 }
 
 priv fn watch(mut p: std.sys.Poller, fd: std.os.Fd, fresh: bool, writes: bool) needs { std.sys.Poll } fails { Broken } {
@@ -739,15 +775,12 @@ priv fn take_orders(link: blud.link.Link, mut t: Talk) -> Turn needs { std.sys.C
     }
 }
 
-priv fn refusal(e: http.WsError) -> End {
-    match e {
-        .BadUpgrade { status, .. } => match status {
-            400 | 401 | 403 => .Refused("T3 Code no longer accepts blud's sign-in.")
-            502 | 503 | 504 | 520 | 521 | 522 | 523 | 530 => .Closed("The address answers, but T3 Code behind it does not. The computer may be off or asleep.")
-            426 => .Refused("This T3 Code server speaks another protocol version.")
-            _ => .Closed("T3 Code refused the connection ($status).")
-        }
-        _ => .Closed("T3 Code broke off the connection.")
+priv fn refusal(status: u64) -> End {
+    match status {
+        400 | 401 | 403 => .Refused("T3 Code no longer accepts blud's sign-in.")
+        502 | 503 | 504 | 520 | 521 | 522 | 523 | 530 => .Closed("The address answers, but T3 Code behind it does not. The computer may be off or asleep.")
+        426 => .Refused("This T3 Code server speaks another protocol version.")
+        _ => .Closed("T3 Code refused the connection ($status).")
     }
 }
 
@@ -789,11 +822,13 @@ priv fn beat(mut p: Pulse, mut t: Talk, now: u64) fails { Broken } {
     }
 }
 
-priv fn listen(link: blud.link.Link, mut p: std.sys.Poller, fd: std.os.Fd, mut t: Talk, host: str, token: str) -> End
+priv fn listen(link: blud.link.Link, mut p: std.sys.Poller, fd: std.os.Fd, mut t: Talk, host: str, token: str, far: bool) -> End
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, blud.link.UiWake } fails { Broken, Barred } {
-    let limits = http.WsClientConfig { max_frame_bytes: BIGGEST, max_message_bytes: BIGGEST }
     let key = nonce()?
-    let c = http.WsClient.connect(host, PATH, key, [("Authorization", "Bearer $token")], .None, limits) ?? return .Refused("The saved sign-in is damaged.")
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer $token")]
+    for h in line.socket.wants(key) { if far || h.0 != PACKS { headers.push((h.0.clone(), h.1.clone())) } }
+    let c = Pipe { owed: std.bytes.Bytes.new() }
+    c.owed.push_bytes(line.http.request("GET", host, PATH, headers, []) ?? return .Refused("The saved sign-in is damaged."))
     watch(mut p, fd, true, true)?
     let armed = true
     let ready: Vec<std.sys.PollEvent> = []
@@ -822,22 +857,8 @@ priv fn listen(link: blud.link.Link, mut p: std.sys.Poller, fd: std.os.Fd, mut t
             let .Some(n) = read_some(fd, mut buf)? else { break }
             pulse.heard = std.sys.Clock.now()
             pulse.pinged = 0
-            let events: Vec<http.WsEvent> = []
-            let bad: Option<End> = .None
-            if n == 0 {
-                c.on_eof(mut events)
-            } else {
-                try { c.receive(buf, mut events)? } catch { e => bad = .Some(refusal(e)) }
-            }
-            for e in events {
-                match e {
-                    .Opened { .. } => t.opened()
-                    .Message(m) => if m is .Text(text) { t.hear(text)? }
-                    .Closed(_) => return .Closed("T3 Code closed the connection.")
-                    _ => {}
-                }
-            }
-            if move bad is .Some(end) { return move end }
+            if n == 0 { return .Closed("T3 Code closed the connection.") }
+            if move c.hear(buf, key, mut t)? is .Some(end) { return move end }
             tell_all(link, mut t)
             if n < CHUNK { break }
         }
@@ -854,7 +875,7 @@ priv fn dial(link: blud.link.Link, mut p: std.sys.Poller, mut t: Talk, places: b
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true) ?? return .Closed("The connection to T3 Code cannot be watched.")
     defer { let _ = try std.sys.Poll.deregister_fd(mut p, fd.borrow()) }
-    try { listen(link, mut p, fd, mut t, places.at(port), token)? } catch {
+    try { listen(link, mut p, fd, mut t, places.at(port), token, places.far)? } catch {
         Broken { why } => .Closed(why.clone())
         Barred { why } => .Refused(why.clone())
     }
