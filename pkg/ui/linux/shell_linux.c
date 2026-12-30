@@ -876,6 +876,28 @@ static bool can_repeat(const LinuxShell *s) {
         !s->unseen && !s->suspended && !s->wl_scale_pending && ui_gpu_moves(s->gpu);
 }
 
+static uint64_t thread_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
+}
+
+static void weigh_repeat(LinuxShell *s, uint64_t now, uint64_t cost) {
+    s->repeat_cost += cost;
+    s->repeats++;
+    if (now - s->weighed_ns >= 1000000000ull) {
+        if (s->repeats >= 8 && s->beat_ns) {
+            uint64_t mean = s->repeat_cost / s->repeats;
+            if (s->skipped < 3 && mean * 100 >= 20 * (s->skipped + 1) * s->beat_ns) s->skipped++;
+            else if (s->skipped && mean * 100 < 12 * s->skipped * s->beat_ns) s->skipped--;
+        }
+        s->weighed_ns = now;
+        s->repeats = 0;
+        s->repeat_cost = 0;
+    }
+    s->skip = s->skipped;
+}
+
 static void repeat_frame(LinuxShell *s, uint64_t now) {
     bool wl = s->kind == UI_SURFACE_WAYLAND;
     if (wl) {
@@ -888,17 +910,15 @@ static void repeat_frame(LinuxShell *s, uint64_t now) {
         }
     }
     uint64_t at = wl ? frame_time(s, now) : now;
+    uint64_t began = wl ? thread_ns() : 0;
     if (!ui_gpu_repeat(s->gpu, at)) {
         s->repeat = false;
         if (wl) wayland_drop_frame(s);
         ui_linux_request_repaint(s);
         return;
     }
-    if (wl) {
-        uint64_t cost = mono_ns() - now;
-        s->repeat_cost = (s->repeat_cost * 31 + cost) / 32;
-        if (s->beat_ns) s->skip = (uint32_t)fmin(3, s->repeat_cost * 10 / s->beat_ns);
-    } else s->repeat_at = now + calm_pace(s);
+    if (wl) weigh_repeat(s, now, thread_ns() - began);
+    else s->repeat_at = now + calm_pace(s);
 }
 
 static uint64_t poll_once(LinuxShell *s, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {

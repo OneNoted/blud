@@ -159,8 +159,8 @@ typedef struct LinuxShell {
     uint64_t              sent_ns, shown_ns, beat_ns, frame_ns;
     uint32_t              callback_ms;
     bool                  awaited, repeat;
-    uint64_t              repeat_cost, repeat_at;
-    uint32_t              skip;
+    uint64_t              repeat_cost, repeat_at, weighed_ns;
+    uint32_t              repeats, skipped, skip;
     struct zwp_pointer_gesture_hold_v1 *hold;
 
     struct xkb_context   *xkb_ctx;

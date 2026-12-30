@@ -1028,7 +1028,7 @@ UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, int timeout) {
         int n = wl_display_dispatch_pending(s->wl_dpy);
         if (n < 0) return false;
         s->heard += (uint32_t)n;
-        if (++spins > 32) return true;
+        if (n > 0 || ++spins > 32) return true;
     }
     short wl_events = POLLIN;
     if (wl_display_flush(s->wl_dpy) < 0) {
