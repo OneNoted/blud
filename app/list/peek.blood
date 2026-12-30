@@ -169,14 +169,40 @@ pub fn wanted(s: blud.State) -> Vec<blud.stream.What> {
     out
 }
 
-pub fn heard(mut s: blud.State, id: str, fresh: bool, items: Vec<str>) -> bool {
-    let .Some(i) = s.peeks.all.find_index { p => p.session == id } else { return true }
-    if fresh { s.peeks.all[i].digest = blud.thread.Digest.new() }
+pub struct Page {
+    pub bytes: u64 = 0
+    pub whole: Option<Box<blud.thread.Digest>> = .None
+    priv changes: Vec<blud.thread.Event> = []
+}
+
+pub fn preview(id: u64, fresh: bool, items: Vec<str>) -> blud.link.Note { .Preview { id, page: Page.read(fresh, items) } }
+
+priv fn Page.read(fresh: bool, items: Vec<str>) -> Page {
+    let page = Page {}
+    let digest = blud.thread.Digest.new()
     for one in items {
-        s.peeks.heard += one.len()
+        page.bytes += one.len()
         let read = try blud.thread.decode(std.json.Cursor.new(one))
-        if move read is .Ok(.Some(e)) { s.peeks.all[i].digest.apply(move e) }
+        if move read is .Ok(.Some(e)) {
+            if fresh { digest.apply(move e) } else { page.changes.push(move e) }
+        }
     }
+    if fresh { page.whole = .Some(Box.new(move digest)) }
+    page
+}
+
+pub fn heard(mut s: blud.State, id: str, fresh: bool, items: Vec<str>) -> bool {
+    if !s.peeks.all.any({ p => p.session == id }) { return true }
+    receive(mut s, id, Page.read(fresh, items))
+}
+
+pub fn receive(mut s: blud.State, id: str, move page: Page) -> bool {
+    let .Some(i) = s.peeks.all.find_index { p => p.session == id } else { return true }
+    let Page { bytes, whole, changes } = move page
+    s.peeks.heard += bytes
+    let fresh = whole.is_some()
+    if move whole is .Some(d) { s.peeks.all[i].digest = d.take() }
+    for e in move changes { s.peeks.all[i].digest.apply(move e) }
     if s.peeks.all[i].digest.lost {
         s.peeks.all[i].digest.lost = false
         return false
@@ -458,4 +484,23 @@ test "a session that finishes under a peek needs no second reading" {
     f.s.now += LATE + 1
     tend(mut f.s)
     assert !f.s.peeks.all.any { p => p.session == "s19" }
+}
+
+test "a preview takes a snapshot and later changes only while the stream is held" {
+    let f = Few.of()
+    f.s.net = .Open
+    blud.stream.tend(mut f.s)
+    let held = [h.id for h in f.s.streams.held if h.what == .Peek("s19")]
+    assert held.len() == 1
+    let at = blud.demo.NOW
+    let first = blud.demo.whole([blud.demo.a_run("r", 1, "running", at, 0)], [])
+    let row = blud.demo.row(1, "r", "running", at, 0, blud.demo.answer_of("Two lines.", true))
+    let next = blud.demo.event(2, "turn-item.updated", row)
+    f.s.hear(preview(held[0], true, [first.clone()]), .Here)
+    assert read(f.s, "s19")
+    f.s.hear(preview(held[0], false, [next.clone()]), .Here)
+    f.s.streams.held.clear()
+    f.s.hear(preview(held[0], true, [first.clone()]), .Here)
+    assert f.s.peeks.heard == first.len() + next.len()
+    assert gist(f.s, "s19") is .Some(g) && g.last == "Two lines."
 }
