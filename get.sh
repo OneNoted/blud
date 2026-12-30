@@ -8,7 +8,7 @@ case $here in */lib/blud) prefix=${here%/lib/blud} ;; *) prefix=${PREFIX:-$HOME/
 app=$prefix/lib/blud
 work=
 
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then red=$(printf '\033[31m') bold=$(printf '\033[1m') plain=$(printf '\033[0m'); else red= bold= plain=; fi
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then red=$(printf '\033[31m') bold=$(printf '\033[1m') plain=$(printf '\033[0m'); else red="" bold="" plain=""; fi
 say() { printf '%s\n' "$*"; }
 stop() { printf '%s\n' "${red}blud:${plain} $*" >&2; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
@@ -29,31 +29,28 @@ distro() {
     echo other)
 }
 
+dependencies() {
+    cat <<'LIBS'
+libwayland-client.so.0 libwayland-client0 libwayland-client libwayland-client0
+libxkbcommon.so.0 libxkbcommon0 libxkbcommon libxkbcommon0
+libxcb.so.1 libxcb1 libxcb libxcb1
+libharfbuzz.so.0 libharfbuzz0b harfbuzz libharfbuzz0
+libfontconfig.so.1 libfontconfig1 fontconfig libfontconfig1
+libfreetype.so.6 libfreetype6 freetype libfreetype6
+libvulkan.so.1 libvulkan1 vulkan-loader libvulkan1
+libssl.so.3|libssl.so.4 libssl3|libssl4 openssl-libs libopenssl3
+LIBS
+}
+
 packages() {
-    for lib; do
-        case $lib:$family in
-            wl-paste:*) echo wl-clipboard ;;
-            libvulkan.so.1:debian) echo libvulkan1 mesa-vulkan-drivers ;;
-            libvulkan.so.1:fedora) echo vulkan-loader mesa-vulkan-drivers ;;
-            libvulkan.so.1:suse) echo libvulkan1 libvulkan_radeon libvulkan_intel libvulkan_lvp ;;
-            libwayland-client.so.0:debian|libwayland-client.so.0:suse) echo libwayland-client0 ;;
-            libwayland-client.so.0:fedora) echo libwayland-client ;;
-            libxkbcommon.so.0:debian|libxkbcommon.so.0:suse) echo libxkbcommon0 ;;
-            libxkbcommon.so.0:fedora) echo libxkbcommon ;;
-            libxcb.so.1:debian|libxcb.so.1:suse) echo libxcb1 ;;
-            libxcb.so.1:fedora) echo libxcb ;;
-            libharfbuzz.so.0:debian) echo libharfbuzz0b ;;
-            libharfbuzz.so.0:fedora) echo harfbuzz ;;
-            libharfbuzz.so.0:suse) echo libharfbuzz0 ;;
-            libfontconfig.so.1:debian|libfontconfig.so.1:suse) echo libfontconfig1 ;;
-            libfontconfig.so.1:fedora) echo fontconfig ;;
-            libfreetype.so.6:debian|libfreetype.so.6:suse) echo libfreetype6 ;;
-            libfreetype.so.6:fedora) echo freetype ;;
-            libssl.so.3:debian) echo libssl3 ;;
-            libssl.so.3:fedora) echo openssl-libs ;;
-            libssl.so.3:suse) echo libopenssl3 ;;
-        esac
-    done | tr '\n' ' ' | sed 's/ *$//'
+    dependencies | awk -v family="$family" -v lacks="$lacks" '
+        BEGIN { split(lacks, names); for (i in names) missing[names[i]] = 1 }
+        { split($1, lib, /[|]/); split($2, deb, /[|]/) }
+        lib[1] in missing { print family == "debian" ? deb[1] : family == "suse" ? $4 : $3 }
+        END {
+            if ("wl-paste" in missing) print "wl-clipboard"
+            if ("libvulkan.so.1" in missing) print family == "suse" ? "libvulkan_radeon libvulkan_intel libvulkan_lvp" : "mesa-vulkan-drivers"
+        }' | paste -sd ' ' -
 }
 
 missing() {
@@ -112,7 +109,9 @@ arch() {
 libraries() {
     lacks=$(missing "$1" | sort -u)
     [ -n "$lacks" ] || return 0
-    need=$(packages $lacks)
+    need=$(packages)
+    sudo=
+    [ "$(id -u)" = 0 ] || sudo=sudo
     case $family in
         debian) how="apt-get install -y $need" ;;
         fedora) how="dnf install -y $need" ;;
@@ -120,9 +119,9 @@ libraries() {
         *) how= ;;
     esac
     if [ -z "$need" ] || [ -z "$how" ]; then
-        say "blud needs these libraries, which are not installed: $(echo $lacks)"
+        say "blud needs these libraries, which are not installed: $lacks"
     else
-        [ "$(id -u)" = 0 ] || how="sudo $how"
+        [ -z "$sudo" ] || how="sudo $how"
         say "blud needs a few libraries: $need"
         answer=n
         if [ -z "$quiet" ] && [ -r /dev/tty ] && [ -t 1 ]; then
@@ -131,7 +130,7 @@ libraries() {
         elif [ "$(id -u)" = 0 ]; then answer=y; fi
         case $answer in
             n*|N*) say "install them with: $how" ;;
-            *) [ "$family" != debian ] || ${how%%apt-get*}apt-get update -qq || true; $how ;;
+            *) [ "$family" != debian ] || $sudo apt-get update -qq || true; $how ;;
         esac
     fi
 }
@@ -152,6 +151,7 @@ welcome() {
 main() {
     quiet=
     case ${1:-} in
+        --dependencies) dependencies; return ;;
         --remove) remove; return ;;
         --quiet) quiet=1 ;;
         "") ;;

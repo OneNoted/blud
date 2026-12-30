@@ -35,8 +35,16 @@ echo "dist/$name.tar.gz"
 if command -v nfpm >/dev/null 2>&1; then
     export BLUD_VERSION="$version"
     cd "$stage/$name"
-    nfpm package -f "$root/tools/nfpm.yaml" -p deb -t "$root/dist/blud_${version}_amd64.deb" >/dev/null
-    nfpm package -f "$root/tools/nfpm.yaml" -p rpm -t "$root/dist/blud-$version-1.x86_64.rpm" >/dev/null
+    sh ./install.sh --dependencies > "$stage/libs"
+    deb=$(awk '{ print $2 }' "$stage/libs" | paste -sd, - | sed 's/|/ | /g')
+    rpm=$(awk '{
+        lib = $1 "()(64bit)"
+        if (sub(/[|]/, "()(64bit) or ", lib)) lib = "(" lib ")"
+        print "\"" lib "\""
+    }' "$stage/libs" | paste -sd, -)
+    sed "s/BLUD_DEB_LIBS/$deb/; s/BLUD_RPM_LIBS/$rpm/" "$root/tools/nfpm.yaml" > "$stage/nfpm.yaml"
+    nfpm package -f "$stage/nfpm.yaml" -p deb -t "$root/dist/blud_${version}_amd64.deb" >/dev/null
+    nfpm package -f "$stage/nfpm.yaml" -p rpm -t "$root/dist/blud-$version-1.x86_64.rpm" >/dev/null
     echo "dist/blud_${version}_amd64.deb dist/blud-$version-1.x86_64.rpm"
 fi
 
