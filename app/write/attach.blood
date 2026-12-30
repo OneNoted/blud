@@ -67,33 +67,60 @@ pub struct Held {
     pub pasted: bool = false
     pub chip: str = ""
     pub since: i64 = 0
+    pub at: str = ""
+    pub kept: bool = false
+    @std.Json(omit_empty)
+    pub paste: str = ""
 }
 
 const DAY: i64 = 82_800_000
+
+pub fn keep(s: blud.State, home: str, shots: Vec<Shot>) -> Vec<Held> {
+    let out: Vec<Held> = []
+    for x in shots {
+        let paste = s.pics.pastes.get_cloned(x.id) ?? ""
+        let ready = x.stage is .Ready && x.file != ""
+        if ready || paste != "" {
+            out.push(Held { home: home.clone(), file: if ready { x.file.clone() } else { "" }, name: x.name.clone(), mime: x.mime.clone(), bytes: x.bytes, paper: x.kind is .File, pasted: x.pasted, chip: x.chip.clone(), since: x.since, at: x.at.clone(), kept: x.kept, paste })
+        }
+    }
+    out
+}
 
 pub fn held(s: blud.State) -> Vec<Held> {
     let out: Vec<Held> = []
     for f in s.pics.shelves {
         if f.home.contains(" edit ") { continue }
-        for x in live(s, f.home) { if x.stage is .Ready && x.file != "" { out.push(Held { home: blud.going.home_of(s, f.home), file: x.file.clone(), name: x.name.clone(), mime: x.mime.clone(), bytes: x.bytes, paper: x.kind is .File, pasted: x.pasted, chip: x.chip.clone(), since: x.since }) } }
+        out.append_move(keep(s, blud.going.home_of(s, f.home), live(s, f.home)))
     }
     out
 }
 
+priv fn hold_paste(mut s: blud.State, id: u64, name: str, text: str) {
+    s.pics.pastes.insert(id, text.clone())
+    s.out.push(.Shot(.Hold { shot: id, name: name.clone(), mime: "text/plain;charset=utf-8", bytes: std.bytes.of_str(text) }))
+}
+
+priv fn expired(h: Held, now: i64) -> bool { !h.kept && (h.file == "" || now.saturating_sub(h.since) > DAY) }
+
 pub fn restore(mut s: blud.State, all: Vec<Held>, now: i64) {
     for h in all {
-        if now - h.since > DAY { continue }
-        let id = add(mut s, h.home, Shot { id: 0, stage: .Ready, bytes: h.bytes, mime: h.mime.clone(), file: h.file.clone(), name: h.name.clone(), kind: if h.paper { .File } else { .Image }, pasted: h.pasted, since: h.since, far: true })
+        let again = expired(h, now)
+        if again && h.paste == "" { continue }
+        let id = add(mut s, h.home, Shot { id: 0, stage: if again { .Reading } else { .Ready }, bytes: h.bytes, mime: h.mime.clone(), file: if again { "" } else { h.file.clone() }, name: h.name.clone(), kind: if h.paper { .File } else { .Image }, pasted: h.pasted, since: h.since, far: !again, at: h.at.clone(), kept: h.kept })
         let .Some(at) = spot(s, id) else { continue }
         s.pics.shelves[at.0].shots[at.1].chip = h.chip.clone()
         s.pics.shelves[at.0].shots[at.1].woven = (s.drafts.get_cloned_str(h.home) ?? "").contains("/${h.chip})")
+        if again { hold_paste(mut s, id, h.name, h.paste) }
+        else if h.paste != "" { s.pics.pastes.insert(id, h.paste.clone()) }
     }
     for home in [k.clone() for k in s.drafts.keys_view()] {
+        if home.starts_with("task ") || home.starts_with("review ") { continue }
         let was = s.drafts.get_cloned_str(home) ?? ""
         let text = was.clone()
         for c in blud.context.chips(was) {
             if c.kind != "file" && c.kind != "image" { continue }
-            if all.any({ h => h.home == home && h.chip == c.id && now - h.since <= DAY }) { continue }
+            if all.any({ h => h.home == home && h.chip == c.id && (h.paste != "" || !expired(h, now)) }) { continue }
             text = text.replace(was[c.from..c.to].clone(), "")
         }
         if text != was { s.drafts.insert(home.clone(), text.trim_start_view().to_owned()) }
@@ -140,6 +167,7 @@ pub struct Shown {
 }
 
 pub struct Pics {
+    pub pastes: Map<u64, str> = Map.new()
     pub shelves: Vec<Shelf> = []
     pub prints: Map<str, Print> = Map.new()
     pub shown: Option<Shown> = .None
@@ -242,7 +270,7 @@ pub fn desk_of(t: blud.Tile) -> str { if t.asking.owner.starts_with("edit ") { "
 priv fn tile_of(s: blud.State, home: str) -> Option<u64> { s.tiles.find_index { t => home.starts_with(t.session) && desk_of(t) == home } }
 
 priv fn says(s: blud.State, home: str, chip: str) -> bool {
-    if home == "new" { return s.sheet.draft.has(chip) }
+    if home == "new" && s.sheet.draft.text != "" { return s.sheet.draft.has(chip) }
     let mark = "/$chip)"
     let .Some(i) = tile_of(s, home) else { return if s.drafts.get_view_str(home) is .Some(d) { d.contains(mark) } else { false } }
     if writes(s.tiles[i]) { s.tiles[i].draft.has(chip) } else { s.tiles[i].asking.kept.contains(mark) }
@@ -391,6 +419,7 @@ pub fn remember(mut s: blud.State, message: str, shots: Vec<Shot>) {
 pub fn let_go(mut s: blud.State, shots: Vec<Shot>) { for x in shots { forget(mut s, x.id) } }
 
 priv fn forget(mut s: blud.State, shot: u64) {
+    let _ = s.pics.pastes.remove(shot)
     if s.pics.prints.shift_remove(shot_key(shot)) is .Some(p) && !p.image.is_none() { s.pics.spent.push(p.image) }
     s.out.push(.Shot(.Drop(shot)))
 }
@@ -526,7 +555,8 @@ pub fn fold(mut s: blud.State, home: str, d: blud.composer.Draft, text: str) -> 
     let name = pasted_name(s, home)
     let id = add(mut s, home, Shot { id: 0, stage: .Reading, name: name.clone(), kind: .File, mime: "text/plain;charset=utf-8", bytes: text.len(), pasted: true })
     bind(mut s, id)
-    s.out.push(.Shot(.Hold { shot: id, name: name.clone(), mime: "text/plain;charset=utf-8", bytes: std.bytes.of_str(text) }))
+    hold_paste(mut s, id, name, text)
+    s.due.rush(s.now)
     refit(mut s, home)
     s.tell("large paste attached as $name. ctrl shift v keeps it in the text")
     true
@@ -592,11 +622,18 @@ pub fn moved(mut s: blud.State, home: str) {
 
 priv fn place(mut s: blud.State, shot: u64) {
     let .Some(at) = spot(s, shot) else { return }
+    if s.pics.shelves[at.0].shots[at.1].far && s.pics.pastes.get_cloned(shot) is .Some(text) {
+        s.pics.shelves[at.0].shots[at.1].far = false
+        s.pics.shelves[at.0].shots[at.1].stage = .Reading
+        let name = s.pics.shelves[at.0].shots[at.1].name.clone()
+        return hold_paste(mut s, shot, name, text)
+    }
     s.pics.shelves[at.0].shots[at.1].stage = .Uploading
     s.pics.shelves[at.0].shots[at.1].again = 0
     s.pics.shelves[at.0].shots[at.1].file = ""
     let x = s.pics.shelves[at.0].shots[at.1].clone()
-    let far = far_for(s, s.pics.shelves[at.0].home)
+    let home = s.pics.shelves[at.0].home.clone()
+    let far = if home == "new" && s.sheet.project == "" { x.at.clone() } else { far_for(s, home) }
     s.pics.shelves[at.0].shots[at.1].at = far.clone()
     let ticket = s.expect(.Place(shot))
     s.route(ticket, blud.computer(far))
