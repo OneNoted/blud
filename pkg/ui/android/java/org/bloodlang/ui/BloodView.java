@@ -77,6 +77,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private int animations;
     private long token;
     private boolean configured, dragging;
+    private final SurfaceView canvas;
+    private boolean intercept;
+
+    public SurfaceView surfaceView() { return canvas; }
+
+    public void interceptTouches(boolean on) { intercept = on; }
 
     public enum Blending { LINEAR, SRGB }
     public enum SurfaceMode { OPAQUE, TRANSLUCENT }
@@ -96,7 +102,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         this.blending = blending;
         this.surfaceMode = surfaceMode;
         config = ViewConfiguration.get(context);
-        SurfaceView canvas = new SurfaceView(context);
+        canvas = new SurfaceView(context);
         if (surfaceMode == SurfaceMode.TRANSLUCENT) {
             canvas.setZOrderMediaOverlay(true);
             canvas.getHolder().setFormat(android.graphics.PixelFormat.TRANSLUCENT);
@@ -1352,6 +1358,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private float startX, startY;
 
     @Override public boolean onInterceptTouchEvent(MotionEvent e) {
+        if (intercept) return true;
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             startX = e.getX();

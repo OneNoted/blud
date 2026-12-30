@@ -1040,10 +1040,7 @@ pub fn Flow.markup(f: Flow, t: blud.thread.Thread, i: u64, from: u64, to: u64, w
 
 pub fn Flow.block_at(f: Flow, y: f32) -> Option<u64> {
     if f.blocks.is_empty() { return .None }
-    let line = std.num.max(y + f.view.at(), 0.0).floor().to_u64()
-    let i = f.blocks.len() - 1
-    while i > 0 && f.blocks[i].top > line { i -= 1 }
-    .Some(i)
+    .Some(std.num.min(f.first(y + f.view.at()), f.blocks.len() - 1))
 }
 
 priv fn Flow.top(f: Flow, i: u64) -> f32 { f.blocks[i].top.to_f32() - f.view.at() }
@@ -1058,42 +1055,27 @@ pub fn Flow.around(f: Flow, t: blud.thread.Thread, spot: blud.select.Spot, unit:
     let bare = blud.select.Reach { from: spot.clone(), to: spot.clone() }
     if unit is .Cell { return bare }
     let .Some(i) = f.find(spot.key) else { return bare }
-    let s = f.sheet(t, i)
-    let at = s.snap(spot.at)
-    if s.text.is_empty() { return bare }
-    if at == s.text.len() { at = std.text.prev_grapheme(s.text, at) }
-    let (from, to) = if unit is .Word { blud.composer.word_around(s.text, at) } else { blud.composer.line_around(s.text, at) }
-    blud.select.Reach { from: blud.select.Spot { key: spot.key.clone(), at: from }, to: blud.select.Spot { key: spot.key.clone(), at: to } }
+    f.sheet(t, i).around(spot, unit)
 }
 
 pub fn Flow.find(f: Flow, key: str) -> Option<u64> { f.blocks.find_index { b => b.key == key } }
 
-priv fn Flow.before(f: Flow, a: blud.select.Spot, b: blud.select.Spot) -> bool {
-    if a.key == b.key { return a.at < b.at }
-    (f.find(a.key) ?? 0) < (f.find(b.key) ?? 0)
-}
-
 pub fn Flow.join(f: Flow, a: blud.select.Reach, b: blud.select.Reach) -> blud.select.Reach {
-    blud.select.Reach {
-        from: if f.before(b.from, a.from) { b.from.clone() } else { a.from.clone() }
-        to: if f.before(a.to, b.to) { b.to.clone() } else { a.to.clone() }
-    }
+    a.join(b) { key => f.find(key) ?? 0 }
 }
 
 pub fn Flow.part_of(f: Flow, r: blud.select.Reach, i: u64) -> Option<(u64, u64)> {
-    let first = f.find(r.from.key)?
-    let last = f.find(r.to.key)?
-    if i < first || i > last { return .None }
-    .Some((if i == first { r.from.at } else { 0 }, if i == last { r.to.at } else { std.u64.MAX }))
+    r.part(f.find(r.from.key)?, f.find(r.to.key)?, i)
 }
 
 pub fn Flow.words(f: Flow, t: blud.thread.Thread, r: blud.select.Reach) -> str {
+    let first = f.find(r.from.key) ?? return ""
+    let last = f.find(r.to.key) ?? return ""
     let out: Vec<str> = []
-    for i in 0..f.blocks.len() {
-        if f.part_of(r, i) is .Some(part) {
-            let words = f.sheet(t, i).slice(part.0, part.1)
-            if words != "" { out.push(words) }
-        }
+    for i in first..last + 1 {
+        let part = r.part(first, last, i) ?? continue
+        let words = f.sheet(t, i).slice(part.0, part.1)
+        if words != "" { out.push(words) }
     }
     std.text.join(out, "\n\n")
 }
@@ -1484,14 +1466,15 @@ priv fn Pen.style(p: Pen, s: blud.prose.Style, kind: blud.prose.Kind, base: ui.C
 
 priv fn Pen.wash<E: ui.Easel>(p: Pen, mut v: E, page: blud.prose.Page, x: f32, y0: f32) {
     if !p.ground { return }
-    let i: u64 = 0
+    let i = page.row_at(-y0 - LINE)
     let n = p.last(page)
-    while i < n {
+    if i < n && page.lines[i].kind is .Code { i = page.lines[i].group }
+    while i < n && y0 + page.y(i) < p.h + blud.prose.HEADER.to_f32() + LINE {
         let y = y0 + page.y(i)
         let from = i
         i += 1
         if page.lines[from].kind is .Code | .Label {
-            while i < n && page.lines[i].kind is .Code { i += 1 }
+            if i < n && page.lines[i].kind is .Code { i = std.num.min(n, page.past_group(i)) }
             let top = y0 + page.card(from)
             let end = y0 + page.y(i - 1) + page.lines[i - 1].tall.to_f32()
             if end > 0.0 && top < p.h {
@@ -1914,36 +1897,16 @@ pub fn square(look: blud.look.Look, s: blud.thread.Step) -> ui.Color { if s.stat
 
 priv fn tick(s: blud.thread.Step) -> str { if s.state.over() { "[x]" } else if s.state is .Running { "[>]" } else { "[ ]" } }
 
-priv fn slab(k: blud.prose.Kind) -> u64 {
-    match k {
-        .Code => 1
-        .Table => 2
-        .Same(_, _) | .Plus(_) | .Minus(_) | .Hunk => 3
-        _ => 0
-    }
-}
-
-priv fn stretch(page: blud.prose.Page, from: u64) -> (u64, u64) {
-    let kind = slab(page.lines[from].kind)
-    let to = from + 1
-    if kind == 0 { return (to, 0) }
-    let over = page.lines[from].over
-    let cols = std.num.max(page.lines[from].cols, page.lines[from].across)
-    while to < page.lines.len() && slab(page.lines[to].kind) == kind {
-        over = over || page.lines[to].over
-        cols = std.num.max(cols, page.lines[to].cols)
-        to += 1
-    }
-    (to, if over { cols } else { 0 })
-}
-
 priv fn Pen.lines<E: ui.Easel>(p: Pen, mut v: E, page: blud.prose.Page, x: f32, y0: f32, base: ui.Color) {
-    let i: u64 = 0
+    let i = page.row_at(-y0)
     let n = p.last(page)
-    while i < n {
-        let (to, cols) = if p.apart { stretch(page, i) } else { (i + 1, 0u64) }
-        if cols == 0 { for k in i..std.num.min(to, n) { p.at(mut v, page, k, x, y0 + page.y(k), base) } }
-        i = to
+    while i < n && y0 + page.y(i) < p.h {
+        let past = if p.apart { page.past_group(i) } else { i + 1 }
+        if p.apart && page.lines[past - 1].widest > 0 { i = past; continue }
+        while i < std.num.min(past, n) && y0 + page.y(i) < p.h {
+            p.at(mut v, page, i, x, y0 + page.y(i), base)
+            i += 1
+        }
     }
 }
 
@@ -1960,9 +1923,11 @@ pub struct Wide {
 }
 
 priv fn Flow.wide_in(f: Flow, page: blud.prose.Page, block: u64, detail: u64, x: f32, y0: f32, w: f32, h: f32, mut out: Vec<Wide>) {
-    let i: u64 = 0
-    while i < page.lines.len() {
-        let (to, cols) = stretch(page, i)
+    let i = page.row_at(-y0)
+    while i < page.lines.len() && page.y(i) + y0 < h {
+        i = page.lines[i].group
+        let to = page.past_group(i)
+        let cols = page.lines[to - 1].widest
         let (top, end) = (y0 + page.y(i), y0 + page.y(to))
         if cols > 0 && end > 0.0 && top < h {
             let key = "${f.blocks[block].key}/$detail/$i"
@@ -1994,8 +1959,8 @@ pub fn Flow.wides(f: Flow, start: f32, w: f32, h: f32) -> Vec<Wide> {
     out
 }
 
-pub fn Flow.print_wide<E: ui.Easel>(f: Flow, mut v: E, look: blud.look.Look, r: Wide) {
-    let p = Pen { look, w: r.at.w, h: r.at.h + LINE, ground: false, carets: f.carets, apart: true }
+pub fn Flow.print_wide<E: ui.Easel>(f: Flow, mut v: E, look: blud.look.Look, r: Wide, room: f32) {
+    let p = Pen { look, w: r.at.w, h: room, ground: false, carets: f.carets, apart: true }
     let b = f.blocks[r.block]
     let base = if b.body is .You(_) { look.text } else { look.body }
     let x = (if b.body is .Steps { .. } | .Reply(_) | .You(_) { 6.0 } else { 0.0 }) - r.slid
@@ -2006,9 +1971,17 @@ pub fn Flow.print_wide<E: ui.Easel>(f: Flow, mut v: E, look: blud.look.Look, r: 
     }
 }
 
-priv fn Pen.some<E: ui.Easel>(p: Pen, mut v: E, page: blud.prose.Page, r: Wide, x: f32, base: ui.Color) { for k in r.from..std.num.min(r.to, page.lines.len()) { p.line(mut v, page, k, x, page.y(k) - page.y(r.from), base) } }
+priv fn Pen.some<E: ui.Easel>(p: Pen, mut v: E, page: blud.prose.Page, r: Wide, x: f32, base: ui.Color) {
+    let top = page.y(r.from)
+    let first = page.row_at(top + std.num.max(-r.at.y, 0.0))
+    for k in first..r.to {
+        let y = page.y(k) - top
+        if y + r.at.y >= p.h { break }
+        p.line(mut v, page, k, x, y, base)
+    }
+}
 
-pub fn Flow.slide(mut f: Flow, r: Wide, by: f32) { f.slid.insert(r.key.clone(), std.num.clamp((f.slid.get_cloned_str(r.key) ?? 0.0) + by, 0.0, r.most)) }
+pub fn Flow.slide(mut f: Flow, r: Wide, by: f32) { f.version += 1; f.slid.insert(r.key.clone(), std.num.clamp((f.slid.get_cloned_str(r.key) ?? 0.0) + by, 0.0, r.most)) }
 
 priv fn Pen.tick_box<E: ui.Easel>(p: Pen, mut v: E, x: f32, y: f32, done: bool) {
     let ink = if done { p.look.quiet } else { p.look.faint }
