@@ -112,7 +112,7 @@ final class Shell {
             case TURN: Core.turn(text(data)); break;
             case PROBE_PEER: new Thread(() -> probe(n, text(data)), "peer").start(); break;
             case LOOK: Core.look(n == 1); break;
-            case DROP_CORE: Core.drop(text(data), n == 1); break;
+            case DROP_CORE: Core.drop(text(data)); break;
             case COPY: ui(on -> { if (n == 1) both(on, data); else copy(on, text(data)); }); break;
             case SELECTION: ui(on -> on.selection.update((int)n, data)); break;
             case BUZZ: ui(on -> buzz(on, n)); break;

@@ -117,7 +117,7 @@ final class Core {
         return made.near;
     }
 
-    static synchronized void drop(String name, boolean erase) {
+    static synchronized void drop(String name) {
         for (Core one : new ArrayList<>(all.values())) if (one.name.equals(name)) {
             all.remove(one.id);
             for (Pipe pipe : one.pipes.values()) pipe.close();
@@ -127,7 +127,7 @@ final class Core {
         }
         Bell.forget(on, name);
         Check.delivered(on, name);
-        if (erase) files.execute(() -> Vault.wipe(name));
+        files.execute(() -> Vault.wipe(name));
     }
 
     static boolean put(byte[] asked) {

@@ -51,6 +51,15 @@ final class VaultCheck {
             Vault.add("torn", List.of(new byte[] { 7 }));
             if (!Arrays.equals(Vault.get("torn"), new byte[] { 5, 7 })) throw new AssertionError();
         }
+        Files.write(torn, whole);
+        Vault.get("torn");
+        Vault.add("torn", List.of(new byte[] { 9 }));
+        byte[] middle = Files.readAllBytes(torn);
+        middle[whole.length - 1] ^= 1;
+        Files.write(torn, middle);
+        if (Vault.load("torn", true).length != 0) throw new AssertionError("dropped what stood after the damage");
+        refuses("torn");
+        if (!Arrays.equals(Files.readAllBytes(torn), middle)) throw new AssertionError("changed a damaged file");
         byte[] damaged = whole.clone();
         damaged[head.length - 1] ^= 1;
         Files.write(torn, damaged);
