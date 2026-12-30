@@ -17,6 +17,7 @@ pub enum Shelf { Shut, Asked, Open }
 @derive(Eq, Show)
 pub struct Line {
     pub at: i64 = 0
+    pub kind: str = ""
     pub model: str = ""
     pub tokens: blud.spend.Tokens = blud.spend.Tokens {}
     pub more_in: u64 = 0
@@ -185,7 +186,7 @@ pub fn call(due: Due) -> blud.commands.Call {
         .Family(id) => blud.commands.family(id)
         .Turns(id) => blud.commands.read("orchestration.getThreadProjection") { mut w =>
             w.field_str("threadId", id)
-            w.field_array("fields") { mut w => w.str("providerTurns") }
+            w.field_array("fields") { mut w => w.str("providerTurns"); w.str("providerThreads") }
         }
     }
 }
@@ -288,7 +289,7 @@ pub fn heard(mut s: blud.State, move due: Due, said: blud.Reply, far: str) {
 }
 
 priv fn put(mut out: Vec<Line>, move one: Line) {
-    if out.find_index({ x => x.at == one.at && x.model == one.model }) is .Some(i) {
+    if out.find_index({ x => x.at == one.at && x.kind == one.kind && x.model == one.model }) is .Some(i) {
         out[i].tokens.add(one.tokens)
         out[i].more_in += one.more_in
         out[i].more_out += one.more_out
@@ -300,7 +301,7 @@ pub fn lines(body: str) -> Vec<Line> {
     let out: Vec<Line> = []
     for turn in blud.tally.turns(std.json.Cursor.new(body)) {
         let .Some(d) = turn.usage else { continue }
-        put(mut out, Line { at: turn.end / blud.clock.HOUR, model: d.model.clone(), tokens: d.tokens, more_in: d.loose_in, more_out: d.loose_out, turns: 1 })
+        put(mut out, Line { kind: blud.tally.kind(d.driver), at: turn.end / blud.clock.HOUR, model: d.model.clone(), tokens: d.tokens, more_in: d.loose_in, more_out: d.loose_out, turns: 1 })
     }
     out
 }
@@ -339,7 +340,7 @@ pub fn Ledger.write(l: Ledger) -> str {
     for e in l.heads.entries() { out.push("h\t${e.0}\t${e.1}\n") }
     for p in l.pages.values_view() {
         out.push("p\t${p.id}\t${p.far}\t${p.root}\t${p.project}\t${p.kind}\t${plain(p.model)}\t${if p.helper { "1" } else { "0" }}\t${p.stamp}\t${plain(p.title)}\n")
-        for k in p.lines { out.push("l\t${k.at}\t${plain(k.model)}\t${k.tokens.plain}\t${k.tokens.cached}\t${k.tokens.wrote}\t${k.tokens.out}\t${k.tokens.thought}\t${k.more_in}\t${k.more_out}\t${k.turns}\n") }
+        for k in p.lines { out.push("l\t${k.at}\t${plain(k.model)}\t${k.tokens.plain}\t${k.tokens.cached}\t${k.tokens.wrote}\t${k.tokens.out}\t${k.tokens.thought}\t${k.more_in}\t${k.more_out}\t${k.turns}\t${plain(k.kind)}\n") }
     }
     out
 }
@@ -358,10 +359,10 @@ pub fn Ledger.load(mut l: Ledger, text: str) {
             continue
         }
         let w = row.split("\t")
-        if w[0] == "l" && w.len() == 11 {
+        if w[0] == "l" && w.len() == 12 {
             if page is .Some(p) {
                 let q = p.clone()
-                q.lines.push(Line { at: whole(w[1]), model: w[2].clone(), tokens: blud.spend.Tokens { plain: num(w[3]), cached: num(w[4]), wrote: num(w[5]), out: num(w[6]), thought: num(w[7]) }, more_in: num(w[8]), more_out: num(w[9]), turns: num(w[10]) })
+                q.lines.push(Line { at: whole(w[1]), model: w[2].clone(), tokens: blud.spend.Tokens { plain: num(w[3]), cached: num(w[4]), wrote: num(w[5]), out: num(w[6]), thought: num(w[7]) }, more_in: num(w[8]), more_out: num(w[9]), turns: num(w[10]), kind: w[11].clone() })
                 page = .Some(q)
             }
             continue
@@ -390,21 +391,9 @@ pub fn forget(mut s: blud.State, fars: Vec<str>) {
     s.usage.ledger.rev += 1
 }
 
-@derive(Copy)
-priv struct Fare { rate: Option<blud.tally.Rate> = .None, kind: u64 = 99 }
-
-priv fn fare(model: str, rates: Map<str, blud.tally.Rate>, sheet: [blud.spend.Bucket]) -> Fare {
-    let f = Fare {}
-    for name in blud.tally.names(model) {
-        if f.rate is .None { f.rate = rates.get_cloned_str(name) }
-        if f.kind == 99 { for b in sheet { if blud.tally.tidy(b.model) == name { f.kind = blud.spend.place(b.kind); break } } }
-    }
-    f
-}
-
-priv fn charge(k: Line, f: Fare) -> Option<(f64, blud.spend.Split)> {
+priv fn charge(k: Line, rate: Option<blud.tally.Rate>) -> Option<(f64, blud.spend.Split)> {
     let d = blud.tally.Dose { tokens: k.tokens, loose_in: k.more_in, loose_out: k.more_out }
-    if blud.tally.price(d, f.rate) is .Some(all) && f.rate is .Some(r) {
+    if blud.tally.price(d, rate) is .Some(all) && rate is .Some(r) {
         let t = k.tokens
         let split = blud.spend.Split {
             input: t.plain.to_f64() * (r.plain ?? 0.0)
@@ -450,15 +439,9 @@ pub fn cast(mut s: blud.State, q: Query) {
         let sheet: Vec<blud.spend.Bucket> = if s.usage.summary(far, q.span) is .Some(h) { h.buckets.clone() } else { [] }
         let rates = blud.tally.prices_of(sheet)
         let groups: Map<str, (str, str)> = Map.new()
-        let fares: Map<str, Fare> = Map.new()
         for page in s.usage.ledger.pages.values_view() {
             if page.far != far { continue }
-            let kind = if blud.spend.place(page.kind) < blud.spend.KINDS.len() { page.kind.clone() } else {
-                let k = fare(if page.lines.is_empty() || page.lines[0].model == "" { page.model } else { page.lines[0].model }, rates, sheet).kind
-                if k < blud.spend.KINDS.len() { blud.spend.KINDS[k].0.clone() } else { "other" }
-            }
-            if (q.only != "" && kind != q.only) || q.hidden.contains(kind) { continue }
-            let (cost, tokens, bare) = (0.0f64, 0u64, 0u64)
+            let first = true
             let group = groups.get_cloned_str(page.project) ?? {
                 let g = group_of(s, page, q.home)
                 groups.insert(page.project.clone(), g.clone())
@@ -468,19 +451,43 @@ pub fn cast(mut s: blud.State, q: Query) {
             for k in page.lines {
                 let ms = k.at * blud.clock.HOUR
                 if ms < q.from || ms >= q.to { continue }
-                let model = blud.tally.tidy(if k.model == "" { page.model } else { k.model })
-                let f = fares.get_cloned_str(model) ?? {
-                    let one = fare(model, rates, sheet)
-                    fares.insert(model.clone(), one)
-                    one
+                let kind = if k.kind == "" { page.kind.clone() } else { k.kind.clone() }
+                if (q.only != "" && kind != q.only) || q.hidden.contains(kind) { continue }
+                let model = blud.tally.tidy(k.model)
+                let rate = blud.tally.rate_for(rates, kind, model)
+                let paid = charge(k, rate)
+                let cost = if paid is .Some(x) { x.0 } else { 0.0 }
+                let tokens = k.all()
+                let bare = if paid is .None { tokens } else { 0 }
+                let host = if q.home == "" { far.clone() } else { q.home.clone() }
+                let i = index.get_cloned_str(group.0) ?? {
+                    made.shares.push(Share { key: group.0.clone(), name: group.1.clone(), hosts: [host.clone()] })
+                    index.insert(group.0.clone(), made.shares.len() - 1)
+                    made.shares.len() - 1
                 }
-                let paid = charge(k, f)
-                let price = if paid is .Some(x) { x.0 } else { 0.0 }
-                let count = k.all()
-                cost += price
-                tokens += count
-                if paid is .None { bare += count }
-                if !chosen { continue }
+                if !made.shares[i].hosts.contains(host) { made.shares[i].hosts.push(host.clone()) }
+                made.shares[i].take(kind, cost, tokens, bare)
+                if first && page.helper { made.shares[i].helpers += 1 }
+                if seen.insert("${group.0} ${page.root}") { made.shares[i].sessions += 1 }
+                if !chosen { first = false; continue }
+                let w = works.get_cloned_str(page.root) ?? {
+                    let title = if s.usage.ledger.pages.get_view_str(page.root) is .Some(top) { top.title.clone() } else { "" }
+                    pick.works.push(Work { id: blud.hosts.key(q.home, page.root), host: host.clone(), title })
+                    works.insert(page.root.clone(), pick.works.len() - 1)
+                    pick.works.len() - 1
+                }
+                pick.works[w].cost += cost
+                pick.works[w].tokens += tokens
+                pick.works[w].bare += bare
+                if first && page.helper { pick.works[w].helpers += 1 }
+                if ran.insert("$kind ${page.root}") {
+                    let n = pick.sheet.sources.find_index({ x => x.kind == kind }) ?? {
+                        pick.sheet.sources.push(blud.spend.Source { kind: kind.clone(), key: "sessions $kind $host", state: "ok" })
+                        pick.sheet.sources.len() - 1
+                    }
+                    pick.sheet.sources[n].sessions += 1
+                }
+                first = false
                 let day = if q.span == 1 { 0 } else { blud.clock.day(ms, q.offset) }
                 let hour = if q.span == 1 { q.from + (ms - q.from) / blud.clock.HOUR * blud.clock.HOUR } else { 0 }
                 let cell = "$day $hour $kind $model"
@@ -492,49 +499,20 @@ pub fn cast(mut s: blud.State, q: Query) {
                 let turns = k.turns
                 pick.sheet.buckets[n].tokens.add(k.tokens)
                 pick.sheet.buckets[n].tokens.add(blud.spend.Tokens { plain: k.more_in, out: k.more_out })
-                pick.sheet.buckets[n].cost += price
-                if f.rate is .Some(r) && r.plain is .Some(full) && r.cached is .Some(low) {
+                pick.sheet.buckets[n].cost += cost
+                if rate is .Some(r) && r.plain is .Some(full) && r.cached is .Some(low) {
                     pick.sheet.buckets[n].saved += k.tokens.cached.to_f64() * (full - low)
                     pick.sheet.buckets[n].priced = .Some((pick.sheet.buckets[n].priced ?? 0) + k.tokens.cached)
                 }
                 pick.sheet.buckets[n].records += turns
                 if paid is .None {
                     pick.sheet.buckets[n].bare += turns
-                    pick.sheet.buckets[n].loose = .Some((pick.sheet.buckets[n].loose ?? 0) + count)
+                    pick.sheet.buckets[n].loose = .Some((pick.sheet.buckets[n].loose ?? 0) + tokens)
                 }
                 if paid is .Some((_, split)) {
                     let had = pick.sheet.buckets[n].split ?? blud.spend.Split {}
                     pick.sheet.buckets[n].split = .Some(blud.spend.Split { input: had.input + split.input, cached: had.cached + split.cached, wrote: had.wrote + split.wrote, out: had.out + split.out })
                 }
-            }
-            if tokens == 0 { continue }
-            let host = if q.home == "" { far.clone() } else { q.home.clone() }
-            let i = index.get_cloned_str(group.0) ?? {
-                made.shares.push(Share { key: group.0.clone(), name: group.1.clone(), hosts: [host.clone()] })
-                index.insert(group.0.clone(), made.shares.len() - 1)
-                made.shares.len() - 1
-            }
-            if !made.shares[i].hosts.contains(host) { made.shares[i].hosts.push(host.clone()) }
-            made.shares[i].take(kind, cost, tokens, bare)
-            if page.helper { made.shares[i].helpers += 1 }
-            if seen.insert("${group.0} ${page.root}") { made.shares[i].sessions += 1 }
-            if !chosen { continue }
-            let w = works.get_cloned_str(page.root) ?? {
-                let title = if s.usage.ledger.pages.get_view_str(page.root) is .Some(top) { top.title.clone() } else { "" }
-                pick.works.push(Work { id: blud.hosts.key(q.home, page.root), host: host.clone(), title })
-                works.insert(page.root.clone(), pick.works.len() - 1)
-                pick.works.len() - 1
-            }
-            pick.works[w].cost += cost
-            pick.works[w].tokens += tokens
-            pick.works[w].bare += bare
-            if page.helper { pick.works[w].helpers += 1 }
-            if ran.insert("$kind ${page.root}") {
-                let n = pick.sheet.sources.find_index({ x => x.kind == kind }) ?? {
-                    pick.sheet.sources.push(blud.spend.Source { kind: kind.clone(), key: "sessions $kind $host", state: "ok" })
-                    pick.sheet.sources.len() - 1
-                }
-                pick.sheet.sources[n].sessions += 1
             }
         }
     }

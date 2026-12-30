@@ -138,13 +138,17 @@ pub fn names(model: str) -> Vec<str> {
 
 priv fn each(n: u64, cost: f64) -> Option<f64> { if n == 0 || cost <= 0.0 { .None } else { .Some(cost / n.to_f64()) } }
 
+pub fn kind(driver: str) -> str { if driver == "claudeAgent" { "claude" } else { driver.clone() } }
+
+priv fn key(driver: str, model: str) -> str { if driver == "" { model.clone() } else { "${kind(driver)} $model" } }
+
 pub fn prices_of(all: [blud.spend.Bucket]) -> Map<str, Rate> {
     let sums: Map<str, (blud.spend.Tokens, blud.spend.Split)> = Map.new()
     for b in all {
         let .Some(k) = b.split else { continue }
         if b.told || b.bare > 0 { continue }
-        let had = sums.get_cloned_str(tidy(b.model)) ?? (blud.spend.Tokens {}, blud.spend.Split {})
-        sums.insert(tidy(b.model), (plus(had.0, b.tokens), blud.spend.Split { input: had.1.input + k.input, cached: had.1.cached + k.cached, wrote: had.1.wrote + k.wrote, out: had.1.out + k.out }))
+        let had = sums.get_cloned_str(key(b.kind, tidy(b.model))) ?? (blud.spend.Tokens {}, blud.spend.Split {})
+        sums.insert(key(b.kind, tidy(b.model)), (plus(had.0, b.tokens), blud.spend.Split { input: had.1.input + k.input, cached: had.1.cached + k.cached, wrote: had.1.wrote + k.wrote, out: had.1.out + k.out }))
     }
     let out: Map<str, Rate> = Map.new()
     for entry in sums.entries() {
@@ -154,13 +158,12 @@ pub fn prices_of(all: [blud.spend.Bucket]) -> Map<str, Rate> {
     out
 }
 
-pub fn Tally.rate(t: Tally, far: str, model: str) -> Option<Rate> {
-    for name in names(model) {
-        if t.prices.get_view_str(far) is .Some(own) && own.get_cloned_str(name) is .Some(r) { return .Some(r) }
-        for other in t.prices.values_view() { if other.get_cloned_str(name) is .Some(r) { return .Some(r) } }
-    }
+pub fn rate_for(rates: Map<str, Rate>, driver: str, model: str) -> Option<Rate> {
+    for name in names(model) { if rates.get_cloned_str(key(driver, name)) is .Some(r) { return .Some(r) } }
     .None
 }
+
+pub fn Tally.rate(t: Tally, far: str, model: str, driver: str = "") -> Option<Rate> { rate_for(t.prices.get_view_str(far)?, driver, model) }
 
 priv fn cost(n: u64, rate: Option<f64>) -> Option<f64> { if n == 0 { .Some(0.0) } else { .Some(n.to_f64() * rate?) } }
 
@@ -180,7 +183,7 @@ pub fn Tally.bill(t: Tally, doses: [Dose], paid: Option<blud.thread.Paid>, far: 
         b.tokens = plus(b.tokens, d.tokens)
         b.loose += d.loose_in + d.loose_out
         if d.tokens.all() + d.loose_in + d.loose_out == 0 { continue }
-        if price(d, t.rate(far, name)) is .Some(c) {
+        if price(d, t.rate(far, name, d.driver)) is .Some(c) {
             b.cost += c
             b.priced = true
         } else if !b.bare.contains(tidy(name)) { b.bare.push(if name == "" { "unknown model" } else { tidy(name) }) }
@@ -213,18 +216,28 @@ pub fn dose(u: std.json.Cursor, model: str) -> Dose {
 pub struct Turn { pub provider: str, pub start: i64, pub end: i64, pub usage: Option<Dose> }
 
 pub fn turns(c: std.json.Cursor) -> Vec<Turn> {
+    let drivers: Map<str, str> = Map.new()
+    for raw in blud.pulls.items(c, "providerThreads") {
+        let p = std.json.Cursor.new(raw)
+        drivers.insert(blud.pulls.field(p, "id"), blud.pulls.field(p, "driver"))
+    }
     let out: Vec<Turn> = []
     for raw in blud.pulls.items(c, "providerTurns") {
         let turn = std.json.Cursor.new(raw)
         let start = blud.session.millis(blud.pulls.field(turn, "startedAt"))
         let end = blud.session.millis(blud.pulls.field(turn, "completedAt"))
         if start <= 0 || end < start { continue }
+        let provider = blud.pulls.field(turn, "providerThreadId")
         let usage: Option<Dose> = .None
         if (try turn.opt_field("turnTokenUsage")) is .Ok(.Some(u)) {
             if blud.pulls.flag(u, "localCommand") { continue }
-            if blud.pulls.field(u, "usageStatus") != "unavailable" { usage = .Some(dose(u, blud.pulls.field(turn, "model"))) }
+            if blud.pulls.field(u, "usageStatus") != "unavailable" {
+                let d = dose(u, blud.pulls.field(turn, "model"))
+                d.driver = drivers.get_cloned_str(provider) ?? ""
+                usage = .Some(move d)
+            }
         }
-        out.push(Turn { provider: blud.pulls.field(turn, "providerThreadId"), start, end, usage })
+        out.push(Turn { provider, start, end, usage })
     }
     out
 }
@@ -232,10 +245,8 @@ pub fn turns(c: std.json.Cursor) -> Vec<Turn> {
 pub fn read(id: str, body: str) -> Part {
     let c = std.json.Cursor.new(body)
     let p = Part { id: id.clone() }
-    let drivers: Map<str, str> = Map.new()
     for raw in blud.pulls.items(c, "providerThreads") {
         let provider = std.json.Cursor.new(raw)
-        drivers.insert(blud.pulls.field(provider, "id"), blud.pulls.field(provider, "driver"))
         let u = blud.pulls.sub(provider, "contextUsage")
         let .Ok(.Some(k)) = try u.opt_field("cost") else { continue }
         let one = blud.thread.Paid { amount: k.f64_or("amount", 0.0) ?? 0.0, coin: blud.pulls.field(k, "currency") }
@@ -244,8 +255,7 @@ pub fn read(id: str, body: str) -> Part {
     let latest: i64 = -1
     for turn in turns(c) {
         p.turns += 1
-        let .Some(usage) = turn.usage else { p.silent += 1; continue }
-        let d = Dose { driver: drivers.get_cloned_str(turn.provider) ?? "", ..usage.clone() }
+        let .Some(d) = turn.usage else { p.silent += 1; continue }
         if turn.end >= latest {
             p.duration = turn.end - turn.start
             latest = turn.end
@@ -257,7 +267,7 @@ pub fn read(id: str, body: str) -> Part {
             p.doses[i].tokens = plus(p.doses[i].tokens, d.tokens)
             p.doses[i].loose_in += d.loose_in
             p.doses[i].loose_out += d.loose_out
-        } else { p.doses.push(move d) }
+        } else { p.doses.push(d.clone()) }
     }
     p
 }
@@ -278,7 +288,7 @@ pub fn below(all: [blud.session.Session], top: str) -> Vec<Kin> {
 }
 
 priv fn row_for(mut z: Sum, name: str, driver: str) -> u64 {
-    if z.models.find_index({ m => m.name == name }) is .Some(i) { return i }
+    if z.models.find_index({ m => m.name == name && m.driver == driver }) is .Some(i) { return i }
     z.models.push(Model { name: name.clone(), driver: driver.clone() })
     z.models.len() - 1
 }
@@ -290,7 +300,7 @@ priv fn account(mut z: Sum, t: Tally, p: Part, fallback: str, helper: bool, nati
     let direct: Option<blud.thread.Paid> = if one { paid.clone() } else { .None }
     for d in p.doses {
         let model = tidy(if d.model == "" { fallback } else { d.model })
-        let b = t.bill([Dose { model: model.clone(), tokens: d.tokens }], direct, t.far, model)
+        let b = t.bill([Dose { model: model.clone(), driver: d.driver.clone(), tokens: d.tokens }], direct, t.far, model)
         if paid.is_some() && !one { b.cost = 0.0; b.priced = false; b.bare = [] }
         let i = row_for(mut z, if model == "" { "unknown model" } else { model }, d.driver)
         z.models[i].bill.add(b)
@@ -301,7 +311,7 @@ priv fn account(mut z: Sum, t: Tally, p: Part, fallback: str, helper: bool, nati
         if d.loose_in + d.loose_out == 0 { continue }
         let extra = Bill { loose: d.loose_in + d.loose_out }
         if paid.is_none() {
-            if price(d, t.rate(t.far, model)) is .Some(c) && b.priced {
+            if price(d, t.rate(t.far, model, d.driver)) is .Some(c) && b.priced {
                 extra.cost = std.num.max(c - b.cost, 0.0)
                 extra.priced = true
             } else { extra.bare.push("other usage") }
