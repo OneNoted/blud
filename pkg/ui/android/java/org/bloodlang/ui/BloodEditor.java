@@ -324,7 +324,10 @@ final class BloodEditor extends EditText {
         int keyboard = data.getInt(), enter = data.getInt();
         most = Math.round((keyboard >>> 8) * scale) + 1;
         keyboard &= 255;
-        if (getCurrentTextColor() != color) setTextColor(color);
+        if (getCurrentTextColor() != color) {
+            setTextColor(color);
+            if (android.os.Build.VERSION.SDK_INT >= 29 && getTextCursorDrawable() != null) getTextCursorDrawable().mutate().setTint(color);
+        }
         boolean changed = field != id || keyboard != kind || action != enter;
         int length = ByteBuffer.wrap(bytes, 80, 16).order(ByteOrder.LITTLE_ENDIAN).getInt();
         ByteBuffer more = ByteBuffer.wrap(bytes, 84, 12).order(ByteOrder.LITTLE_ENDIAN);
