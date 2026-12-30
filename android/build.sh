@@ -3,11 +3,25 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
-tools=$(ls -d "$sdk"/build-tools/* | sort -V | tail -1)
-jar=$(ls -d "$sdk"/platforms/android-*/android.jar | sort -V | tail -1)
+tools=$(ls -d "$sdk"/build-tools/* | sort -V | tail -n 1)
+jar=$(ls -d "$sdk"/platforms/android-*/android.jar | sort -V | tail -n 1)
 out=$root/dist/android
-key=${BLUD_KEYSTORE:-$out/debug.keystore}
-pass=${BLUD_KEYSTORE_PASS:-android}
+sign() {
+    mkdir -p "$out"
+    key=${BLUD_KEYSTORE:-$out/debug.keystore}
+    if [ -z "${BLUD_KEYSTORE:-}" ] && [ ! -f "$key" ]; then
+        keytool -genkeypair -keystore "$key" -storepass android -alias blud -keyalg RSA -keysize 2048 -validity 10000 -dname CN=blud 2>/dev/null
+    fi
+    BLUD_KEYSTORE_PASS=${BLUD_KEYSTORE_PASS:-android} "$tools/apksigner" sign --ks "$key" --ks-pass env:BLUD_KEYSTORE_PASS --out "$2" "$1"
+    rm -f "$2.idsig"
+    ls -l "$2"
+}
+
+unsigned=
+case ${1:-} in
+    --sign) sign "$2" "$3"; exit ;;
+    --unsigned) unsigned=$(readlink -f "$2"); shift 2 ;;
+esac
 id=${BLUD_ID:-io.github.onenoted.blud}
 debug= fast="--opt s"
 for want in "$@"; do
@@ -80,7 +94,9 @@ fi
 cp base.apk full.apk
 (cd apk && zip -q -0 ../full.apk lib/arm64-v8a/libblud.so && zip -q ../full.apk classes.dex)
 "$tools/zipalign" -f -P 16 4 full.apk aligned.apk
-[ -f "$key" ] || keytool -genkeypair -keystore "$key" -storepass "$pass" -alias blud -keyalg RSA -keysize 2048 -validity 10000 -dname CN=blud 2>/dev/null
-"$tools/apksigner" sign --ks "$key" --ks-pass "pass:$pass" --out "$out/blud.apk" aligned.apk
-rm -rf "$out/work" "$out/blud.apk.idsig"
-ls -l "$out/blud.apk"
+if [ -n "$unsigned" ]; then
+    mv aligned.apk "$unsigned"
+else
+    sign aligned.apk "$out/blud.apk"
+fi
+rm -rf "$out/work"

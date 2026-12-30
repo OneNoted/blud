@@ -8,6 +8,7 @@ What the code cannot tell you. Everything else: `blood map 'app/usage/usage.bloo
 | See any desktop page | `tools/preview/desk.sh issues`, or after any steps in the words of the `blud` command: `tools/preview/desk.sh 'typed: open issues; press search; type words'`. `LOOK_DEMO=crew` starts from other sample sessions. Without words it draws every page and scene, checks them, and prints the pictures that changed. |
 | Desktop | `blood build --dev desktop.main -o dist/blud`; `BLUD_DEMO=1` opens made-up sessions |
 | Phone | `sh android/build.sh --fast` |
+| Release | From a clean commit, `tools/release.sh --prepare VERSION` builds both packages with Podman and the Android SDK. Then `tools/release.sh [--dry-run] VERSION NEWS [NOTES]` signs and publishes them. A dry run uses a debug key and stops before committing. |
 | Dead code | `blood lint --dead --entry desktop.main --entry gauge.main --entry preview.main --entry preview.desk.main --entry drive.main` |
 | Before a commit | `blood test app android line desktop pkg/moat pkg/vt pkg/tint pkg/vim & sh android/check.sh && wait $!` |
 | Frame times | `blood --slot gauge build tools/gauge --symbols -o dist/gauge-sym`, `dist/gauge-sym replay DIR`; on a phone `adb logcat \| grep blud`, where `drawn for` must stop when nothing moves |

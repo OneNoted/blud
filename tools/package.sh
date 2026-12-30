@@ -39,3 +39,18 @@ if command -v nfpm >/dev/null 2>&1; then
     nfpm package -f "$root/tools/nfpm.yaml" -p rpm -t "$root/dist/blud-$version-1.x86_64.rpm" >/dev/null
     echo "dist/blud_${version}_amd64.deb dist/blud-$version-1.x86_64.rpm"
 fi
+
+if [ "${1:-}" = --check ]; then
+    here=$stage/try
+    mkdir "$here"
+    tar -xzf "$root/dist/$name.tar.gz" -C "$here" --strip-components=1
+    cd /
+    test "$("$here/blud" --version)" = "blud $version"
+    XDG_RUNTIME_DIR="$stage" BLUD_DEMO=1 BLUD_PICTURE="$here/look.png" "$here/blud"
+    test "$(stat -c %s "$here/look.png")" -gt 20000
+    readelf -V "$here/blud" "$here/lib/libwgpu_native.so" > "$here/versions"
+    if grep -E 'GLIBC_(2\.(3[6-9]|[4-9][0-9])|ABI_DT_RELR)' "$here/versions"; then
+        echo "package needs a newer glibc than 2.35" >&2
+        exit 1
+    fi
+fi
