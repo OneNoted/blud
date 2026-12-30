@@ -4,7 +4,7 @@
 
 blud is an unofficial project. It is not affiliated with, endorsed by or maintained by T3 Tools, Inc. It connects to the T3 Code you already run.
 
-<img src="docs/beside.webp" alt="The list, a finished session, and a second one beside it with the lines it changed">
+<img src="docs/beside.webp" alt="The list by project, a finished session, and a second one beside it that asks before it runs a command">
 
 ## What it feels like
 
@@ -39,11 +39,9 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **It keeps itself current.** When a new version is out, blud says so and tells you what changed. On the phone one press installs it.
 - **It's a real desktop app.** One small program, drawn on your GPU. A browser runs only while a page is on screen, shut off from your files, cookies and home network.
 
-<img src="docs/agents.webp" alt="A session with its agents beside the conversation, one of them waiting for an approval, the others at work or finished">
+<img src="docs/agents.webp" alt="A session with its agents beside the conversation, one of them waiting for an approval, the others at work or finished, each with its time, model and result">
 
-<img src="docs/terminal.webp" alt="A session with its terminal beside the conversation, after a test run">
-
-<img src="docs/canvas.webp" alt="The free canvas with two sessions, one showing its changes, one waiting for an answer">
+<img src="docs/canvas.webp" alt="The free canvas with two sessions of one project, one at work, one waiting for an answer">
 
 <img src="docs/cost.webp" alt="A session with its context, tokens and cost, the main agent and seven helpers apart">
 
