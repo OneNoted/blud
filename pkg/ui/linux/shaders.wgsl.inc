@@ -50,6 +50,7 @@ struct ClipRect {
 @group(0) @binding(7) var<uniform> whole: FrameUniforms;
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_samp: sampler;
+@group(1) @binding(2) var<uniform> regions: array<vec4<f32>, 256>;
 
 fn f16x4(v: vec2<u32>) -> vec4<f32> {
     return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
@@ -434,7 +435,15 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
         let d = select(abs(length(p) - radius), length(q - tip), q.y * tip.x < q.x * tip.y);
         return ink * clamp(0.5 + (m.uv.y * m.rect.z - d) * u.scale, 0.0, 1.0);
     }
-    let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
+    var uv = in.uv;
+    if (m.image >= 1u && m.image <= 256u) {
+        let r = regions[m.image - 1u];
+        if (r.z > 0.0) {
+            let at = clamp(uv * r.zw, vec2<f32>(0.5), r.zw - vec2<f32>(0.5));
+            uv = (r.xy + at) / vec2<f32>(textureDimensions(image_tex));
+        }
+    }
+    let c = textureSampleLevel(image_tex, image_samp, uv, 0.0);
     let out_col = vec4<f32>(c.rgb * c.a, c.a) * ink;
     if (out_col.a <= 0.0005) { discard; }
     return out_col;
