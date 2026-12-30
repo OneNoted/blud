@@ -335,12 +335,16 @@ pub fn load(path: str) -> Start needs { std.sys.Fs } {
     Start { memory: Memory {}, found, save_to }
 }
 
-pub fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn prepare(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(path) ?? "."
     if !std.sys.Fs.exists(dir)? {
         std.sys.Fs.make_dir_all(std.path.parent(dir) ?? ".")?
         std.sys.Fs.create_dir_mode(dir, 0o700)?
     }
+}
+
+pub fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    prepare(path)?
     let f = std.sys.AtomicFile.create(path, 0o600)?
     let wrote = try std.sys.AtomicFile.write_all(f, text)
     if wrote is .Err(e) {
@@ -367,16 +371,91 @@ pub fn retry(closed: () -> bool, warn: () -> (), attempt: () -> bool) -> bool ne
     attempt()
 }
 
+priv fn fields(text: str) -> Map<str, str> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let out = Map.new<str, str>()
+    while c.next_field()? is .Some(k) { out.insert(k.key_str()?, std.bytes.to_str(k.value.raw()?) ?? "") }
+    out
+}
+
+priv fn entries(text: str) -> Vec<str> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let out: Vec<str> = []
+    while c.next_elem()? is .Some(e) { out.push(std.bytes.to_str(e.raw()?) ?? "") }
+    out
+}
+
+priv fn combine(base: str, mine: str, disk: str, group: str = "") -> str fails { std.json.Bad } {
+    let before = fields(base)?
+    let after = fields(mine)?
+    let out = fields(disk)?
+    let keys = [k.clone() for k in before.keys_view()]
+    for k in after.keys_view() { if !before.contains(k) { keys.push(k.clone()) } }
+    for k in keys {
+        let old = before.get_cloned_str(k) ?? ""
+        let next = after.get_cloned_str(k) ?? ""
+        let now = out.get_cloned_str(k) ?? ""
+        if old == next || next == now { continue }
+        if old != now && now != "" {
+            if group == "drafts" {
+                let left = std.json.decode<str>(now)?
+                let was = if old == "" { "" } else { std.json.decode<str>(old)? }
+                let words = if next == "" { "" } else { std.json.decode<str>(next)? }
+                if k.starts_with("task ") {
+                    if words == "" { continue }
+                    next = std.json.encode(combine(if was == "" { "{}" } else { was }, words, left, "task")?)
+                } else {
+                    next = std.json.encode(blud.flight.joined(blud.doubt.without(left, was), words))
+                }
+            } else if group == "values" && k is "prompt" | "title" | "gateScript" && next != "" {
+                next = std.json.encode(blud.flight.joined(std.json.decode<str>(now)?, std.json.decode<str>(next)?))
+            } else if next.starts_with("{") && now.starts_with("{") && (old == "" || old.starts_with("{")) {
+                next = combine(if old == "" { "{}" } else { old }, next, now, k)?
+            } else if group == "" && k is "held" | "flights" | "sent" | "notes" {
+                let a = entries(old)?
+                let b = entries(next)?
+                let c = entries(now)?
+                c.retain { v => !a.contains(v) || b.contains(v) }
+                for v in b { if !a.contains(v) && !c.contains(v) { c.push(v.clone()) } }
+                next = "[${std.text.join(c, ",")}]"
+            } else if next == "" { continue }
+        }
+        if next == "" { let _ = out.remove(k) } else { out.insert(k.clone(), next) }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for k in out.keys_view() { if out.get_view_str(k) is .Some(v) { w.field_raw(k, v)? } }
+    w.end_object()
+    w.finish()
+}
+
+priv fn update(path: str, base: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refused, std.json.Bad } {
+    if base == "" { return save(path, text)? }
+    prepare(path)?
+    std.sys.Fs.with_lock("$path.lock", .Exclusive) {
+        let disk = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { base.clone() }
+        let next = if disk == base { text.clone() } else { combine(base, text, Memory.from_json(disk)?.to_json())? }
+        save(path, next)?
+    }?
+}
+
 pub fn keep(path: str, jobs: std.sync.Channel<str>, warn: () -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let last: Option<str> = .None
+    keep_from(path, jobs, "", warn)
+}
+
+pub fn keep_from(path: str, jobs: std.sync.Channel<str>, initial: str, warn: () -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let last = initial.clone()
     while (try jobs.recv()).ok() is .Some(first) {
         let text = first
         let saved = retry({ => jobs.is_closed() }, warn) {
             while jobs.try_recv() is .Ok(newer) { text = newer }
-            last is .Some(old) && old == text || (try save(path, text)).is_ok()
+            if last == text && last != "" { true } else {
+                let done: Option<()> = try update(path, if initial == "" { "" } else { last }, text)
+                done.is_some()
+            }
         }
         if !saved { return false }
-        last = .Some(move text)
+        last = text
     }
     true
 }
