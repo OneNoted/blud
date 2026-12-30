@@ -5,6 +5,7 @@ const LOADS: i64 = 20_000
 const LONGEST: u64 = 5
 const RETRY: i64 = 1_000
 const MOST_UNREAD: u64 = 3
+const CALM: i64 = 60_000
 pub const UNREADABLE: str = "blud cannot read this session."
 
 @derive(Copy, Eq, Show)
@@ -18,6 +19,9 @@ pub struct Follow {
     priv doubt_at: i64 = 0
     priv misses: u64 = 0
     priv ends: u64 = 0
+    priv bad: u64 = 0
+    priv bads: u64 = 0
+    priv bad_at: i64 = 0
 }
 
 pub fn Follow.from(cursor: u64) -> Follow { Follow { cursor, loaded: cursor > 0 } }
@@ -50,7 +54,12 @@ pub fn Follow.read(mut f: Follow, values: std.json.Cursor, accept: (std.json.Cur
             let at = if whole { item.field("snapshotSequence")?.as_u64()? } else { item.u64_or("sequence", 0)? }
             if at == 0 && (kind == "event" || kind == "text-delta") { return false }
             if !whole && at <= f.cursor { continue }
-            if !accept(item) { return false }
+            if !accept(item) {
+                if whole || at == 0 || at != f.bad {
+                    f.bad = at
+                    return false
+                }
+            }
             f.answered = true
             if whole { f.loaded = true } else { changed = true }
             if at > f.cursor && at >= f.told {
@@ -93,8 +102,10 @@ priv fn Follow.pause(mut f: Follow, settled: bool) -> i64 {
 
 pub fn Follow.unread(mut f: Follow, now: i64) -> Option<i64> {
     f.cursor = 0
-    let rest = f.pause(false)
-    if f.loaded || f.ends <= MOST_UNREAD { .Some(now + rest) } else { .None }
+    f.bads = if f.bads > 0 && now - f.bad_at > CALM { 1 } else { f.bads + 1 }
+    f.bad_at = now
+    f.rests()
+    if f.loaded || f.bads <= MOST_UNREAD { .Some(now + (RETRY << std.num.min(f.bads - 1, 4).to_i64())) } else { .None }
 }
 
 pub fn Follow.ended(mut f: Follow, settled: bool) -> Option<i64> {
@@ -150,14 +161,21 @@ test "an update before the first snapshot still counts if the snapshot is behind
     assert f.due() == 7_000
 }
 
-test "a repeated bad update backs off even when the same good prefix arrives each time" {
+test "a bad update is asked for once more and then passed over, and new ones are asked for ever more slowly" {
     let f = Follow {}
+    let n: u64 = 6
     for rest in [1_000i64, 2_000, 4_000, 8_000, 16_000, 16_000] {
         f.asked(1_000)
-        let values = std.json.Cursor.new(r#"[{"kind":"snapshot","snapshotSequence":4},{"sequence":5},{"sequence":6},{"sequence":7}]"#)
-        assert !f.read(values, { item => (item.u64_or("sequence", 0) ?? 0) != 6 })
-        assert f.cursor == 5 && f.unread(1_000) == .Some(1_000 + rest) && f.cursor == 0
+        let values = "[{\"kind\":\"snapshot\",\"snapshotSequence\":${n - 2}},{\"sequence\":${n - 1}},{\"sequence\":$n},{\"sequence\":${n + 1}}]"
+        assert !f.read(std.json.Cursor.new(values), { item => (item.u64_or("sequence", 0) ?? 0) != n })
+        assert f.cursor == n - 1 && f.unread(1_000) == .Some(1_000 + rest) && f.cursor == 0
+        n += 10
     }
+    assert f.unread(1_000 + CALM * 2) == .Some(1_000 + CALM * 2 + RETRY)
+    let same = std.json.Cursor.new(r#"[{"kind":"snapshot","snapshotSequence":4},{"sequence":5},{"sequence":6}]"#)
+    let g = Follow {}
+    assert !g.read(same, { item => (item.u64_or("sequence", 0) ?? 0) != 5 }) && g.unread(0) is .Some(_)
+    assert g.read(same, { item => (item.u64_or("sequence", 0) ?? 0) != 5 }) && g.cursor == 6
     let never = Follow {}
     for _ in 0..MOST_UNREAD { assert never.unread(0) is .Some(_) }
     assert never.unread(0) is .None
