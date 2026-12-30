@@ -137,6 +137,8 @@ pub fn ways(s: blud.State) -> Vec<blud.parts.Button> {
     [blud.parts.Button.sign("clock", "by time", "", .Inbox(.By(false)), s.sidebar.by_time), blud.parts.Button.sign("folder", "by project", "", .Inbox(.By(true)), !s.sidebar.by_time)]
 }
 
+priv struct Section { first: u64, end: u64, ring: u64 }
+
 pub struct Inbox {
     pub tab: Tab = .All
     pub on: str = ""
@@ -175,6 +177,8 @@ pub struct Inbox {
     pub revision: u64 = 0
     pub kept: Vec<str> = []
     priv kept_since: i64 = 0
+    priv valid_to: i64 = 0
+    priv sections: Vec<Section> = []
 }
 
 const FACTS: f32 = 18.0
@@ -542,8 +546,10 @@ pub fn blud.State.step_in(mut s: blud.State, move x: blud.session.Session) -> bo
     if s.filter != "" || !s.inbox.pins.is_empty() || !s.doubts.is_empty() || !s.menu.later.is_empty() { return false }
     let .Some(i) = s.session(x.id) else { return false }
     let old = s.sessions[i]
-    if !(old.mine() is .Working | .Held) || old.route.trip.phase is .Moved || !old.listed() || old.settled || old.snoozed_until > 0 || old.kid.is_some() || old.nameless { return false }
+    if old.route.trip.phase is .Moved || !old.listed() || old.settled || old.snoozed_until > 0 || old.kid.is_some() || old.nameless { return false }
     if s.hand.on && x.host == "" { x.host = old.host.clone() }
+    if old.mine() is .Fresh | .Seen { return s.finished_in(i, move x) }
+    if !(old.mine() is .Working | .Held) { return false }
     let at = x.updated
     let chores = std.mem.replace(mut x.chores, old.chores.clone())
     x.updated = old.updated
@@ -566,6 +572,155 @@ pub fn blud.State.step_in(mut s: blud.State, move x: blud.session.Session) -> bo
     s.words_changed()
     s.scene.told_of = true
     true
+}
+
+priv fn earlier(at: i64, id: str, than: i64, key: str) -> bool {
+    at < than || (at == than && id.cmp(key) is .Greater)
+}
+
+priv fn finished_slot(s: blud.State, at: i64, id: str) -> u64 {
+    let lo: u64 = 0
+    let hi = s.lists.finished.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let other = s.sessions[s.lists.finished[mid]]
+        if earlier(at, id, other.finished, other.id) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Inbox.finished_row(b: Inbox, old: blud.session.Session, folders: bool) -> Option<(u64, u64)> {
+    if folders { return .Some((b.items.find_index({ t => t.key == old.id && t.place == INSIDE })?, 0)) }
+    for area in b.sections {
+        let lo = area.first
+        let hi = area.end
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let t = b.items[mid]
+            if earlier(old.finished, old.id, t.at, t.key) { lo = mid + 1 } else { hi = mid }
+        }
+        let ring = area.ring + lo - area.first
+        if lo < area.end && b.items[lo].key == old.id && ring < b.ring.len() && b.ring[ring] == old.id { return .Some((lo, ring)) }
+    }
+    .None
+}
+
+priv fn within(rows: Vec<Item>, k: u64, x: blud.session.Session) -> u64 {
+    let at = k
+    while at > 0 {
+        let t = rows[at - 1]
+        if t.place != REST_OF || !earlier(t.at, t.key, x.finished, x.id) { break }
+        at -= 1
+    }
+    while at + 1 < rows.len() {
+        let t = rows[at + 1]
+        if t.place != REST_OF || !earlier(x.finished, x.id, t.at, t.key) { break }
+        at += 1
+    }
+    at
+}
+
+priv fn blud.State.replace_row(mut s: blud.State, k: u64, at: u64, ring: u64, move t: Item) {
+    let was = s.inbox.items[k]
+    let delta = t.tall + after(s, t) - (was.tall + after(s, was))
+    t.y = was.y
+    if k == at && delta == 0.0 && was.tall == t.tall { s.inbox.items[k] = move t; return }
+    let rows = std.mem.take(mut s.inbox.items)
+    locate(mut s.inbox.scroll, rows, ui.MAX_LAYOUT_F32)
+    let (a, b) = (std.num.min(k, at), std.num.max(k, at))
+    let y = rows[a].y
+    rows[k] = move t
+    if k != at {
+        for i in 0..b - a {
+            let from = if at > k { k + i } else { k - i - 1 }
+            let r = ring + from - k
+            rows.swap(from, from + 1)
+            s.inbox.ring.swap(r, r + 1)
+        }
+        s.inbox.turns += 1
+    }
+    for i in a..b + 1 {
+        rows[i].y = y
+        y += rows[i].tall + after(s, rows[i])
+    }
+    if delta != 0.0 {
+        for j in b + 1..rows.len() { rows[j].y += delta }
+    }
+    let last = rows[rows.len() - 1]
+    s.inbox.tall = last.y + last.tall
+    if k != at || b + 1 < rows.len() {
+        if s.inbox.over { s.inbox.shifted = true }
+        s.inbox.glides = s.scene.now + REFLOWS
+    }
+    locate(mut s.inbox.scroll, rows, ui.MAX_LAYOUT_F32)
+    s.inbox.items = move rows
+    if !s.hand.on { s.inbox.scroll.fit(most(s)) }
+}
+
+priv fn blud.State.finished_in(mut s: blud.State, i: u64, move x: blud.session.Session) -> bool {
+    let old = s.sessions[i]
+    if !s.sorted || s.lags != 0 || s.now >= s.inbox.valid_to || !s.inbox.landing.is_empty() || !s.inbox.done.is_empty() || s.inbox.kept_since != s.left_at { return false }
+    if x.visited == 0 && x.finished > 0 && x.finished < s.since { x.visited = x.finished }
+    if !(x.run is .Completed) || !(x.mine() is .Fresh | .Seen) || blud.titles.unnamed(old.title) || x.pinned_at > 0 { return false }
+    let fresh = x.mine() is .Fresh
+    let changed = fresh != (old.mine() is .Fresh)
+    if changed && (!(s.inbox.tab is .All) || s.by_project()) { return false }
+    if old != (blud.session.Session { finished: old.finished, visited: old.visited, updated: old.updated, ..x.clone() }) { return false }
+    let slot = finished_slot(s, old.finished, x.id)
+    if slot >= s.lists.finished.len() || s.lists.finished[slot] != i { return false }
+    let .Some((k, ring)) = s.inbox.finished_row(old, s.by_project()) else { return false }
+    let was = s.inbox.items[k]
+    if !(was.kind is .New | .Earlier) || was.at != old.finished { return false }
+    if was.place == REST_OF {
+        if day_of(s, old.finished) != day_of(s, x.finished) || (old.finished < s.left_at) != (x.finished < s.left_at) { return false }
+    } else if was.place != INSIDE { return false }
+    let keep = changed && !fresh && x.finished == old.finished
+    if keep && s.inbox.kept.len() == KEPT { return false }
+    let at = if was.place == REST_OF { within(s.inbox.items, k, x) } else { k }
+    let place = was.place
+    if changed {
+        if keep { s.inbox.kept.push(x.id.clone()) }
+        if fresh { s.inbox.kept.retain { id => id != x.id } }
+        s.count_fresh(x, fresh)
+    }
+    let next = finished_slot(s, x.finished, x.id)
+    if next < slot || next > slot + 1 {
+        let _ = s.lists.finished.try_remove(slot)
+        let _ = try s.lists.finished.insert(if next > slot { next - 1 } else { next }, i)
+    }
+    s.sessions[i] = move x
+    blud.peek.tend(mut s, true)
+    let kind = if standing(s, i) is .Some(a) { a.0 } else { Kind.Earlier }
+    let t = item(s, i, kind, s.sessions[i].finished, s.panel() - lead(s), place == INSIDE, false)
+    t.place = place
+    s.replace_row(k, at, ring, move t)
+    let id = s.sessions[i].id.clone()
+    blud.tell.notice(mut s, id)
+    s.words_changed()
+    s.scene.told_of = true
+    true
+}
+
+priv fn bumped(n: u64, up: bool) -> u64 { if up { n + 1 } else { n.saturating_sub(1) } }
+
+priv fn count_on(mut all: Map<str, Counts>, key: str, fresh: bool) {
+    let c = all.get_cloned_str(key) ?? Counts {}
+    c.fresh = bumped(c.fresh, fresh)
+    if c == (Counts {}) { let _ = all.remove(key) } else { all.insert(key.clone(), c) }
+}
+
+priv fn blud.State.count_fresh(mut s: blud.State, x: blud.session.Session, fresh: bool) {
+    s.inbox.counts.fresh = bumped(s.inbox.counts.fresh, fresh)
+    if fresh {
+        count(mut s.inbox.places, x.project, 0, 1)
+    } else if s.inbox.places.find_index({ p => p.0 == x.project }) is .Some(k) {
+        s.inbox.places[k].2 -= 1
+        if s.inbox.places[k].1 == 0 && s.inbox.places[k].2 == 0 { let _ = s.inbox.places.try_remove(k) }
+    }
+    if !s.hand.on {
+        count_on(mut s.machines.counts, x.host, fresh)
+        count_on(mut s.machines.places, x.project, fresh)
+    }
 }
 
 priv fn tab_of(t: Tab, k: Kind) -> bool {
@@ -696,7 +851,8 @@ priv fn count(mut into: Vec<(str, u64, u64)>, project: str, needs: u64, fresh: u
         into[i].1 += needs
         into[i].2 += fresh
     } else {
-        into.push((project.clone(), needs, fresh))
+        let at = into.find_index({ p => p.0.cmp(project) is .Greater }) ?? into.len()
+        let _ = try into.insert(at, (project.clone(), needs, fresh))
     }
 }
 
@@ -1072,9 +1228,25 @@ pub fn blud.State.recount(mut s: blud.State) {
     if !s.hand.on { s.inbox.scroll.fit(most(s)) }
     let faces: Vec<(str, str, u64)> = []
     s.inbox.workers.clear()
+    s.inbox.sections.clear()
+    let rank: u64 = 0
+    s.inbox.valid_to = s.now + blud.clock.DAY - (s.now + s.offset) % blud.clock.DAY
+    if s.lists.wakes > 0 { s.inbox.valid_to = std.num.min(s.inbox.valid_to, s.lists.wakes) }
     for i in 0..s.inbox.items.len() {
         let t = s.inbox.items[i]
+        if t.place == REST_OF {
+            let n = s.inbox.sections.len()
+            if n > 0 && s.inbox.sections[n - 1].end == i { s.inbox.sections[n - 1].end += 1 }
+            else { s.inbox.sections.push(Section { first: i, end: i + 1, ring: rank }) }
+        }
+        if t.is_row() { rank += 1 }
         if t.kind is .Working { s.inbox.workers.insert(t.key.clone(), i) }
+        if t.kind is .Working | .Needs && t.at > 0 {
+            let passed = std.num.max(s.now - t.at, 0)
+            let unit: i64 = if passed < blud.clock.MINUTE { 1000 } else { blud.clock.MINUTE }
+            s.inbox.valid_to = std.num.min(s.inbox.valid_to, s.now + unit - passed % unit)
+        }
+        if t.kind is .New && t.state is .Seen && !s.inbox.kept.contains(t.key) { s.inbox.valid_to = 0 }
         if t.request == "" { continue }
         let had = s.inbox.faces.find_index { f => f.0 == t.key && f.1 == t.request && !t.buttons.is_empty() }
         faces.push((t.key.clone(), if t.buttons.is_empty() { "" } else { t.request.clone() }, if had is .Some(k) { s.inbox.faces[k].2 } else { s.scene.now }))
