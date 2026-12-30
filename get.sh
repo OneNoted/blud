@@ -178,15 +178,23 @@ main() {
     fi
 
     get "$files/latest.json" "$work/latest.json" || stop "github could not be reached"
-    name=$(sed -n 's/.*"file": *"\(blud-[^"]*-linux-x86_64\.tar\.gz\)".*/\1/p' "$work/latest.json" | head -n 1)
-    [ -n "$name" ] || stop "the newest version is still being built, try again in a few minutes"
-    version=${name#blud-}
-    version=${version%-linux-x86_64.tar.gz}
+    release=$(python3 - "$work/latest.json" <<'PYTHON'
+import json, re, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+version, linux = data["version"], data["linux"]
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or linux["file"] != f"blud-{version}-linux-x86_64.tar.gz" or not re.fullmatch("[0-9a-f]{64}", linux["sha256"]):
+    sys.exit("invalid Linux release")
+print(version, linux["sha256"])
+PYTHON
+    ) || stop "could not read the Linux release"
+    version=${release% *}
+    total=${release#* }
+    name=blud-$version-linux-x86_64.tar.gz
     had=$("$app/blud" --version 2>/dev/null | sed 's/^blud //' || true)
     if [ "$had" = "$version" ] && [ -z "${BLUD_AGAIN:-}" ]; then say "blud $version is already the newest"; return; fi
     [ -n "$quiet" ] || say "fetching blud $version"
     get "$files/$name" "$work/$name" || stop "the download broke off, try again"
-    total=$(grep -A 3 '"linux"' "$work/latest.json" | sed -n 's/.*"sha256": *"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1)
     [ "$(sha256sum "$work/$name" | cut -d' ' -f1)" = "$total" ] || stop "the download is damaged, nothing was changed"
     mkdir "$work/new"
     tar -xzf "$work/$name" -C "$work/new" --strip-components=1
