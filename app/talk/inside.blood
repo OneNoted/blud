@@ -1,0 +1,145 @@
+namespace blud.inside
+
+const MOST: u64 = 40
+const TAIL: u64 = 12
+const HEAD: u64 = 24
+const SPARE: u64 = 4
+const LINES: u64 = 3000
+const LONG: u64 = 400_000
+
+@derive(Copy, Eq)
+priv enum Keep { Head, Tail }
+
+priv struct Part { title: str, lang: str = "", text: str, keep: Keep = .Head, bad: bool = false }
+
+pub fn opens(r: blud.thread.Row) -> bool {
+    match r.what {
+        .Command(c) => !r.state.busy() || c.output.trim() != "" || c.note != ""
+        .Edit(e) => e.patch != "" || r.more
+        .Thought | .Tool(_) => true
+        .Search(s) => !s.hits.is_empty()
+        .Web(w) => !w.links.is_empty()
+        .Notice(n) if n.topic is .Wake => { let said = blud.telling.news(r.text, n.detail); said.line != "" || said.more != "" }
+        _ => false
+    }
+}
+
+pub fn page(r: blud.thread.Row, want: blud.prose.Want, turned: Vec<u64>, folder: str = "") -> Option<blud.prose.Page> {
+    if !opens(r) { return .None }
+    match r.what {
+        .Command(c) => .Some(parts([
+            Part { title: "command", lang: "sh", text: if c.note == "" && fits(r.text.trim(), want) { "" } else { r.text.trim() } }
+            Part { title: if r.failed() && c.code is .Some(n) { "output, exit $n" } else if r.failed() { "output, failed" } else { "output" }, lang: tongue(r.text, c.output), text: if c.output.trim() == "" { if r.state.busy() { "" } else { "no output" } } else { c.output.trim_end() }, keep: .Tail, bad: r.failed() }
+        ], want, turned))
+        .Edit(e) => .Some(if r.failed() || e.patch == "" { parts([Part { title: "failed", text: e.patch.clone(), bad: true }], want, turned) } else { blud.prose.diff(if folder == "" { e.patch.clone() } else { e.patch.replace("--- a/$folder/", "--- a/").replace("+++ b/$folder/", "+++ b/") }, blud.prose.Want { fold: false, breaks: false, ..want }) })
+        .Search(s) => .Some(blud.prose.layout(found(s), want))
+        .Web(w) => .Some(blud.prose.layout(online(w), want))
+        .Tool(k) => {
+            let (said, lang) = clear(k.input)
+            let (out, tongue) = clear(k.output)
+            let reads = blud.turn.kind_of(r) is .Read
+            let path = if reads { place(k.input) } else { "" }
+            .Some(parts([
+                Part { title: k.name.clone(), lang, text: if said == "" && out == "" { "no input" } else if path != "" && !r.failed() { "" } else { said } }
+                Part { title: if r.failed() { "failed" } else if path != "" { blud.plain.path(path, folder) } else { "result" }, lang: if path != "" && tongue == "" { tint.of_path(path) } else { tongue }, text: if path != "" { bare(out) } else { out }, bad: r.failed() }
+            ], want, turned))
+        }
+        .Notice(n) => {
+            let blud.telling.News { line, more, .. } = blud.telling.news(r.text, n.detail)
+            let lang = tongue(line, more)
+            if fits(line, want) && more != "" { line = "" }
+            .Some(parts([Part { title: "command", lang: "sh", text: line }, Part { title: if r.failed() { "output, failed" } else { "output" }, lang, text: more, keep: .Tail, bad: r.failed() }], want, turned))
+        }
+        _ => .None
+    }
+}
+
+priv fn fits(line: str, want: blud.prose.Want) -> bool { !line.contains("\n") && blud.type.cells(line, want.letters) + 14 <= want.columns }
+
+priv fn parts(all: Vec<Part>, want: blud.prose.Want, turned: Vec<u64>) -> blud.prose.Page {
+    let p = blud.prose.Page.new(want)
+    for n in 0..all.len() {
+        let a = all[n]
+        if a.text == "" { continue }
+        let text = if a.text.len() > LONG { a.text[a.text.floor_char_boundary(a.text.len() - LONG)..].clone() } else { a.text.clone() }
+        let lines = text.lines()
+        let shows = if a.keep is .Tail { TAIL } else { HEAD }
+        let cut = lines.len() > shows + SPARE
+        let open = cut && turned.contains(n)
+        let whole = !cut || open
+        let from = if a.keep is .Head { 0 } else if whole { lines.len().saturating_sub(LINES) } else { lines.len() - shows }
+        let to = if a.keep is .Tail { lines.len() } else if whole { std.num.min(lines.len(), LINES) } else { shows }
+        let word = if a.keep is .Tail { "earlier" } else { "more" }
+        let fold = if open { "fewer lines" } else { "${lines.len() - (to - from)} $word lines" }
+        if cut && a.keep is .Tail { p.flap(n, open, fold) }
+        p.part(a.title, a.lang, lines.slice(from, to), a.bad)
+        if cut && a.keep is .Head { p.flap(n, open, fold) }
+    }
+    p
+}
+
+priv fn clear(raw: str) -> (str, str) {
+    let said = raw.trim()
+    if said == "" || said == "{}" || said == "null" { return ("", "") }
+    if !said.starts_with("{") && !said.starts_with("[") { return (said, "") }
+    let pretty = try std.json.format_pretty(said)
+    if pretty is .Ok(p) { (p.clone(), "json") } else { (said, "") }
+}
+
+priv fn place(input: str) -> str {
+    let c = std.json.Cursor.new(input)
+    for key in ["file_path", "path", "filePath", "file"] { let found = c.str_or(key, "") ?? ""; if found != "" { return found } }
+    ""
+}
+
+/// The numbers in front of every line come from the file tools of https://code.claude.com/docs/en/tools-reference
+priv fn bare(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let at = l.find("\t") ?? l.find("\u{2192}") ?? return text.clone()
+        if at > 8 || l[..at].trim_view().is_empty() || !(std.bytes.of_str(l[..at].trim()).all { b => b >= '0' && b <= '9' }) { return text.clone() }
+        out.push(l[std.text.next_grapheme(l, at)..].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+const SHOWS: [str; 7] = ["cat", "head", "tail", "sed", "bat", "nl", "less"]
+
+pub fn tongue(line: str, output: str) -> str {
+    let said = output.trim_start_view()
+    if said.starts_with("diff --git ") || said.starts_with("--- a/") || said.starts_with("@@ -") { return "diff" }
+    if (said.starts_with("{") || said.starts_with("[{")) && output.trim_end_view().ends_with(if said.starts_with("{") { "}" } else { "]" }) { return "json" }
+    let flat = line.trim()
+    if flat.contains(";") || flat.contains("|") || flat.contains("&&") || flat.contains("\n") { return "" }
+    let words = std.text.split_whitespace(flat)
+    if words.len() < 2 || !SHOWS.any({ s => s == words[0] }) { return "" }
+    tint.of_path(words[words.len() - 1].replace("\"", "").replace("'", ""))
+}
+
+priv fn found(s: blud.thread.Search) -> str {
+    let out = ""
+    let last = ""
+    for n in 0..std.num.min(s.hits.len(), MOST) {
+        let h = s.hits[n]
+        let at = if h.line > 0 { "${h.path}:${h.line}" } else { h.path.clone() }
+        if h.path != last || h.line > 0 { out.push("- [${blud.telling.literal(at)}](<$at>)") } else { out.push("-") }
+        if h.text.trim() != "" { out.push("  ${blud.telling.literal(h.text.trim())}") }
+        out.push("\n")
+        last = h.path.clone()
+    }
+    if s.total > MOST { out.push("\nand ${s.total - MOST} more") }
+    out
+}
+
+priv fn online(w: blud.thread.Web) -> str {
+    let out = ""
+    for n in 0..std.num.min(w.links.len(), MOST) {
+        let l = w.links[n]
+        let title = if l.title.trim() == "" { l.url.clone() } else { l.title.trim() }
+        out.push(if l.url == "" { "- ${blud.telling.literal(title)}" } else { "- [${blud.telling.literal(title)}](<${l.url}>)" })
+        if l.text.trim() != "" { out.push("  \n  ${blud.telling.literal(blud.transcript.one_line(l.text))}") }
+        out.push("\n")
+    }
+    out
+}
+

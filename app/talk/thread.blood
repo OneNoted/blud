@@ -47,6 +47,7 @@ pub struct Command {
     pub output: str = ""
     pub code: Option<i64> = .None
     pub bad: bool = false
+    pub note: str = ""
 }
 
 @derive(Eq, Show)
@@ -175,6 +176,7 @@ pub struct Fault {
 pub struct Notice {
     pub topic: Topic = .System
     pub level: Level = .Info
+    pub end: State = .Completed
     pub detail: str = ""
     pub thread: str = ""
     pub turn: str = ""
@@ -253,12 +255,14 @@ pub struct Tally {
 }
 
 @derive(Copy, Eq, Show)
+pub enum Sort { One, Steps, Thoughts, News }
+
+@derive(Copy, Eq, Show)
 pub struct Line {
     pub from: u64
     pub to: u64
     pub rev: u64
-    pub steps: bool
-    pub thinks: bool
+    pub sort: Sort
     pub tally: Tally
     priv head: u64
 }
@@ -626,11 +630,28 @@ pub fn State.busy(s: State) -> bool { s is .Pending | .Running | .Waiting }
 
 pub fn State.over(s: State) -> bool { s is .Completed | .Failed | .Cancelled | .Interrupted }
 
-pub fn What.steps(w: What) -> bool { w is .Command(_) | .Edit(_) | .Search(_) | .Web(_) | .Tool(_) | .Thought }
+priv fn What.sort(w: What) -> Sort {
+    match w {
+        .Thought => .Thoughts
+        .Command(_) | .Edit(_) | .Search(_) | .Web(_) | .Tool(_) => .Steps
+        .Notice(n) if n.topic is .Wake && n.thread == "" => .News
+        _ => .One
+    }
+}
+
+pub fn What.steps(w: What) -> bool { !(w.sort() is .One) }
+
+pub fn Line.steps(l: Line) -> bool { !(l.sort is .One) }
+
+pub fn Line.thinks(l: Line) -> bool { l.sort is .Thoughts }
 
 pub fn Row.failed(r: Row) -> bool {
     if r.state is .Failed { return true }
-    if r.what is .Command(c) { c.bad || (c.code ?? 0) != 0 } else { false }
+    match r.what {
+        .Command(c) => c.bad || (c.code ?? 0) != 0
+        .Notice(n) => n.end is .Failed
+        _ => false
+    }
 }
 
 pub fn Line.count(l: Line) -> u64 { l.to - l.from }
@@ -1052,6 +1073,7 @@ priv fn read_command(c: std.json.Cursor, whole: bool, mut more: bool) -> Command
         output
         code
         bad: flag(c, "outputIndicatesFailure", false)?
+        note: word(c, "description")?.trim()
     }
 }
 
@@ -1275,7 +1297,13 @@ priv fn Row.fill_notice(mut r: Row, kind: str, c: std.json.Cursor) fails { std.j
             n.topic = .Wake
             r.text = word(c, "summary")?
             n.detail = word(c, "detail")?
-            if word(c, "outcome")? == "failed" { n.level = .Error }
+            n.end = match word(c, "outcome")? {
+                "failed" => .Failed
+                "cancelled" => .Cancelled
+                "updated" => .Idle
+                _ => .Completed
+            }
+            if n.end is .Failed { n.level = .Error }
             if object(c, "source")? is .Some(s) {
                 n.thread = word(s, "childThreadId")?
                 let each = items(s, "taskIds")?
@@ -2122,18 +2150,17 @@ priv fn untally(mut t: Tally, r: Row) {
 
 priv fn Thread.fold(mut t: Thread, pos: u64) {
     let at = t.shown[pos]
-    let steps = t.rows[at].what.steps()
-    let thinks = t.rows[at].what is .Thought
+    let sort = t.rows[at].what.sort()
     let rev = t.rows[at].rev
     let n = t.lines.len()
-    if steps && n > 0 && t.lines[n - 1].steps && t.lines[n - 1].thinks == thinks && t.rows[t.lines[n - 1].head].run == t.rows[at].run {
+    if !(sort is .One) && n > 0 && t.lines[n - 1].sort == sort && t.rows[t.lines[n - 1].head].run == t.rows[at].run {
         t.lines[n - 1].to = pos + 1
         t.lines[n - 1].rev = std.num.max(t.lines[n - 1].rev, rev)
         tally(mut t.lines[n - 1].tally, t.rows[at])
         t.spots[at].line = n - 1
         return
     }
-    let line = Line { from: pos, to: pos + 1, rev, steps, thinks, tally: Tally {}, head: at }
+    let line = Line { from: pos, to: pos + 1, rev, sort, tally: Tally {}, head: at }
     tally(mut line.tally, t.rows[at])
     t.lines.push(line)
     t.spots[at].line = n
@@ -2156,7 +2183,7 @@ priv fn Thread.refold(mut t: Thread, pos: u64) {
 }
 
 priv fn Thread.renumber(mut t: Thread, i: u64, same: Option<Line>, clock: u64) {
-    if !t.lines[i].steps { return }
+    if !t.lines[i].steps() { return }
     if same is .Some(old) {
         t.lines[i].rev = std.num.max(t.lines[i].rev, old.rev)
     } else if t.lines[i].rev < clock {
