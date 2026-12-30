@@ -95,22 +95,32 @@ priv fn exact(r: Ref,word: str) -> str {
     ""
 }
 
-priv fn lookup(mut s: blud.State,r: Ref,home: str,word: str) -> bool {
-    let i = s.issues.source(r.far) ?? return false
-    let scopes = s.issues.feeds[i].scopes.clone()
-    let found = false
+priv fn near(s: blud.State, m: blud.mention.Menu) -> Option<Ref> {
+    let scoped = if m.home == "new" { s.sheet.project.clone() } else { s.sessions[s.session(m.home)?].project.clone() }
+    .Some(Ref { far: s.far_by(scoped), project: blud.hosts.bare(scoped) })
+}
+
+priv fn hints(s: blud.State, m: blud.mention.Menu) -> Vec<blud.copy.Question> {
+    let r = near(s,m) ?? return []
+    if !readable(s,r.far) { return [] }
+    let all = blud.copy.ask(r.far, blud.commands.read("issues.list") { mut w =>
+        w.field_str("projectId",r.project)
+        w.field_str("state","all")
+        w.field_u64("limit",50)
+    })
+    let scopes: Vec<Ref> = if s.issues.source(r.far) is .Some(i) { s.issues.feeds[i].scopes.clone() } else { [] }
+    for row in rows(std.json.Cursor.new(blud.copy.body(s,all)),"scopes") { let a = ref_of(std.json.Cursor.new(row),r.far); if !scopes.contains(a) { scopes.push(a) } }
+    let out: Vec<blud.copy.Question> = []
     for a in scopes {
-        if a.project != r.project { continue }
-        let key = exact(a,word)
-        if key == "" || key.len() > 128 { continue }
-        let call = blud.commands.read("issues.summaries") { mut w =>
+        let key = exact(a,m.query)
+        if a.project != r.project || key == "" || key.len() > 128 { continue }
+        out.push(blud.copy.ask(a.far, blud.commands.read("issues.summaries") { mut w =>
             put(mut w,a)
             w.field_array("keys") { mut w => w.str(key) }
-        }
-        ask(mut s,Due { method: "summaries",ref: a.clone(),extra: word.clone(),screen: home.clone() },move call)
-        found = true
+        }))
     }
-    found
+    if out.is_empty() || blud.copy.known(s,all) { out.push(all) }
+    out
 }
 
 priv fn hit(e: Entry, word: str) -> bool {
@@ -124,46 +134,28 @@ priv fn option(e: Entry) -> blud.mention.Row {
 
 pub fn suggest(mut s: blud.State, home: str, word: str, t: blud.mention.Trigger, box: ui.Anchor, caret: ui.Rect) {
     if s.work.mention.menu is .Some(m) && m.home == home && m.kind is .Issue && m.query == word && m.from == t.from { return }
-    let scoped = if home == "new" { s.sheet.project.clone() } else { let i = s.session(home) ?? return; s.sessions[i].project.clone() }
-    let far = s.far_by(scoped)
-    let project = blud.hosts.bare(scoped)
-    if !s.up(far) || !s.host_at(far).may("orchestration:read") { return }
     let menu = blud.mention.Menu { home: home.clone(), kind: .Issue, from: t.from, to: t.to, query: word.clone(), box, caret }
-    for e in s.issues.list {
-        if e.ref.far == far && e.ref.project == project && hit(e,word) && blud.open.web(e.url) { menu.rows.push(option(e)) }
-    }
-    menu.known = !menu.rows.is_empty()
+    let r = near(s,menu) ?? return
+    if !s.up(r.far) || !readable(s,r.far) { return }
     if blud.keys.window(s) is .Box | .Away { s.keyboard.push(.Mention) }
     s.work.mention.menu = .Some(menu)
-    let r = Ref { far, project }
-    if !lookup(mut s,r,home,word) {
-        let call = blud.commands.read("issues.list") { mut w =>
-            w.field_str("projectId",r.project)
-            w.field_str("state","all")
-            w.field_u64("limit",50)
-        }
-        ask(mut s,Due { method: "suggest", ref: r, screen: home.clone() }, move call)
-    }
+    hinted(mut s)
+    blud.copy.tend(mut s)
 }
 
-priv fn suggested(mut s: blud.State, d: Due, body: str, failed: bool) {
-    if d.method == "suggest" && !failed {
-        let i = s.issues.source(d.ref.far) ?? { s.issues.feeds.push(Feed { far: d.ref.far.clone() }); s.issues.feeds.len()-1 }
-        for row in rows(std.json.Cursor.new(body),"scopes") {
-            let r = ref_of(std.json.Cursor.new(row),d.ref.far)
-            if !s.issues.feeds[i].scopes.contains(r) { s.issues.feeds[i].scopes.push(r) }
-        }
-    }
+priv fn hinted(mut s: blud.State) {
     let .Some(m) = s.work.mention.menu.clone() else { return }
-    if !(m.kind is .Issue) || m.home != d.screen || d.extra != "" && d.extra != m.query { return }
-    let c = std.json.Cursor.new(body)
-    let each = if d.method == "suggest" { sub(c,"entries") } else { c }
-    while (each.next_elem() ?? .None) is .Some(x) {
-        let e = entry(x,d.ref.far)
-        if !hit(e,m.query) || !blud.open.web(e.url) || m.rows.any({ r => r.put.contains(e.url) }) { continue }
-        m.rows.push(option(e))
+    if !(m.kind is .Issue) { return }
+    let r = near(s,m) ?? return
+    let all = [e.clone() for e in s.issues.list if e.ref.far == r.far && e.ref.project == r.project]
+    let asked = hints(s,m)
+    for q in asked {
+        let c = std.json.Cursor.new(blud.copy.body(s,q))
+        let each = if q.tag == "issues.list" { sub(c,"entries") } else { c }
+        while (each.next_elem() ?? .None) is .Some(x) { all.push(entry(x,r.far)) }
     }
-    if d.method == "suggest" && !failed && lookup(mut s,d.ref,m.home,m.query) { s.work.mention.menu = .Some(m); return }
-    m.known = true
-    if m.rows.is_empty() && !s.issues.pending.any({ q => q.method == "summaries" && q.screen == m.home && q.extra == m.query }) { s.work.mention.menu = .None } else { s.work.mention.menu = .Some(m) }
+    m.rows = []
+    for e in all { if hit(e,m.query) && blud.open.web(e.url) && !m.rows.any({ k => k.put.contains(e.url) }) { m.rows.push(option(e)) } }
+    m.known = !m.rows.is_empty() || !asked.any({ q => blud.copy.reads(s,q) })
+    s.work.mention.menu = if m.known && m.rows.is_empty() { .None } else { .Some(m) }
 }
