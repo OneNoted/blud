@@ -71,6 +71,7 @@ typedef struct LinuxPosts {
     uint64_t  quit_pending_ns;
 } LinuxPosts;
 
+uint64_t blood_ui_shown_ns(uint64_t previous, uint64_t beat, uint64_t gap, uint64_t now);
 uint64_t blood_ui_flow_open(void);
 bool     blood_ui_flow_close(uint64_t flow);
 void     blood_ui_flow_at_once(uint64_t flow, bool on);

@@ -1070,13 +1070,7 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
         if (!s->beat_ns || gap < s->beat_ns * 3 / 4) s->beat_ns = gap;
         else if (gap < s->beat_ns * 5 / 4) s->beat_ns = (s->beat_ns * 7 + gap) / 8;
     }
-    uint64_t beat = s->beat_ns;
-    if (beat && gap < beat * 4 && s->shown_ns) {
-        uint64_t steps = (gap + beat / 2) / beat;
-        uint64_t at = s->shown_ns + (steps ? steps : 1) * beat;
-        int64_t drift = (int64_t)now - (int64_t)at;
-        s->shown_ns = llabs(drift) > (int64_t)(2 * beat) ? now : at + drift / 4;
-    } else s->shown_ns = now;
+    s->shown_ns = blood_ui_shown_ns(s->shown_ns, s->beat_ns, gap, now);
     s->hushed++;
     s->stirred = s->stirred || s->awaited;
     s->awaited = false;
