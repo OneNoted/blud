@@ -134,7 +134,7 @@ final class Sheets {
             this.tall = tall;
             key = parts[0];
             name = parts[1];
-            mark = name.isEmpty() ? "" : "sheet-" + Figures.mark(name + " " + wide);
+            mark = name.isEmpty() ? "" : "sheet-" + Shares.mark(name + " " + wide);
             far = parts[2].startsWith("web ");
             address = far ? parts[2].substring(4) : parts[2];
             own = far ? "" : String.valueOf(Uri.parse(address).getAuthority());

@@ -81,7 +81,7 @@ final class Plates {
         j.html = parts[2];
         j.wide = wide;
         j.scale = scale;
-        j.mark = "plate-" + Figures.mark(wide + " " + scale + " " + j.html);
+        j.mark = "plate-" + Shares.mark(wide + " " + scale + " " + j.html);
         waits.removeIf(o -> o.key.equals(j.key));
         waits.add(j);
         next(on);

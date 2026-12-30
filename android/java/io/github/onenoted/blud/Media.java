@@ -52,7 +52,6 @@ final class Media {
     private static final Map<Long, String> kinds = new ConcurrentHashMap<>();
     private static Uri film;
     private static String[] asks;
-    static volatile File last;
 
     private static ThreadPoolExecutor pool(int most, BlockingQueue<Runnable> waits) {
         ThreadPoolExecutor made = new ThreadPoolExecutor(most, most, 20, TimeUnit.SECONDS, waits);
@@ -347,7 +346,6 @@ final class Media {
                     else if (url.isEmpty()) throw new IOException("not here");
                     else Figures.load(url, !parts[2].startsWith("web:"), false, here, "", began, null);
                 }
-                if (big) last = here;
                 pixels(ImageDecoder.createSource(here), parts[1], big, w, h);
             } catch (OutOfMemoryError full) {
                 Report.add("no memory for a picture, " + w + " by " + h);
@@ -452,9 +450,10 @@ final class Media {
         on.runOnUiThread(() -> Shell.offer(on, send));
     }
 
-    static void share(MainActivity on) {
-        File from = last;
-        if (from == null) return;
+    static void share(MainActivity on, String asked) {
+        String[] parts = asked.split("\n", 2);
+        if (parts.length != 2) return;
+        File from = Shares.picture(Attic.room(on), parts[0], parts[1]);
         hands.execute(() -> {
             try {
                 File to = Shares.fresh(Attic.room(on), "picture.png");

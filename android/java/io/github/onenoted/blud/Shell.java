@@ -144,7 +144,7 @@ final class Shell {
             case SHEET_SHUT: ui(on -> Sheets.shut(text(data))); break;
             case WEB_AT: ui(on -> Web.place(text(data))); break;
             case WEB_SHUT: ui(Web::shut); break;
-            case SHARE_PICTURE: ui(Media::share); break;
+            case SHARE_PICTURE: ui(on -> Media.share(on, text(data))); break;
             case WEB_POST: ui(on -> Web.post(text(data))); break;
             case GIVE_PAGE: ui(on -> Media.give(on, (int)n, text(data))); break;
             case KEEP: Media.keep(home, text(data)); break;
