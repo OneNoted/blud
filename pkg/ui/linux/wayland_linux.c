@@ -800,6 +800,7 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     xdg_surface_ack_configure(xs, ser);
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
     s->configured = true;
+    s->stirred = true;
     atomic_store_explicit(&s->suspended, s->pending_suspended, memory_order_release);
     if (s->pending_w > 0 && s->pending_h > 0) {
         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
@@ -1028,7 +1029,7 @@ UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, int timeout) {
         int n = wl_display_dispatch_pending(s->wl_dpy);
         if (n < 0) return false;
         s->heard += (uint32_t)n;
-        if (++spins > 32) return true;
+        if (n > 0 || ++spins > 32) return true;
     }
     short wl_events = POLLIN;
     if (wl_display_flush(s->wl_dpy) < 0) {
@@ -1069,13 +1070,7 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
         if (!s->beat_ns || gap < s->beat_ns * 3 / 4) s->beat_ns = gap;
         else if (gap < s->beat_ns * 5 / 4) s->beat_ns = (s->beat_ns * 7 + gap) / 8;
     }
-    uint64_t beat = s->beat_ns;
-    if (beat && gap < beat * 4 && s->shown_ns) {
-        uint64_t steps = (gap + beat / 2) / beat;
-        uint64_t at = s->shown_ns + (steps ? steps : 1) * beat;
-        int64_t drift = (int64_t)now - (int64_t)at;
-        s->shown_ns = llabs(drift) > (int64_t)beat ? now : at + drift / 16;
-    } else s->shown_ns = now;
+    s->shown_ns = blood_ui_shown_ns(s->shown_ns, s->beat_ns, gap, now);
     s->hushed++;
     s->stirred = s->stirred || s->awaited;
     s->awaited = false;
@@ -1099,6 +1094,7 @@ static void probe_done(void *d, struct wl_callback *cb, uint32_t t) {
     LinuxShell *s = d;
     wl_callback_destroy(cb);
     if (s->probe_cb == cb) s->probe_cb = NULL;
+    if (s->unseen) s->stirred = true;
     s->unseen = false;
 }
 static const struct wl_callback_listener probe_l = { .done = probe_done };

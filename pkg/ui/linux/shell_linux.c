@@ -876,6 +876,28 @@ static bool can_repeat(const LinuxShell *s) {
         !s->unseen && !s->suspended && !s->wl_scale_pending && ui_gpu_moves(s->gpu);
 }
 
+static uint64_t thread_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
+}
+
+static void weigh_repeat(LinuxShell *s, uint64_t now, uint64_t cost) {
+    s->repeat_cost += cost;
+    s->repeats++;
+    if (now - s->weighed_ns >= 1000000000ull) {
+        if (s->repeats >= 8 && s->beat_ns) {
+            uint64_t mean = s->repeat_cost / s->repeats;
+            if (s->skipped < 3 && mean * 100 >= 20 * (s->skipped + 1) * s->beat_ns) s->skipped++;
+            else if (s->skipped && mean * 100 < 12 * s->skipped * s->beat_ns) s->skipped--;
+        }
+        s->weighed_ns = now;
+        s->repeats = 0;
+        s->repeat_cost = 0;
+    }
+    s->skip = s->skipped;
+}
+
 static void repeat_frame(LinuxShell *s, uint64_t now) {
     bool wl = s->kind == UI_SURFACE_WAYLAND;
     if (wl) {
@@ -888,17 +910,16 @@ static void repeat_frame(LinuxShell *s, uint64_t now) {
         }
     }
     uint64_t at = wl ? frame_time(s, now) : now;
+    uint64_t began = wl ? thread_ns() : 0;
     if (!ui_gpu_repeat(s->gpu, at)) {
         s->repeat = false;
         if (wl) wayland_drop_frame(s);
         ui_linux_request_repaint(s);
         return;
     }
-    if (wl) {
-        uint64_t cost = mono_ns() - now;
-        s->repeat_cost = (s->repeat_cost * 31 + cost) / 32;
-        if (s->beat_ns) s->skip = (uint32_t)fmin(3, s->repeat_cost * 10 / s->beat_ns);
-    } else s->repeat_at = now + calm_pace(s);
+    s->repeated = true;
+    if (wl) weigh_repeat(s, now, thread_ns() - began);
+    else s->repeat_at = now + calm_pace(s);
 }
 
 static uint64_t poll_once(LinuxShell *s, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
@@ -958,6 +979,10 @@ static uint64_t poll_once(LinuxShell *s, uint64_t wait_ms, HostEvent *ev_buf, ui
         }
     }
     now = mono_ns();
+    if (s->awaited && !between_frames(s, now)) {
+        s->awaited = false;
+        s->stirred = true;
+    }
     if (s->rep_active && inbox_empty && now >= s->rep_next_ns) {
         if (s->rep_rate <= 0) {
             s->rep_active = false;
@@ -996,7 +1021,7 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
         uint64_t now = mono_ns();
         n = poll_once(s, until > now ? (until - now + 999999uLL) / 1000000uLL : 0u, ev_buf, ev_cap);
         now = mono_ns();
-        if (n || s->dead || s->stirred || s->heard != s->hushed || now >= until || ui_shell_core_is_closing(&s->core)) return n;
+        if (n || s->dead || s->stirred || (!s->repeat && s->heard != s->hushed) || now >= until || ui_shell_core_is_closing(&s->core)) return n;
         if (can_repeat(s) && now >= s->repeat_at) repeat_frame(s, now);
         else if (s->kind != UI_SURFACE_WAYLAND && !s->repeat) return n;
     }
@@ -1013,7 +1038,7 @@ uint64_t blood_ui_present_frame(
 ) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0;
-    s->repeat = false;
+    s->repeat = s->repeated = false;
     s->skip = 0;
     if (s->shoots[0]) {
         uint64_t frame_ns = s->kind == UI_SURFACE_WAYLAND ? frame_time(s, mono_ns()) : mono_ns();
@@ -1257,7 +1282,7 @@ uint64_t blood_ui_log(const uint8_t *path, uint64_t len) {
 uint64_t blood_ui_frame_busy(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0uLL;
-    s->awaited = between_frames(s, mono_ns());
+    s->awaited = !s->repeated && between_frames(s, mono_ns());
     return s->awaited ? 1uLL : 0uLL;
 }
 

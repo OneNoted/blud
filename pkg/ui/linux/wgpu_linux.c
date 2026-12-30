@@ -39,12 +39,23 @@ UI_LINUX_DEP_LIB("wgpu_native");
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define MAX_IMAGE_INSTS 1024u
 #define MAX_IMAGES      256u
+#define IMAGE_SLOTS     (MAX_IMAGES + UI_MAX_EXTERNAL)
+#define CELL_PX         32u
+#define SHEET_ROWS      16u
+#define SHEET_WIDTH     (64u * CELL_PX)
+#define SHEET_HEIGHT    (SHEET_ROWS * CELL_PX)
 
 typedef struct {
     WGPUTexture     tex;
     WGPUTextureView view;
     WGPUBindGroup   group;
+    uint32_t        x, y, w, h;
 } Image;
+
+typedef struct {
+    Image next;
+    bool changed;
+} ImageChange;
 
 typedef struct {
     atomic_uint refs;
@@ -115,7 +126,11 @@ struct UiGpu {
     WGPUSampler         nearest;
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
-    Image               images[MAX_IMAGES];
+    Image               images[IMAGE_SLOTS], sheet;
+    ImageChange         changes[IMAGE_SLOTS];
+    bool                images_changed;
+    uint64_t            occupied[SHEET_ROWS];
+    WGPUBuffer          regions;
     WGPUTexture         target_tex;
     WGPUTextureView     target_view;
     WGPUBuffer          readback_buf;
@@ -313,6 +328,27 @@ static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
     return wgpuDeviceCreateBuffer(g->device, &bd);
 }
 
+static uint32_t image_index(uint32_t id) {
+    uint32_t slot = id & ~UI_IMAGE_EXTERNAL;
+    if ((id & UI_IMAGE_EXTERNAL) && slot && slot <= UI_MAX_EXTERNAL) return MAX_IMAGES + slot - 1;
+    return id && id <= MAX_IMAGES ? id - 1 : UINT32_MAX;
+}
+
+static uint32_t draw_image_group(UiGpu *g, WGPURenderPassEncoder rp, const ImageInst *images, uint32_t i, uint32_t end) {
+    uint32_t slot = image_index(images[i].image);
+    if (slot == UINT32_MAX || !g->images[slot].group) return i + 1;
+    WGPUBindGroup group = g->images[slot].group;
+    uint32_t j = i + 1;
+    while (j < end) {
+        uint32_t next = image_index(images[j].image);
+        if (next == UINT32_MAX || g->images[next].group != group) break;
+        j++;
+    }
+    wgpuRenderPassEncoderSetBindGroup(rp, 1, group, 0, NULL);
+    wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
+    return j;
+}
+
 #include "pictures_linux.inc"
 
 static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
@@ -491,13 +527,14 @@ static bool make_pipelines(UiGpu *g) {
     fd.entryCount = 8; fd.entries = fe;
     g->frame_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &fd);
 
-    WGPUBindGroupLayoutEntry ie[2];
+    WGPUBindGroupLayoutEntry ie[3];
     memset(ie, 0, sizeof(ie));
     ie[0].binding = 0; ie[0].visibility = WGPUShaderStage_Fragment;
     ie[0].texture.sampleType = WGPUTextureSampleType_Float; ie[0].texture.viewDimension = WGPUTextureViewDimension_2D;
     ie[1].binding = 1; ie[1].visibility = WGPUShaderStage_Fragment; ie[1].sampler.type = WGPUSamplerBindingType_Filtering;
+    ie[2].binding = 2; ie[2].visibility = WGPUShaderStage_Fragment; ie[2].buffer.type = WGPUBufferBindingType_Uniform;
     WGPUBindGroupLayoutDescriptor id = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    id.entryCount = 2; id.entries = ie;
+    id.entryCount = 3; id.entries = ie;
     g->image_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &id);
     if (!g->frame_bgl || !g->image_bgl) return false;
 
@@ -616,7 +653,8 @@ static bool make_resources(UiGpu *g) {
     g->glyph_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_GLYPHS * sizeof(GlyphInst));
     g->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_CLIPS * sizeof(ClipRect));
     g->image_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_IMAGE_INSTS * sizeof(ImageInst));
-    if (!g->uni_buf || !g->quad_buf || !g->glyph_buf || !g->clip_buf || !g->image_buf) return false;
+    g->regions = make_buffer(g, WGPUBufferUsage_Uniform, MAX_IMAGES * sizeof(blood_f32x4));
+    if (!g->uni_buf || !g->quad_buf || !g->glyph_buf || !g->clip_buf || !g->image_buf || !g->regions) return false;
 
     WGPUTextureDescriptor ad = WGPU_TEXTURE_DESCRIPTOR_INIT;
     ad.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
@@ -828,42 +866,59 @@ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t
     return ok;
 }
 
-static void drop_image(Image *im) {
-    if (im->group) wgpuBindGroupRelease(im->group);
-    if (im->view) wgpuTextureViewRelease(im->view);
-    if (im->tex) wgpuTextureRelease(im->tex);
-    memset(im, 0, sizeof(*im));
+static uint32_t cells(uint32_t n) { return (n + 2u + CELL_PX - 1u) / CELL_PX; }
+
+static uint64_t columns(uint32_t w) { return UINT64_MAX >> (64u - cells(w)); }
+
+static void drop_image(UiGpu *g, Image *im) {
+    if (im->w) {
+        uint64_t mask = columns(im->w) << (im->x / CELL_PX);
+        for (uint32_t i = 0; i < cells(im->h); i++) g->occupied[im->y / CELL_PX + i] &= ~mask;
+    } else {
+        if (im->group) wgpuBindGroupRelease(im->group);
+        if (im->view) wgpuTextureViewRelease(im->view);
+        if (im->tex) wgpuTextureRelease(im->tex);
+    }
+    *im = (Image){0};
 }
 
-static uint32_t image_index(uint32_t id) {
-    uint32_t slot = id & ~UI_IMAGE_EXTERNAL;
-    if ((id & UI_IMAGE_EXTERNAL) && slot && slot <= UI_MAX_EXTERNAL) return MAX_IMAGES + slot - 1;
-    return id && id <= MAX_IMAGES ? id - 1 : UINT32_MAX;
-}
-
-static bool fill_texture(UiGpu *g, WGPUTexture tex, const uint8_t *rgba, uint32_t w, uint32_t h) {
+static bool fill_texture(UiGpu *g, const Image *im, const uint8_t *rgba, uint32_t w, uint32_t h) {
     size_t row = (size_t)w * 4u;
-    uint32_t bpr = copy_row_bytes(w), step = copy_rows(g, bpr, h);
+    uint32_t border = im->w ? 1u : 0u;
+    uint32_t width = w + border * 2u, height = h + border * 2u;
+    uint32_t bpr = copy_row_bytes(width), step = copy_rows(g, bpr, height);
     if (step == 0u) return false;
     WGPUCommandEncoder enc = create_encoder_checked(g);
     if (!enc) return false;
     bool failed = false;
     push_scopes(g);
-    for (uint32_t y = 0, rows; !failed && y < h; y += rows) {
-        rows = h - y < step ? h - y : step;
+    for (uint32_t y = 0, rows; !failed && y < height; y += rows) {
+        rows = height - y < step ? height - y : step;
         uint8_t *mapped;
         WGPUBuffer staging = make_staging(g, (uint64_t)bpr * rows, &mapped);
         if (!staging) { failed = true; break; }
-        for (uint32_t r = 0; r < rows; r++) memcpy(mapped + (size_t)r * bpr, rgba + (size_t)(y + r) * row, row);
+        for (uint32_t r = 0; r < rows; r++) {
+            uint32_t src_y = y + r;
+            if (border && src_y) src_y--;
+            if (src_y >= h) src_y = h - 1;
+            const uint8_t *src = rgba + (size_t)src_y * row;
+            uint8_t *dst = mapped + (size_t)r * bpr;
+            memcpy(dst + border * 4, src, row);
+            if (border) {
+                memcpy(dst, src, 4);
+                memcpy(dst + row + 4, src + row - 4, 4);
+            }
+        }
         wgpuBufferUnmap(staging);
         WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
         src.buffer = staging;
         src.layout.bytesPerRow = bpr;
         src.layout.rowsPerImage = rows;
         WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-        dst.texture = tex;
-        dst.origin.y = y;
-        WGPUExtent3D ext = { w, rows, 1 };
+        dst.texture = im->w ? g->sheet.tex : im->tex;
+        dst.origin.x = im->x;
+        dst.origin.y = im->y + y;
+        WGPUExtent3D ext = { width, rows, 1 };
         wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &ext);
         wgpuBufferRelease(staging);
     }
@@ -876,20 +931,7 @@ static bool fill_texture(UiGpu *g, WGPUTexture tex, const uint8_t *rgba, uint32_
     return ok;
 }
 
-uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
-    if (!g || !g->device || is_device_lost(g) || !rgba || w == 0 || h == 0 || w > g->max_dim || h > g->max_dim) return 0;
-    if ((uint64_t)w * (uint64_t)h * 4u > len) return 0;
-    uint32_t slot;
-    if (image == 0) {
-        slot = MAX_IMAGES;
-        for (uint32_t i = 0; i < MAX_IMAGES; i++) {
-            if (!g->images[i].tex) { slot = i; break; }
-        }
-        if (slot == MAX_IMAGES) return 0;
-    } else {
-        slot = image_index(image);
-        if (slot == UINT32_MAX) return 0;
-    }
+static Image make_image(UiGpu *g, uint32_t w, uint32_t h) {
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     td.size = (WGPUExtent3D){ w, h, 1 };
@@ -898,17 +940,79 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     push_scopes(g);
     Image im = { .tex = wgpuDeviceCreateTexture(g->device, &td) };
     im.view = im.tex ? wgpuTextureCreateView(im.tex, NULL) : NULL;
-    WGPUBindGroupEntry be[2];
+    WGPUBindGroupEntry be[3];
     memset(be, 0, sizeof(be));
     be[0].binding = 0; be[0].textureView = im.view;
     be[1].binding = 1; be[1].sampler = g->linear;
+    be[2].binding = 2; be[2].buffer = g->regions; be[2].size = MAX_IMAGES * sizeof(blood_f32x4);
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
+    bgd.layout = g->image_bgl; bgd.entryCount = 3; bgd.entries = be;
     im.group = im.view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
     pop_scopes(g, &failed);
-    if (failed || !im.group || !fill_texture(g, im.tex, rgba, w, h)) { drop_image(&im); return 0; }
-    drop_image(&g->images[slot]);
-    g->images[slot] = im;
+    if (failed || !im.group) drop_image(g, &im);
+    return im;
+}
+
+static Image on_sheet(UiGpu *g, uint32_t w, uint32_t h) {
+    if (g->max_dim < SHEET_WIDTH || w > SHEET_WIDTH - 2 || h > SHEET_HEIGHT - 2 || w * h > SHEET_WIDTH * SHEET_HEIGHT / 4u) return (Image){0};
+    if (!g->sheet.tex) g->sheet = make_image(g, SHEET_WIDTH, SHEET_HEIGHT);
+    if (!g->sheet.tex) return (Image){0};
+    uint64_t mask = columns(w);
+    uint32_t rows = cells(h);
+    for (uint32_t y = 0; y + rows <= SHEET_ROWS; y++) {
+        uint64_t used = 0;
+        for (uint32_t i = 0; i < rows; i++) used |= g->occupied[y + i];
+        for (uint32_t x = 0; x + cells(w) <= 64u; x++) {
+            if (used & (mask << x)) continue;
+            for (uint32_t i = 0; i < rows; i++) g->occupied[y + i] |= mask << x;
+            return (Image){ .group = g->sheet.group, .x = x * CELL_PX, .y = y * CELL_PX, .w = w, .h = h };
+        }
+    }
+    return (Image){0};
+}
+
+static void change_image(UiGpu *g, uint32_t slot, Image next) {
+    ImageChange *c = &g->changes[slot];
+    if (c->changed) drop_image(g, &c->next);
+    *c = (ImageChange){ .next = next, .changed = true };
+    g->images_changed = true;
+}
+
+static void show_images(UiGpu *g) {
+    if (!g->images_changed) return;
+    for (uint32_t i = 0; i < IMAGE_SLOTS; i++) {
+        ImageChange *c = &g->changes[i];
+        if (!c->changed) continue;
+        drop_image(g, &g->images[i]);
+        Image im = g->images[i] = c->next;
+        *c = (ImageChange){0};
+        if (i < MAX_IMAGES && im.group) {
+            blood_f32x4 region = { im.x + 1, im.y + 1, im.w, im.h };
+            wgpuQueueWriteBuffer(g->queue, g->regions, i * sizeof(region), &region, sizeof(region));
+        }
+    }
+    g->images_changed = false;
+}
+
+uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
+    if (!g || !g->device || is_device_lost(g) || !rgba || w == 0 || h == 0 || w > g->max_dim || h > g->max_dim) return 0;
+    if ((uint64_t)w * (uint64_t)h * 4u > len) return 0;
+    uint32_t slot;
+    if (image == 0) {
+        slot = MAX_IMAGES;
+        for (uint32_t i = 0; i < MAX_IMAGES; i++) {
+            Image *im = g->changes[i].changed ? &g->changes[i].next : &g->images[i];
+            if (!im->group) { slot = i; break; }
+        }
+        if (slot == MAX_IMAGES) return 0;
+    } else {
+        slot = image_index(image);
+        if (slot == UINT32_MAX) return 0;
+    }
+    Image im = slot < MAX_IMAGES ? on_sheet(g, w, h) : (Image){0};
+    if (!im.group) im = make_image(g, w, h);
+    if (!im.group || !fill_texture(g, &im, rgba, w, h)) { drop_image(g, &im); return 0; }
+    change_image(g, slot, im);
     return image ? image : slot + 1;
 }
 
@@ -919,29 +1023,25 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
         return;
     }
     uint32_t slot = image_index(image);
-    if (g && slot != UINT32_MAX) drop_image(&g->images[slot]);
+    if (g && slot != UINT32_MAX) change_image(g, slot, (Image){0});
 }
 
 static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
     if (count == 0) return;
     uint32_t i = first, end = first + count;
     PictureState st = { 0 };
+    bool bound = false;
     while (i < end) {
         uint32_t img = g->imgs[i].image;
         if (img & UI_IMAGE_PICTURE) {
             draw_picture(g, rp, &g->imgs[i++], &st);
+            bound = false;
             continue;
         }
         pictures_done(g, rp, &st);
-        wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
-        uint32_t j = i + 1;
-        while (j < end && g->imgs[j].image == img) j++;
-        uint32_t slot = image_index(img);
-        if (slot != UINT32_MAX && g->images[slot].group) {
-            wgpuRenderPassEncoderSetBindGroup(rp, 1, g->images[slot].group, 0, NULL);
-            wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
-        }
-        i = j;
+        if (!bound) wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
+        bound = true;
+        i = draw_image_group(g, rp, g->imgs, i, end);
     }
     pictures_done(g, rp, &st);
 }
@@ -1050,14 +1150,15 @@ static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
 
 static float frame_clock(uint64_t ns) { return (float)(ns % 6000000000ull) * 1e-9f; }
 
-static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads) {
+static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads, bool repeat) {
     WGPUTexture frame_tex = NULL;
     bool failed = false;
-    push_scopes(g);
+    bool poll = g->headless || t0 - g->polled_ns >= 250000000ull;
+    if (!repeat || poll) push_scopes(g);
     WGPUTextureView view = acquire(g, &frame_tex);
     WGPUCommandEncoder enc = view && !is_device_lost(g) ? wgpuDeviceCreateCommandEncoder(g->device, NULL) : NULL;
     if (!enc) {
-        pop_scopes(g, &failed);
+        if (!repeat || poll) pop_scopes(g, &failed);
         release_unpresented_frame(g, view, frame_tex);
         if (view || failed) mark_device_lost(g);
         else probe_device_lost(g);
@@ -1080,7 +1181,7 @@ static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads) {
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     if (!rp) {
         wgpuCommandEncoderRelease(enc);
-        pop_scopes(g, &failed);
+        if (!repeat || poll) pop_scopes(g, &failed);
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1092,7 +1193,7 @@ static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads) {
     wgpuRenderPassEncoderRelease(rp);
     WGPUCommandBuffer cb = is_device_lost(g) ? NULL : wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
-    pop_scopes(g, &failed);
+    if (!repeat || poll) pop_scopes(g, &failed);
     if (!cb || failed || is_device_lost(g)) {
         if (cb) wgpuCommandBufferRelease(cb);
         release_unpresented_frame(g, view, frame_tex);
@@ -1118,7 +1219,7 @@ static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads) {
         }
     }
     uint64_t t1 = now_ns();
-    if (!is_device_lost(g) && (g->headless || t1 - g->polled_ns >= 250000000ull)) {
+    if (poll && !is_device_lost(g)) {
         wgpuDevicePoll(g->device, g->headless, NULL);
         g->polled_ns = t1;
     }
@@ -1131,7 +1232,7 @@ bool ui_gpu_repeat(UiGpu *g, uint64_t frame_ns) {
     if (!ui_gpu_moves(g) || is_device_lost(g) || !configure_targets(g)) return false;
     float clock = frame_clock(frame_ns);
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, offsetof(FrameUniforms, clock), &clock, sizeof(clock));
-    return submit_frame(g, now_ns(), 0) != 0;
+    return submit_frame(g, now_ns(), 0, true) != 0;
 }
 
 uint64_t ui_gpu_render_scene(
@@ -1146,6 +1247,7 @@ uint64_t ui_gpu_render_scene(
     if (!g->device || is_device_lost(g) || !configure_targets(g)) return 0;
     reserve_frame(g, quads ? quad_count : 0u);
     if (is_device_lost(g)) return 0;
+    show_images(g);
     bool fresh = ui_text_begin_frame(g->text);
 
     DrawLayer *base = &g->base, *over = &g->overlay;
@@ -1241,7 +1343,7 @@ uint64_t ui_gpu_render_scene(
         mark_device_lost(g);
         return 0;
     }
-    uint64_t us = submit_frame(g, t0, same_quads ? 0u : qn);
+    uint64_t us = submit_frame(g, t0, same_quads ? 0u : qn, false);
     if (us) {
         g->prev_clip_count = cn;
         g->text_key = text_key;
@@ -1656,7 +1758,12 @@ void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
     if (g->device && !is_device_lost(g)) wgpuDevicePoll(g->device, true, NULL);
     if (g->surface && g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
-    for (uint32_t i = 0; i < MAX_IMAGES; i++) drop_image(&g->images[i]);
+    for (uint32_t i = 0; i < IMAGE_SLOTS; i++) {
+        drop_image(g, &g->images[i]);
+        drop_image(g, &g->changes[i].next);
+    }
+    drop_image(g, &g->sheet);
+    if (g->regions) wgpuBufferRelease(g->regions);
 #if UI_LINUX_MEASURE_DIRECT_HB
     ui_measure_forget_text(g->text);
 #endif

@@ -49,7 +49,9 @@ typedef struct VtFrame {
 } VtFrame;
 
 typedef struct VtPlane {
-    uint32_t height, pending_y0, pending_y1;
+    uint32_t height, count, capacity;
+    VkBufferImageCopy *regions;
+    BloodAndroidTextAtlas *source;
     bool atlas_initialized;
     VkImage atlas_img;
     VkDeviceMemory atlas_mem;
@@ -445,8 +447,6 @@ BLOOD_VK_INTERNAL BloodVkText *blood_vk_text_create(
     vt->vk = *vk;
     vt->dim = dim;
     vt->mask.height = blood_android_text_atlas_height(dim);
-    vt->mask.pending_y0 = vt->mask.height;
-    vt->mask.pending_y1 = 0u;
 
     vt->measure_scale = vk->encoded ? scale : 1.0f;
     vt->text = blood_android_text_create_for_target(vm, vk->encoded);
@@ -478,6 +478,8 @@ fail:
 BLOOD_VK_INTERNAL void blood_vk_text_destroy(BloodVkText *vt, bool safe_to_destroy_gpu) {
     if (vt == NULL) return;
 
+    free(vt->mask.regions);
+    free(vt->color.regions);
     blood_android_text_atlas_destroy(vt->atlas);
     vt->atlas = NULL;
     blood_android_text_destroy(vt->text);
@@ -513,29 +515,50 @@ BLOOD_VK_INTERNAL void blood_vk_text_set_scale(BloodVkText *vt, float scale) {
 
 static bool vt_stage(BloodVkText *vt, VtPlane *p, BloodAndroidTextAtlas *atlas,
                      uint32_t stride, uint32_t frame_idx, bool *lost) {
-    uint32_t dy0 = 0u, dy1 = 0u;
-    if (blood_android_text_atlas_take_dirty(atlas, &dy0, &dy1)) {
-        if (dy0 < p->pending_y0) p->pending_y0 = dy0;
-        if (dy1 > p->pending_y1) p->pending_y1 = dy1;
+    p->source = atlas;
+    p->count = 0;
+    uint32_t y, end;
+    const BloodAndroidTextSpan *rows = blood_android_text_atlas_dirty(atlas, &y, &end);
+    const BloodAndroidTextSpan first = {0, 1};
+    if (!rows) {
+        if (p->atlas_initialized) return true;
+        rows = &first;
+        end = 1u;
     }
-    if (p->pending_y1 > p->height) p->pending_y1 = p->height;
-
-    bool need_upload = p->pending_y1 > p->pending_y0;
-    if (!p->atlas_initialized && !need_upload) return false;
-
-    const uint8_t *pixels = NULL;
-    size_t row_bytes = (size_t)vt->dim * stride;
-    size_t upload_bytes = 0u;
-    if (need_upload) {
-        pixels = blood_android_text_atlas_pixels(atlas, NULL);
-        if (pixels == NULL) return false;
-        upload_bytes = (size_t)(p->pending_y1 - p->pending_y0) * row_bytes;
-        if (!vt_ensure_buf(
-                &vt->vk, &p->staging[frame_idx], upload_bytes, BLOOD_VK_TEXT_INITIAL_STAGING,
-                row_bytes * p->height, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, lost)) {
-            return false;
+    size_t bytes = 0;
+    while (y < end) {
+        uint32_t top = y;
+        BloodAndroidTextSpan span = rows[y++];
+        if (!span.right) continue;
+        while (y < end && rows[y].left == span.left && rows[y].right == span.right) y++;
+        if (p->count == p->capacity) {
+            uint32_t cap = p->capacity ? 2u * p->capacity : 16u;
+            VkBufferImageCopy *regions = realloc(p->regions, cap * sizeof(*regions));
+            if (!regions) return false;
+            p->capacity = cap;
+            p->regions = regions;
         }
-        memcpy(p->staging[frame_idx].mapped, pixels + (size_t)p->pending_y0 * row_bytes, upload_bytes);
+        bytes = (bytes + 3u) & ~(size_t)3u;
+        uint32_t width = span.right - span.left;
+        p->regions[p->count++] = (VkBufferImageCopy){
+            .bufferOffset = bytes,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+            .imageOffset = { span.left, (int32_t)top, 0 }, .imageExtent = { width, y - top, 1u },
+        };
+        bytes += (size_t)width * stride * (y - top);
+    }
+
+    VtMappedBuf *staging = &p->staging[frame_idx];
+    if (!vt_ensure_buf(&vt->vk, staging, bytes, BLOOD_VK_TEXT_INITIAL_STAGING,
+                       ((size_t)vt->dim * stride + 3u) * p->height, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, lost)) return false;
+    const uint8_t *pixels = blood_android_text_atlas_pixels(atlas, NULL);
+    for (uint32_t i = 0; i < p->count; i++) {
+        const VkBufferImageCopy *r = &p->regions[i];
+        size_t row = ((size_t)r->imageOffset.y * vt->dim + r->imageOffset.x) * stride;
+        size_t width = (size_t)r->imageExtent.width * stride;
+        uint8_t *dst = (uint8_t *)staging->mapped + r->bufferOffset;
+        for (uint32_t j = 0; j < r->imageExtent.height; j++, row += vt->dim * stride, dst += width)
+            memcpy(dst, pixels + row, width);
     }
     return true;
 }
@@ -586,7 +609,6 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
     if (color) {
         if (!vt->mixed_set) {
             vt->color.height = height;
-            vt->color.pending_y0 = height;
             if (!vt_create_atlas_gpu(vt, &vt->color, VK_FORMAT_R8G8B8A8_UNORM, &out->device_lost)
                 || !vt_allocate_set(vt, vt->color.atlas_view, &vt->mixed_set, &out->device_lost)) {
                 vt_destroy_plane(&vt->vk, &vt->color);
@@ -606,12 +628,7 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
         return false;
     }
 
-    out->has_upload = vt->mask.pending_y1 > vt->mask.pending_y0 ||
-                      (vt->color_ready && vt->color.pending_y1 > vt->color.pending_y0);
-    if (vt->mask.pending_y1 > vt->mask.pending_y0) {
-        out->upload_y0 = vt->mask.pending_y0;
-        out->upload_y1 = vt->mask.pending_y1;
-    }
+    out->has_upload = vt->mask.count || (vt->color_ready && vt->color.count);
 
     VkTextQuadGpu *dst = (VkTextQuadGpu *)f->vb.mapped;
     for (uint32_t i = 0u; i < total; i++) {
@@ -635,12 +652,8 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
 }
 
 static void vt_upload(const VtPlane *p,
-    const BloodVkText *vt, VkCommandBuffer cmd, uint32_t frame_idx,
-    uint32_t row_y0, uint32_t row_y1) {
-    if (vt == NULL || cmd == VK_NULL_HANDLE || frame_idx >= BLOOD_VK_TEXT_FRAMES ||
-        row_y1 <= row_y0 || row_y1 > p->height) {
-        return;
-    }
+    const BloodVkText *vt, VkCommandBuffer cmd, uint32_t frame_idx) {
+    if (!p->count || cmd == VK_NULL_HANDLE || frame_idx >= BLOOD_VK_TEXT_FRAMES) return;
     VkBuffer staging = p->staging[frame_idx].buf;
     if (staging == VK_NULL_HANDLE || p->atlas_img == VK_NULL_HANDLE) return;
 
@@ -657,11 +670,7 @@ static void vt_upload(const VtPlane *p,
     VkPipelineStageFlags src_stage = p->atlas_initialized
         ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     vk->CmdPipelineBarrier(cmd, src_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, NULL, 0u, NULL, 1u, &bar);
-    const VkBufferImageCopy region = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
-        .imageOffset = { 0, (int32_t)row_y0, 0 }, .imageExtent = { vt->dim, row_y1 - row_y0, 1u },
-    };
-    vk->CmdCopyBufferToImage(cmd, staging, p->atlas_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+    vk->CmdCopyBufferToImage(cmd, staging, p->atlas_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, p->count, p->regions);
     bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -670,11 +679,10 @@ static void vt_upload(const VtPlane *p,
 }
 
 BLOOD_VK_INTERNAL void blood_vk_text_record_upload(
-    const BloodVkText *vt, VkCommandBuffer cmd, uint32_t frame_idx,
-    uint32_t row_y0, uint32_t row_y1) {
+    const BloodVkText *vt, VkCommandBuffer cmd, uint32_t frame_idx) {
     if (!vt) return;
-    vt_upload(&vt->mask, vt, cmd, frame_idx, row_y0, row_y1);
-    if (vt->color_ready) vt_upload(&vt->color, vt, cmd, frame_idx, vt->color.pending_y0, vt->color.pending_y1);
+    vt_upload(&vt->mask, vt, cmd, frame_idx);
+    if (vt->color_ready) vt_upload(&vt->color, vt, cmd, frame_idx);
 }
 
 BLOOD_VK_INTERNAL void blood_vk_text_bind(
@@ -695,17 +703,16 @@ BLOOD_VK_INTERNAL void blood_vk_text_bind(
     vk->CmdBindVertexBuffers(cmd, 0u, 1u, &vt->frames[frame_idx].vb.buf, &off);
 }
 
-BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt, bool had_upload) {
-    if (vt != NULL && had_upload) {
-        if (vt->color_ready && vt->color.pending_y1 > vt->color.pending_y0) {
-            vt->color.atlas_initialized = true;
-            vt->color.pending_y0 = vt->color.height;
-            vt->color.pending_y1 = 0u;
-        }
-        vt->mask.atlas_initialized = true;
-        vt->mask.pending_y0 = vt->mask.height;
-        vt->mask.pending_y1 = 0u;
-    }
+static void vt_submitted(VtPlane *p) {
+    if (!p->count) return;
+    p->atlas_initialized = true;
+    p->count = 0;
+    blood_android_text_atlas_take_dirty(p->source, NULL, NULL);
+}
+
+BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt) {
+    vt_submitted(&vt->mask);
+    if (vt->color_ready) vt_submitted(&vt->color);
 }
 
 BLOOD_VK_INTERNAL float blood_vk_text_measure(

@@ -82,6 +82,11 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_atlas_shape(
 BLOOD_ANDROID_EXPORT BloodAndroidTextAtlas *blood_android_text_atlas_color(
     BloodAndroidTextAtlas *a, uint32_t *height);
 
+typedef struct BloodAndroidTextSpan { uint16_t left, right; } BloodAndroidTextSpan;
+
+const BloodAndroidTextSpan *blood_android_text_atlas_dirty(
+    const BloodAndroidTextAtlas *a, uint32_t *out_y0, uint32_t *out_y1);
+
 BLOOD_ANDROID_EXPORT bool blood_android_text_atlas_take_dirty(
     BloodAndroidTextAtlas *a,
     uint32_t *out_y0,

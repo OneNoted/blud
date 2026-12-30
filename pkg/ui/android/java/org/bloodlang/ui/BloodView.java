@@ -43,7 +43,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static native android.graphics.Typeface typeface(long token, int face);
     private static native void close(long token);
     private static native boolean window(long token, Surface surface, int w, int h, float scale);
-    private static native int event(long token, int kind, int mods, int a, int b, long ns, byte[] text, boolean[] surface, boolean reduced);
+    private static native int event(long token, int kind, int mods, int a, int b, long ns, long presentNs, byte[] text, boolean[] surface, boolean reduced);
     final BloodEditor editor;
     private static native byte[] readerState(long token);
     private static native byte[] editorState(long token);
@@ -237,7 +237,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 post(() -> { if (worker == owner) ready = false; });
                 return;
             }
-            event(token, RESIZE, 0, Math.round(16 * w / d), Math.round(16 * h / d), System.nanoTime(), null, null, reduced);
+            event(token, RESIZE, 0, Math.round(16 * w / d), Math.round(16 * h / d), System.nanoTime(), 0, null, null, reduced);
         });
         accessChanged();
         edges = null;
@@ -610,7 +610,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes, boolean request) {
-        int flags = event(token, kind, mods, a, b, ns, bytes, null, reduced);
+        int flags = event(token, kind, mods, a, b, ns, 0, bytes, null, reduced);
         if ((flags & SNAPSHOT) != 0) snapshot();
         reportBack(owner, flags);
         if (kind == DOWN) {
@@ -651,9 +651,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private int votedCompatibility;
     private boolean touching, flinging, animating, sliding, boosting, displayArr, boostAnimations = true;
     private float[] velocityMap;
-    private long intervalNs = 16_666_667L, lastFrameNs, lastVsyncNs, deadline;
+    private long intervalNs = 16_666_667L, lastFrameNs, lastVsyncNs, deadline, expectedPresentationNs;
     private final VsyncApi33 vsync = Build.VERSION.SDK_INT >= 33 ? new VsyncApi33(this) : null;
-    private final Choreographer.FrameCallback frame = ns -> onVsync(ns, 0);
+    private final Choreographer.FrameCallback frame = ns -> onVsync(ns, 0, 0);
     private final Runnable releaseRate = () -> vote(0, false);
     private final Runnable stationary = () -> { touching = false; updateRate(); };
     private final Runnable behindInsets = () -> {
@@ -738,7 +738,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 long frameTimeNs = data.getFrameTimeNanos();
                 Choreographer.FrameTimeline timeline = data.getPreferredFrameTimeline();
                 long deadlineNs = timeline != null ? timeline.getDeadlineNanos() : 0L;
-                owner.onVsync(frameTimeNs, deadlineNs);
+                owner.onVsync(frameTimeNs, deadlineNs, timeline != null ? timeline.getExpectedPresentationTimeNanos() : 0L);
             };
         }
 
@@ -1062,7 +1062,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         requestFrame();
     }
 
-    private void onVsync(long ns, long deadlineNs) {
+    private void onVsync(long ns, long deadlineNs, long presentNs) {
+        expectedPresentationNs = presentNs;
         scheduled = false;
         lastVsyncNs = ns;
         deadline = deadlineNs;
@@ -1096,6 +1097,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         underWay++;
         long ns = lastFrameNs = Math.max(lastFrameNs, rawNs);
         long interval = intervalNs;
+        long presentNs = expectedPresentationNs > ns ? expectedPresentationNs : ns + interval;
         CountDownLatch done = presented = new CountDownLatch(1);
         boolean afterTab = changingFocus;
         boolean[] live = surfaceLive;
@@ -1107,7 +1109,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             try {
                 if (draw) advanceFling(owner, ns, interval, scrolledSinceTick);
                 scrolledSinceTick = false;
-                flags = draw ? event(token, TICK, 0, 0, 0, ns, null, live, reduced) : 0;
+                flags = draw ? event(token, TICK, 0, 0, 0, ns, presentNs, null, live, reduced) : 0;
             } finally {
                 finishGpuWork(live);
                 done.countDown();

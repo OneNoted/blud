@@ -64,8 +64,6 @@ static_assert(offsetof(BloodVkTextPush, flags) == 12u, "BloodVkTextPush.flags");
 typedef struct BloodVkTextFramePrep {
     uint32_t total_quads;
     uint32_t band_counts[BLOOD_VK_TEXT_BUCKETS];
-    uint32_t upload_y0;
-    uint32_t upload_y1;
     bool has_upload;
     bool device_lost;
 } BloodVkTextFramePrep;
@@ -104,9 +102,7 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
 BLOOD_VK_INTERNAL void blood_vk_text_record_upload(
     const BloodVkText *vt,
     VkCommandBuffer cmd,
-    uint32_t frame_idx,
-    uint32_t row_y0,
-    uint32_t row_y1);
+    uint32_t frame_idx);
 
 BLOOD_VK_INTERNAL void blood_vk_text_bind(
     const BloodVkText *vt,
@@ -114,7 +110,7 @@ BLOOD_VK_INTERNAL void blood_vk_text_bind(
     uint32_t frame_idx,
     const BloodVkTextPush *pc);
 
-BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt, bool had_upload);
+BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt);
 
 BLOOD_VK_INTERNAL float blood_vk_text_measure(
     BloodVkText *vt,

@@ -71,6 +71,7 @@ typedef struct LinuxPosts {
     uint64_t  quit_pending_ns;
 } LinuxPosts;
 
+uint64_t blood_ui_shown_ns(uint64_t previous, uint64_t beat, uint64_t gap, uint64_t now);
 uint64_t blood_ui_flow_open(void);
 bool     blood_ui_flow_close(uint64_t flow);
 void     blood_ui_flow_at_once(uint64_t flow, bool on);
@@ -158,9 +159,9 @@ typedef struct LinuxShell {
     bool                  stirred;
     uint64_t              sent_ns, shown_ns, beat_ns, frame_ns;
     uint32_t              callback_ms;
-    bool                  awaited, repeat;
-    uint64_t              repeat_cost, repeat_at;
-    uint32_t              skip;
+    bool                  awaited, repeat, repeated;
+    uint64_t              repeat_cost, repeat_at, weighed_ns;
+    uint32_t              repeats, skipped, skip;
     struct zwp_pointer_gesture_hold_v1 *hold;
 
     struct xkb_context   *xkb_ctx;
