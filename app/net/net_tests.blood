@@ -131,7 +131,7 @@ test "watching again starts from a fresh copy and gives up on deltas after two t
     assert heard(mut t, chunk(5, step(8, "late")))?.is_empty() && t.out.is_empty()
 }
 
-test "a conversation that never comes is asked for again, with more patience each time, but not on a slow line" {
+test "a conversation that never comes is asked for again, with more patience each time and on a slow line" {
     for slow in [false, true] {
         let t = started()
         t.slow = slow
@@ -143,14 +143,63 @@ test "a conversation that never comes is asked for again, with more patience eac
             t.expire(at * SECOND)
             if t.out.any({ o => o.contains(THREAD) }) { again.push(at) }
         }
-        assert again == (if slow { [] } else { [21, 61] })
-        if slow { continue }
+        assert again == (if slow { [61] } else { [21, 61] })
         assert heard(mut t, chunk(5, copy(7)))?.any({ n => !(n is .ThreadLost { .. }) })
         t.out.clear()
         t.expire(900 * SECOND)
         t.expire(1900 * SECOND)
         assert t.out.is_empty()
     }
+}
+
+test "a remote answer arriving in pieces is left to finish" {
+    let t = started()
+    t.slow = true
+    t.order(.Watch("a"), SECOND)
+    let reply = r#"{"_tag":"Exit","requestId":"3","exit":{"_tag":"Success","value":{"thread":{"id":"a"},"messages":[]}}}"#
+    let _ = heard(mut t, "\u{1e}${reply[..30]}")?
+    t.expire(90 * SECOND)
+    assert t.out.is_empty()
+    let _ = heard(mut t, reply[30..])?
+    assert t.out.len() == 1 && t.out[0].contains(THREAD)
+}
+
+test "a stalled remote projection gives way to the conversation and a late reply cannot replace it" {
+    let t = started()
+    t.slow = true
+    t.order(.Watch("a"), SECOND)
+    t.out.clear()
+    t.expire(21 * SECOND)
+    assert t.out.is_empty()
+    t.expire(61 * SECOND)
+    assert t.out.len() == 2 && t.out[0].contains("Interrupt") && t.out[0].contains("\"3\"") && t.out[1].contains(THREAD)
+    let _ = heard(mut t, chunk(4, copy(7)))?
+    assert heard(mut t, failed(3, "{}"))?.is_empty() && t.out.is_empty()
+    let _ = heard(mut t, chunk(SHELL_ID, "${full(7, thread("a", "One"))},{\"kind\":\"synchronized\"}"))?
+    let _ = heard(mut t, chunk(SHELL_ID, updated(8, "a", "New")))?
+    t.out.clear()
+    t.expire(67 * SECOND)
+    assert t.out.is_empty()
+    t.expire(80 * SECOND)
+    assert t.out.len() == 2 && t.out[0].contains("Interrupt") && t.out[1].contains("\"afterSequence\":7")
+}
+
+test "an unreadable message stops this batch and asks for a fresh conversation with backoff" {
+    let t = started()
+    t.order(.Watch("a"), SECOND)
+    let bad = r#"{"kind":"text-delta","sequence":8,"target":"message","id":"m","offset":0}"#
+    for request in 3..5u64 {
+        let n = heard(mut t, chunk(request, "${copy(7)},$bad,${step(9, "thread.deleted")}"))?
+        assert !n.any({ x => x is .Thread { items, .. } && items.any({ e => e is .Change { .. } }) })
+        assert t.out.len() == 1 && t.out[0].contains("Interrupt")
+        assert heard(mut t, chunk(request, step(10, "thread.deleted")))?.is_empty()
+        t.expire(((request - 2) * 2 - 1) * SECOND)
+        assert t.out.is_empty()
+        t.expire((request - 2) * 2 * SECOND)
+        assert t.out.len() == 1 && t.out[0].contains(THREAD) && !t.out[0].contains("afterSequence")
+    }
+    let n = heard(mut t, chunk(5, "${copy(9)},${step(10, "thread.deleted")}"))?
+    assert n[0] is .Thread { items, .. } && items.len() == 2
 }
 
 test "a conversation that never came is given up after two failures, one that is on screen is not" {
@@ -190,11 +239,11 @@ test "messages that dry up while the list goes on are asked for again from where
     assert t.out.is_empty()
 }
 
-test "a session that cannot be read is given up and let go" {
+test "an unreadable snapshot is retried" {
     let t = started()
     t.order(.Watch("a"), 0)
     let n = heard(mut t, chunk(3, "{\"kind\":\"snapshot\",\"snapshotSequence\":7}"))?
-    assert n[0] is .ThreadLost { id, .. } && id == "a"
+    assert n[0] is .Odd(_)
     assert t.out == ["{\"_tag\":\"Interrupt\",\"requestId\":\"3\"}"]
 }
 
@@ -209,12 +258,12 @@ test "an unreadable change makes the next connection start over" {
     assert t.out[1].contains("subscribeShell") && !t.out[1].contains("afterSequence")
 }
 
-test "a session with an unreadable change is let go and the others go on" {
+test "a bad sequence interrupts only the affected conversation" {
     let t = started()
     t.order(.Watch("a"), 0)
     t.order(.Watch("b"), 0)
     let n = heard(mut t, chunk(3, "${copy(7)},{\"kind\":\"event\",\"sequence\":\"8\"}"))?
-    assert n.len() == 1 && n[0] is .ThreadLost { id, .. } && id == "a"
+    assert n.len() == 2 && n[0] is .Thread { id, .. } && id == "a" && n[1] is .Odd(_)
     assert t.out == ["{\"_tag\":\"Interrupt\",\"requestId\":\"3\"}"]
     n = heard(mut t, chunk(4, copy(7)))?
     assert n.len() == 1 && n[0] is .Thread { id, .. } && id == "b"
