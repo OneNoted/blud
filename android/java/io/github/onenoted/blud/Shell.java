@@ -100,7 +100,7 @@ final class Shell {
             case PROBE_PEER: new Thread(() -> probe(n, text(data)), "peer").start(); break;
             case LOOK: Core.look(n == 1); break;
             case DROP_CORE: Core.drop(text(data)); break;
-            case COPY: ui(on -> { if (n == 1) both(on, text(data)); else copy(on, text(data)); }); break;
+            case COPY: ui(on -> { if (n == 1) both(on, data); else copy(on, text(data)); }); break;
             case SELECTION: ui(on -> on.selection.update((int)n, data)); break;
             case BUZZ: ui(on -> buzz(on, n)); break;
             case WAKE:
@@ -196,9 +196,11 @@ final class Shell {
         on.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("blud", words));
     }
 
-    private static void both(MainActivity on, String asked) {
-        int cut = asked.indexOf('\n'), end = cut + 1 + Integer.parseInt(asked.substring(0, cut));
-        on.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newHtmlText("blud", asked.substring(cut + 1, end), asked.substring(end)));
+    private static void both(MainActivity on, byte[] asked) {
+        int cut = 0;
+        while (asked[cut] != '\n') cut++;
+        int from = cut + 1, size = Integer.parseInt(new String(asked, 0, cut, StandardCharsets.UTF_8));
+        on.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newHtmlText("blud", new String(asked, from, size, StandardCharsets.UTF_8), new String(asked, from + size, asked.length - from - size, StandardCharsets.UTF_8)));
     }
 
     private static void paste(MainActivity on) {
