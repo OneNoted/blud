@@ -78,6 +78,7 @@ typedef struct {
     Picture    *all[MAX_PICTURES];
     uint8_t    *views;
     uint32_t    view_count;
+    bool        moves;
     uint64_t    moved;
     GlyphInst  *scratch;
     uint32_t    scratch_cap;
@@ -464,7 +465,7 @@ static bool make_pipelines(UiGpu *g) {
     g->shader = wgpuDeviceCreateShaderModule(g->device, &smd);
     if (!g->shader) return false;
 
-    WGPUBindGroupLayoutEntry fe[7];
+    WGPUBindGroupLayoutEntry fe[8];
     memset(fe, 0, sizeof(fe));
     for (uint32_t b = 0; b < 5; b++) {
         fe[b].binding = b;
@@ -475,8 +476,9 @@ static bool make_pipelines(UiGpu *g) {
     fe[5].binding = 5; fe[5].visibility = WGPUShaderStage_Fragment;
     fe[5].texture.sampleType = WGPUTextureSampleType_Float; fe[5].texture.viewDimension = WGPUTextureViewDimension_2D;
     fe[6].binding = 6; fe[6].visibility = WGPUShaderStage_Fragment; fe[6].sampler.type = WGPUSamplerBindingType_Filtering;
+    fe[7].binding = 7; fe[7].visibility = WGPUShaderStage_Fragment; fe[7].buffer.type = WGPUBufferBindingType_Uniform;
     WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    fd.entryCount = 7; fd.entries = fe;
+    fd.entryCount = 8; fd.entries = fe;
     g->frame_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &fd);
 
     WGPUBindGroupLayoutEntry ie[2];

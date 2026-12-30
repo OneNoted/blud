@@ -24,7 +24,7 @@ struct Picture {
 };
 
 static WGPUBindGroup frame_group(UiGpu *g, WGPUBuffer quads, WGPUBuffer glyphs, WGPUSampler sampler) {
-    WGPUBindGroupEntry be[7];
+    WGPUBindGroupEntry be[8];
     memset(be, 0, sizeof(be));
     WGPUBuffer bufs[5] = { g->uni_buf, quads, glyphs, g->clip_buf, g->image_buf };
     for (uint32_t b = 0; b < 5; b++) {
@@ -34,8 +34,9 @@ static WGPUBindGroup frame_group(UiGpu *g, WGPUBuffer quads, WGPUBuffer glyphs, 
     }
     be[5].binding = 5; be[5].textureView = g->atlas_view;
     be[6].binding = 6; be[6].sampler = sampler;
+    be[7] = be[0]; be[7].binding = 7;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->frame_bgl; bgd.entryCount = 7; bgd.entries = be;
+    bgd.layout = g->frame_bgl; bgd.entryCount = 8; bgd.entries = be;
     return wgpuDeviceCreateBindGroup(g->device, &bgd);
 }
 
@@ -152,6 +153,16 @@ static void place_picture(UiGpu *g, Picture *p, float raster, bool loose) {
     if (p->glyphs) wgpuQueueWriteBuffer(g->queue, p->glyph_buf, 0, g->pics.scratch, (size_t)p->glyphs * sizeof(GlyphInst));
 }
 
+static bool moving_image(const UiGpu *g, const ImageInst *m) {
+    if (!(m->flags & (IMAGE_TURN | IMAGE_PULSE)) || !(m->tint[3] > 0)) return false;
+    blood_f32x4 r = m->rect;
+    blood_f32x4 c = (m->flags & UI_FLAG_CLIP_INDEX) ? g->clips[m->flags >> 16u].rect : m->clip;
+    if (c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 0) c = (blood_f32x4){ 0, 0, g->width_pt, g->height_pt };
+    return r[2] > 0 && r[3] > 0 && c[2] > 0 && c[3] > 0 &&
+        r[0] < fminf(c[0] + c[2], g->width_pt) && r[0] + r[2] > fmaxf(c[0], 0) &&
+        r[1] < fminf(c[1] + c[3], g->height_pt) && r[1] + r[3] > fmaxf(c[1], 0);
+}
+
 static void prepare_pictures(UiGpu *g, uint32_t count, float clock) {
     uint64_t began = now_ns();
     float vw = (float)g->width_pt, vh = (float)g->height_pt;
@@ -159,8 +170,10 @@ static void prepare_pictures(UiGpu *g, uint32_t count, float clock) {
     g->frame_ix++;
     *whole = (ViewUniforms){ { { vw, vh }, g->scale, clock }, { 0.0f, 0.0f, 1.0f, 1.0f } };
     g->pics.view_count = 1u;
+    g->pics.moves = false;
     for (uint32_t i = 0; i < count; i++) {
         ImageInst *m = &g->imgs[i];
+        if (!g->pics.moves && moving_image(g, m)) g->pics.moves = true;
         Picture *p = picture_at(g, m->image);
         if (!p) continue;
         float span = m->uv[2] - m->uv[0];

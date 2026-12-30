@@ -47,6 +47,7 @@ struct ClipRect {
 @group(0) @binding(4) var<storage, read> images: array<ImageInst>;
 @group(0) @binding(5) var atlas: texture_2d<f32>;
 @group(0) @binding(6) var atlas_samp: sampler;
+@group(0) @binding(7) var<uniform> whole: FrameUniforms;
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_samp: sampler;
 
@@ -421,12 +422,12 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     }
     var ink = f16x4(m.tint) * clip_cov;
     if ((m.flags & 128u) != 0u) {
-        ink *= 0.79 + 0.21 * sin(3.14159265 * u.clock);
+        ink *= 0.79 + 0.21 * sin(3.14159265 * whole.clock);
     }
     if ((m.flags & 64u) != 0u) {
         let p = in.pt - (m.rect.xy + 0.5 * m.rect.zw);
         let radius = m.uv.x * m.rect.z;
-        let angle = 6.28318531 * (u.clock / 1.2 + m.uv.w);
+        let angle = 6.28318531 * (whole.clock / 1.2 + m.uv.w);
         let axis = vec2<f32>(sin(angle), -cos(angle));
         let q = vec2<f32>(dot(p, axis), abs(dot(p, vec2<f32>(-axis.y, axis.x))));
         let tip = radius * vec2<f32>(cos(m.uv.z), sin(m.uv.z));
