@@ -141,7 +141,7 @@ pub fn waits(mut s: blud.State, held: bool) {
 
 pub const PATCH: str = "diff --git a/src/upload/client.ts b/src/upload/client.ts\n--- a/src/upload/client.ts\n+++ b/src/upload/client.ts\n@@ -1,7 +1,9 @@\n+import { backoff } from \"./backoff\";\n+\n export type Send = (url: string, body: Blob) => Promise<Response>;\n \n export async function upload(send: Send, url: string, body: Blob) {\n-  const reply = await send(url, body);\n+  const reply = await backoff(4, 250, () => send(url, body));\n   if (!reply.ok) throw new Error(`upload failed`);\n   return reply;\n }\ndiff --git a/src/upload/backoff.ts b/src/upload/backoff.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/upload/backoff.ts\n@@ -0,0 +1,12 @@\n+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));\n+\n+/* waits twice as long\n+   after every failure */\n+export async function backoff(tries: number, first: number, run: () => Promise<Response>) {\n+  for (let n = 1; ; n++) {\n+    const reply = await run();\n+    if (reply.status < 500 || n === tries) return reply;\n+    await pause(first * 2 ** (n - 1) * (0.5 + Math.random() / 2));\n+  }\n+}\n+\n"
 
-priv fn work(mut s: blud.State, e: blud.Effect, job: blud.work.Job) -> str {
+priv fn work(mut s: blud.State, to: blud.Computer, job: blud.work.Job) -> str {
     match job {
         .Read(_) => r#"{"contents":"export function upload(file: File) {\n  const data = new FormData()\n  data.set('file', file)\n  return fetch('/upload', {\n    method: 'POST',\n    body: data,\n  })\n}"}"#
         .Files(j) => match j.request {
@@ -157,7 +157,7 @@ priv fn work(mut s: blud.State, e: blud.Effect, job: blud.work.Job) -> str {
         .Mention(_) => r#"{"entries":[{"path":"src/upload/backoff.ts","kind":"file"},{"path":"src/upload/client.ts","kind":"file"},{"path":"src/upload","kind":"directory"},{"path":"src/badge.ts","kind":"file"}],"providers":[]}"#
         .Trees(_) => BRANCHES
         .Pull(j) => blud.pulls.answer_sample(mut s, j)
-        .Usage(j) => blud.usage.sample_answer(s, j, (blud.hosts.whither(s, e) ?? .Here).id())
+        .Usage(j) => blud.usage.sample_answer(s, j, to.id())
         _ => r#"{"matches":[]}"#
     }
 }
@@ -169,7 +169,18 @@ pub fn answer(mut s: blud.State, e: blud.Effect) {
             watch(mut s, id)
             for t in mut s.tiles { if t.session == id { blud.usage.sample_session(mut t.thread, 84_000) } }
         }
-        .Ask { ticket, job } => {
+        .Hold { what: .Timed(far), .. } => blud.timed.receive(mut s, far, true, blud.timed.sample_feed(s.now))
+        .Hold { what: .Sign { .. }, .. } => blud.setup.demo_idle(mut s)
+        .Call { ticket, to, rpc } => if to is .Some(host) { respond(mut s, ticket, host, rpc) } else { blud.calls.lost(mut s, e) }
+        .Join { serial, .. } => blud.connect.finish(mut s, serial, "connect to t3 code first")
+        .Invite { serial, .. } => blud.share.sample(mut s, serial)
+        _ => {}
+    }
+}
+
+pub fn respond(mut s: blud.State, ticket: u64, to: blud.Computer, rpc: blud.calls.Rpc) {
+    match rpc {
+        .Ask { job } => {
             s.hear(.Reply { ticket, said: .Ok("{}") }, .Here)
             let home = match job {
                 .Decide { thread, .. } | .Answer { thread, .. } => thread.clone()
@@ -179,32 +190,26 @@ pub fn answer(mut s: blud.State, e: blud.Effect) {
             s.sessions[i].ask = .None
             s.refresh()
         }
-        .Work { ticket, job } => {
-            let body = work(mut s, e, job)
-            s.hear(.Reply { ticket, said: .Ok(body) }, blud.hosts.whither(s, e) ?? return)
+        .Work { job } => {
+            let body = work(mut s, to, job)
+            s.hear(.Reply { ticket, said: .Ok(body) }, to)
         }
-        .Hold { what: .Timed(far), .. } => blud.timed.receive(mut s, far, true, blud.timed.sample_feed(s.now))
-        .Hold { what: .Sign { .. }, .. } => blud.setup.demo_idle(mut s)
-        .Fly { ticket, tag, payload } if s.asked.get_view(ticket) is .Some(.Setup(_)) => blud.setup.demo(mut s, ticket, tag, payload)
-        .Fly { ticket, tag, payload } if s.asked.get_view(ticket) is .Some(.Issue(_)) => blud.issues.demo(mut s, ticket, tag, payload, (blud.hosts.whither(s, e) ?? .Here).id())
-        .Fly { ticket, .. } => { let _ = blud.tally.answer_sample(mut s, ticket) }
-        .Refs { ticket, .. } => s.hear(.Reply { ticket, said: .Ok(BRANCHES) }, .Here)
-        .Item { ticket, session, item: key } => {
-            let .Some(i) = s.tiles.find_index { t => t.session == session } else { return }
-            if s.tiles[i].thread.find(key) is .Some(r) && r.what is .Edit(e) { s.hear(.Reply { ticket, said: .Ok(change_of(key, e)) }, .Here) }
+        .Ready(c) => {
+            let .Some(r) = s.asked.get_view(ticket) else { return }
+            if r.want is .Setup(_) { return blud.setup.demo(mut s, ticket, c.tag, c.payload) }
+            if r.want is .Issue(_) { return blud.issues.demo(mut s, ticket, c.tag, c.payload, to.id()) }
+            if blud.tally.answer_sample(mut s, ticket) { return }
+            s.hear(.Reply { ticket, said: .Ok("{}") }, to)
         }
-        .Change { ticket, .. } => s.hear(.Reply { ticket, said: .Ok("{}") }, .Here)
-        .Past { ticket, settled, .. } => s.hear(.Reply { ticket, said: .Ok(if settled { SETTLED } else { ARCHIVED }) }, .Here)
-        .Links { ticket, .. } => s.hear(.Reply { ticket, said: .Ok(r#"{"links":[]}"#) }, .Here)
-        .Join { serial, .. } => blud.connect.finish(mut s, serial, "connect to t3 code first")
-        .Invite { serial, .. } => blud.share.sample(mut s, serial)
-        .Speed(_) | .Unwatch(_) | .Send { .. } | .Stop(_) | .StopAgent { .. } | .Family(_) | .Older { .. } | .Visit { .. } | .Copy(_)
-        | .Clip(_) | .CopyWith { .. } | .Save { .. } | .Keep { .. } | .Paste(_) | .PasteWords(_) | .Launch { .. } | .Pair | .Browse(_)
-        | .Renew | .Restart | .Lend | .Show { .. } | .Shot(_) | .Place { .. } | .Asset { .. } | .Toss { .. } | .Tell(_) | .Hold { .. }
-        | .Drop { .. } | .Rest(_) | .Wake(_) | .Rights(_) | .Star { .. } | .Act { .. } | .Report { .. } | .Feedback { .. } | .StopFlow { .. }
-        | .Page { .. } | .PastePage(_) | .Draw(_) | .View(_) | .Choose(_) | .PasteView { .. } | .Figure(_) | .Halt(_) | .Reveal(_)
-        | .Fetch { .. } | .Force(_) | .Recall(_) | .Retry | .Uninvite(_) | .UninviteAt { .. } | .Expel { .. } | .Take { .. }
-        | .Forget(_) | .Again(_) | .Bond(_) | .Port(_) | .Near(_) | .Utter { .. } => {}
+        .Refs { .. } => s.hear(.Reply { ticket, said: .Ok(BRANCHES) }, .Here)
+        .Item { session, item: key } => {
+            if s.tiles.find_index({ t => t.session == session }) is .Some(i) && s.tiles[i].thread.find(key) is .Some(r) && r.what is .Edit(e) { return s.hear(.Reply { ticket, said: .Ok(change_of(key, e)) }, to) }
+            s.hear(.Reply { ticket, said: .Ok("{}") }, to)
+        }
+        .Change { .. } => s.hear(.Reply { ticket, said: .Ok("{}") }, .Here)
+        .Past { settled, .. } => s.hear(.Reply { ticket, said: .Ok(if settled { SETTLED } else { ARCHIVED }) }, .Here)
+        .Links { .. } => s.hear(.Reply { ticket, said: .Ok(r#"{"links":[]}"#) }, .Here)
+        _ => s.hear(.Reply { ticket, said: .Ok("{}") }, to)
     }
 }
 

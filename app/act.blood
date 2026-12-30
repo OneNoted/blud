@@ -154,8 +154,7 @@ pub fn State.dispatch(mut s: State, home: str, text: str, shots: Vec<blud.attach
     let files = blud.attach.files(shots)
     let notes = blud.context.gather(s.notes, text)
     blud.attach.remember(mut s, id, shots)
-    let ticket = s.expect(.Send(blud.attach.Parcel { home: home.clone(), text: text.clone(), shots: shots.clone(), fresh, id: id.clone() }))
-    blud.before.send(mut s, home, .Send { thread: home.clone(), text: text.clone(), steer, ticket, files, fresh, notes, id: id.clone() })
+    blud.before.send(mut s, blud.attach.Parcel { home: home.clone(), text: text.clone(), shots: shots.clone(), fresh, id: id.clone() }, .Send { thread: home.clone(), text: text.clone(), steer, files, fresh, notes, id: id.clone() })
     blud.ask.told(mut s, home)
     s.due.touch(s.now)
 }
@@ -195,8 +194,7 @@ pub fn State.fetch_item(mut s: State, i: u64, key: str) {
         return
     }
     let _ = s.tiles[i].flow.facts.lost.remove(key)
-    let ticket = s.expect(.Item { session: s.tiles[i].session.clone(), item: key.clone() })
-    s.out.push(.Item { ticket, session: source, item: key.clone() })
+    let _ = s.request(.Item { session: s.tiles[i].session.clone(), item: key.clone() }, .Item { session: source, item: key.clone() })
 }
 
 priv fn State.reopen(mut s: State, i: u64) {
@@ -423,7 +421,7 @@ priv fn State.act(mut s: State, move heard: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Halt => {
             let .Some(t) = s.desk.focused() else { return }
-            if !blud.lanes.halts(mut s) { s.out.push(.Stop(s.thread_of(t))) }
+            if !blud.lanes.halts(mut s) { s.stop(s.thread_of(t)) }
         }
 
         .Roll { tile, by } => {
@@ -869,6 +867,22 @@ pub fn State.uncover(mut s: State) -> bool {
 
 priv fn State.answered(mut s: State, ticket: u64, move want: Want, said: Reply, far: str) {
     match move want {
+        .Family => {
+            let .Ok(body) = said else { return }
+            for x in move blud.lanes.family(body) {
+                if far != "" { blud.hosts.bring(far, mut x) }
+                if s.session(x.id) is .Some(i) { if x.kin is .Agent && x.updated >= s.sessions[i].updated { s.sessions[i] = move x } } else { s.sessions.push(move x) }
+            }
+            s.refresh()
+            s.arrange()
+        }
+        .Halt { session, words } => {
+            let .Err(e) = said else { return }
+            for c in mut s.crews { c.halting = [] }
+            let _ = s.halted.remove(session)
+            let i = s.tiles.find_index({ t => t.session == session }) ?? { return s.fail(0, "$words. ${e.reason()}") }
+            if s.tiles[i].thread.loaded { s.fail(s.tiles[i].id, "$words. ${e.reason()}") } else { s.tiles[i].trouble = e.reason().to_owned() }
+        }
         .Links => blud.connect.reply(mut s, ticket, said, far)
         .Launch(sent) => match said { .Ok(_) => blud.start.started(mut s, sent), .Err(e) => blud.start.refused(mut s, sent, e) }
         .Refs { project, query } => match said { .Ok(body) => blud.start.learned(mut s, project, query, body), .Err(e) => blud.start.unread(mut s, project, query, e.reason()) }
@@ -909,7 +923,7 @@ priv fn State.answered(mut s: State, ticket: u64, move want: Want, said: Reply, 
             .Err(e) => blud.attach.stick(mut s, shot, "it could not be uploaded: ${blud.start.first(e.reason())}", e.disconnected())
         }
         .Asset(key) => match said { .Ok(body) => blud.attach.found(mut s, key, body, far), .Err(_) => blud.attach.lose(mut s, key) }
-        .Before { thread, acts, sends } => match said { .Ok(_) => blud.before.next(mut s, thread, acts, sends), .Err(e) => blud.before.refused(mut s, sends, e) }
+        .Before { thread, acts, sends } => match said { .Ok(_) => blud.before.next(mut s, thread, acts, move sends), .Err(e) => { for send in sends { s.unsent(send.parcel, e) } } }
         .Report(at) => match said { .Ok(_) => blud.here.heard(mut s, at), .Err(_) => blud.here.missed(mut s, at) }
         .Visit { session, first, query } => if said is .Err(_) { blud.visits.missed(mut s, session, first, query) }
         .Fork(c) => match said { .Ok(_) => blud.slash.forked(mut s, move c), .Err(e) => blud.slash.lost(mut s, move c, e) }
@@ -953,7 +967,7 @@ pub fn State.hear(mut s: State, move note: blud.link.Note, computer: Computer, j
     let far = computer.id().to_owned()
     if far != "" && s.peer(far) is .None { return }
     if note is .Held { id, .. } && s.streams.held.any({ h => h.id == id && h.what is .Terminal { .. } | .Terminals(_) }) { return s.learn(move note, far) }
-    if note is .Reply { ticket, said: .Ok(_) } && s.asked.get_view(ticket) is .Some(.Terminal { .. }) { return s.learn(move note, far) }
+    if note is .Reply { ticket, said: .Ok(_) } && s.asked.get_view(ticket) is .Some(r) && r.want is .Terminal { .. } { return s.learn(move note, far) }
     s.scene.told_of = true
     if !s.hand.on && s.sorted && s.steps(note, far) { return }
     s.sorted = false
@@ -1015,7 +1029,9 @@ priv fn State.learn(mut s: State, move note: blud.link.Note, far: str, joining: 
             s.arrange()
             for i in 0..s.tiles.len() { if !s.tiles[i].thread.loaded && s.tiles[i].trouble != "" && s.computer_of(s.tiles[i].session) == .Some(computer(far)) { s.reopen(i) } }
             s.come_to()
-            for c in s.crews { if s.far_of(c.root) == far && !s.out.contains(.Family(c.root.clone())) { s.out.push(.Family(c.root.clone())) } }
+            for root in [c.root.clone() for c in s.crews if s.far_of(c.root) == far] {
+                if !s.out.any({ e => e is .Call { rpc: .Family(id), .. } && id == root }) { let _ = s.request(.Family, .Family(root.clone())) }
+            }
         }
         .Lost { why, .. } => {
             blud.usage.lost(mut s, far)
@@ -1122,16 +1138,12 @@ priv fn State.learn(mut s: State, move note: blud.link.Note, far: str, joining: 
                 s.host.trouble = e.reason().to_owned()
                 return s.arrange()
             }
-            let _ = s.toward.remove(RequestId { ticket })
+            let .Some(request) = s.asked.remove(ticket) else { return }
             blud.flight.lands(mut s, ticket)
-            if s.asked.remove(ticket) is .Some(want) {
-                if blud.doubt.carries(want) { s.due.touch(s.now) }
-                let wipe = want is .Links
-                s.answered(ticket, want, said, far)
-                if wipe && move said is .Ok(body) { body.zeroize() }
-                return
-            }
-            blud.calls.returns(mut s, ticket, move said, far)
+            if blud.doubt.carries(request.want) { s.due.touch(s.now) }
+            let wipe = request.want is .Links
+            s.answered(ticket, request.want, said, far)
+            if wipe && move said is .Ok(body) { body.zeroize() }
         }
         .Shot(n) => blud.attach.learn(mut s, move n)
         .Rung(id) => s.bell.wanted = move id
