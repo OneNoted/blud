@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 final class Figures {
     private static final int PATIENCE = 20_000, WORDS_MOST = 1_000_000;
-    private static final long RAW = 67_108_864;
+    private static final long RAW = 67_108_864, SAVED = 4_294_967_296L;
 
     private static final class Bad extends IOException {
         final boolean odd, passing;
@@ -116,7 +116,7 @@ final class Figures {
                     lost(key, big, false, false, "");
                     return;
                 }
-                if (!at.isEmpty() && (words || !same)) load(url, own, own && (!mark.isEmpty() || !strip(from).startsWith("file\n")), here, mark, began, watch);
+                if (!at.isEmpty() && (words || !same)) load(url, own, own && (!mark.isEmpty() || !strip(from).startsWith("file\n")), here, mark, began, watch, take ? SAVED : RAW);
                 else {
                     here.setLastModified(System.currentTimeMillis());
                     if (quiet) return;
@@ -160,7 +160,7 @@ final class Figures {
             }
             if (at.isEmpty()) return;
             File fresh = new File(here.getPath() + ".new");
-            load(url, at.startsWith("/"), false, fresh, "", System.currentTimeMillis(), null);
+            load(url, at.startsWith("/"), false, fresh, "", System.currentTimeMillis(), null, RAW);
             byte[] all = Files.readAllBytes(fresh.toPath());
             Files.move(fresh.toPath(), here.toPath(), StandardCopyOption.REPLACE_EXISTING);
             if (had == null || !java.util.Arrays.equals(had, all)) told(key, all);
@@ -183,12 +183,12 @@ final class Figures {
         Shell.send(Shell.FIGURE_BYTES, ByteBuffer.allocate(4 + name.length + all.length).order(ByteOrder.LITTLE_ENDIAN).putInt(name.length).put(name).put(all).array());
     }
 
-    static void load(String at, boolean own, boolean keeps, File to, String mark, long began, Watch watch) throws IOException {
+    static void load(String at, boolean own, boolean keeps, File to, String mark, long began, Watch watch, long most) throws IOException {
         synchronized (locks.computeIfAbsent(to.getPath(), path -> new Object())) {
             if (to.length() > 0 && to.lastModified() >= began && mark.equals(said(marked(to)))) return;
             if (at.startsWith("data:")) unpack(at, to);
             else if (!own && !at.startsWith("https://") && !at.startsWith("http://")) throw new Bad("there is nothing at its address", false);
-            else pull(at, own, keeps, to, mark, watch);
+            else pull(at, own, keeps, to, mark, watch, most);
             if (!mark.isEmpty()) Files.write(marked(to).toPath(), mark.getBytes(StandardCharsets.UTF_8));
         }
     }
@@ -200,7 +200,7 @@ final class Figures {
         try { Files.write(to.toPath(), Base64.decode(at.substring(comma + 1), Base64.DEFAULT)); } catch (IllegalArgumentException bad) { throw new Bad("this picture is damaged", false); }
     }
 
-    private static void pull(String at, boolean own, boolean keeps, File to, String mark, Watch watch) throws IOException {
+    private static void pull(String at, boolean own, boolean keeps, File to, String mark, Watch watch, long most) throws IOException {
         if (!own && !Web.outside(Uri.parse(at))) throw new Bad("blud does not open addresses inside your network for an agent", false);
         File part = new File(to.getPath() + "." + (keeps ? Shares.mark(mark).substring(0, 8) : "once") + ".part");
         long had = keeps ? part.length() : 0;
@@ -226,7 +226,7 @@ final class Figures {
             try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part, on)) {
                 byte[] some = new byte[65_536];
                 for (int n; (n = in.read(some)) >= 0; ) {
-                    if ((all += n) > RAW) throw new Bad("the file is too large", false);
+                    if ((all += n) > most) throw new Bad("the file is too large", false);
                     out.write(some, 0, n);
                     if (watch != null) watch.got(part, all, total);
                 }

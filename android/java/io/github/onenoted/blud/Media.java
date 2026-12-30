@@ -352,7 +352,7 @@ final class Media {
                     here = Figures.place(on, room, parts[1].replace('\u0001', '\n'));
                     if (here.length() > 0) here.setLastModified(began);
                     else if (url.isEmpty()) throw new IOException("not here");
-                    else Figures.load(url, !parts[2].startsWith("web:"), false, here, "", began, null);
+                    else Figures.load(url, !parts[2].startsWith("web:"), false, here, "", began, null, RAW);
                 }
                 pixels(ImageDecoder.createSource(here), parts[1], big, w, h);
             } catch (OutOfMemoryError full) {
