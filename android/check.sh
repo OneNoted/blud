@@ -21,3 +21,13 @@ if [ -n "$reader" ]; then
 else
     echo "reading: not checked, android/build.sh fetches the reader first"
 fi
+javac -nowarn -classpath "$jar" -d "$out/vault" "$blud/Vault.java" "$here/checks/pipe/Report.java" "$here/checks/vault/android/system/Os.java" "$here/checks/VaultCheck.java"
+mkdir "$out/home"
+java -cp "$out/vault:$jar" io.github.onenoted.blud.VaultCheck "$out/home"
+javac -nowarn -d "$out/Delivery" "$blud/Delivery.java" "$here/checks/DeliveryCheck.java"
+java -cp "$out/Delivery" io.github.onenoted.blud.DeliveryCheck "$out"
+javac -nowarn -d "$out/Shares" "$blud/Shares.java" "$here/checks/SharesCheck.java" "$here/checks/LimitCheck.java"
+java -cp "$out/Shares" io.github.onenoted.blud.SharesCheck "$out"
+java -cp "$out/Shares" io.github.onenoted.blud.LimitCheck
+javac -nowarn -d "$out/Picks" "$blud/Picks.java" "$here/checks/PicksCheck.java"
+java -cp "$out/Picks" io.github.onenoted.blud.PicksCheck "$out"

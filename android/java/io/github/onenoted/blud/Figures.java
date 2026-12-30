@@ -25,8 +25,6 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -45,14 +43,6 @@ final class Figures {
             this.odd = odd;
             this.passing = passing;
         }
-    }
-
-    static String mark(String words) {
-        try {
-            StringBuilder out = new StringBuilder();
-            for (byte b : MessageDigest.getInstance("SHA-256").digest(words.getBytes(StandardCharsets.UTF_8))) out.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
-            return out.substring(0, 40);
-        } catch (NoSuchAlgorithmException never) { throw new IllegalStateException(never); }
     }
 
     private static final String ICON = "words\nicon\n", KEPT = "words\nkept\n";
@@ -101,7 +91,7 @@ final class Figures {
         if (line != null) snips.execute(line::disconnect);
     }
 
-    static File place(Context on, String room, String from) { return new File(Attic.room(on), "seen-" + mark(from.startsWith("https://") || from.startsWith("http://") ? from : room + from)); }
+    static File place(Context on, String room, String from) { return Shares.picture(Attic.room(on), room, from); }
 
     static void fetch(Context on, int w, int h, String asked) {
         String[] parts = asked.split("\n", 5);
@@ -141,7 +131,6 @@ final class Figures {
                     if (said[1].equals("keep")) save(on, said[2], here); else if (said[1].equals("share")) share(on, said[2], here); else copy(on, here);
                     told(key, new byte[0]);
                 } else {
-                    if (big) Media.last = here;
                     try { Media.pixels(ImageDecoder.createSource(here), "fig:" + key, big, w, h); } catch (ImageDecoder.DecodeException odd) {
                         here.delete();
                         throw new Bad("blud can't read this kind of picture", true);
@@ -161,7 +150,7 @@ final class Figures {
     private static File marked(File here) { return new File(here.getPath() + ".mark"); }
 
     private static void icon(Context on, String room, String key, String from, String at, String url) {
-        File here = new File(Attic.room(on), "icon-" + mark(room + from));
+        File here = new File(Attic.room(on), "icon-" + Shares.mark(room + from));
         byte[] had = null;
         try {
             if (here.length() > 0) {
@@ -213,7 +202,7 @@ final class Figures {
 
     private static void pull(String at, boolean own, boolean keeps, File to, String mark, Watch watch) throws IOException {
         if (!own && !Web.outside(Uri.parse(at))) throw new Bad("blud does not open addresses inside your network for an agent", false);
-        File part = new File(to.getPath() + "." + (keeps ? mark(mark).substring(0, 8) : "once") + ".part");
+        File part = new File(to.getPath() + "." + (keeps ? Shares.mark(mark).substring(0, 8) : "once") + ".part");
         long had = keeps ? part.length() : 0;
         HttpURLConnection c = (HttpURLConnection)new URL(at).openConnection();
         c.setConnectTimeout(PATIENCE);
@@ -271,7 +260,7 @@ final class Figures {
 
     private static void share(Context on, String name, File from) throws IOException {
         String safe = named(name, from);
-        File to = new File(Attic.room(on), "file-" + safe);
+        File to = Shares.fresh(Attic.room(on), safe);
         Files.copy(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
         if (on instanceof MainActivity) Media.hand((MainActivity)on, Attic.uri(to), kind(safe));
     }
@@ -283,7 +272,7 @@ final class Figures {
     }
 
     static void copy(Context on, Bitmap seen) throws IOException {
-        File to = new File(Attic.room(on), "copied.png");
+        File to = Shares.fresh(Attic.room(on), "copied.png");
         try (OutputStream out = new FileOutputStream(to)) { seen.compress(Bitmap.CompressFormat.PNG, 100, out); }
         on.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newUri(on.getContentResolver(), "picture", Attic.uri(to)));
     }

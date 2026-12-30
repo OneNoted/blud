@@ -17,13 +17,14 @@ import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class Check extends JobService {
-    private static final int GLANCE = 0, LOOK = 1, SEND = 1000;
+    private static final int GLANCE = 0, LOOK = 1;
     private static final long OFTEN = 900_000, PATIENCE = 40_000, GLANCES_FOR = 15_000, SENDS_AFTER = 10_000, AGAIN = 300_000, SETTLES = 1_500;
     private static final Handler main = new Handler(Looper.getMainLooper());
 
@@ -48,11 +49,19 @@ public final class Check extends JobService {
         all.schedule(new JobInfo.Builder(LOOK, new ComponentName(on, Check.class)).setPeriodic(every).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).build());
     }
 
-    private static int number(String core) { return SEND + (core.hashCode() & 0xffff); }
+    private static int number(JobScheduler all, String core) {
+        Map<Integer, String> jobs = new HashMap<>();
+        for (JobInfo job : all.getAllPendingJobs()) jobs.put(job.getId(), job.getExtras().getString("core"));
+        for (var entry : open.entrySet()) {
+            JobParameters asked = entry.getValue().asked;
+            if (asked != null) jobs.put(entry.getKey(), asked.getExtras().getString("core"));
+        }
+        return Delivery.number(core, jobs);
+    }
 
-    static void deliver(Context on, String core, boolean now) {
-        int id = number(core);
+    static synchronized void deliver(Context on, String core, boolean now) {
         JobScheduler all = on.getSystemService(JobScheduler.class);
+        int id = number(all, core);
         JobInfo old = all.getPendingJob(id);
         if (open.containsKey(id) || (old != null && (!now || old.getMinLatencyMillis() == 0))) return;
         PersistableBundle with = new PersistableBundle();
@@ -63,22 +72,31 @@ public final class Check extends JobService {
         if (all.schedule(made.build()) == JobScheduler.RESULT_FAILURE && now && Build.VERSION.SDK_INT >= 31) all.schedule(made.setExpedited(false).build());
     }
 
-    static void delivered(Context on, String core) { if (!open.containsKey(number(core))) on.getSystemService(JobScheduler.class).cancel(number(core)); }
+    static synchronized void delivered(Context on, String core) {
+        JobScheduler all = on.getSystemService(JobScheduler.class);
+        int id = number(all, core);
+        JobInfo job = all.getPendingJob(id);
+        if (!open.containsKey(id) && job != null && core.equals(job.getExtras().getString("core"))) all.cancel(id);
+    }
 
     private static JSONObject kept() {
-        try { return new JSONObject(new String(Vault.get("places.json"), StandardCharsets.UTF_8)); } catch (JSONException none) { return new JSONObject(); }
+        try { return new JSONObject(new String(Vault.load("places.json", false), StandardCharsets.UTF_8)); } catch (JSONException none) { return new JSONObject(); }
     }
 
     static String place() {
         String on = kept().optString("on");
-        return on.isEmpty() ? "" : "c-" + on;
+        return valid(on) ? "c-" + on : "";
     }
+
+    private static boolean valid(String id) { return !id.isEmpty() && !id.contains("/") && !id.contains("..") && !id.contains("\n"); }
 
     private static List<String> places(Context on) {
         List<String> out = new ArrayList<>();
         JSONArray all = kept().optJSONArray("all");
         for (int i = 0; all != null && i < all.length(); i++) {
-            String name = "c-" + all.optJSONObject(i).optString("id");
+            JSONObject item = all.optJSONObject(i);
+            if (item == null || !valid(item.optString("id"))) continue;
+            String name = "c-" + item.optString("id");
             if (Vault.inside(name).isDirectory()) out.add(name);
         }
         return out;

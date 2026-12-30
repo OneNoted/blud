@@ -42,6 +42,7 @@ final class Core {
     private static final ExecutorService keys = Executors.newSingleThreadExecutor(), files = Executors.newSingleThreadExecutor();
     static Context on;
     static volatile boolean seen;
+    static volatile String composer = "";
     private static volatile boolean wide;
     private static volatile boolean rings;
     private static volatile String current = "", visible = "";
@@ -116,7 +117,7 @@ final class Core {
         return made.near;
     }
 
-    static synchronized void drop(String name) {
+    static synchronized void drop(String name, boolean erase) {
         for (Core one : new ArrayList<>(all.values())) if (one.name.equals(name)) {
             all.remove(one.id);
             for (Pipe pipe : one.pipes.values()) pipe.close();
@@ -126,15 +127,7 @@ final class Core {
         }
         Bell.forget(on, name);
         Check.delivered(on, name);
-        files.execute(() -> Vault.wipe(name));
-    }
-
-    static void sweep(String known) {
-        List<String> keep = Arrays.asList(known.split("\n"));
-        files.execute(() -> {
-            String[] rooms = on.getFilesDir().list((dir, name) -> name.startsWith("c-"));
-            if (rooms != null) for (String room : rooms) if (!keep.contains(room.substring(2)) && named(room) == null) Vault.wipe(room);
-        });
+        if (erase) files.execute(() -> Vault.wipe(name));
     }
 
     static boolean put(byte[] asked) {
@@ -142,7 +135,7 @@ final class Core {
         try {
             Vault.put(new String(asked, 0, at, StandardCharsets.UTF_8), Arrays.copyOfRange(asked, Math.min(at + 1, asked.length), asked.length));
             return true;
-        } catch (GeneralSecurityException | IOException bad) {
+        } catch (GeneralSecurityException | IOException | RuntimeException bad) {
             Report.add("not saved: " + bad);
             return false;
         }
@@ -278,7 +271,7 @@ final class Core {
                 }
                 return one == null || one.over ? new byte[] { STOP } : one.next(ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).getLong());
             }
-            case LOAD: return Vault.get(new String(data, StandardCharsets.UTF_8));
+            case LOAD: return Vault.load(new String(data, StandardCharsets.UTF_8), n != 0);
             case KEY: return n == 0 ? Vault.halves() : Vault.sign(data);
             default: return new byte[0];
         }
@@ -341,7 +334,6 @@ final class Core {
             fine = false;
         }
         for (Job one : done) if (one.ticket != 0) post(fine ? KEPT : UNKEPT, one.ticket, null);
-        if (fine && first.name.endsWith("/computer")) Vault.inside(name + "/token").delete();
     }
 
     String[] door(String method, String url) throws IOException {
@@ -431,7 +423,20 @@ final class Core {
         else Check.delivered(on, name);
     }
 
-    static void write(Runnable what) { files.execute(what); }
+    static boolean flush(byte[] asked) {
+        try {
+            return files.submit(() -> put(asked)).get();
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (java.util.concurrent.ExecutionException failed) { return false; }
+    }
+
+    static void write(byte[] asked) {
+        files.execute(() -> {
+            if (!put(asked)) Shell.send(Shell.STORAGE, "couldn’t save changes on this phone. check the available storage");
+        });
+    }
 
     static boolean road() { return road != 0; }
 

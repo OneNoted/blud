@@ -708,7 +708,7 @@ test "the inbox connects via a second computer without changing the open compute
     assert p.places.peers.invite.is_none() && !std.text.from_utf8_lossy(line.Computer.invited(i).save()).contains("sample-code")
     p.finish_peer("wrong computer")
     p.act(.Take(.Decline("c")))
-    assert p.offer().is_none() && droid.Places.read(p.places.write()).declined == ["c"]
+    assert p.offer().is_none() && droid.Places.read(p.places.write())?.declined == ["c"]
 }
 
 test "the phone appends a speed once and reads it on request without a connection" {
@@ -720,4 +720,90 @@ test "the phone appends a speed once and reads it on request without a connectio
     f.say(.Speed(.Read))
     assert f.news.any({ n => n is .Speed(points) && points.len() == 1 && points[0].rate == 50.0 })
     assert f.dials.is_empty()
+}
+
+test "safekeeping does not send a message past a damaged cancellation" {
+    let raw = message("cancelled")?.record()
+    let gone = line.outbox.farewell("cancelled", "mcancelled")
+    gone[12] ^= 1
+    raw.push_bytes(gone)
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert("outbox", raw.clone())
+    let (at, token) = old_files()
+    let .Some(c) = first(at, token) else { fail std.NotFound {} }
+    let f = start(move c, files)
+    f.begin()
+    assert f.asks("orchestration.dispatchCommand").is_empty()
+    f.say(.Write(message("later")?))
+    assert f.news.any({ n => n is .Unsaved("later") })
+    assert f.files.get("outbox")? == raw
+    let _ = f.files.remove("outbox")
+    f.say(.FreshOutbox)
+    f.say(.Write(message("later")?))
+    assert f.files.contains("outbox") && !f.h.line.outbox_blocked
+}
+
+test "safekeeping preserves the age and last user message on pairing" {
+    let stop = line.outbox.Item.of("orchestration.dispatchCommand", r#"{"type":"thread.stop","commandId":"s","threadId":"s1"}"#)?
+    stop.at = NOON - 1_200_000
+    stop.after = NOON - 1_300_000
+    let (at, token) = old_files()
+    let .Some(c) = first(at, token) else { fail std.NotFound {} }
+    c.id = "e1"
+    let files: Map<str, Vec<u8>> = Map.new()
+    let raw = stop.record()
+    line.disk.push(mut raw, .Outbox, 2, "future")
+    files.insert("outbox", raw.clone())
+    let f = start(c.clone(), files)
+    c.routes = line.route.Routes {}
+    c.routes.add(line.route.Address.read("https://new.example")?)
+    f.say(.Show(true))
+    f.h.order(.Renew(move c))
+    assert !f.h.out.any({ d => d is .Tell(.Paired) })
+    f.carry()
+    assert f.news.any({ n => n is .Paired })
+    assert f.files.get("outbox")? == raw && f.h.line.from_newer() == 1
+    assert f.h.line.computer.routes.all.len() == 2 && f.files.contains("computer")
+    let .Some(kept) = f.h.line.item("s") else { fail std.NotFound {} }
+    assert kept.at == stop.at && kept.after == stop.after && kept.verdict(line.outbox.Facts {}, NOON) is .Hold(.TooLate)
+}
+
+test "vault responses distinguish absence from an empty file and a failed read" {
+    assert stored([]) is .Failed && stored([1]) is .Absent
+    assert stored([2]) is .Kept(raw) && raw.is_empty()
+    assert stored([2, 0, 3]) is .Kept(raw) && raw == [0, 3]
+    assert stored([0]) is .Failed && stored([1, 2]) is .Failed
+}
+
+test "an unsaved sign-in leaves pairing unfinished" {
+    let (at, token) = old_files()
+    let .Some(c) = first(at, token) else { fail std.NotFound {} }
+    c.id = "e1"
+    let f = start(c.clone(), Map.new())
+    f.say(.Show(true))
+    f.h.order(.Renew(move c))
+    let ticket = f.h.signing
+    assert ticket != 0
+    f.h.out.clear()
+    f.event(UNKEPT, ticket, [])
+    assert !f.news.any({ n => n is .Paired }) && f.news.any({ n => n is .Pairing(_) })
+}
+
+test "safekeeping takes a message out of delivery before offering it for editing" {
+    let (at, token) = old_files()
+    let .Some(c) = first(at, token) else { fail std.NotFound {} }
+    let f = start(c.clone(), Map.new())
+    f.say(.Show(true))
+    f.say(.Write(message("pending")?))
+    f.news.clear()
+    f.h.order(.TakeBack("pending"))
+    assert !f.h.out.any({ e => e is .Tell(.Item { state: .Held(.Editing), .. }) })
+    f.carry()
+    assert f.news.any({ e => e is .Item { state: .Held(.Editing), .. } })
+    let g = start(move c, f.files)
+    g.begin()
+    assert g.asks("orchestration.dispatchCommand").is_empty()
+    assert g.h.line.item("pending") is .Some(i) && i.state is .Held(.Editing)
+    g.say(.Drop("pending"))
+    assert g.news.any({ e => e is .Gone("pending") })
 }

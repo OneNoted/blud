@@ -20,11 +20,11 @@ import java.nio.charset.StandardCharsets;
 
 final class Shell {
     static final int VERB = 38, NEWER = 37, THEME = 1, REPORT = 2, NEWS = 3, HERE = 4, PIXELS = 7, CHOSEN = 8,
-            READY = 9, SAVER = 10, FRONT = 11, WEB_SAYS = 12, LINKED = 13, PUT = 14, SAMPLE = 15, GIVEN = 16, KEPT = 17, FOLD = 18, PASTED = 19, STORED = 20, ROAD = 21, SHARED = 22, FELL = 23, AT = 24, RUNG = 25, FIGURE_LOST = 26, FIGURE_SAYS = 27, FIGURE_BYTES = 28, FIGURE_GOT = 30, SCANNED = 29, PROBED_PEER = 36;
+            READY = 9, SAVER = 10, FRONT = 11, WEB_SAYS = 12, LINKED = 13, PUT = 14, SAMPLE = 15, GIVEN = 16, KEPT = 17, FOLD = 18, PASTED = 19, STORED = 20, STORAGE = 39, ROAD = 21, SHARED = 22, FELL = 23, AT = 24, RUNG = 25, FIGURE_LOST = 26, FIGURE_SAYS = 27, FIGURE_BYTES = 28, FIGURE_GOT = 30, SCANNED = 29, PROBED_PEER = 36;
     private static final int UPDATE = 84, COPY = 1, BUZZ = 2, WAKE = 3, SHARE = 4, LOG = 5, AGE = 6, SPAWN = 7, DIAL = 8, WAKE_UI = 9,
-            DYE = 10, GUARD = 11, BROWSE = 12, PICTURE = 14, CHOOSE = 15, READ = 16, UPLOAD = 17, FORGET = 18,
+            DYE = 10, GUARD = 11, BROWSE = 12, PICTURE = 14, CHOOSE = 15, COMPOSER = 57, READ = 16, UPLOAD = 17, FORGET = 18,
             WRITE = 19, ZOOM = 20, WEB = 21, WEB_AT = 22, WEB_SHUT = 23, SHARE_PICTURE = 25,
-            WEB_POST = 28, GIVE_PAGE = 29, KEEP = 30, SHEET = 31, PASTE = 32, COUNT = 33, JOT = 34, SHOWN = 35, TELL_ALL = 36, SPAWN_CORE = 50, NEAR = 51, TURN = 52, DROP_CORE = 53, PUT_FILE = 54, RING = 55, SWEEP = 56, FIGURE = 60, PLATE = 61, POSTER = 62, WEB_SNAP = 63, DENSE = 64, PULL = 65, LET_GO = 66, FENCE = 67, SCAN = 68, LOOK = 69, PROBE_PEER = 76, WEB_LOCAL = 80, WEB_NAV = 81, HALT = 82, FACE = 83, SHEET_SAY = 85, SHEET_SHUT = 86, READING = 87, SOUND = 88, SELECTION = 89;
+            WEB_POST = 28, GIVE_PAGE = 29, KEEP = 30, SHEET = 31, PASTE = 32, COUNT = 33, JOT = 34, SHOWN = 35, TELL_ALL = 36, SPAWN_CORE = 50, NEAR = 51, TURN = 52, DROP_CORE = 53, PUT_FILE = 54, PROTECT = 58, RING = 55, FIGURE = 60, PLATE = 61, POSTER = 62, WEB_SNAP = 63, DENSE = 64, PULL = 65, LET_GO = 66, FENCE = 67, SCAN = 68, LOOK = 69, PROBE_PEER = 76, WEB_LOCAL = 80, WEB_NAV = 81, HALT = 82, FACE = 83, SHEET_SAY = 85, SHEET_SHUT = 86, READING = 87, SOUND = 88, SELECTION = 89;
     static final int CORE_OWES = 39, CORE_DIAL = 40, CORE_WRITE = 41, CORE_CLOSE = 42, CORE_KEEP = 43, CORE_ADD = 44, CORE_SIGN = 45, CORE_DOOR = 46, CORE_WAY = 47, CORE_STIR = 48, CORE_BELL = 49;
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static volatile BloodView view;
@@ -37,6 +37,7 @@ final class Shell {
     static void show(MainActivity activity, BloodView shown) {
         home = activity;
         view = shown;
+        Vault.failures().forEach(Shell::failure);
     }
 
     static void hide(MainActivity activity) {
@@ -91,6 +92,18 @@ final class Shell {
         Report.stands();
     }
 
+    private static void failure(String name, long why) {
+        String file = switch (new java.io.File(name).getName()) {
+            case "prefs.json" -> "settings";
+            case "places.json" -> "computers";
+            case "computer", "token", "server.json" -> "sign-in";
+            case "desk.json" -> "drafts";
+            case "outbox" -> "waiting messages";
+            default -> "saved data";
+        };
+        send(STORAGE, name + "\n" + (why == 1 ? "a newer blud saved your " : "can’t read your ") + file);
+    }
+
     private static long does(int code, long n, byte[] data) {
         switch (code) {
             case SPAWN_CORE: Core.spawn(n, data); break;
@@ -99,7 +112,7 @@ final class Shell {
             case TURN: Core.turn(text(data)); break;
             case PROBE_PEER: new Thread(() -> probe(n, text(data)), "peer").start(); break;
             case LOOK: Core.look(n == 1); break;
-            case DROP_CORE: Core.drop(text(data)); break;
+            case DROP_CORE: Core.drop(text(data), n == 1); break;
             case COPY: ui(on -> { if (n == 1) both(on, data); else copy(on, text(data)); }); break;
             case SELECTION: ui(on -> on.selection.update((int)n, data)); break;
             case BUZZ: ui(on -> buzz(on, n)); break;
@@ -125,16 +138,22 @@ final class Shell {
             case POSTER: Figures.poster(home, (int)n, text(data)); break;
             case WEB_SNAP: ui(Web::copy); break;
             case SCAN: ui(on -> { if (n == 1) Scan.open(on, text(data)); else if (n == 2) Scan.say(text(data)); else Scan.close(); }); break;
-            case CHOOSE: ui(on -> Media.choose(on, (int)n)); break;
+            case COMPOSER: Core.composer = text(data); break;
+            case CHOOSE: ui(on -> Media.choose(on, (int)n, text(data))); break;
             case READ: Media.read(home, n, text(data)); break;
             case UPLOAD: Media.upload(home, n, text(data)); break;
-            case FORGET: Media.forget(home, n); break;
-            case WRITE: Media.write(data); break;
+            case FORGET: Media.forget(home, n, text(data)); break;
+            case WRITE: Core.write(data); break;
+            case PROTECT: {
+                String name = text(data);
+                if (n == 3) return Vault.aside(name) ? 1 : 0;
+                if (Vault.protect(name, n)) failure(name, n);
+                break;
+            }
             case READING: Core.visible(text(data)); break;
             case SOUND: ui(on -> Tones.choose(on, text(data))); break;
             case RING: ui(on -> on.rings((int)n)); break;
-            case SWEEP: Core.sweep(text(data)); break;
-            case PUT_FILE: return Core.put(data) ? 1 : 0;
+            case PUT_FILE: return (n == 1 ? Core.flush(data) : Core.put(data)) ? 1 : 0;
             case ZOOM: ui(on -> on.resize((int)n)); break;
             case WEB_LOCAL: ui(on -> Web.local(on, text(data))); break;
             case WEB_NAV: ui(on -> Web.navigate(n)); break;
@@ -144,7 +163,7 @@ final class Shell {
             case SHEET_SHUT: ui(on -> Sheets.shut(text(data))); break;
             case WEB_AT: ui(on -> Web.place(text(data))); break;
             case WEB_SHUT: ui(Web::shut); break;
-            case SHARE_PICTURE: ui(Media::share); break;
+            case SHARE_PICTURE: ui(on -> Media.share(on, text(data))); break;
             case WEB_POST: ui(on -> Web.post(text(data))); break;
             case GIVE_PAGE: ui(on -> Media.give(on, (int)n, text(data))); break;
             case KEEP: Media.keep(home, text(data)); break;

@@ -35,7 +35,7 @@ public final class Attic extends ContentProvider {
 
     @Override public Cursor query(Uri uri, String[] want, String where, String[] with, String order) {
         MatrixCursor out = new MatrixCursor(new String[] { OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE });
-        try { out.addRow(new Object[] { String.valueOf(uri.getLastPathSegment()).replaceFirst("^file-", ""), find(uri).length() }); } catch (FileNotFoundException ignored) { }
+        try { out.addRow(new Object[] { Shares.label(String.valueOf(uri.getLastPathSegment())), find(uri).length() }); } catch (FileNotFoundException ignored) { }
         return out;
     }
 

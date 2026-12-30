@@ -36,6 +36,8 @@ pub enum Order {
     Link(blud.link.Order)
     Write(line.outbox.Item)
     Confirm(str)
+    TakeBack(str)
+    FreshOutbox
     Drop(str)
     Older { session: str, cursor: str, within: str = "" }
     Rights
@@ -43,7 +45,7 @@ pub enum Order {
     Peers { serial: u64, id: str }
     View(blud.browser.Order)
     Pair(line.pairing.Invite)
-    Learn(Vec<line.route.Address>)
+    Renew(line.Computer)
     Agree(bool)
     Show(bool)
 }
@@ -112,6 +114,7 @@ pub struct Host {
     priv rested: bool = false
     priv wants_rights: bool = false
     priv unpaired: bool = false
+    priv signing: u64 = 0
     priv ways_at: i64 = 0
     priv rights_at: i64 = 0
     priv way: str = ""
@@ -151,7 +154,9 @@ pub fn client() -> line.pass.Client {
 priv fn read_first(at: str, token: str) -> line.Computer fails { std.json.Bad } {
     let c = std.json.Cursor.new(at)
     let tls = c.bool_or("tls", false)?
-    let address = line.route.Address { host: c.field("host")?.as_str()?, port: c.field("port")?.as_u64()?.to_u16(), tls }
+    let port = c.field("port")?.as_u64()?
+    if port == 0 || port > 65535 { fail std.json.Bad { at: 0, expected: "a port", found: .End } }
+    let address = line.route.Address { host: c.field("host")?.as_str()?, port: port.to_u16(), tls }
     line.Computer {
         name: ""
         routes: line.route.Routes.of([address])
@@ -213,7 +218,7 @@ pub fn Host.take(mut h: Host, move e: line.In) {
         }
     }
     h.busy = false
-    let pairs = h.line.computer.invite is .Some(_) || h.line.asks()
+    let pairs = h.signing != 0 || h.line.computer.invite is .Some(_) || h.line.asks()
     if pairs != h.pairs {
         h.pairs = pairs
         h.stand()
@@ -364,7 +369,10 @@ priv fn Host.obey(mut h: Host, move o: line.Out) {
         .Dial { pipe, network, address } => h.out.push(.Dial { pipe, network, address })
         .Write { pipe, bytes } => h.out.push(.Write { pipe, bytes })
         .Close(pipe) => h.out.push(.Close(pipe))
-        .Keep { ticket, file, bytes } => h.out.push(.Keep { ticket, name: name_of(file), bytes })
+        .Keep { ticket, file, bytes } => {
+            if h.pairs && file is .Computer && h.line.computer.login is .Pass(_) && h.line.computer.invite.is_none() { h.signing = ticket }
+            h.out.push(.Keep { ticket, name: name_of(file), bytes })
+        }
         .Append { ticket, file, bytes } => h.out.push(.Add { ticket, name: name_of(file), bytes })
         .Sign { id, text } => h.out.push(.Sign { id, text })
         .Alarm(at) => h.alarm = at
@@ -405,7 +413,7 @@ priv fn Host.stand(mut h: Host) {
         fault: h.fault
         pairs: h.pairs
         connect: h.connect
-        saves: h.saves
+        saves: h.saves && !h.line.outbox_blocked
     }))
 }
 
@@ -823,6 +831,11 @@ pub fn Host.order(mut h: Host, move o: Order) {
             .Pair | .Recall(_) => ()
         }
         .Write(item) => h.take(.Order(.Write(move item)))
+        .FreshOutbox => {
+            h.line.outbox_blocked = false
+            h.stand()
+        }
+        .TakeBack(id) => h.take(.Order(.TakeBack(id)))
         .Confirm(id) => h.take(.Order(.Confirm(id)))
         .Drop(id) => h.take(.Order(.Drop(id)))
         .Older { session, cursor, within } => h.fetch("GET", blud.commands.history_path(session, cursor, within), .Older { session, cursor, within })
@@ -831,7 +844,11 @@ pub fn Host.order(mut h: Host, move o: Order) {
         .Rights => if h.presence is .Front { h.ask_rights() } else { h.wants_rights = true }
         .View(v) => if v is .Attach(a) { h.fetch("POST", "/api/auth/websocket-ticket/media", .Ticket(a.clone())) } else { h.out.push(.View(move v)) }
         .Pair(invite) => h.take(.Order(.Pair(move invite)))
-        .Learn(all) => h.take(.Order(.Learn(move all)))
+        .Renew(c) => {
+            if c.id == "" || c.id != h.line.computer.id || !(c.login is .Pass(_)) { return h.tell(.Pairing("couldn’t reopen the computer")) }
+            h.pairs = true
+            h.take(.Order(.Renew(move c)))
+        }
         .Agree(yes) => {
             h.unpaired = !yes && h.line.computer.invite is .Some(_)
             h.take(.Order(.Agree(yes)))
@@ -956,6 +973,13 @@ pub fn Event.read(raw: [u8]) -> Event {
 
 pub fn Host.event(mut h: Host, move e: Event) {
     h.now = e.now
+    if h.signing != 0 && e.n == h.signing && (e.kind == KEPT || e.kind == UNKEPT) {
+        h.signing = 0
+        if e.kind == UNKEPT {
+            h.unpaired = true
+            h.tell(.Pairing("couldn’t save the sign-in"))
+        }
+    }
     match e.kind {
         OPENED => h.take(.Opened(e.n))
         CLOSED => {
@@ -1002,13 +1026,34 @@ pub fn ask(code: u32, n: u64, data: [u8]) -> Vec<u8> needs { droid.Java } {
     let size = droid.Java.ask(code, n, data)
     if size == 0 { return [] }
     let out = std.Vec.zeroed_u8(size)
-    let _ = droid.Java.take(mut out)
+    if droid.Java.take(mut out) != size { return [] }
     out
 }
 
-pub fn read(name: str) -> str needs { droid.Java } { std.bytes.to_str(ask(LOAD, 0, std.bytes.of_str(name))) ?? "" }
+pub enum Stored { Absent, Kept(Vec<u8>), Failed }
 
-pub fn unsent(room: str) -> Vec<line.outbox.Item> needs { droid.Java } { line.outbox.Box.open(ask(LOAD, 0, std.bytes.of_str("$room/outbox"))).0.items.clone() }
+pub fn stored(raw: [u8]) -> Stored {
+    if raw.len() == 1 && raw[0] == 1 { return .Absent }
+    if raw.len() > 0 && raw[0] == 2 { return .Kept(raw[1..].to_vec()) }
+    .Failed
+}
+
+pub fn protect(name: str, why: u64) -> bool needs { droid.Java } { droid.Java.tell(droid.PROTECT, why, std.bytes.of_str(name)) == 1 }
+
+pub fn fetch_file(name: str) -> Stored needs { droid.Java } {
+    let file = stored(ask(LOAD, 1, std.bytes.of_str(name)))
+    if file is .Failed { let _ = protect(name, 2) }
+    file
+}
+
+pub fn text_file(name: str) -> Option<str> needs { droid.Java } {
+    let .Kept(raw) = move fetch_file(name) else { return .None }
+    if (try std.bytes.to_str(raw)) is .Ok(text) { return .Some(text.clone()) }
+    let _ = protect(name, 0)
+    .None
+}
+
+pub fn read(name: str) -> str needs { droid.Java } { text_file(name) ?? "" }
 
 pub fn addresses(room: str) -> Vec<line.route.Address> needs { droid.Java } {
     let .Whole(body) = line.disk.open(.Computer, ask(LOAD, 0, std.bytes.of_str("$room/computer"))) else { return [] }
@@ -1036,10 +1081,16 @@ priv fn seed() -> [u8; 32] needs { std.sys.Random } {
 }
 
 pub fn computer(room: str) -> Option<line.Computer> needs { droid.Java } {
-    match move line.disk.open(.Computer, ask(LOAD, 0, std.bytes.of_str("$room/computer"))) {
-        .Whole(body) => load(body)
-        .Newer(_) => .None
-        _ => first(read("$room/server.json"), read("$room/token"))
+    let path = "$room/computer"
+    match move fetch_file(path) {
+        .Absent => first(read("$room/server.json"), read("$room/token"))
+        .Failed => .None
+        .Kept(raw) => {
+            let opened = line.disk.open(.Computer, raw)
+            if opened is .Whole(body) && load(body) is .Some(c) { return .Some(c.clone()) }
+            let _ = protect(path, if opened is .Newer(_) { 1 } else { 0 })
+            .None
+        }
     }
 }
 
@@ -1058,10 +1109,19 @@ priv fn begin(room: str) -> Host needs { droid.Java, std.sys.Random } {
     let who = computer(room) ?? line.Computer { routes: line.route.Routes {} }
     let signs = who.invite is .Some(_) || (who.login is .Pass(p) && p.bound)
     let found: Option<line.proof.Key> = if signs { own_key() } else { .None }
-    if signs && found is .None { who.login = .Nothing }
+    if signs && found is .None {
+        let _ = protect("$room/computer", 2)
+        who = line.Computer { routes: line.route.Routes {} }
+    }
     let key = found ?? line.proof.Key { x: [], y: [] }
-    let setup = line.Setup { seed: seed(), key, client: client(), computer: who, list: ask(LOAD, 0, std.bytes.of_str("$room/list")), outbox: ask(LOAD, 0, std.bytes.of_str("$room/outbox")) }
+    let path = "$room/outbox"
+    let saved = fetch_file(path)
+    let failed = saved is .Failed
+    let outbox = if move saved is .Kept(raw) { raw } else { [] }
+    let setup = line.Setup { seed: seed(), key, client: client(), computer: who, list: ask(LOAD, 0, std.bytes.of_str("$room/list")), outbox }
     let h = Host.start(move setup, seed())
+    if h.line.outbox_blocked { let _ = protect(path, 0) }
+    if failed { h.line.outbox_blocked = true }
     h.bell.restore(read("$room/journal"))
     if h.speeds.start(read("$room/${blud.pace.FILE}")) is .Some(text) { h.out.push(.Keep { ticket: 0, name: blud.pace.FILE, bytes: std.bytes.of_str(text) }) }
     for id in [e.command.clone() for e in h.bell.events if e.command != "" && !e.settled] {
@@ -1144,7 +1204,7 @@ priv fn serve(near: Near, id: u32, room: str) needs { droid.Java, std.sys.Random
             }
             loop {
                 let .Ok(o) = move w.orders.try_recv() else { break }
-                if o is .Pair(_) && h.key.x.is_empty() && own_key() is .Some(key) { h.hold_key(key) }
+                if o is .Pair(_) | .Renew(_) && h.key.x.is_empty() && own_key() is .Some(key) { h.hold_key(key) }
                 h.order(move o)
             }
         }
