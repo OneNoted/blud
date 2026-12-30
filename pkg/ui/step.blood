@@ -106,6 +106,7 @@ pub struct Scene<Msg> {
     draft: View<Msg>
     pub held: ui.Mods = ui.Mods {}
     staged: bool = false
+    priv deferred: bool = false
     pending: ui.engine.FrameKind
     later: Vec<ui.engine.Later<Msg>> = []
     priv cmd_buf: ui.Cmds<Msg>
@@ -208,6 +209,7 @@ pub fn Scene.wants_frame<Msg>(w: ui.Scene<Msg>) -> bool {
 pub fn Scene.invalidate<Msg>(mut w: ui.Scene<Msg>) {
     w.hover_only_paint = false
     w.staged = false
+    w.deferred = true
     w.pending = w.pending.join(.Rebuild { cause: .Msg })
 }
 
@@ -248,6 +250,7 @@ pub fn Scene.pressed<Msg>(w: ui.Scene<Msg>) -> ui.Id {
 }
 
 pub fn Scene.needs_routes_step<Msg>(w: ui.Scene<Msg>) -> bool {
+    if w.deferred { return true }
     let dirty = !(w.pending is ui.engine.FrameKind.Idle) || w.staged
     if w.pending_focus is .Some(pf) && target_live_admitted(w.authority, pf) {
         if dirty || w.now_ns > w.shown_ns { return true }
@@ -375,6 +378,7 @@ priv fn finalize_build_phase<Msg>(mut w: Scene<Msg>, kind: ui.engine.FrameKind) 
 }
 
 fn step_end_draw<Msg>(mut w: Scene<Msg>, kind: ui.engine.FrameKind) {
+    w.deferred = false
     w.slab.v.finish_build()
     w.slab.v.prune_simple_fields()
     w.slab.v.springs.commit(w.slab.v.now_ns)
@@ -571,6 +575,7 @@ fn finish_refresh_live<Msg>(mut w: Scene<Msg>) {
     w.draft.sync_simple_field_owners(w.authority, w.routing.window)
     w.draft.clear_simple_field_rollback()
     w.staged = true
+    w.deferred = false
     let _ = w.release_unmounted()
     validate_pending_focus(mut w)
     let _ = ui.engine.reconcile_field_selection(mut w)
@@ -1004,18 +1009,27 @@ priv fn drain_sink<Msg>(mut sink: ui.Cmds<Msg>, mut dst: Vec<ui.Effect<Msg>>) {
 }
 
 fn dispatch_prepare<Msg>(mut w: ui.Scene<Msg>) -> ui.Cmds<Msg> {
-    w.hover_only_paint = false
-    w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
     let sink = move w.cmd_buf
     w.cmd_buf = ui.Cmds.new<Msg>()
     sink
 }
 
-fn dispatch_commit<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
+fn dispatch_commit<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) -> bool {
+    if !std.mem.replace(mut sink.unchanged, false) { w.invalidate() }
     drain_sink(mut sink, mut w.cmd_pending)
     w.cmd_buf = move sink
+    w.deferred && w.cmd_pending.any({ effect => effect is .Focus { .. } })
+}
+
+fn needs_live_input<Msg>(w: Scene<Msg>, ev: Input) -> bool {
+    w.deferred && ev is .Key { .. } | .Down { .. } | .Up { .. } | .Focus { .. } | .Activate { .. } | .Preedit { .. } | .Commit { .. }
+}
+
+fn refresh_live<A: ?Discard + ui.App<Msg>, Msg>(mut w: Scene<Msg>, app: A) {
     begin_draft(mut w)
     w.draft.clear_simple_field_rollback()
+    ui.App.draw(app, mut w.draft)
+    finish_refresh_live(mut w)
 }
 
 fn pop_next_send<Msg>(mut w: ui.Scene<Msg>, floor: u64) -> Option<Msg> {
@@ -1042,11 +1056,9 @@ pub fn Scene.tell<A: ?Discard + ui.App<Msg>, Msg>(mut w: ui.Scene<Msg>, mut app:
     let floor = w.cmd_pending.len()
     let next: Option<Msg> = .Some(move msg)
     while move next is .Some(m) {
-        w.staged = false
         let sink = dispatch_prepare(mut w)
         ui.App.on(mut app, move m, mut sink)
-        drain_sink(mut sink, mut w.cmd_pending)
-        w.cmd_buf = move sink
+        if dispatch_commit(mut w, move sink) { refresh_live(mut w, app) }
         next = pop_next_send(mut w, floor)
     }
 }
@@ -1118,6 +1130,7 @@ priv fn default_input_meta(ev: ui.Input, now_ns: u64) -> InputMeta {
 @derive(Copy, Eq)
 priv enum InputPhase {
     Done
+    BeforeInput
     AfterDraw
     AfterEditDraw
     AfterCommitDraw
@@ -1898,6 +1911,12 @@ fn InputDriver.begin_input<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, s
 }
 
 fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, serial: u64, meta: InputMeta) -> (InputDriver, Pump<Msg>) {
+    if ui.needs_live_input(w, ev) {
+        ui.begin_draft(mut w)
+        w.draft.clear_simple_field_rollback()
+        w.input_stashed = .Some(clone_input(ev))
+        return (InputDriver { phase: .BeforeInput, input_serial: serial, input_meta: meta, floor: w.cmd_pending.len() }, .Draw)
+    }
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
@@ -2260,8 +2279,30 @@ fn InputDriver.begin_mods<Msg>(mut w: ui.Scene<Msg>, mods: ui.Mods, time_ns: u64
     (InputDriver {}, .Done)
 }
 
+fn InputDriver.after_on<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) -> Pump<Msg> {
+    let focus = ui.dispatch_commit(mut w, move sink)
+    if focus || (d.flags & DRV_EDITED) != 0 || !w.input_pending_msg.is_empty()
+        || w.input_stashed is .Some(ev) && ui.needs_live_input(w, ev) {
+        ui.begin_draft(mut w)
+        w.draft.clear_simple_field_rollback()
+        return .Draw
+    }
+    d.resume(mut w)
+}
+
 fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Pump<Msg> {
+    if d.phase is .BeforeInput | .AfterDraw | .AfterTickDraw | .AfterUpDraw | .AfterCaretDraw { ui.finish_refresh_live(mut w) }
+    d.resume(mut w)
+}
+
+priv fn InputDriver.resume<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Pump<Msg> {
     match d.phase {
+        .BeforeInput => {
+            let .Some(ev) = std.mem.take(mut w.input_stashed) else { return .Done }
+            let (driver, pump) = InputDriver.begin_input_with_meta(mut w, ev, d.input_serial, d.input_meta)
+            d = move driver
+            move pump
+        }
         .Done => .Done
         .AfterFieldEditDraw => {
             if ui.retry_unpruned_probe(mut w) { return .Draw }
@@ -2554,7 +2595,6 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
         }
         .AfterDraw => {
             d.flags = d.flags & (255u8 ^ DRV_KEEP_EDIT)
-            ui.finish_refresh_live(mut w)
             commit_ancestor(mut d, mut w)
             if (d.input_flags & INP_PROV_FOCUS_COMMIT) != 0u8 {
                 d.input_flags = d.input_flags & (255u8 ^ (INP_PROV_FOCUS_SET | INP_PROV_FOCUS_COMMIT))
@@ -2597,7 +2637,6 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             .Done
         }
         .AfterUpDraw => {
-            ui.finish_refresh_live(mut w)
             if ui.pop_next_send(mut w, d.floor) is .Some(next) {
                 return .On { msg: move next }
             }
@@ -2610,7 +2649,6 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             .Done
         }
         .AfterTickDraw => {
-            ui.finish_refresh_live(mut w)
             if ui.pop_next_send(mut w, d.floor) is .Some(next) {
                 return .On { msg: move next }
             }
@@ -2633,7 +2671,6 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             }
         }
         .AfterCaretDraw => {
-            ui.finish_refresh_live(mut w)
             let cn = ui.engine.step_caret_key(mut w, d.caret_unit, d.caret_right, d.caret_shift)
             d.need = d.need.join(cn)
             if finish_or_continue_input(mut d, mut w) is .Some(p) { return p }
@@ -2663,8 +2700,7 @@ fn pump_input_app<A: ?Discard + ui.App<Msg>, Msg: std.Clone>(
             .On { msg } => {
                 let sink = dispatch_prepare(mut w)
                 ui.App.on(mut app, move msg, mut sink)
-                dispatch_commit(mut w, move sink)
-                pump = .Draw
+                pump = drv.after_on(mut w, move sink)
             }
         }
     }
@@ -2692,8 +2728,7 @@ pub fn dispatch_with<A, Msg: std.Clone + std.Storable>(
             .On { msg: cur } => {
                 let sink = dispatch_prepare(mut w)
                 let sink2 = on(mut app, move cur, move sink)
-                dispatch_commit(mut w, move sink2)
-                pump = .Draw
+                pump = drv.after_on(mut w, move sink2)
             }
         }
     }
@@ -3224,8 +3259,7 @@ pub fn Scene.input_with<A, Msg: std.Clone + std.Storable>(
             .On { msg } => {
                 let sink = dispatch_prepare(mut w)
                 let sink2 = on(mut app, move msg, move sink)
-                dispatch_commit(mut w, move sink2)
-                pump = .Draw
+                pump = drv.after_on(mut w, move sink2)
             }
         }
     }
