@@ -214,18 +214,36 @@ priv fn App.keep(mut a: App) needs { Java } {
 
 priv fn App.ring(mut a: App, asks: u64) needs { Java } { let _ = Java.tell(RING, (if a.phone.prefs.rings == 1 { 1 } else { 0 }) + (if a.phone.prefs.names { 2 } else { 0 }) + asks, []) }
 
-priv fn read_prefs(text: str) -> Prefs fails { std.json.Bad } {
+priv fn refuse_file(name: str, text: str) needs { Java } {
+    let version = std.json.Cursor.new(text).u64_or("version", 0) ?? 0
+    let _ = droid.core.protect(name, if version > 1 { 1 } else { 0 })
+}
+
+priv fn saved_object(text: str) -> std.json.Cursor fails { std.json.Bad } {
     let c = std.json.Cursor.new(text)
-    Prefs { theme: c.u64_or("theme", 0)?.to_u8(), size: blud.typeface.step(c.i64_or("steps", c.i64_or("size", 0)? * 2)?).to_i8(), code_size: blud.look.code_percent(c.u64_or("codeSize", 95)?), contrast: blud.look.weight(c.u64_or("contrast", 1)?), rings: c.u64_or("rings", 0)?.to_u8(), names: c.bool_or("names", true)?, retro: c.bool_or("retro", false)?, looks: c.bool_or("looks", true)?, seam: c.u64_or("seam", 0)?, tucked: c.bool_or("tucked", false)?, font: c.str_or("font", "")?, code: c.str_or("code", "")? }
+    let whole = c
+    whole.skip_value()?
+    if !whole.at_end() || c.kind()? != .Object || c.u64_or("version", 0)? > 1 { fail std.json.Bad { at: 0, expected: "phone settings", found: .End } }
+    c
+}
+
+priv fn read_prefs(text: str) -> Prefs fails { std.json.Bad } {
+    let c = saved_object(text)?
+    let theme = c.u64_or("theme", 0)?
+    let rings = c.u64_or("rings", 0)?
+    let size = c.i64_or("size", 0)?
+    if theme > 2 || rings > 2 || size < -100 || size > 100 { fail std.json.Bad { at: 0, expected: "phone settings", found: .End } }
+    Prefs { theme: theme.to_u8(), size: blud.typeface.step(c.i64_or("steps", size * 2)?).to_i8(), code_size: blud.look.code_percent(c.u64_or("codeSize", 95)?), contrast: blud.look.weight(c.u64_or("contrast", 1)?), rings: rings.to_u8(), names: c.bool_or("names", true)?, retro: c.bool_or("retro", false)?, looks: c.bool_or("looks", true)?, seam: c.u64_or("seam", 0)?, tucked: c.bool_or("tucked", false)?, font: c.str_or("font", "")?, code: c.str_or("code", "")? }
 }
 
 priv fn App.settle_in(mut a: App, dir: str) needs { std.sys.Clock, std.sys.Random, Java } {
     a.dir = dir.clone()
-    let p = a.phone.prefs.clone()
-    let kept = droid.core.read("prefs.json")
-    if kept != "" { p = read_prefs(kept) ?? Prefs {} }
-    a.phone.prefs = p
-    a.phone.places = Places.read(droid.core.read("places.json")) ?? Places {}
+    if droid.core.text_file("prefs.json") is .Some(text) {
+        if (try read_prefs(text)) is .Ok(p) { a.phone.prefs = p.clone() } else { refuse_file("prefs.json", text) }
+    }
+    if droid.core.text_file("places.json") is .Some(text) {
+        if (try Places.read(text)) is .Ok(q) { a.phone.places = q.clone() } else { refuse_file("places.json", text) }
+    }
     a.phone.s.offset = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0) * 1000
     a.phone.s.shifts = blud.clock.shifts(wall())
     a.phone.s.spare = blud.commands.new_id() ?? ""
@@ -303,7 +321,15 @@ priv fn App.connect(mut a: App) needs { std.sys.Clock, std.sys.Random, Java } {
 }
 
 priv fn bring_in(mut s: blud.State, id: str, still: bool) needs { Java, std.sys.Random } {
-    s.recall(blud.memory.Memory.from_json(droid.core.read("c-$id/desk.json")) ?? blud.memory.Memory {})
+    let path = "c-$id/desk.json"
+    let desk = blud.memory.Memory {}
+    if droid.core.text_file(path) is .Some(text) {
+        match move try blud.memory.Memory.from_json(text) {
+            .Ok(m) => desk = m
+            .Err(why) => { let _ = droid.core.protect(path, if why is .Newer { 1 } else { 0 }) }
+        }
+    }
+    s.recall(move desk)
     s.ink.still = still
     s.desk.clear()
     s.here.touched = s.now
@@ -337,6 +363,28 @@ priv fn App.turn_to(mut a: App) needs { Java } {
     a.turned = on.clone()
     tell(TURN, 0, "c-$on")
     a.save_places()
+}
+
+pub fn Phone.storage(mut p: Phone, words: str) {
+    let cut = words.find("\n") ?? return p.sorry(words)
+    let name = words[..cut].clone()
+    if name == "" || p.repairs.any({ x => x.0 == name }) { return }
+    let at = if name.starts_with("c-") && name.find("/") is .Some(i) { " for ${p.places.name_of(name[2..i].clone())}" } else { "" }
+    p.repairs.push((name, "${words[cut + 1..]}$at. start fresh to set the original aside and save changes"))
+}
+
+priv fn App.fresh(mut a: App, name: str) needs { Java } {
+    if a.phone.repairs.is_empty() || a.phone.repairs[0].0 != name { return }
+    if !droid.core.protect(name, 3) {
+        a.phone.repairs[0].1 = "couldn’t set the file aside. check the available storage and try again"
+        return
+    }
+    let _ = try a.phone.repairs.remove(0)
+    if name == "prefs.json" { a.keep() }
+    if name == "places.json" { a.save_places() }
+    if name == "c-${a.phone.places.on}/desk.json" { a.remember() }
+    for d in mut a.phone.sides { if name == "c-${d.id}/desk.json" { d.saves = true } }
+    a.phone.sorry("the original file is set aside")
 }
 
 priv fn App.remember(mut a: App) needs { Java } {
@@ -395,6 +443,7 @@ priv fn App.act(mut a: App) needs { Java, std.sys.Fs, std.sys.Clock, std.sys.Ran
             .Guard(on) => { let _ = Java.tell(GUARD, if on { 1 } else { 0 }, []) }
             .Save => a.remember()
             .SavePlaces => a.save_places()
+            .Fresh(name) => a.fresh(name)
             .Snap => { let _ = Java.tell(WEB_SNAP, 0, []) }
             .Join(link) => a.join(link)
             .LinkState { id, retry } => {
@@ -1067,6 +1116,7 @@ priv fn App.outside(mut a: App, ev: ui.engine.HostEvent, text: [u8]) needs { Jav
             let cut = words.find("\n") ?? 0
             a.phone.given(words[std.num.min(cut + 1, words.len())..].clone(), words[..cut].clone())
         }
+        STORAGE => a.phone.storage(words)
         STORED => a.phone.places.stored = std.num.parse_u64(words) ?? 0
         SAVER => a.phone.saver = text.len() == 1 && text[0] == 1
         FRONT => {

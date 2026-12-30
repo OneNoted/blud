@@ -151,7 +151,9 @@ pub fn client() -> line.pass.Client {
 priv fn read_first(at: str, token: str) -> line.Computer fails { std.json.Bad } {
     let c = std.json.Cursor.new(at)
     let tls = c.bool_or("tls", false)?
-    let address = line.route.Address { host: c.field("host")?.as_str()?, port: c.field("port")?.as_u64()?.to_u16(), tls }
+    let port = c.field("port")?.as_u64()?
+    if port == 0 || port > 65535 { fail std.json.Bad { at: 0, expected: "a port", found: .End } }
+    let address = line.route.Address { host: c.field("host")?.as_str()?, port: port.to_u16(), tls }
     line.Computer {
         name: ""
         routes: line.route.Routes.of([address])
@@ -1002,11 +1004,34 @@ pub fn ask(code: u32, n: u64, data: [u8]) -> Vec<u8> needs { droid.Java } {
     let size = droid.Java.ask(code, n, data)
     if size == 0 { return [] }
     let out = std.Vec.zeroed_u8(size)
-    let _ = droid.Java.take(mut out)
+    if droid.Java.take(mut out) != size { return [] }
     out
 }
 
-pub fn read(name: str) -> str needs { droid.Java } { std.bytes.to_str(ask(LOAD, 0, std.bytes.of_str(name))) ?? "" }
+pub enum Stored { Absent, Kept(Vec<u8>), Failed }
+
+pub fn stored(raw: [u8]) -> Stored {
+    if raw.len() == 1 && raw[0] == 1 { return .Absent }
+    if raw.len() > 0 && raw[0] == 2 { return .Kept(raw[1..].to_vec()) }
+    .Failed
+}
+
+pub fn protect(name: str, why: u64) -> bool needs { droid.Java } { droid.Java.tell(droid.PROTECT, why, std.bytes.of_str(name)) == 1 }
+
+pub fn fetch_file(name: str) -> Stored needs { droid.Java } {
+    let file = stored(ask(LOAD, 1, std.bytes.of_str(name)))
+    if file is .Failed { let _ = protect(name, 2) }
+    file
+}
+
+pub fn text_file(name: str) -> Option<str> needs { droid.Java } {
+    let .Kept(raw) = move fetch_file(name) else { return .None }
+    if (try std.bytes.to_str(raw)) is .Ok(text) { return .Some(text.clone()) }
+    let _ = protect(name, 0)
+    .None
+}
+
+pub fn read(name: str) -> str needs { droid.Java } { text_file(name) ?? "" }
 
 pub fn unsent(room: str) -> Vec<line.outbox.Item> needs { droid.Java } { line.outbox.Box.open(ask(LOAD, 0, std.bytes.of_str("$room/outbox"))).0.items.clone() }
 
@@ -1036,10 +1061,16 @@ priv fn seed() -> [u8; 32] needs { std.sys.Random } {
 }
 
 pub fn computer(room: str) -> Option<line.Computer> needs { droid.Java } {
-    match move line.disk.open(.Computer, ask(LOAD, 0, std.bytes.of_str("$room/computer"))) {
-        .Whole(body) => load(body)
-        .Newer(_) => .None
-        _ => first(read("$room/server.json"), read("$room/token"))
+    let path = "$room/computer"
+    match move fetch_file(path) {
+        .Absent => first(read("$room/server.json"), read("$room/token"))
+        .Failed => .None
+        .Kept(raw) => {
+            let opened = line.disk.open(.Computer, raw)
+            if opened is .Whole(body) && load(body) is .Some(c) { return .Some(c.clone()) }
+            let _ = protect(path, if opened is .Newer(_) { 1 } else { 0 })
+            .None
+        }
     }
 }
 
@@ -1058,7 +1089,10 @@ priv fn begin(room: str) -> Host needs { droid.Java, std.sys.Random } {
     let who = computer(room) ?? line.Computer { routes: line.route.Routes {} }
     let signs = who.invite is .Some(_) || (who.login is .Pass(p) && p.bound)
     let found: Option<line.proof.Key> = if signs { own_key() } else { .None }
-    if signs && found is .None { who.login = .Nothing }
+    if signs && found is .None {
+        let _ = protect("$room/computer", 2)
+        who = line.Computer { routes: line.route.Routes {} }
+    }
     let key = found ?? line.proof.Key { x: [], y: [] }
     let setup = line.Setup { seed: seed(), key, client: client(), computer: who, list: ask(LOAD, 0, std.bytes.of_str("$room/list")), outbox: ask(LOAD, 0, std.bytes.of_str("$room/outbox")) }
     let h = Host.start(move setup, seed())

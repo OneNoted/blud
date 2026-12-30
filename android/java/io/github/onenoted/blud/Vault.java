@@ -48,6 +48,7 @@ final class Vault {
     private record End(long index, long length) { }
     private static final Map<String, End> next = new HashMap<>();
     private static final HashSet<String> blocked = new HashSet<>();
+    private static final Map<String, Long> protectedFiles = new HashMap<>();
     private static final SecureRandom dice = new SecureRandom();
     private static File home;
     private static SecretKey key;
@@ -135,7 +136,7 @@ final class Vault {
 
     static synchronized void put(String name, byte[] bytes) throws GeneralSecurityException, IOException {
         File to = inside(name);
-        if (blocked.contains(name)) throw new IOException("unreadable " + to.getName());
+        if (blocked.contains(name) || protectedFiles.containsKey(name)) throw new IOException("unreadable " + to.getName());
         if (!to.getParentFile().isDirectory()) throw new IOException("no folder");
         byte[] sealed = seal(name, 0, bytes);
         next.remove(name);
@@ -145,6 +146,7 @@ final class Vault {
 
     static synchronized void add(String name, List<byte[]> all) throws GeneralSecurityException, IOException {
         File to = inside(name);
+        if (protectedFiles.containsKey(name)) throw new IOException("unreadable " + to.getName());
         End end = next.get(name);
         if (end == null || to.length() != end.length) {
             byte[] old = get(name);
@@ -239,13 +241,23 @@ final class Vault {
         }
     }
 
-    static synchronized boolean aside(String name, long why) {
+    static synchronized boolean protect(String name, long why) {
+        next.remove(name);
+        return protectedFiles.putIfAbsent(name, why) == null;
+    }
+
+    static synchronized Map<String, Long> failures() { return new HashMap<>(protectedFiles); }
+
+    static synchronized boolean aside(String name) {
+        Long why = protectedFiles.get(name);
+        if (why == null) return false;
         next.remove(name);
         blocked.add(name);
         File from = inside(name);
         try {
             preserve(from, why == 1 ? ".newer-" : ".unreadable-", true);
             blocked.remove(name);
+            protectedFiles.remove(name);
             return true;
         } catch (IOException failed) {
             Report.add("could not set aside " + from.getName() + ": " + failed);
@@ -259,6 +271,7 @@ final class Vault {
         if (all != null) for (File one : all) {
             next.remove(name + "/" + one.getName());
             blocked.remove(name + "/" + one.getName());
+            protectedFiles.remove(name + "/" + one.getName());
             one.delete();
         }
         room.delete();

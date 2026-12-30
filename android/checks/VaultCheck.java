@@ -61,7 +61,8 @@ final class VaultCheck {
             throw new AssertionError("wrote over a damaged file");
         } catch (IOException expected) { }
         if (!Arrays.equals(Files.readAllBytes(torn), damaged)) throw new AssertionError("a read truncated the file");
-        if (!Vault.aside("torn", 0)) throw new AssertionError();
+        Vault.protect("torn", 0);
+        if (!Vault.aside("torn")) throw new AssertionError();
         if (!Arrays.equals(Files.readAllBytes(Vault.inside("torn.unreadable-1").toPath()), damaged)) throw new AssertionError();
         Vault.add("torn", List.of(new byte[] { 8 }));
         if (!Arrays.equals(Vault.get("torn"), new byte[] { 8 })) throw new AssertionError();
@@ -70,16 +71,32 @@ final class VaultCheck {
         if (!Arrays.equals(Vault.load("empty", true), new byte[] { 2 })) throw new AssertionError();
         Vault.put("desk", new byte[] { 1 });
         byte[] desk = Files.readAllBytes(Vault.inside("desk").toPath());
-        if (!Vault.aside("desk", 1)) throw new AssertionError();
+        Vault.protect("desk", 1);
+        if (!Vault.aside("desk")) throw new AssertionError();
         Vault.put("desk", new byte[] { 2 });
-        if (!Vault.aside("desk", 1)) throw new AssertionError();
+        Vault.protect("desk", 1);
+        if (!Vault.aside("desk")) throw new AssertionError();
         if (!Arrays.equals(desk, Files.readAllBytes(Vault.inside("desk.newer-1").toPath()))) throw new AssertionError();
         if (!Vault.inside("desk.newer-2").exists()) throw new AssertionError();
-        if (Vault.aside("unavailable", 0)) throw new AssertionError();
+        Vault.protect("unavailable", 0);
+        if (Vault.aside("unavailable")) throw new AssertionError();
         try {
             Vault.put("unavailable", new byte[0]);
             throw new AssertionError("saved after failing to set a file aside");
         } catch (IOException expected) { }
+        Vault.put("locked", new byte[] { 10 });
+        if (Vault.aside("locked")) throw new AssertionError("moved an unreported file");
+        if (!Vault.protect("locked", 2) || Vault.protect("locked", 2)) throw new AssertionError("reported twice");
+        Vault.get("locked");
+        refuses("locked");
+        if (!Vault.aside("locked") || Vault.aside("locked")) throw new AssertionError();
+        Vault.put("locked", new byte[] { 11 });
+        var wrong = new byte[32];
+        wrong[0] = 7;
+        set("key", new SecretKeySpec(wrong, "AES"));
+        if (Vault.load("queue", true).length != 0) throw new AssertionError("decrypted with a different key");
+        refuses("queue");
+        if (!Arrays.equals(raw, Files.readAllBytes(file.toPath()))) throw new AssertionError();
         set("key", null);
         refuses("queue");
         if (new File(home, "key").exists()) throw new AssertionError("replaced a missing key");

@@ -391,16 +391,6 @@ final class Media {
         if (on != null) hands.execute(() -> shot(on, id).delete());
     }
 
-    static void write(byte[] asked) {
-        Core.write(() -> {
-            int cut = 0;
-            while (cut < asked.length && asked[cut] != '\n') cut++;
-            try {
-                Vault.put(new String(asked, 0, cut, StandardCharsets.UTF_8), Arrays.copyOfRange(asked, Math.min(cut + 1, asked.length), asked.length));
-            } catch (java.security.GeneralSecurityException | IOException full) { Report.add("not written: " + full); }
-        });
-    }
-
     private static long size(File at) {
         File[] all = at.listFiles();
         if (all == null) return at.length();

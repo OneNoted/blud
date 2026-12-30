@@ -135,7 +135,7 @@ final class Core {
         try {
             Vault.put(new String(asked, 0, at, StandardCharsets.UTF_8), Arrays.copyOfRange(asked, Math.min(at + 1, asked.length), asked.length));
             return true;
-        } catch (GeneralSecurityException | IOException bad) {
+        } catch (GeneralSecurityException | IOException | RuntimeException bad) {
             Report.add("not saved: " + bad);
             return false;
         }
@@ -334,7 +334,6 @@ final class Core {
             fine = false;
         }
         for (Job one : done) if (one.ticket != 0) post(fine ? KEPT : UNKEPT, one.ticket, null);
-        if (fine && first.name.endsWith("/computer")) Vault.inside(name + "/token").delete();
     }
 
     String[] door(String method, String url) throws IOException {
@@ -424,7 +423,11 @@ final class Core {
         else Check.delivered(on, name);
     }
 
-    static void write(Runnable what) { files.execute(what); }
+    static void write(byte[] asked) {
+        files.execute(() -> {
+            if (!put(asked)) Shell.send(Shell.STORAGE, "couldn’t save changes on this phone. check the available storage");
+        });
+    }
 
     static boolean road() { return road != 0; }
 

@@ -85,14 +85,18 @@ public final class Check extends JobService {
 
     static String place() {
         String on = kept().optString("on");
-        return on.isEmpty() ? "" : "c-" + on;
+        return valid(on) ? "c-" + on : "";
     }
+
+    private static boolean valid(String id) { return !id.isEmpty() && !id.contains("/") && !id.contains("..") && !id.contains("\n"); }
 
     private static List<String> places(Context on) {
         List<String> out = new ArrayList<>();
         JSONArray all = kept().optJSONArray("all");
         for (int i = 0; all != null && i < all.length(); i++) {
-            String name = "c-" + all.optJSONObject(i).optString("id");
+            JSONObject item = all.optJSONObject(i);
+            if (item == null || !valid(item.optString("id"))) continue;
+            String name = "c-" + item.optString("id");
             if (Vault.inside(name).isDirectory()) out.add(name);
         }
         return out;
