@@ -12,6 +12,7 @@ pub struct Event {
     pub place: str = ""
     pub run: str = ""
     pub request: str = ""
+    pub asker: str = ""
     pub says: str = ""
     pub known: bool = false
     pub read: bool = false
@@ -105,17 +106,24 @@ pub fn Bell.hear(mut b: Bell, reset: bool, sessions: Vec<blud.session.Session>, 
     for p in projects { b.projects.insert(p.id.clone(), p.title.clone()) }
     for x in sessions { b.sessions.insert(x.id.clone(), x.clone()) }
     for id in gone { let _ = b.sessions.remove(id) }
+    if b.sessions.values_view().any({ x => x.kid is .Some(_) || (!x.listed() && x.own() is .Some(_)) }) {
+        let all = [x.clone() for x in b.sessions.values_view()]
+        blud.kin.lift(mut all)
+        for x in move all { b.sessions.insert(x.id.clone(), move x) }
+    }
     b.changed = true
 }
 
+priv fn Event.from(e: Event) -> str { if e.asker == "" { e.session.clone() } else { e.asker.clone() } }
+
 priv fn works(x: blud.session.Session, now: i64) -> bool {
-    x.listed() && !x.settled && !x.asleep(now) && !(x.mine() is .Needs(_)) && (x.busy() || x.agents > 0 || x.blocked)
+    x.listed() && !x.settled && !x.asleep(now) && !(x.state() is .Needs(_)) && (x.busy() || x.agents > 0 || x.blocked)
 }
 
 pub fn Bell.working(b: Bell, now: i64) -> Vec<str> { [x.title.clone() for x in b.sessions.values_view() if works(x, now)] }
 
 priv fn label(x: blud.session.Session) -> str {
-    if x.own() is .Some(a) {
+    if x.asked() is .Some(a) {
         return if a.only { "needs you" } else if a.kind == .Answer { "asks something" } else { "needs approval" }
     }
     match x.mine() {
@@ -127,7 +135,7 @@ priv fn label(x: blud.session.Session) -> str {
 }
 
 priv fn current(x: blud.session.Session, now: i64) -> Mark {
-    let request = if x.own() is .Some(a) { a.id.clone() } else if x.mine() is .Needs(_) { "at${x.finished} ${x.run_id}" } else { "" }
+    let request = if x.asked() is .Some(a) { a.id.clone() } else if x.mine() is .Needs(_) { "at${x.finished} ${x.run_id}" } else { "" }
     Mark { session: x.id.clone(), run: x.run_id.clone(), finished: x.finished, request, working: works(x, now) }
 }
 
@@ -135,8 +143,8 @@ priv fn event(x: blud.session.Session, m: Mark, old: Mark, since: i64, now: i64)
     let kind = blud.tell.kind(x, now)
     if kind == "" { return .None }
     let need = kind == "needs"
-    let request = if x.own() is .Some(a) { a.id.clone() } else { "" }
-    let at = if need && x.own() is .Some(a) { a.at } else if x.finished > 0 { x.finished } else { x.updated }
+    let request = if x.asked() is .Some(a) { a.id.clone() } else { "" }
+    let at = if need && x.asked() is .Some(a) { a.at } else if x.finished > 0 { x.finished } else { x.updated }
     if need {
         if old.last_need == m.request || (at > 0 && at < since - 12 * blud.clock.HOUR) { return .None }
     } else {
@@ -144,7 +152,7 @@ priv fn event(x: blud.session.Session, m: Mark, old: Mark, since: i64, now: i64)
         if at < since && !old.working && old.request == "" { return .None }
     }
     let stamp = if need { m.request.clone() } else { "${m.run} ${m.finished}" }
-    .Some(Event { key: "$kind ${x.id} $stamp", kind, session: x.id.clone(), at, title: x.title.clone(), run: x.run_id.clone(), request, says: label(x) })
+    .Some(Event { key: "$kind ${x.id} $stamp", kind, session: x.id.clone(), at, title: x.title.clone(), run: x.run_id.clone(), request, asker: if need { x.asker() } else { "" }, says: label(x) })
 }
 
 pub fn Bell.reconcile(mut b: Bell, now: i64) {
@@ -157,7 +165,7 @@ pub fn Bell.reconcile(mut b: Bell, now: i64) {
         if e.command != "" { return !e.settled || now < e.at + 86_400_000 }
         let .Some(x) = b.sessions.get_view_str(e.session) else { return false }
         if !x.listed() || x.settled || x.asleep(now) { return false }
-        if e.kind == "needs" { return blud.tell.kind(x, now) == "needs" && (e.request == "" || x.own() is .Some(a) && a.id == e.request) }
+        if e.kind == "needs" { return blud.tell.kind(x, now) == "needs" && (e.request == "" || b.sessions.get_view_str(e.from()) is .Some(y) && y.own() is .Some(a) && a.id == e.request) }
         x.visited < e.at && (!e.known || (x.run_id == e.run && !works(x, now)))
     }
     b.events = move previous
@@ -214,7 +222,7 @@ pub fn Bell.unread(b: Bell) -> Vec<(str, str)> {
     if !b.rings { return out }
     for e in b.events {
         if e.read || e.known || e.command != "" || b.given.contains(e.request) || b.waiting(e) { continue }
-        out.push((e.session.clone(), e.key.clone()))
+        out.push((e.from(), e.key.clone()))
         if out.len() == 4 { break }
     }
     out
@@ -371,19 +379,19 @@ priv fn Event.answer(e: Event, ids: blud.commands.Ids, act: str, text: str) -> O
     }
     if e.request == "" { return .None }
     if a.buttons && act is "accept" | "decline" {
-        return .Some(blud.commands.decide(ids, e.session, e.request, if act == "accept" { .Accept } else { .Decline }))
+        return .Some(blud.commands.decide(ids, e.from(), e.request, if act == "accept" { .Accept } else { .Decline }))
     }
     if a.question == "" { return .None }
     if act == "reply" && a.reply {
         let all = written(a, text)?
-        return .Some(blud.commands.answer(ids, e.session, e.request, all, all[all.len() - 1].question))
+        return .Some(blud.commands.answer(ids, e.from(), e.request, all, all[all.len() - 1].question))
     }
     let value = if act.starts_with("pick") {
         let n = (try std.num.parse_u64(act[4..])).ok()?
         if n >= a.options.len() { return .None }
         a.options[n].value.clone()
     } else { return .None }
-    .Some(blud.commands.answer(ids, e.session, e.request, [blud.commands.Answer { question: a.question.clone(), picks: [value], many: a.many }], a.question))
+    .Some(blud.commands.answer(ids, e.from(), e.request, [blud.commands.Answer { question: a.question.clone(), picks: [value], many: a.many }], a.question))
 }
 
 pub fn Bell.pressed(mut b: Bell, said: str) -> Option<line.outbox.Item> needs { std.sys.Random } {

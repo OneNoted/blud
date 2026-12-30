@@ -88,15 +88,10 @@ pub fn reply(mut s: blud.State, i: u64, key: str) -> bool {
 @derive(Eq, Show)
 pub enum Found { Nothing, TooLong, Link(str), Lines(blud.context.Record) }
 
-priv fn numbered(all: str, some: str) -> Option<(u64, u64)> {
-    let want = some.trim()
-    let at = all.find(want) ?? return .None
-    if want == "" { return .None }
-    let from: u64 = 1
-    for i in 0..at { if all.byte(i) == '\n' { from += 1 } }
-    let more: u64 = 0
-    for i in 0..want.len() { if want.byte(i) == '\n' { more += 1 } }
-    .Some((from, from + more))
+priv fn numbered(all: str, shown: str, from: u64, to: u64) -> (u64, u64) {
+    let last = 1 + std.bytes.count_byte(all.trim_end_view(), '\n')
+    let first = last - std.bytes.count_byte(shown[from..], '\n')
+    (first, first + std.bytes.count_byte(shown[from..to], '\n'))
 }
 
 priv fn joins(b: u8) -> bool { b > 127 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
@@ -121,8 +116,9 @@ pub fn picked(s: blud.State, i: u64) -> Found {
     let .Some(p) = s.read.pick else { return .Nothing }
     if p.tile != s.tiles[i].id || p.is_empty() { return .Nothing }
     let t = s.tiles[i]
-    for b in 0..t.flow.blocks.len() {
-        let .Some(part) = t.flow.part_of(p.reach, b) else { continue }
+    let (first, last) = t.flow.bounds(p.reach) ?? return .Nothing
+    for b in first..last + 1 {
+        let part = p.reach.part(first, last, b) ?? continue
         let sheet = t.flow.sheet(t.thread, b)
         let to = std.num.min(part.1, sheet.text.len())
         if part.0 >= to { continue }
@@ -130,10 +126,13 @@ pub fn picked(s: blud.State, i: u64) -> Found {
         let words = sheet.slice(whole.0, whole.1)
         if words.trim() == "" { continue }
         if t.flow.blocks[b].body is .Steps { .. } {
-            for k in t.flow.blocks[b].from..t.flow.blocks[b].to {
-                let r = t.thread.row(k)
+            let from = whole.0 + words.len() - words.trim_start_view().len()
+            let end = whole.0 + words.trim_end_view().len()
+            for output in sheet.outputs {
+                if from < output.from || end > output.to { continue }
+                let r = t.thread.row(output.row)
                 let .Command(c) = r.what else { continue }
-                let .Some(n) = numbered(c.output.trim(), words) else { continue }
+                let n = numbered(c.output, sheet.text[output.from..output.to], from - output.from, end - output.from)
                 let name = blud.type.fit(blud.transcript.one_line(r.text), 60, .Right, s.look.letters)
                 return .Lines(blud.context.terminal("${r.id}-${n.0}-${n.1}", r.id, name, n.0, n.1, words))
             }
@@ -212,21 +211,21 @@ pub fn look(mut s: blud.State, i: u64, link: str, mut cmds: ui.Cmds<blud.Msg>) {
     }
     let whole = if link.starts_with(blud.context.HEAD) { "[x]($link)" } else { link.clone() }
     let .Some(c) = blud.context.chip_at(whole, 0) else { return }
-    for f in s.pics.shelves { for x in f.shots { if x.chip == c.id && x.file != "" { return open_file(mut s, blud.thread.Attached { id: x.file.clone(), name: x.title(), mime: x.mime.clone(), bytes: x.bytes }, mut cmds) } } }
+    for f in s.pics.shelves { for x in f.shots { if x.chip == c.id && x.file != "" { return open_file(mut s, i, blud.thread.Attached { id: x.file.clone(), name: x.title(), mime: x.mime.clone(), bytes: x.bytes }, mut cmds) } } }
     let .Some(r) = known(s, i, c.id) else { return tell(mut s, i, "what this points at is no longer here") }
-    if r.file() is .Some(a) { return open_file(mut s, a, mut cmds) }
+    if r.file() is .Some(a) { return open_file(mut s, i, a, mut cmds) }
     if r.kind == "thread" { return cmds.send(.Open(r.thread())) }
     if r.kind == "response" {
         let message = r.message()
         let t = s.tiles[i].thread
         for k in 0..t.len() { if t.row(k).link == message && t.row(k).what is .Reply(_) { return s.bring_up(i, t.row(k).id.clone()) } }
     }
-    blud.viewer.note(mut s, s.tiles[i].session.clone(), r.label, r.page())
+    blud.reader.given(mut s, s.tiles[i].session.clone(), r.label, r.page())
 }
 
-priv fn open_file(mut s: blud.State, a: blud.thread.Attached, mut cmds: ui.Cmds<blud.Msg>) {
+priv fn open_file(mut s: blud.State, i: u64, a: blud.thread.Attached, mut cmds: ui.Cmds<blud.Msg>) {
     if blud.attach.picture(a) { return cmds.send(.Shot(.Open { key: a.id.clone(), name: a.name.clone() })) }
-    cmds.send(.Viewer(.Kept { id: a.id.clone(), name: a.name.clone(), mime: a.mime.clone(), bytes: a.bytes }))
+    cmds.send(.Reader(0, .Open { session: s.tiles[i].session.clone(), file: blud.reader.kept(a) }))
 }
 
 pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
@@ -252,6 +251,7 @@ pub fn on(mut s: blud.State, a: Act, mut cmds: ui.Cmds<blud.Msg>) {
     }
 }
 
-test "the lines of a command's output are counted from the top" {
-    assert numbered("a\nbb\nccc\ndd", "bb\nccc") == .Some((2, 3)) && numbered("a\nbb", "a") == .Some((1, 1)) && numbered("a", "x") is .None && numbered("a", " ") is .None
+test "a folded output counts earlier lines and ignores its trailing newline" {
+    assert numbered("a\nbb\nccc\ndd\n", "bb\nccc\ndd", 0, 6) == (2, 3)
+    assert numbered("a\nbb", "a\nbb", 0, 1) == (1, 1)
 }

@@ -1,0 +1,545 @@
+namespace blud.reader
+
+pub const OWN: u64 = 1 << 62
+pub const LONGEST: u64 = 1_048_576
+const HEAD: f32 = 38.0
+const LIST: f32 = 284.0
+const ROOMY: f32 = 700.0
+const ROWS: u64 = 2000
+const WIDEST: u64 = 64
+const CELLS: u64 = 40_000
+const SOUND: f32 = 48.0
+
+@derive(Eq, Show)
+pub struct File { pub from: blud.figures.From, pub path: str, pub mime: str = "", pub bytes: u64 = 0, pub line: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Job { pub id: u64, pub turn: u64, pub key: str, pub folder: str, pub path: str }
+
+pub enum Body { Waits, Failed(str), Lines(blud.lines.Lines), Flow(blud.Tile), Picture, Leaf(str) }
+
+pub struct Reader {
+    pub id: u64
+    pub session: str
+    pub file: File
+    pub kind: blud.content.Kind
+    pub listed: bool = false
+    pub plain: bool = false
+    pub text: str = ""
+    pub body: Body = .Waits
+    pub took: i64 = 0
+    priv turn: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum Act {
+    Open { session: str, file: File }
+    Roll(f32)
+    Tap { x: f32, y: f32 }
+    Turn { block: str, part: str, spot: u64 }
+    Plain
+    Wrap
+    Shift(i64)
+    Quote
+    Mention
+    Copy
+    Path
+    Edit
+    Save
+    Reveal
+    Outside
+    Again
+    List
+    Look
+    Shut
+}
+
+pub fn at(s: blud.State, id: u64) -> Option<u64> { s.readers.find_index { r => r.id == id } }
+
+pub fn of_tile(s: blud.State, tile: u64) -> Option<u64> { if tile < OWN { .None } else { at(s, tile - OWN) } }
+
+pub fn Reader.tile(r: Reader) -> Option<view blud.Tile> from { r } { if r.body is .Flow(t) { .Some(t) } else { .None } }
+
+pub fn seen(s: blud.State, r: Reader) -> bool { s.hand.on || (blud.panes.tab(s, r.id) == .Files && s.panes.visible.any({ p => p.id == r.id })) }
+
+pub fn owner(s: blud.State, thread: str) -> Option<u64> { if thread == "" { s.desk.focused() } else { s.desk.tile(blud.lanes.home(s, thread)) } }
+
+pub fn Reader.place(r: Reader) -> str { if r.file.from is .File { path, .. } { path.clone() } else { r.file.path.clone() } }
+
+pub fn split(s: blud.State, p: blud.panes.Pane) -> f32 {
+    let k = at(s, p.id) ?? return p.detail.w
+    beside(s.readers[k].listed, p)
+}
+
+priv fn beside(listed: bool, p: blud.panes.Pane) -> f32 { if listed && p.detail.w >= ROOMY { LIST } else { 0.0 } }
+
+priv fn area(s: blud.State, id: u64, listed: Option<bool> = .None) -> (f32, f32) {
+    if s.hand.on { return (s.hand.leaf.w, std.num.max(s.hand.leaf.h, 80.0)) }
+    let k = s.panes.visible.find_index({ p => p.id == id }) ?? return (600.0, 600.0)
+    room(s.panes.visible[k], listed ?? (at(s, id) is .Some(n) && s.readers[n].listed))
+}
+
+pub fn high(s: blud.State, k: u64) -> f32 { area(s, s.readers[k].id).1 }
+
+priv fn room(p: blud.panes.Pane, listed: bool) -> (f32, f32) { (std.num.max(p.detail.w - beside(listed, p), 80.0), std.num.max(p.detail.h - HEAD, 80.0)) }
+
+pub fn leaf_box(s: blud.State, r: Reader) -> ui.Rect {
+    let (w, h) = area(s, r.id)
+    if r.kind is .Page { return ui.Rect { x: 0.0, y: 0.0, w, h } }
+    if !(r.kind is .Sound) { return ui.Rect { x: blud.size.PAD, y: blud.size.PAD, w: w - blud.size.PAD * 2.0, h: h - blud.size.PAD * 2.0 } }
+    let wide = std.num.min(w - blud.look.PAD * 2.0, 480.0)
+    ui.Rect { x: ((w - wide) * 0.5).round(), y: ((h - SOUND) * 0.5).round(), w: wide, h: SOUND }
+}
+
+priv fn sheet(f: File, k: blud.content.Kind) -> blud.pages.Sheet {
+    let one = blud.pages.Sheet { kind: if k is .Picture { .Still } else if k.plays() { .Film } else { .Page }, title: blud.content.name(f.path), mime: f.mime.clone(), tool: if k is .Sound { "sound" } else { "film" } }
+    if f.from is .File { thread, path } { one.home = thread.clone(); one.place = path.clone() } else if f.from is .Kept(id) { one.file = id.clone() } else { one.place = f.path.clone() }
+    one
+}
+
+priv fn lay(mut s: blud.State, session: str, f: File, k: blud.content.Kind) -> str {
+    let key = "file ${match f.from { .Kept(id) => id.clone(), .File { thread, path } => "$thread $path", _ => f.path.clone() }}"
+    s.pages.lay(key, sheet(f, k), s.far_of(session))
+    key
+}
+
+pub fn open(mut s: blud.State, session: str, f: File, listed: bool = false) {
+    let kind = blud.content.kind(f.path, f.mime)
+    let id = owner(s, session) ?? return
+    let plain = f.line > 0 && (kind is .Prose | .Table | .Page || blud.content.ending(f.path) == "svg")
+    if !plain && (s.hand.on || !listed) {
+        if kind is .Picture && decodes(f) { return s.calls.push(.Figure(.Open { tile: id, key: f.from.key() })) }
+        if kind.plays() || kind is .Page | .Picture && s.hand.on { return large(mut s, session, f, kind) }
+        if f.from is .Kept(_) && (!(kind.reads() || kind is .Page) || f.bytes > LONGEST) { let key = lay(mut s, session, f, kind); return s.calls.push(.Page(.Visit(key))) }
+    }
+    stand(mut s, Reader { id, session: session.clone(), file: f.clone(), kind, listed, plain })
+}
+
+priv fn decodes(f: File) -> bool { blud.content.sends(if f.mime == "" { blud.content.mime(f.path) } else { f.mime }) }
+
+priv fn large(mut s: blud.State, session: str, f: File, kind: blud.content.Kind) {
+    let key = lay(mut s, session, f, kind)
+    s.calls.push(.Page(.Big(key)))
+}
+
+pub fn odd(mut s: blud.State, id: u64, move f: File) {
+    let session = s.desk.session(id).to_owned()
+    if s.hand.on { large(mut s, session, f, .Picture) } else { stand(mut s, Reader { id, session, file: move f, kind: .Picture }) }
+}
+
+pub fn file(thread: str, path: str, line: u64 = 0) -> File { File { from: .File { thread: thread.clone(), path: path.clone() }, path: path.clone(), line } }
+
+pub fn kept(f: blud.thread.Attached) -> File { File { from: .Kept(f.id.clone()), path: f.name.clone(), mime: f.mime.clone(), bytes: f.bytes } }
+
+pub fn given(mut s: blud.State, session: str, title: str, text: str) {
+    let id = owner(s, session) ?? return
+    let r = Reader { id, session: session.clone(), file: File { from: .Kept(""), path: title.clone() }, kind: .Prose }
+    r.fill(s, text, false)
+    s.readers.retain { x => x.id != id }
+    s.readers.push(move r)
+    show(mut s, id)
+}
+
+pub fn hold(mut s: blud.State, key: str) -> bool {
+    let i = s.pages.at(key) ?? return false
+    let own = s.pages.leaves[i].sheet.clone()
+    let id = owner(s, own.home) ?? return false
+    s.readers.retain { x => x.id != id }
+    s.readers.push(Reader { id, session: s.desk.session(id).to_owned(), file: File { from: .Kept(own.file.clone()), path: own.title.clone(), mime: own.mime.clone() }, kind: .Page, body: .Leaf(key.clone()) })
+    show(mut s, id)
+    true
+}
+
+priv fn stand(mut s: blud.State, move r: Reader) {
+    let (id, listed) = (r.id, r.listed)
+    s.readers.retain { x => x.id != id && !s.hand.on }
+    load(mut s, mut r)
+    s.readers.push(move r)
+    if !listed || s.hand.on { show(mut s, id) }
+}
+
+priv fn show(mut s: blud.State, id: u64) {
+    if !s.hand.on { blud.panes.file(mut s, id) }
+    s.calls.push(.Reader(id, .Look))
+}
+
+priv fn load(mut s: blud.State, mut r: Reader) {
+    r.body = .Waits
+    if s.read.pick is .Some(p) && p.tile == OWN + r.id { s.read.pick = .None }
+    if !r.plain {
+        if r.kind is .Picture && decodes(r.file) { r.body = .Picture; return }
+        if r.kind.plays() || r.kind is .Page | .Picture { r.body = .Leaf(lay(mut s, r.session, r.file, r.kind)); return }
+    }
+    if !(r.kind.reads() || r.plain) { r.body = .Failed("it does not open inside blud"); return }
+    if !s.up_for(r.session) { r.body = .Failed("${if s.far_of(r.session) == "" { "t3 code" } else { s.named(s.far_of(r.session)) }} can not be reached now"); return }
+    let key = r.file.from.key()
+    match r.file.from.clone() {
+        .File { thread, path } => {
+            let folder = blud.hosts.bare(s.folder(thread))
+            r.turn = s.ticket()
+            blud.work.ask(mut s, s.computer_of(thread) ?? return, .Read(Job { id: r.id, turn: r.turn, key, folder: if folder == "" { "/" } else { folder }, path }))
+        }
+        .Kept(id) => blud.figures.read(mut s, id, r.id)
+        _ => r.body = .Failed("it can not be read here")
+    }
+}
+
+pub fn call(j: Job) -> blud.commands.Call { blud.commands.read_file(j.folder, j.path) }
+
+pub fn heard(mut s: blud.State, j: Job, said: blud.Reply) {
+    if !(at(s, j.id) is .Some(k) && s.readers[k].turn == j.turn) { return }
+    if said is .Err(e) { return failed(mut s, j.id, j.key, blud.start.first(e.reason())) }
+    let c = std.json.Cursor.new(said.body())
+    let .Ok(text) = try c.str_or("contents", "") else { return failed(mut s, j.id, j.key, "it is not text") }
+    came(mut s, j.id, j.key, text, c.bool_or("truncated", false) ?? false)
+}
+
+pub fn came(mut s: blud.State, id: u64, key: str, text: str, cut: bool = false) {
+    let k = at(s, id) ?? return
+    if s.readers[k].file.from.key() != key || !(s.readers[k].body is .Waits) { return }
+    if text.contains("\x00") { return failed(mut s, id, key, "it is not text") }
+    let r = s.readers.try_remove(k) ?? return
+    r.fill(s, text, cut)
+    if r.body is .Lines(l) && r.file.line > 0 && r.file.line <= l.all.len() {
+        let whole = l.whole(r.file.line - 1)
+        s.read.pick = .Some(blud.select.Pick { tile: OWN + id, unit: .Line, hold: whole.clone(), reach: whole })
+    }
+    s.readers.push(move r)
+}
+
+pub fn failed(mut s: blud.State, id: u64, key: str, why: str) {
+    let k = at(s, id) ?? return
+    if s.readers[k].file.from.key() == key && s.readers[k].body is .Waits { s.readers[k].body = .Failed(why.clone()) }
+}
+
+priv fn Reader.fill(mut r: Reader, s: blud.State, text: str, cut: bool) {
+    let (w, h) = area(s, r.id, .Some(r.listed))
+    r.text = text.clone()
+    let shown = if r.plain { "" } else if r.kind is .Prose { text.clone() } else if r.kind is .Table { tabled(text, if blud.content.ending(r.file.path) == "tsv" { '\t' } else { ',' }) } else { "" }
+    if shown == "" {
+        let l = blud.lines.Lines.of(r.file.path, text, cut)
+        if s.hand.on { l.turn(w) }
+        if r.file.line > 0 && r.file.line <= l.all.len() { l.reveal(r.file.line - 1, h) }
+        r.body = .Lines(move l)
+        return
+    }
+    let f = if s.hand.on { blud.transcript.Flow.wide() } else { blud.transcript.Flow.new() }
+    if s.hand.on { f.zoomed(s.pics.scale) }
+    f.whole = true
+    f.letters = s.look.letters
+    f.facts.letters = s.look.letters
+    f.facts.code_size = s.look.code_size
+    let t = blud.Tile { id: OWN + r.id, session: r.session.clone(), thread: blud.thread.Thread.of_text(r.session, r.file.path, std.path.parent(r.place()) ?? "", shown), flow: move f, w, h }
+    t.flow.view.follow(false)
+    settle(mut t)
+    r.body = .Flow(move t)
+}
+
+priv fn settle(mut t: blud.Tile) {
+    t.flow.follow(t.thread, std.num.max(((t.w - blud.look.PAD * 2.0) / blud.transcript.CELL).floor(), 1.0).to_u64())
+    t.flow.settle(t.h)
+}
+
+/// Quotes in a table follow https://www.rfc-editor.org/rfc/rfc4180
+priv fn records(text: str, mark: u8) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let one = std.bytes.Bytes.new()
+    let quoted = false
+    let i: u64 = 0
+    while i < text.len() && out.len() <= ROWS {
+        let c = text.byte(i)
+        i += 1
+        if c == '"' {
+            if quoted && i < text.len() && text.byte(i) == '"' { one.push_byte(c); i += 1 } else { quoted = !quoted }
+        } else if !quoted && c == mark { row.push(one.to_str() ?? ""); one = std.bytes.Bytes.new() }
+        else if !quoted && c == '\n' {
+            row.push(one.to_str() ?? "")
+            one = std.bytes.Bytes.new()
+            if row.len() > 1 || row[0].trim() != "" { out.push(std.mem.take(mut row)) } else { row.clear() }
+        } else if c != '\r' { one.push_byte(c) }
+    }
+    if one.len() > 0 || !row.is_empty() { row.push(one.to_str() ?? ""); out.push(move row) }
+    out
+}
+
+pub fn tabled(text: str, mark: u8) -> str {
+    let all = records(text, mark)
+    let wide: u64 = 0
+    for r in all { wide = std.num.max(wide, r.len()) }
+    if wide < 2 { return "" }
+    let most = std.num.min(wide, WIDEST)
+    let rows = std.num.min(std.num.min(all.len(), ROWS), CELLS / most)
+    let out = ""
+    for n in 0..rows {
+        out.push("|")
+        for k in 0..most { out.push(" ${if k < all[n].len() { blud.telling.literal(all[n][k].trim().replace("\n", " ")) } else { "" }} |") }
+        out.push("\n")
+        if n == 0 { out.push("|${std.text.repeat("---|", most)}\n") }
+    }
+    if all.len() > rows || wide > most { out.push("\nand more ${if all.len() > rows { "rows" } else { "columns" }}, see the text itself\n") }
+    out
+}
+
+pub fn fit(mut s: blud.State, p: blud.panes.Pane) {
+    if p.detail.w <= 0.0 { return }
+    if at(s, p.id) is .Some(k) { let (w, h) = room(p, s.readers[k].listed); resize(mut s, k, w, h) }
+}
+
+pub fn fit_in_hand(mut s: blud.State) {
+    let (w, h) = area(s, 0)
+    for k in 0..s.readers.len() { resize(mut s, k, w, h) }
+}
+
+priv fn resize(mut s: blud.State, k: u64, w: f32, h: f32) {
+    let (by, code) = (s.look.letters, s.look.code_size)
+    if s.readers[k].body is .Flow(t) && t.w == w && t.h == h && t.flow.letters == by && t.flow.facts.code_size == code { return }
+    s.readers[k].change({ mut t => t.spell(by, code); t.w = w; t.h = h; settle(mut t) }) { mut l => l.fit(w) }
+}
+
+pub fn Reader.change(mut r: Reader, flow: |mut blud.Tile| -> (), lines: |mut blud.lines.Lines| -> ()) {
+    match move std.mem.replace(mut r.body, .Waits) {
+        .Flow(had) => { let t = move had; flow(mut t); r.body = .Flow(move t) }
+        .Lines(had) => { let l = move had; lines(mut l); r.body = .Lines(move l) }
+        other => r.body = move other
+    }
+}
+
+pub fn measured(mut s: blud.State, thread: str, address: str, w: u32, h: u32) {
+    for r in mut s.readers {
+        r.change({ mut t => if (thread == "" || t.uses(thread)) && t.measured(address, w, h) { settle(mut t) } }) { mut _l => }
+    }
+}
+
+pub fn roll(mut s: blud.State, id: u64, by: f32) -> f32 {
+    let k = at(s, id) ?? return by
+    let h = area(s, id).1
+    match move std.mem.replace(mut s.readers[k].body, .Waits) {
+        .Flow(had) => { let t = move had; let left = t.flow.scroll(by, h); s.readers[k].body = .Flow(move t); left }
+        .Lines(had) => { let l = move had; let left = l.scroll(by, h); s.readers[k].body = .Lines(move l); left }
+        other => { s.readers[k].body = move other; by }
+    }
+}
+
+pub fn reach(s: blud.State, k: u64, x: f32, y: f32, unit: blud.composer.Unit) -> Option<blud.select.Reach> {
+    match s.readers[k].body {
+        .Flow(t) => { let spot = t.flow.spot(t.thread, x, y, unit)?; .Some(t.flow.around(t.thread, spot, unit)) }
+        .Lines(l) => l.reach(x, y, unit)
+        _ => .None
+    }
+}
+
+pub fn join(s: blud.State, k: u64, a: blud.select.Reach, b: blud.select.Reach) -> blud.select.Reach {
+    match s.readers[k].body {
+        .Flow(t) => t.flow.join(a, b)
+        .Lines(_) => a.join(b) { key => blud.lines.line_of(key) }
+        _ => a.clone()
+    }
+}
+
+pub fn words(s: blud.State, p: blud.select.Pick) -> str {
+    let k = of_tile(s, p.tile) ?? return ""
+    match s.readers[k].body {
+        .Flow(t) => t.flow.words(t.thread, p.reach)
+        .Lines(l) => l.words(p.reach)
+        _ => ""
+    }
+}
+
+pub fn owns(s: blud.State, tile: u64) -> bool { s.readers.any { r => OWN + r.id == tile } }
+
+priv fn picked(s: blud.State, id: u64) -> Option<blud.select.Reach> { if s.read.pick is .Some(p) && p.tile == OWN + id && !p.is_empty() { .Some(p.reach.clone()) } else { .None } }
+
+pub fn remark(s: blud.State, id: u64) -> Option<blud.context.Remark> {
+    let r = s.readers.get_view(at(s, id)?)?
+    let .Lines(l) = r.body else { return .None }
+    let chosen = picked(s, id)?
+    let from = blud.lines.line_of(chosen.from.key)
+    let to = blud.lines.line_of(chosen.to.key)
+    if to > from && chosen.to.at == 0 { to -= 1 }
+    if to >= l.all.len() { return .None }
+    let path = blud.ways.near(blud.hosts.bare(s.folder(r.session)), r.place())
+    .Some(blud.context.Remark {
+        section: "file:$path"
+        title: "File comment"
+        path
+        from
+        to
+        range: if from == to { "L${from + 1}" } else { "L${from + 1} to L${to + 1}" }
+        text: ""
+        diff: std.text.join([l.all[n].clone() for n in from..=to], "\n")
+        fence: blud.content.ending(r.file.path)
+    })
+}
+
+pub fn tapped(mut s: blud.State, id: u64, x: f32, y: f32) {
+    let k = at(s, id) ?? return
+    let .Flow(t) = s.readers[k].body else { return }
+    let under = t.flow.under(t.thread, x, y, t.w, t.h)
+    let (fold, link) = (under.fold, t.flow.link(under))
+    let folder = t.thread.folder.clone()
+    if fold is .Some(f) { s.readers[k].change({ mut t => t.flow.turn(under.key, "", f.1); settle(mut t) }) { mut _l => } }
+    let l = link ?? return
+    if l.sort is .Note | .Back { return s.readers[k].change({ mut t => t.flow.jump(under.key, l, t.h) }) { mut _l => } }
+    if l.file { s.out.push(.Show { tile: blud.TileId { raw: id }, folder, path: l.to.clone(), line: l.line }) } else { blud.hosts.visit(mut s, s.readers[k].session.clone(), l.to) }
+}
+
+pub fn on(mut s: blud.State, id: u64, act: Act, mut cmds: ui.Cmds<blud.Msg>) {
+    if act is .Open { session, file } { return open(mut s, session, file) }
+    let k = at(s, id) ?? return
+    let (session, whole) = (s.readers[k].session.clone(), s.readers[k].place())
+    match act {
+        .Open { .. } => {}
+        .Roll(by) => { let _ = roll(mut s, id, by) }
+        .Tap { x, y } => tapped(mut s, id, x, y)
+        .Turn { block, part, spot } => s.readers[k].change({ mut t => t.flow.turn(block, part, spot); settle(mut t) }) { mut _l => }
+        .Plain if s.hand.on && s.readers[k].plain && s.readers[k].kind is .Page | .Picture => {
+            let r = s.readers[k].clone()
+            large(mut s, session, r.file, r.kind)
+        }
+        .Plain | .Again => {
+            let r = s.readers.try_remove(k) ?? return
+            if act is .Plain { r.plain = !r.plain }
+            if act is .Plain && r.text != "" && (r.plain || r.kind is .Prose | .Table) { r.body = .Waits; let text = r.text.clone(); r.fill(s, text, false) } else { load(mut s, mut r) }
+            s.readers.push(move r)
+        }
+        .Wrap => { let w = area(s, id).0; s.readers[k].change({ mut _t => }) { mut l => l.turn(w) } }
+        .Shift(by) => s.readers[k].change({ mut _t => }) { mut l => l.left = std.num.max(0, l.left.to_i64() + by).to_u64() }
+        .Copy => {
+            s.readers[k].took = s.now
+            if s.readers[k].body is .Picture { return blud.figures.take(mut s, id, s.readers[k].file.from.key(), .Copy) }
+            if s.readers[k].body is .Leaf(key) { return s.calls.push(.Page(.Snap(blud.pages.expanded(s, key)))) }
+            s.out.push(.Copy(s.readers[k].text.clone()))
+        }
+        .Path => s.out.push(.Copy(whole))
+        .Reveal => s.out.push(.Reveal(whole))
+        .Outside => s.out.push(.Show { tile: blud.TileId { raw: id }, folder: s.folder(session), path: whole, line: 0 })
+        .Edit => blud.editor.open(mut s, session, whole, s.readers[k].file.line)
+        .Save => if s.readers[k].file.from is .File { thread, path } { blud.figures.save_file(mut s, id, thread, path) } else { blud.figures.take(mut s, id, s.readers[k].file.from.key(), .Keep) }
+        .Quote | .Mention => {
+            let path = blud.ways.near(blud.hosts.bare(s.folder(session)), whole)
+            if act is .Quote && remark(s, id) is .Some(r) {
+                if !blud.quote.note(mut s, session, blud.context.review("${s.here.id}-${s.now}-${r.from}-${r.to}", r)) { blud.work.say(mut s, session, "${blud.mention.link(path)} ${r.range}") }
+                s.read.pick = .None
+            } else { blud.work.say(mut s, session, blud.mention.link(path)) }
+            if !s.hand.on { blud.panes.choose(mut s, id, .Talk); s.settle_in(mut cmds) }
+        }
+        .List => {
+            if s.panes.visible.any({ p => p.id == id && beside(true, p) > 0.0 }) { s.readers[k].listed = true } else { s.readers.retain { r => r.id != id } }
+            blud.files.open(mut s, session)
+        }
+        .Look => s.settle_in(mut cmds)
+        .Shut => {
+            let listed = s.readers[k].listed
+            s.readers.retain { r => r.id != id }
+            if s.read.pick is .Some(p) && p.tile == OWN + id { s.read.pick = .None }
+            if !listed && !s.hand.on { blud.panes.shut(mut s, id) }
+            s.settle_in(mut cmds)
+        }
+    }
+}
+
+pub fn tend(mut s: blud.State) {
+    for k in 0..s.readers.len() {
+        if !(s.readers[k].body is .Picture) || !(s.figures.prints.get_view_str(s.readers[k].file.from.key()) is .Some(p) && p.stage is .Odd) { continue }
+        let key = lay(mut s, s.readers[k].session.clone(), s.readers[k].file.clone(), .Picture)
+        s.readers[k].body = .Leaf(key)
+    }
+}
+
+priv fn tools(s: blud.State, r: Reader) -> Vec<blud.parts.Button> {
+    let out: Vec<blud.parts.Button> = []
+    let id = r.id
+    let file = r.file.from is .File { .. }
+    if remark(s, id) is .Some(_) { out.push(blud.parts.Button.sign("text-quote", "quote the chosen lines", "", .Reader(id, .Quote), true)) }
+    if r.body is .Lines(l) { out.push(blud.parts.Button.sign("text-wrap", "wrap long lines", "", .Reader(id, .Wrap), l.wrap)) }
+    if r.kind is .Prose | .Table || file && (r.kind is .Page || blud.content.ending(r.file.path) == "svg") { out.push(blud.parts.Button.sign("code", "see the text itself", "", .Reader(id, .Plain), r.plain)) }
+    if file { out.push(blud.parts.Button.sign("at-sign", "mention it in your reply", "", .Reader(id, .Mention))) }
+    let leaf: Option<blud.pages.Kind> = if r.body is .Leaf(key) && s.pages.at(key) is .Some(i) { .Some(s.pages.leaves[i].sheet.kind) } else { .None }
+    if !(r.body is .Waits | .Failed(_)) && !(leaf is .Some(.App | .Film)) { out.push(blud.parts.Button.sign(if s.now < r.took + 1400 { "check" } else { "copy" }, if r.body is .Picture { "copy the picture" } else if r.body is .Leaf(_) { "copy as a picture" } else { "copy it all" }, "", .Reader(id, .Copy))) }
+    if file && s.far_of(r.session) == "" { out.push(blud.parts.Button.sign("square-pen", "open in your editor", "", .Reader(id, .Edit))) }
+    if r.file.from.key() != "" { out.push(blud.parts.Button.sign("download", "save it on this computer", "", .Reader(id, .Save))) }
+    if r.body is .Leaf(key) && !(leaf is .Some(.App)) { out.push(blud.parts.Button.sign("external-link", "open in the browser", "", .Page(.Visit(key.clone())))) }
+    if file && !r.listed { out.push(blud.parts.Button.sign("panel-left", "show the other files", "", .Reader(id, .List))) }
+    out
+}
+
+pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State, p: blud.panes.Pane) {
+    let k = at(s, p.id) ?? return
+    let r = s.readers[k]
+    let left = split(s, p)
+    let (w, h) = room(p, r.listed)
+    v.col("reader", ui.Box { w: .Fixed(w), h: .Fixed(h + HEAD), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if s.desk.focused() == .Some(p.id) && p.body.w == 0.0 {
+            for k in [(ui.KeyIn.PageDown, h - blud.lines.ROW * 2.0), (.PageUp, blud.lines.ROW * 2.0 - h), (.Down, blud.lines.ROW * 3.0), (.Up, blud.lines.ROW * -3.0)] { v.key(k.0, ui.Mods {}, .Reader(r.id, .Roll(k.1))) }
+        }
+        v.row("name", ui.Box { h: .Fixed(HEAD), align: .Center, gap: blud.size.NEAR, pad: ui.Insets.xy(blud.size.GAP, 0.0) }) { mut v =>
+            if r.listed { blud.parts.sign(mut v, s, "arrow-left", "back to files", "esc", .Reader(r.id, .Shut)) }
+            let all = tools(s, r)
+            let full = if s.figures.prints.get_view_str(r.file.from.key()) is .Some(q) && r.body is .Picture && q.stage is .Here { "${q.full.w} × ${q.full.h}" } else if r.body is .Lines(l) && l.cut { "only the start, it is long" } else { "" }
+            let cells = (w - 52.0 - blud.parts.row_width(all, s.look.letters)) / 8.0 - blud.type.wide(full, s.look.letters)
+            v.stack("what", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { mut v => blud.icons.draw(mut v, s, .Line { name: blud.content.icon(r.file.path), ink: .None }, 2.0, 2.0, 16.0, s.look.teal) }
+            blud.parts.word(mut v, s, blud.type.fit(blud.ways.near(blud.hosts.bare(s.folder(r.session)), r.place()), std.num.max(cells, 8.0).floor().to_u64(), .Left, s.look.letters), .Reader(r.id, .Path), .Quiet, false, "copy the path")
+            if full != "" { v.text("size", full, v.style(blud.parts.NOTE.style(s.look.faint))) }
+            v.space()
+            blud.parts.choices(mut v, s, all)
+        }
+        body(mut v, s, r, w, h, (if s.desk.free { p.detail.x } else { s.side() + p.detail.x }) + left, (if s.desk.free { p.detail.y } else { s.h - s.frame().h + p.detail.y }) + HEAD)
+    }
+}
+
+priv fn body(mut v: ui.View<blud.Msg>, s: blud.State, r: Reader, w: f32, h: f32, x: f32, y: f32) {
+    let id = r.id
+    v.stack("body", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v => match r.body {
+        .Waits => blud.parts.wait(mut v, s, "reader $id", "reading it")
+        .Failed(why) => blud.parts.failed(mut v, s, w, why, ways_on(s, r))
+        .Picture => {
+            let q = s.figures.prints.get_cloned_str(r.file.from.key()) ?? blud.figures.Print {}
+            if q.stage is .Lost { return blud.parts.failed(mut v, s, w, q.why, ways_on(s, r)) }
+            if q.image.is_none() { return blud.parts.wait(mut v, s, "reader $id", "loading it") }
+            let at = blud.figures.placed(s, q.full, ui.Rect { x: blud.size.PAD, y: blud.size.PAD, w: w - blud.size.PAD * 2.0, h: h - blud.size.PAD * 2.0 })
+            blud.figures.print(mut v, "print", q.image, at, blud.pages.risen(q.bloom, s.scene.now, s.scene.world.calm))
+            v.on_click(.Figure(.Open { tile: id, key: r.file.from.key() }))
+        }
+        .Leaf(key) => {
+            let at = leaf_box(s, r)
+            v.col("leaf", blud.sidebar.at(at.x, at.y, at.w, at.h)) { mut v => blud.pages.sheet(mut v, s, key, at.w, at.h) }
+            blud.pages.menu(mut v, s, key, at.x, at.y, h)
+        }
+        .Lines(l) => {
+            l.print(mut v, s.look, w, h, picked(s, id))
+            v.on_input() { move e => if e.kind is .Wheel { dx, dy, .. } { .Send(.Reader(id, if !l.wrap && dx.abs() > dy.abs() { .Shift((dx / 8.0).round().to_i64()) } else { .Roll(dy) })) } else { blud.reading.drags(s, OWN + id, e) } }
+        }
+        .Flow(t) => {
+            let from = t.flow.view.at()
+            t.flow.print(mut v, t.thread, s.look, w, from, h, true)
+            for m in t.flow.tinted(t.thread, s.look, w, from, h, s.read, t.id) { let _ = v.paint_rect(ui.PaintRect { at: m.at, fill: m.ink, radius: m.radius }) }
+            t.flow.print(mut v, t.thread, s.look, w, from, h, false)
+            blud.pages.paint(mut v, s, blud.pages.laid(s, t, from, h))
+            if t.flow.thumb(w, h) is .Some(b) { let _ = v.paint_rect(ui.PaintRect { at: b, fill: s.look.line, radius: blud.size.NEAR * 0.5 }) }
+            v.space()
+            v.on_input() { move e =>
+                if e.kind is .Wheel { dy, .. } { return .Send(.Reader(id, .Roll(dy))) }
+                if blud.pages.hears(s, t, h, e) is .Some(said) { return said.clone() }
+                blud.reading.hear(s, t, h, e)
+            }
+        }
+    } }
+}
+
+priv fn ways_on(s: blud.State, r: Reader) -> Vec<blud.parts.Button> {
+    let out: Vec<blud.parts.Button> = []
+    if r.kind.reads() || r.kind is .Picture | .Page || r.plain { out.push(blud.parts.Button { words: "try again", act: if r.body is .Picture { .Figure(.Again(r.file.from.key())) } else { .Reader(r.id, .Again) } }) }
+    let .File { thread, .. } = r.file.from else { return out }
+    let here = s.far_of(thread) == ""
+    if here && r.kind is .Paper { out.push(blud.parts.Button { words: "open it", act: .Reader(r.id, .Outside) }) }
+    out.push(blud.parts.Button { words: "save it here", act: .Reader(r.id, .Save) })
+    if here { out.push(blud.parts.Button { words: "show in its folder", act: .Reader(r.id, .Reveal) }) }
+    out
+}
+
+test "a table keeps quoted commas, line breaks and rows of any width" {
+    let t = tabled("name,says,n\nbay,\"one, two\",1\nquay,\"a \"\"b\"\"\nc\",2,extra\n\n", ',')
+    assert t == "| name | says | n |  |\n|---|---|---|---|\n| bay | one, two | 1 |  |\n| quay | a \"b\" c | 2 | extra |\n"
+    assert tabled("just words\nand more", ',') == ""
+}

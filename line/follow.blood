@@ -4,22 +4,30 @@ const CATCH_UP: i64 = 5_000
 const LOADS: i64 = 20_000
 const LONGEST: u64 = 5
 const RETRY: i64 = 1_000
+const MOST_UNREAD: u64 = 3
+const CALM: i64 = 60_000
+pub const UNREADABLE: str = "blud cannot read this session."
 
 @derive(Copy, Eq, Show)
 pub struct Follow {
     pub cursor: u64 = 0
     pub loaded: bool = false
     priv asked_at: i64 = 0
+    priv patience: i64 = 1
     priv answered: bool = false
     priv told: u64 = 0
     priv doubt_at: i64 = 0
     priv misses: u64 = 0
     priv ends: u64 = 0
+    priv bad: u64 = 0
+    priv bads: u64 = 0
+    priv bad_at: i64 = 0
 }
 
 pub fn Follow.from(cursor: u64) -> Follow { Follow { cursor, loaded: cursor > 0 } }
 
-pub fn Follow.asked(mut f: Follow, now: i64) {
+pub fn Follow.asked(mut f: Follow, now: i64, slow: bool = false) {
+    f.patience = if slow { 3 } else { 1 }
     f.asked_at = std.num.max(now, 1)
     f.answered = false
     f.told = 0
@@ -31,35 +39,49 @@ pub fn Follow.rests(mut f: Follow) {
     f.doubt_at = 0
 }
 
-pub fn Follow.whole(mut f: Follow, at: u64) {
-    f.answered = true
-    f.loaded = true
-    f.cursor = at
+pub fn Follow.read(mut f: Follow, values: std.json.Cursor, accept: (std.json.Cursor) -> bool) -> bool {
+    let each = values
+    let changed = false
+    try {
+        while each.next_elem()? is .Some(item) {
+            let kind = item.str_or("kind", "")?
+            if kind == "synchronized" {
+                if !accept(item) { return false }
+                if f.cursor > 0 { f.answered = true }
+                continue
+            }
+            let whole = kind == "snapshot"
+            let at = if whole { item.field("snapshotSequence")?.as_u64()? } else { item.u64_or("sequence", 0)? }
+            if at == 0 && (kind == "event" || kind == "text-delta") { return false }
+            if !whole && at <= f.cursor { continue }
+            if !accept(item) {
+                if whole || at == 0 || at != f.bad {
+                    f.bad = at
+                    return false
+                }
+            }
+            f.answered = true
+            if whole { f.loaded = true } else { changed = true }
+            if at > f.cursor && at >= f.told {
+                f.doubt_at = 0
+                f.misses = 0
+            }
+            f.cursor = at
+        }
+        if changed { f.ends = 0 }
+        true
+    } catch { std.json.Bad { .. } => false }
 }
-
-pub fn Follow.heard(mut f: Follow, at: u64) -> bool {
-    f.answered = true
-    if at <= f.cursor { return false }
-    f.cursor = at
-    f.ends = 0
-    if at >= f.told {
-        f.doubt_at = 0
-        f.misses = 0
-    }
-    true
-}
-
-pub fn Follow.current(mut f: Follow) { f.answered = true }
 
 pub fn Follow.listed(mut f: Follow, at: u64, now: i64) {
-    if f.asked_at == 0 || f.cursor == 0 || at <= f.cursor { return }
+    if f.asked_at == 0 || at <= f.cursor { return }
     f.told = std.num.max(f.told, at)
-    if f.doubt_at == 0 { f.doubt_at = now + (CATCH_UP << f.misses.to_i64()) }
+    if f.doubt_at == 0 { f.doubt_at = now + (CATCH_UP * f.patience << f.misses.to_i64()) }
 }
 
 pub fn Follow.due(f: Follow) -> i64 {
     if f.asked_at == 0 { return line.NEVER }
-    if !f.answered { return f.asked_at + LOADS * (f.misses.to_i64() + 1) }
+    if !f.answered { return f.asked_at + LOADS * f.patience * (f.misses.to_i64() + 1) }
     if f.doubt_at > 0 { f.doubt_at } else { line.NEVER }
 }
 
@@ -70,11 +92,24 @@ pub fn Follow.missed(mut f: Follow) -> str {
     why
 }
 
-pub fn Follow.ended(mut f: Follow, settled: bool) -> Option<i64> {
+priv fn Follow.pause(mut f: Follow, settled: bool) -> i64 {
     let first = settled && f.ends == 0
     let rest = if first { 0 } else { RETRY << std.num.min(f.ends, 4).to_i64() }
     f.ends += 1
     f.rests()
+    rest
+}
+
+pub fn Follow.unread(mut f: Follow, now: i64) -> Option<i64> {
+    f.cursor = 0
+    f.bads = if f.bads > 0 && now - f.bad_at > CALM { 1 } else { f.bads + 1 }
+    f.bad_at = now
+    f.rests()
+    if f.loaded || f.bads <= MOST_UNREAD { .Some(now + (RETRY << std.num.min(f.bads - 1, 4).to_i64())) } else { .None }
+}
+
+pub fn Follow.ended(mut f: Follow, settled: bool) -> Option<i64> {
+    let rest = f.pause(settled)
     if f.loaded || f.ends <= (if settled { 1 } else { 2 }) { .Some(rest) } else { .None }
 }
 
@@ -83,15 +118,17 @@ test "messages that dry up while the list goes on are asked for again, and later
     f.listed(12, 0)
     assert f.due() == line.NEVER
     f.asked(0)
-    f.current()
+    assert f.read(std.json.Cursor.new(r#"[{"kind":"synchronized"}]"#), { _ => true })
     f.listed(12, 1_000)
     f.listed(14, 3_000)
     assert f.due() == 6_000
-    assert f.heard(12) && f.due() == 6_000 && f.heard(14) && f.due() == line.NEVER && !f.heard(14)
+    assert f.read(std.json.Cursor.new(r#"[{"sequence":12}]"#), { _ => true }) && f.due() == 6_000
+    assert f.read(std.json.Cursor.new(r#"[{"sequence":14}]"#), { _ => true }) && f.due() == line.NEVER
+    assert f.read(std.json.Cursor.new(r#"[{"sequence":14}]"#), { _ => false })
     f.listed(16, 7_000)
     assert f.missed() == "the list is at 16, the messages at 14" && f.due() == line.NEVER
     f.asked(12_000)
-    f.current()
+    assert f.read(std.json.Cursor.new(r#"[{"kind":"synchronized"}]"#), { _ => true })
     f.listed(18, 13_000)
     assert f.due() == 23_000
 }
@@ -102,14 +139,44 @@ test "an answer that never comes is asked for again" {
     assert f.due() == 21_000 && f.missed() == "no answer"
     f.asked(21_000)
     assert f.due() == 61_000
-    f.whole(5)
+    assert f.read(std.json.Cursor.new(r#"[{"kind":"snapshot","snapshotSequence":5}]"#), { _ => true })
     assert f.due() == line.NEVER
 }
 
 test "a conversation that was read once is never given up, one that never came is" {
     let f = Follow {}
     assert f.ended(true) == .Some(0) && f.ended(true) is .None
-    f.whole(9)
+    assert f.read(std.json.Cursor.new(r#"[{"kind":"snapshot","snapshotSequence":9}]"#), { _ => true })
     for _ in 0..20u64 { assert f.ended(true) is .Some(_) }
-    assert f.ended(true) == .Some(16_000) && f.heard(10) && f.ended(true) == .Some(0)
+    assert f.ended(true) == .Some(16_000)
+    assert f.read(std.json.Cursor.new(r#"[{"sequence":10}]"#), { _ => true }) && f.ended(true) == .Some(0)
+}
+
+test "an update before the first snapshot still counts if the snapshot is behind" {
+    let f = Follow {}
+    f.asked(1_000)
+    f.listed(6, 2_000)
+    assert f.due() == 21_000
+    assert f.read(std.json.Cursor.new(r#"[{"kind":"snapshot","snapshotSequence":5}]"#), { _ => true })
+    assert f.due() == 7_000
+}
+
+test "a bad update is asked for once more and then passed over, and new ones are asked for ever more slowly" {
+    let f = Follow {}
+    let n: u64 = 6
+    for rest in [1_000i64, 2_000, 4_000, 8_000, 16_000, 16_000] {
+        f.asked(1_000)
+        let values = "[{\"kind\":\"snapshot\",\"snapshotSequence\":${n - 2}},{\"sequence\":${n - 1}},{\"sequence\":$n},{\"sequence\":${n + 1}}]"
+        assert !f.read(std.json.Cursor.new(values), { item => (item.u64_or("sequence", 0) ?? 0) != n })
+        assert f.cursor == n - 1 && f.unread(1_000) == .Some(1_000 + rest) && f.cursor == 0
+        n += 10
+    }
+    assert f.unread(1_000 + CALM * 2) == .Some(1_000 + CALM * 2 + RETRY)
+    let same = std.json.Cursor.new(r#"[{"kind":"snapshot","snapshotSequence":4},{"sequence":5},{"sequence":6}]"#)
+    let g = Follow {}
+    assert !g.read(same, { item => (item.u64_or("sequence", 0) ?? 0) != 5 }) && g.unread(0) is .Some(_)
+    assert g.read(same, { item => (item.u64_or("sequence", 0) ?? 0) != 5 }) && g.cursor == 6
+    let never = Follow {}
+    for _ in 0..MOST_UNREAD { assert never.unread(0) is .Some(_) }
+    assert never.unread(0) is .None
 }
