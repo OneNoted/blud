@@ -3,6 +3,7 @@
 layout(push_constant) uniform Pc {
     vec2 viewport_dp;
     float scale;
+    float clock;
     uint flags;
 } pc;
 
@@ -37,7 +38,7 @@ const vec2 k_corners[6] = vec2[6](
     vec2(0.0, 1.0)
 );
 
-const uint IMAGE = 101u;
+const uint IMAGE = 256u;
 vec4 encoded(vec4 c) {
     if (c.a <= 0.0) return vec4(0.0);
     vec3 l = max(c.rgb / c.a, vec3(0.0));
@@ -61,7 +62,7 @@ void main() {
         gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
         return;
     }
-    float pad = in_meta.x == IMAGE ? 0.0 : 1.5;
+    float pad = (in_meta.x & IMAGE) != 0u ? 0.0 : 1.5;
     if (in_meta.x == 0u && in_shadow.x > 0.01 && in_shadow.w > 0.001) {
         pad = in_shadow.x * 2.4 + abs(in_shadow.y) + max(in_shadow.z, 0.0) + 2.0;
     }
