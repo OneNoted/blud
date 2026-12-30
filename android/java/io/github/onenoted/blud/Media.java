@@ -41,7 +41,7 @@ import java.util.concurrent.TimeUnit;
 final class Media {
     static final int CAMERA = 1;
     private static final int PHOTOS = 2, FILES = 3, PAGE = 4, EDGE = 2000, PATIENCE = 20_000, REACH = 6_000;
-    private static final long LARGEST = 10_485_760, ENOUGH = 1_048_576, RAW = 134_217_728, PARCEL = 104_857_600, SAVED = 1_073_741_824, SEEN = 268_435_456;
+    private static final long LARGEST = 10_485_760, BIGGEST = 52_428_800, ENOUGH = 1_048_576, RAW = 134_217_728, PARCEL = 104_857_600, SAVED = 1_073_741_824, SEEN = 268_435_456;
     private static final List<String> KEPT = Arrays.asList("image/png", "image/jpeg", "image/webp", "image/gif");
     static final ThreadPoolExecutor hands = pool(3, new LinkedBlockingQueue<>()), ups = pool(3, new LinkedBlockingQueue<>());
     static final ThreadPoolExecutor looks = pool(8, new LinkedBlockingDeque<Runnable>() {
@@ -236,7 +236,8 @@ final class Media {
                     }
                     pixels(ImageDecoder.createSource(to), "shot:" + id, false, Integer.parseInt(fit.split(" ")[0]), Integer.parseInt(fit.split(" ")[1]));
                 } else copy(on, from, to);
-                if (to.length() == 0 || to.length() > LARGEST) throw new IOException(to.length() == 0 ? "that file is empty" : "that file is over 10 MB");
+                long most = kind.startsWith("image/") ? LARGEST : BIGGEST;
+                if (to.length() == 0 || to.length() > most) throw new IOException(to.length() == 0 ? "that file is empty" : "that file is over " + most / 1_048_576 + " MB");
                 kinds.put(id, kind);
                 Shell.send(Shell.READY, id + "\n" + to.length() + "\n" + kind + "\n" + name.replace('\n', ' '));
             } catch (IOException | RuntimeException bad) {
