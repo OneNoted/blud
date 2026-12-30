@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 
-const USAGE = `usage: node trouble.mjs DRIVE HOME SECONDS
+const USAGE = `usage: node trouble.mjs DRIVE DIRECTORY SECONDS
 
 Runs the drive program against a private T3 server through a proxy that cuts, freezes and slows,
 kills the program and restarts the server, then counts what arrived.
@@ -17,12 +17,16 @@ T3_MODEL    provider and model, as in codex:gpt
 T3_ASK      a first message that makes the model ask for approval (optional)
 T3_TALK     a message that makes the model write a long answer slowly (optional)`;
 
-const [DRIVE, HOME, SECONDS] = process.argv.slice(2);
+const [DRIVE, directory, SECONDS] = process.argv.slice(2);
 const { T3_PORT, T3_PAIR, T3_STOP, T3_START, T3_PROJECT, T3_MODEL, T3_ASK, T3_TALK } = process.env;
 if (!SECONDS || !T3_PORT || !T3_PAIR || !T3_STOP || !T3_START || !T3_PROJECT || !T3_MODEL) {
   console.error(USAGE);
   process.exit(2);
 }
+
+fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+const HOME = fs.mkdtempSync(`${directory}/drive-`);
+process.on("exit", () => fs.rmSync(HOME, { recursive: true, force: true }));
 
 const PORT = Number(T3_PORT);
 const ORIGIN = `http://127.0.0.1:${PORT}`;
@@ -221,8 +225,6 @@ let program;
 function prepare(environmentId) {
   const { x, y } = publicKey.export({ format: "jwk" });
   const link = `blud://pair?id=${environmentId}&name=test&to=${encodeURIComponent(ORIGIN)}#token=${pairingCode()}`;
-  fs.rmSync(HOME, { recursive: true, force: true });
-  fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
   fs.writeFileSync(`${HOME}/invite`, link, { mode: 0o600 });
   fs.writeFileSync(`${HOME}/key`, Buffer.concat([x, y].map((half) => Buffer.from(half, "base64url"))));
 }
