@@ -346,18 +346,18 @@ static void push_scroll(LinuxShell *s, uint32_t mods, int32_t a, int32_t b) {
 }
 
 UI_LINUX_INTERNAL void step_scroll(LinuxShell *s, uint64_t now) {
-    int32_t a, b;
-    uint32_t mods = s->flow.mods | UI_WHEEL_PRECISE;
-    if (flow_step(&s->flow, now, &a, &b)) push_scroll(s, mods, a, b);
+    uint32_t mods = blood_ui_flow_mods(s->flow) | UI_WHEEL_PRECISE;
+    uint64_t by = blood_ui_flow_step(s->flow, now);
+    push_scroll(s, mods, (int32_t)(by >> 32), (int32_t)by);
     s->flow_next_ns = now + TICK_NS;
 }
 
 UI_LINUX_INTERNAL void turn_wheel(LinuxShell *s, uint32_t mods, double dx, double dy) {
     if ((mods & MOD_PRIMARY) != 0u) {
-        flow_stop(&s->flow);
+        blood_ui_flow_stop(s->flow);
         push_scroll(s, mods, clamp_fp16(dx * 36.0), clamp_fp16(dy * 36.0));
     } else {
-        flow_turn(&s->flow, mono_ns(), dx * 15.0 * FLOW_NOTCH, dy * 15.0 * FLOW_NOTCH, mods);
+        blood_ui_flow_turn(s->flow, mono_ns(), dx, dy, mods);
     }
 }
 
@@ -688,6 +688,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     ui_shell_core_init(&s->core);
     atomic_init(&s->dead, false);
     if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); return 0; }
+    s->flow = blood_ui_flow_open();
     s->mu_init = true;
     if (pipe(s->wake_fds) == 0) {
         for (int i = 0; i < 2; i++) {
@@ -896,7 +897,7 @@ static uint64_t poll_once(LinuxShell *s, uint64_t wait_ms, HostEvent *ev_buf, ui
             int t = ms_until(s->rep_next_ns, now);
             if (t < timeout) timeout = t;
         }
-        if (flow_busy(&s->flow)) {
+        if (blood_ui_flow_busy(s->flow)) {
             int t = ms_until(flow_due_ns(s), now);
             if (t < timeout) timeout = t;
         }
@@ -931,7 +932,7 @@ static uint64_t poll_once(LinuxShell *s, uint64_t wait_ms, HostEvent *ev_buf, ui
             s->rep_next_ns = now + 1000000000uLL / (uint64_t)s->rep_rate;
         }
     }
-    if (!s->dead && flow_busy(&s->flow) && now >= flow_due_ns(s)) step_scroll(s, now);
+    if (!s->dead && blood_ui_flow_busy(s->flow) && now >= flow_due_ns(s)) step_scroll(s, now);
     if (drive_ticks && now >= tick_due_ns(s)) {
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + (s->calm ? calm_pace(s) : TICK_NS);
@@ -1056,6 +1057,7 @@ static void destroy_shell(LinuxShell *s) {
     if (s->wake_fds[0] >= 0) close(s->wake_fds[0]);
     if (s->wake_fds[1] >= 0) close(s->wake_fds[1]);
     if (s->mu_init) pthread_mutex_destroy(&s->mu);
+    blood_ui_flow_close(s->flow);
     free(s);
 }
 
@@ -1148,7 +1150,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
 uint64_t blood_ui_scroll_at_once(uint64_t host, uint64_t on) {
     BORROW_SHELL(s, host);
     if (!s) return 0uLL;
-    s->flow.at_once = on != 0uLL;
+    blood_ui_flow_at_once(s->flow, on != 0uLL);
     return 1uLL;
 }
 

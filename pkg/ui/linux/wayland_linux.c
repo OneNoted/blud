@@ -535,7 +535,7 @@ static void pointer_left(LinuxShell *s) {
     s->ptr_down = false;
     s->axis_x = s->axis_y = 0.0;
     s->axis_fine = s->axis_lift = s->axis_any = false;
-    flow_stop(&s->flow);
+    blood_ui_flow_stop(s->flow);
     if (!dragging) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), -1.0, -1.0);
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
@@ -550,9 +550,9 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
     double us = (double)ui_scale_of(s);
     double nx = wl_fixed_to_double(x) / us, ny = wl_fixed_to_double(y) / us;
     s->hushed++;
-    if (s->flow.coasting) {
+    if (blood_ui_flow_coasts(s->flow)) {
         s->flow_moved += hypot(nx - s->ptr_x, ny - s->ptr_y);
-        if (s->flow_moved > 12.0) flow_stop(&s->flow);
+        if (s->flow_moved > 12.0) blood_ui_flow_stop(s->flow);
     }
     s->ptr_x = nx;
     s->ptr_y = ny;
@@ -563,7 +563,7 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     LinuxShell *s = d;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
     bool down = state == WL_POINTER_BUTTON_STATE_PRESSED;
-    if (down) flow_stop(&s->flow);
+    if (down) blood_ui_flow_stop(s->flow);
     if (button == 0x110u) s->ptr_down = down;
     if (button >= 0x110u && button <= 0x112u) {
         push_point(s, down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | ((button - 0x110u) << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
@@ -584,9 +584,9 @@ static void ptr_frame(void *d, struct wl_pointer *p) {
         return;
     }
     uint64_t now = mono_ns();
-    if (dx != 0.0 || dy != 0.0) flow_feed(&s->flow, s->axis_ms, now, dx, dy, mods);
+    if (dx != 0.0 || dy != 0.0) blood_ui_flow_feed(s->flow, s->axis_ms, now, dx, dy, mods);
     if (!lift) return;
-    flow_lift(&s->flow, s->axis_ms, now, (s->flow.mods & MOD_PRIMARY) == 0u);
+    blood_ui_flow_lift(s->flow, s->axis_ms, now, (blood_ui_flow_mods(s->flow) & MOD_PRIMARY) == 0u);
     s->flow_moved = 0.0;
 }
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
@@ -635,7 +635,7 @@ static const struct zwp_pointer_gesture_pinch_v1_listener pinch_l = { .begin = p
 static void hold_begin(void *d, struct zwp_pointer_gesture_hold_v1 *g, uint32_t ser, uint32_t t, struct wl_surface *sf, uint32_t fingers) {
     (void)g; (void)ser; (void)t; (void)sf; (void)fingers;
     LinuxShell *s = d;
-    if (s->flow.coasting) flow_stop(&s->flow);
+    if (blood_ui_flow_coasts(s->flow)) blood_ui_flow_stop(s->flow);
 }
 static void hold_end(void *d, struct zwp_pointer_gesture_hold_v1 *g, uint32_t ser, uint32_t t, int32_t off) { (void)d; (void)g; (void)ser; (void)t; (void)off; }
 static const struct zwp_pointer_gesture_hold_v1_listener hold_l = { .begin = hold_begin, .end = hold_end };
@@ -1068,7 +1068,7 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
     s->stirred = s->stirred || s->awaited;
     s->awaited = false;
     s->flow_next_ns = now;
-    if (flow_busy(&s->flow)) step_scroll(s, now);
+    if (blood_ui_flow_busy(s->flow)) step_scroll(s, now);
     if (!s->calm) s->next_tick_ns = now;
     if (!s->frame_skipped) return;
     s->frame_skipped = false;

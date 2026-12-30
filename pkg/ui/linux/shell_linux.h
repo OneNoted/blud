@@ -12,7 +12,6 @@
 #include "third_party/pointer-gestures-unstable-v1-client-protocol.h"
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
-#include "scroll_flow.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -71,6 +70,18 @@ typedef struct LinuxPosts {
     uint32_t  quit_pending_mods;
     uint64_t  quit_pending_ns;
 } LinuxPosts;
+
+uint64_t blood_ui_flow_open(void);
+bool     blood_ui_flow_close(uint64_t flow);
+void     blood_ui_flow_at_once(uint64_t flow, bool on);
+void     blood_ui_flow_stop(uint64_t flow);
+bool     blood_ui_flow_busy(uint64_t flow);
+bool     blood_ui_flow_coasts(uint64_t flow);
+uint32_t blood_ui_flow_mods(uint64_t flow);
+void     blood_ui_flow_feed(uint64_t flow, uint32_t ms, uint64_t now, double dx, double dy, uint32_t mods);
+void     blood_ui_flow_lift(uint64_t flow, uint32_t ms, uint64_t now, bool coasts);
+void     blood_ui_flow_turn(uint64_t flow, uint64_t now, double dx, double dy, uint32_t mods);
+uint64_t blood_ui_flow_step(uint64_t flow, uint64_t now);
 
 typedef struct LinuxShell {
     UiSurfaceKind kind;
@@ -139,7 +150,7 @@ typedef struct LinuxShell {
     double                axis_x, axis_y;
     uint32_t              axis_ms;
     bool                  axis_lift, axis_any;
-    ScrollFlow            flow;
+    uint64_t              flow;
     uint64_t              flow_next_ns;
     double                flow_moved;
     uint32_t              heard, hushed;

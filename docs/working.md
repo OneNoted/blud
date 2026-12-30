@@ -21,7 +21,7 @@ The desktop preview uses demo data and the Linux renderer. It checks focus, keyb
 - The compiler refuses most often: a borrowed view that is kept (`.clone()`), a parameter that is stored without `move`, `.None` and `[]` without a type, a name that exists in another file of the namespace.
 - `Shell.java` and `shell.blood`, `Core.java` and `core.blood` share numbers. `android/orders_tests.blood` compares them.
 - Measure text with `blud.type`, never by counting characters. After changing a font: `uv run --with fonttools python tools/letters.py assets/fonts app/look/letters.blood`.
-- Scrolling is made in `pkg/ui/linux/scroll_flow.h`: one step per shown frame. App code only gets small deltas.
+- Scrolling is made in `pkg/ui/linux/flow.blood`: one step per shown frame. App code only gets small deltas.
 
 `app/` holds the state and what happens to it, its folders the parts: `list` the list and search, `talk` a conversation, `write` the box and new sessions, `stage` panes, canvas and what else fills the room, `work` changes, files, git and terminals, `board` pull requests, issues and scheduled tasks, `usage`, `hub` the one window for everything that isn't a conversation, `look` type, colours and icons, `net` the way to T3 Code, `helm` the command `blud`. `pkg/tint` colours code: one table per language in `langs.blood`, one line at a time, nothing kept but where the line before ended.
 

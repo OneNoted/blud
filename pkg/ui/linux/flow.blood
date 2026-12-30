@@ -1,0 +1,221 @@
+namespace ui.flow
+
+const LAG: u64 = 4_000_000
+const AHEAD: u64 = 8_000_000
+const SPAN: u64 = 50_000_000
+const STILL: u64 = 45_000_000
+const NEW: u64 = 150_000_000
+const FLICK: u64 = 250_000_000
+const RECENT: u64 = 40_000_000
+const TAU: f64 = 0.325
+const DRAG: f64 = 60.0
+const LEAST: f64 = 80.0
+const MOST: f64 = 12000.0
+const POINTS: u64 = 24
+const EASE: f64 = 22.4
+const NOTCH: f64 = 126.0
+
+@derive(Copy)
+struct Way { x: f64 = 0.0, y: f64 = 0.0 }
+
+@derive(Copy)
+struct Point { t: u64, to: Way }
+
+@derive(Copy)
+struct Coast { from: u64, base: Way, way: Way, speed: f64 }
+
+@derive(Copy)
+struct Turn { gap: f64 = 0.0, pace: f64 = 0.0, rest: f64 = 0.0 }
+
+pub struct Flow {
+    at: Vec<Point> = []
+    mods: u32 = 0
+    skew: i64 = 0
+    begun: u64 = 0
+    told: u64 = 0
+    out: Way = Way {}
+    kept: Way = Way {}
+    lifted: bool = false
+    at_once: bool = false
+    coast: Option<Coast> = .None
+    wheel: Option<(Turn, Turn)> = .None
+}
+
+priv fn Way.plus(a: Way, b: Way) -> Way { Way { x: a.x + b.x, y: a.y + b.y } }
+
+priv fn Way.minus(a: Way, b: Way) -> Way { Way { x: a.x - b.x, y: a.y - b.y } }
+
+priv fn Way.times(a: Way, by: f64) -> Way { Way { x: a.x * by, y: a.y * by } }
+
+priv fn Way.long(a: Way) -> f64 { (a.x * a.x + a.y * a.y).sqrt() }
+
+priv fn seconds(from: u64, now: u64) -> f64 { if now > from { (now - from).to_f64() / 1.0e9 } else { 0.0 } }
+
+priv fn Coast.length(c: Coast) -> f64 { TAU * ((c.speed + DRAG) / DRAG).ln() }
+
+priv fn Coast.where(c: Coast, t: f64) -> Way { c.base.plus(c.way.times((c.speed + DRAG) * TAU * (1.0 - (0.0 - t / TAU).exp()) - DRAG * t)) }
+
+priv fn Coast.pace(c: Coast, now: u64) -> f64 { std.num.max((c.speed + DRAG) * (0.0 - seconds(c.from, now) / TAU).exp() - DRAG, 0.0) }
+
+fn Flow.stop(mut f: Flow) { f = Flow { at_once: f.at_once } }
+
+fn Flow.busy(f: Flow) -> bool {
+    if f.coast.is_some() || f.wheel.is_some() { return true }
+    if f.at.is_empty() { return false }
+    let left = f.at[f.at.len() - 1].to.minus(f.out)
+    left.x.abs() >= 0.0625 || left.y.abs() >= 0.0625
+}
+
+priv fn Flow.time(mut f: Flow, ms: u32, now: u64) -> u64 {
+    let gap = now.to_i64() - ms.to_i64() * 1_000_000
+    if f.at.is_empty() || gap < f.skew { f.skew = gap }
+    (ms.to_i64() * 1_000_000 + f.skew).to_u64()
+}
+
+fn Flow.feed(mut f: Flow, ms: u32, now: u64, by: Way, mods: u32) {
+    let more = by
+    if f.wheel.is_some() { f.stop() }
+    if f.coast is .Some(c) {
+        let kept = c.way.times(c.pace(now))
+        f.stop()
+        f.kept = kept
+    } else if !f.at.is_empty() && (f.lifted || now > f.at[f.at.len() - 1].t + NEW) {
+        more = more.plus(f.at[f.at.len() - 1].to.minus(f.out))
+        f.stop()
+    }
+    let t = f.time(ms, now)
+    if f.at.is_empty() {
+        f.begun = t
+        f.mods = mods
+        f.at = [Point { t: t.saturating_sub(AHEAD), to: Way {} }, Point { t, to: more }]
+        return
+    }
+    let n = f.at.len() - 1
+    let to = f.at[n].to.plus(more)
+    if t <= f.at[n].t { f.at[n].to = to; return }
+    if f.at.len() == POINTS { let _ = f.at.try_remove(0) }
+    f.at.push(Point { t, to })
+}
+
+priv fn between(a: Point, b: Point, when: u64) -> Way { a.to.plus(b.to.minus(a.to).times((when - a.t).to_f64() / (b.t - a.t).to_f64())) }
+
+priv fn Flow.where(f: Flow, now: u64) -> Way {
+    let last = f.at[f.at.len() - 1]
+    if f.at.len() < 2 || f.lifted { return last.to }
+    let when = now.saturating_sub(LAG)
+    if when >= last.t {
+        let before = f.at[f.at.len() - 2]
+        let (gap, late) = (last.t - before.t, when - last.t)
+        if late > gap + LAG || gap > STILL { return last.to }
+        return between(before, last, last.t + std.num.min(late, std.num.min(gap / 2, AHEAD)))
+    }
+    for i in 1..f.at.len() { if when < f.at[i].t && when >= f.at[i - 1].t { return between(f.at[i - 1], f.at[i], when) } }
+    f.at[0].to
+}
+
+fn Flow.lift(mut f: Flow, ms: u32, now: u64, coasts: bool) {
+    if f.coast.is_some() || f.at.is_empty() { return }
+    f.lifted = true
+    let t = f.time(ms, now)
+    let last = f.at[f.at.len() - 1]
+    let first = last
+    for p in f.at { if p.t + SPAN >= last.t { first = p; break } }
+    let span = (last.t - first.t).to_f64() / 1.0e9
+    if !coasts || span < 0.008 || t > last.t + STILL { return }
+    let v = last.to.minus(first.to).times(1.0 / span)
+    if v.x.abs() < v.y.abs() * 0.4 { v.x = 0.0 }
+    if v.y.abs() < v.x.abs() * 0.4 { v.y = 0.0 }
+    let speed = v.long()
+    if speed < LEAST { return }
+    let kept = f.kept.long()
+    let along = v.x * f.kept.x + v.y * f.kept.y > 0.9 * speed * kept
+    let whole = if kept > 0.0 && t < f.begun + FLICK && along { speed + kept } else { speed }
+    f.coast = .Some(Coast { from: if f.told != 0 && f.told + RECENT > now { f.told } else { now }, base: f.out, way: v.times(1.0 / speed), speed: std.num.min(whole, MOST) })
+}
+
+priv fn Turn.add(mut w: Turn, by: f64) {
+    if by * w.gap < 0.0 { w = Turn { rest: w.rest } }
+    w.gap += by
+}
+
+fn Flow.turn(mut f: Flow, now: u64, notches: Way, mods: u32) {
+    let (x, y) = f.wheel ?? {
+        f.stop()
+        f.told = now - AHEAD
+        (Turn {}, Turn {})
+    }
+    f.mods = mods
+    x.add(notches.x * NOTCH)
+    y.add(notches.y * NOTCH)
+    f.wheel = .Some((x, y))
+}
+
+priv fn Turn.glide(mut w: Turn, t: f64, at_once: bool) -> i32 {
+    let k = w.pace - EASE * w.gap
+    let left = w.gap - k * t
+    let fade = (0.0 - EASE * t).exp()
+    let gap = if at_once { 0.0 } else { left * fade }
+    w.pace = (k + EASE * left) * fade
+    if gap.abs() < 0.5 { gap = 0.0; w.pace = 0.0 }
+    w.rest += w.gap - gap
+    w.gap = gap
+    let out = (w.rest * 16.0).round().to_i32()
+    w.rest -= out.to_f64() / 16.0
+    out
+}
+
+fn Flow.step(mut f: Flow, now: u64) -> (i32, i32) {
+    if f.wheel is .Some(w) {
+        let (x, y) = w
+        let t = seconds(f.told, now)
+        let out = (x.glide(t, f.at_once), y.glide(t, f.at_once))
+        f.told = now
+        f.wheel = .Some((x, y))
+        if x.gap == 0.0 && y.gap == 0.0 { f.stop() }
+        return out
+    }
+    let over = false
+    let to = if f.coast is .Some(c) {
+        let t = seconds(c.from, now)
+        over = f.at_once || t >= c.length()
+        c.where(if over { c.length() } else { t })
+    } else if f.at.is_empty() { return (0, 0) } else { f.where(now) }
+    let (a, b) = (((to.x - f.out.x) * 16.0).round().to_i32(), ((to.y - f.out.y) * 16.0).round().to_i32())
+    f.out = f.out.plus(Way { x: a.to_f64() / 16.0, y: b.to_f64() / 16.0 })
+    f.told = now
+    if over { f.stop() }
+    (a, b)
+}
+
+@export("blood_ui_flow_open")
+pub fn open() -> u64 { std.hot.box_new(Flow {}) }
+
+@export("blood_ui_flow_close")
+pub fn close(flow: u64) -> bool { std.hot.try_box_drop<Flow>(flow) }
+
+@export("blood_ui_flow_at_once")
+pub fn at_once(flow: u64, on: bool) { std.hot.with_box_mut<Flow, ()>(flow) { mut f => f.at_once = on } }
+
+@export("blood_ui_flow_stop")
+pub fn stop(flow: u64) { std.hot.with_box_mut<Flow, ()>(flow) { mut f => f.stop() } }
+
+@export("blood_ui_flow_busy")
+pub fn busy(flow: u64) -> bool { std.hot.with_box<Flow, bool>(flow) { f => f.busy() } }
+
+@export("blood_ui_flow_coasts")
+pub fn coasts(flow: u64) -> bool { std.hot.with_box<Flow, bool>(flow) { f => f.coast.is_some() } }
+
+@export("blood_ui_flow_mods")
+pub fn mods(flow: u64) -> u32 { std.hot.with_box<Flow, u32>(flow) { f => f.mods } }
+
+@export("blood_ui_flow_feed")
+pub fn feed(flow: u64, ms: u32, now: u64, dx: f64, dy: f64, mods: u32) { std.hot.with_box_mut<Flow, ()>(flow) { mut f => f.feed(ms, now, Way { x: dx, y: dy }, mods) } }
+
+@export("blood_ui_flow_lift")
+pub fn lift(flow: u64, ms: u32, now: u64, coasts: bool) { std.hot.with_box_mut<Flow, ()>(flow) { mut f => f.lift(ms, now, coasts) } }
+
+@export("blood_ui_flow_turn")
+pub fn turn(flow: u64, now: u64, dx: f64, dy: f64, mods: u32) { std.hot.with_box_mut<Flow, ()>(flow) { mut f => f.turn(now, Way { x: dx, y: dy }, mods) } }
+
+@export("blood_ui_flow_step")
+pub fn step(flow: u64, now: u64) -> u64 { std.hot.with_box_mut<Flow, u64>(flow) { mut f => let (a, b) = f.step(now); (a.to_u32().to_u64() << 32) | b.to_u32().to_u64() } }
