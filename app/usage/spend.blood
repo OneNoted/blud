@@ -21,8 +21,17 @@ pub fn dye(kind: str, look: blud.look.Look) -> ui.Color {
     ui.Color.from_rgb(if look.theme is .Dark { DARK[k] } else { LIGHT[k] }, 1.0)
 }
 
+pub const INPUT: u64 = 1
+pub const OUTPUT: u64 = 2
+pub const CACHED: u64 = 4
+pub const WROTE: u64 = 8
+pub const THOUGHT: u64 = 16
+pub const TOTAL: u64 = INPUT | OUTPUT
+pub const PLAIN: u64 = INPUT | CACHED | WROTE
+
 @derive(Copy, Eq, Show, std.Json)
 pub struct Tokens {
+    pub missing: u64 = 0
     pub plain: u64 = 0
     pub cached: u64 = 0
     pub wrote: u64 = 0
@@ -34,7 +43,14 @@ pub fn Tokens.all(t: Tokens) -> u64 { t.plain + t.cached + t.wrote + t.out }
 
 pub fn Tokens.input(t: Tokens) -> u64 { t.plain + t.cached + t.wrote }
 
+pub fn Tokens.known(t: Tokens, fields: u64 = TOTAL) -> bool { (t.missing & fields) == 0 }
+
+pub fn Tokens.showing(t: Tokens, fields: u64, n: u64) -> str { if t.known(fields) { short(n) } else { "unknown" } }
+
+pub fn Tokens.total(t: Tokens) -> str { t.showing(TOTAL, t.all()) }
+
 pub fn Tokens.add(mut t: Tokens, o: Tokens) {
+    t.missing |= o.missing
     t.plain += o.plain
     t.cached += o.cached
     t.wrote += o.wrote
@@ -207,26 +223,40 @@ pub struct Row {
     pub sessions: u64 = 0
     pub records: u64 = 0
     pub bare: u64 = 0
-    pub loose: f64 = 0.0
+    pub loose: Option<u64> = .Some(0)
 }
 
 pub fn Row.unknown(r: Row) -> bool { r.records > 0 && r.bare >= r.records }
 
 pub fn Row.per_million(r: Row) -> Option<f64> {
-    let priced = r.tokens.all().to_f64() - r.loose
-    if priced <= 0.0 || r.unknown() { .None } else { .Some(r.cost / priced * 1_000_000.0) }
+    let priced = r.tokens.all().to_f64() - r.loose?.to_f64()
+    if !r.tokens.known() || priced <= 0.0 || r.unknown() { .None } else { .Some(r.cost / priced * 1_000_000.0) }
 }
 
-pub fn Row.hits(r: Row) -> Option<f64> { if r.tokens.input() == 0 { .None } else { .Some(r.tokens.cached.to_f64() / r.tokens.input().to_f64()) } }
+pub fn Row.hits(r: Row) -> Option<f64> { if !r.tokens.known(INPUT | CACHED) || r.tokens.input() == 0 { .None } else { .Some(r.tokens.cached.to_f64() / r.tokens.input().to_f64()) } }
 
 @derive(Eq, Show)
 pub struct Slot {
+    pub missing: u64 = 0
+    pub bare: u64 = 0
     pub at: i64 = 0
     pub cost: f64 = 0.0
     pub tokens: u64 = 0
     pub costs: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     pub counts: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
+
+pub fn money(cost: f64, bare: bool) -> str {
+    if !bare { usd(cost) } else if cost == 0.0 { "no price" } else { "partial" }
+}
+
+pub fn Slot.amount(q: Slot, tokens: bool, kind: u64 = 9) -> str {
+    let mask = if kind < 9 { 1u64 << kind } else { std.u64.MAX }
+    if !tokens { return money(if kind < 9 { q.costs[kind] } else { q.cost }, (q.bare & mask) != 0) }
+    if (q.missing & mask) != 0 { "unknown" } else { short(if kind < 9 { q.counts[kind] } else { q.tokens }) }
+}
+
+pub fn Row.amount(r: Row, tokens: bool) -> str { if tokens { r.tokens.total() } else { money(r.cost, r.bare > 0) } }
 
 @derive(Copy, Eq, Show)
 pub enum Saving { All, Some, None }
@@ -288,7 +318,9 @@ priv fn add_bucket(mut row: Row, b: Bucket) {
     row.tokens.add(b.tokens)
     row.records += b.records
     row.bare += b.bare
-    row.loose += if b.loose is .Some(n) { n.to_f64() } else if b.records > 0 { b.tokens.all().to_f64() * b.bare.to_f64() / b.records.to_f64() } else { 0.0 }
+    if row.loose is .Some(n) && b.bare > 0 {
+        row.loose = if b.loose is .Some(k) { .Some(n + k) } else if b.bare == b.records { .Some(n + b.tokens.all()) } else { .None }
+    }
 }
 
 pub fn down(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
@@ -407,6 +439,8 @@ pub fn sum(all: Vec<Summary>, hourly: bool) -> Total {
                 t.slots.len() - 1
             }
             let p = place(b.kind)
+            if b.bare > 0 { t.slots[at].bare |= 1u64 << p }
+            if !b.tokens.known() { t.slots[at].missing |= 1u64 << p }
             t.slots[at].cost += b.cost
             t.slots[at].tokens += b.tokens.all()
             t.slots[at].costs[p] += b.cost
@@ -414,7 +448,7 @@ pub fn sum(all: Vec<Summary>, hourly: bool) -> Total {
         }
         if computer.records > 0 { t.computers.push(move computer) }
     }
-    t.saving = if t.records == 0 { .None } else if !unknown { .All } else if priced { .Some } else { .None }
+    t.saving = if !t.tokens.known(CACHED) || t.records == 0 { .None } else if !unknown { .All } else if priced { .Some } else { .None }
     t.origins.sort_by { a, b => down(a.cost, b.cost) }
     t.kinds.sort_by { a, b => down(a.cost, b.cost) }
     t.models.sort_by { a, b =>

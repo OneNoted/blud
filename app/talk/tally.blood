@@ -75,7 +75,7 @@ pub struct Bill {
 pub fn Bill.all(b: Bill) -> u64 { b.tokens.all() + b.loose }
 
 pub fn Bill.add(mut b: Bill, o: Bill) {
-    b.tokens = plus(b.tokens, o.tokens)
+    b.tokens.add(o.tokens)
     b.loose += o.loose
     b.cost += o.cost
     b.priced = b.priced || o.priced
@@ -125,15 +125,13 @@ pub fn Sum.all(s: Sum) -> Bill {
     b.add(s.helpers)
     b.add(s.other)
     b.add(s.unsplit)
-    if s.waiting > 0 { b.partial = true }
+
     b
 }
 
 priv fn plus(a: blud.spend.Tokens, b: blud.spend.Tokens) -> blud.spend.Tokens {
     blud.spend.Tokens { plain: a.plain + b.plain, cached: a.cached + b.cached, wrote: a.wrote + b.wrote, out: a.out + b.out, thought: a.thought + b.thought }
 }
-
-priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
 
 pub fn tidy(model: str) -> str {
     let m = std.text.lower(model.trim())
@@ -185,7 +183,7 @@ priv fn cost(n: u64, rate: Option<f64>) -> Option<f64> { if n == 0 { .Some(0.0) 
 pub fn price(d: Dose, rate: Option<Rate>) -> Option<f64> {
     let r = rate?
     let t = d.tokens
-    if d.loose_in > 0 || d.loose_out > 0 { return .None }
+    if !t.known() || (t.input() > 0 && !t.known(blud.spend.PLAIN)) || d.loose_in > 0 || d.loose_out > 0 { return .None }
     .Some(cost(t.plain, r.plain)? + cost(t.cached, r.cached)? + cost(t.wrote, r.wrote)? + cost(t.out, r.out)?)
 }
 
@@ -199,19 +197,33 @@ priv fn Tally.estimate(t: Tally, d: Dose) -> Bill {
     b
 }
 
-priv fn number(c: std.json.Cursor, key: str) -> u64 { c.u64_or(key, 0) ?? 0 }
+priv fn number(c: std.json.Cursor, key: str, bit: u64, mut t: blud.spend.Tokens) -> u64 {
+    if (try c.opt_u64(key)) is .Ok(.Some(n)) { return n }
+    t.missing |= bit
+    0
+}
 
-pub fn dose(u: std.json.Cursor, model: str) -> Dose {
-    let cached = number(u, "cachedInputTokens")
-    let wrote = number(u, "cacheCreationTokens")
-    let d = Dose { model: model.clone(), tokens: blud.spend.Tokens { plain: less(number(u, "inputTokens"), cached + wrote), cached, wrote, out: number(u, "outputTokens"), thought: number(u, "reasoningTokens") } }
+priv fn dose(u: std.json.Cursor, model: str) -> Dose {
+    let t = blud.spend.Tokens {}
+    let input = number(u, "inputTokens", blud.spend.INPUT, mut t)
+    t.cached = number(u, "cachedInputTokens", blud.spend.CACHED, mut t)
+    t.wrote = number(u, "cacheCreationTokens", blud.spend.WROTE, mut t)
+    t.out = number(u, "outputTokens", blud.spend.OUTPUT, mut t)
+    t.thought = number(u, "reasoningTokens", blud.spend.THOUGHT, mut t)
+    if t.cached > input || t.wrote > input - t.cached {
+        t.missing |= blud.spend.PLAIN
+        t.cached = 0
+        t.wrote = 0
+    }
+    t.plain = input - t.cached - t.wrote
+    let d = Dose { model: model.clone(), tokens: t }
     let all = blud.pulls.items(u, "models")
     if all.len() == 1 { d.model = std.json.Cursor.new(all[0]).as_str() ?? d.model.clone() }
     if all.len() > 1 { d.model = std.text.join([std.json.Cursor.new(x).as_str() ?? "" for x in all], " + ") }
     if blud.pulls.flag(u, "hasSubagents") { d.helped = 1 }
     if (try u.opt_field("otherUsage")) is .Ok(.Some(o)) {
-        d.loose_in = number(o, "inputTokens")
-        d.loose_out = number(o, "outputTokens")
+        d.loose_in = number(o, "inputTokens", blud.spend.INPUT, mut d.tokens)
+        d.loose_out = number(o, "outputTokens", blud.spend.OUTPUT, mut d.tokens)
     }
     d
 }
@@ -260,7 +272,11 @@ pub fn read(id: str, body: str) -> Part {
     let latest: i64 = -1
     for turn in turns(c) {
         p.turns += 1
-        let .Some(d) = turn.usage else { p.silent += 1; continue }
+        let .Some(d) = turn.usage else {
+            p.silent += 1
+            if turn.end >= latest { latest = turn.end; p.last = .None; p.duration = 0 }
+            continue
+        }
         if turn.end >= latest {
             p.duration = turn.end - turn.start
             latest = turn.end
@@ -269,7 +285,7 @@ pub fn read(id: str, body: str) -> Part {
         if p.doses.find_index({ x => x.model == d.model && x.provider == d.provider }) is .Some(i) {
             p.doses[i].turns += 1
             p.doses[i].helped += d.helped
-            p.doses[i].tokens = plus(p.doses[i].tokens, d.tokens)
+            p.doses[i].tokens.add(d.tokens)
             p.doses[i].loose_in += d.loose_in
             p.doses[i].loose_out += d.loose_out
         } else { p.doses.push(d.clone()) }
@@ -300,6 +316,7 @@ priv fn row_for(mut z: Sum, name: str, driver: str) -> u64 {
 
 priv fn account(mut z: Sum, t: Tally, p: Part, helper: bool) -> Bill {
     let total = Bill {}
+    if p.silent > 0 { total.tokens.missing = blud.spend.TOTAL; total.partial = true }
     let left = p.paid.clone()
     for d in p.doses {
         let model = tidy(d.model)
@@ -337,7 +354,7 @@ priv fn account(mut z: Sum, t: Tally, p: Part, helper: bool) -> Bill {
     total
 }
 
-pub fn Sum.by_cost(z: Sum) -> bool { z.models.all({ m => m.bill.priced && !m.bill.incomplete() }) && z.main.cost + z.helpers.cost > 0.0 }
+pub fn Sum.by_cost(z: Sum) -> bool { !z.main.incomplete() && !z.helpers.incomplete() && z.models.all({ m => m.bill.priced && !m.bill.incomplete() }) && z.main.cost + z.helpers.cost > 0.0 }
 
 pub fn sum(s: blud.State, session: str) -> Sum {
     let t = s.tally
@@ -357,13 +374,16 @@ pub fn sum(s: blud.State, session: str) -> Sum {
         let part = t.parts.get_view_str(k.id)
         let .Some(p) = part else {
             out.waiting += 1
+            out.helpers.tokens.missing |= blud.spend.TOTAL
+            out.helpers.partial = true
             continue
         }
         let b = account(mut out, t, p, true)
-        if !(k.native && b.all() == 0) { out.silent += p.silent }
+        out.silent += p.silent
         out.helpers.add(b)
         out.lines.push(Line { id: k.id.clone(), name: k.name.clone(), bill: move b, live: k.live })
     }
+    if current && !t.known { out.helpers.tokens.missing |= blud.spend.TOTAL; out.helpers.partial = true }
     let money = out.by_cost()
     out.models.sort_by { a, b => if money && a.bill.cost != b.bill.cost { blud.spend.down(a.bill.cost, b.bill.cost) } else { b.bill.all().cmp(a.bill.all()) } }
     out.lines.sort_by { a, b => if money && a.bill.cost != b.bill.cost { blud.spend.down(a.bill.cost, b.bill.cost) } else { b.bill.all().cmp(a.bill.all()) } }
