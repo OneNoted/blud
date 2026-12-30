@@ -926,14 +926,17 @@ static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint
     if (count == 0) return;
     uint32_t i = first, end = first + count;
     PictureState st = { 0 };
+    bool bound = false;
     while (i < end) {
         uint32_t img = g->imgs[i].image;
         if (img & UI_IMAGE_PICTURE) {
             draw_picture(g, rp, &g->imgs[i++], &st);
+            bound = false;
             continue;
         }
         pictures_done(g, rp, &st);
-        wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
+        if (!bound) wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
+        bound = true;
         uint32_t j = i + 1;
         while (j < end && g->imgs[j].image == img) j++;
         uint32_t slot = image_index(img);
@@ -1050,14 +1053,15 @@ static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
 
 static float frame_clock(uint64_t ns) { return (float)(ns % 6000000000ull) * 1e-9f; }
 
-static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads) {
+static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads, bool repeat) {
     WGPUTexture frame_tex = NULL;
     bool failed = false;
-    push_scopes(g);
+    bool poll = g->headless || t0 - g->polled_ns >= 250000000ull;
+    if (!repeat || poll) push_scopes(g);
     WGPUTextureView view = acquire(g, &frame_tex);
     WGPUCommandEncoder enc = view && !is_device_lost(g) ? wgpuDeviceCreateCommandEncoder(g->device, NULL) : NULL;
     if (!enc) {
-        pop_scopes(g, &failed);
+        if (!repeat || poll) pop_scopes(g, &failed);
         release_unpresented_frame(g, view, frame_tex);
         if (view || failed) mark_device_lost(g);
         else probe_device_lost(g);
@@ -1080,7 +1084,7 @@ static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads) {
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     if (!rp) {
         wgpuCommandEncoderRelease(enc);
-        pop_scopes(g, &failed);
+        if (!repeat || poll) pop_scopes(g, &failed);
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1092,7 +1096,7 @@ static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads) {
     wgpuRenderPassEncoderRelease(rp);
     WGPUCommandBuffer cb = is_device_lost(g) ? NULL : wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
-    pop_scopes(g, &failed);
+    if (!repeat || poll) pop_scopes(g, &failed);
     if (!cb || failed || is_device_lost(g)) {
         if (cb) wgpuCommandBufferRelease(cb);
         release_unpresented_frame(g, view, frame_tex);
@@ -1118,7 +1122,7 @@ static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads) {
         }
     }
     uint64_t t1 = now_ns();
-    if (!is_device_lost(g) && (g->headless || t1 - g->polled_ns >= 250000000ull)) {
+    if (poll && !is_device_lost(g)) {
         wgpuDevicePoll(g->device, g->headless, NULL);
         g->polled_ns = t1;
     }
@@ -1131,7 +1135,7 @@ bool ui_gpu_repeat(UiGpu *g, uint64_t frame_ns) {
     if (!ui_gpu_moves(g) || is_device_lost(g) || !configure_targets(g)) return false;
     float clock = frame_clock(frame_ns);
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, offsetof(FrameUniforms, clock), &clock, sizeof(clock));
-    return submit_frame(g, now_ns(), 0) != 0;
+    return submit_frame(g, now_ns(), 0, true) != 0;
 }
 
 uint64_t ui_gpu_render_scene(
@@ -1241,7 +1245,7 @@ uint64_t ui_gpu_render_scene(
         mark_device_lost(g);
         return 0;
     }
-    uint64_t us = submit_frame(g, t0, same_quads ? 0u : qn);
+    uint64_t us = submit_frame(g, t0, same_quads ? 0u : qn, false);
     if (us) {
         g->prev_clip_count = cn;
         g->text_key = text_key;
