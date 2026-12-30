@@ -7,7 +7,20 @@ typedef struct {
     float         xf[4];
 } ViewUniforms;
 
+typedef struct { uint32_t band, quads, images, glyphs; } LayerBand;
+
+typedef struct {
+    WGPUBuffer clip_buf, image_buf;
+    ClipRect *clip;
+    GlyphInst *glyph;
+    ImageInst *image;
+    uint32_t images, clips, bands;
+    LayerBand order[UI_MAX_DRAW_BAND + 1];
+} Layer;
+
 struct Picture {
+    Layer         *layer;
+    bool           moves;
     uint32_t       quads, laid, glyphs;
     uint32_t       quad_cap, glyph_cap, epoch;
     uint32_t       frame;
@@ -23,10 +36,10 @@ struct Picture {
     WGPUBindGroup  group;
 };
 
-static WGPUBindGroup frame_group(UiGpu *g, WGPUBuffer quads, WGPUBuffer glyphs, WGPUSampler sampler) {
+static WGPUBindGroup picture_group(UiGpu *g, WGPUBuffer quads, WGPUBuffer glyphs, WGPUBuffer clips, WGPUBuffer images, WGPUSampler sampler) {
     WGPUBindGroupEntry be[8];
     memset(be, 0, sizeof(be));
-    WGPUBuffer bufs[5] = { g->uni_buf, quads, glyphs, g->clip_buf, g->image_buf };
+    WGPUBuffer bufs[5] = { g->uni_buf, quads, glyphs, clips, images };
     for (uint32_t b = 0; b < 5; b++) {
         be[b].binding = b;
         be[b].buffer = bufs[b];
@@ -40,12 +53,25 @@ static WGPUBindGroup frame_group(UiGpu *g, WGPUBuffer quads, WGPUBuffer glyphs, 
     return wgpuDeviceCreateBindGroup(g->device, &bgd);
 }
 
+static WGPUBindGroup frame_group(UiGpu *g, WGPUBuffer quads, WGPUBuffer glyphs, WGPUSampler sampler) {
+    return picture_group(g, quads, glyphs, g->clip_buf, g->image_buf, sampler);
+}
+
 static void drop_picture(Picture *p) {
     if (!p) return;
     if (p->group) wgpuBindGroupRelease(p->group);
     if (p->quad_buf) wgpuBufferRelease(p->quad_buf);
     if (p->glyph_buf) wgpuBufferRelease(p->glyph_buf);
     free(p->text);
+    if (p->layer) {
+        Layer *l = p->layer;
+        if (l->clip_buf) wgpuBufferRelease(l->clip_buf);
+        if (l->image_buf) wgpuBufferRelease(l->image_buf);
+        free(l->image);
+        free(l->clip);
+        free(l->glyph);
+        free(l);
+    }
     free(p->runs);
     free(p->bytes);
     free(p);
@@ -110,7 +136,7 @@ uint32_t ui_gpu_picture(
         if (slot == MAX_PICTURES) return 0;
         g->pics.all[slot] = calloc(1, sizeof(Picture));
     }
-    if (slot >= MAX_PICTURES || !g->pics.all[slot]) return 0;
+    if (slot >= MAX_PICTURES || !g->pics.all[slot] || g->pics.all[slot]->layer) return 0;
     Picture *p = g->pics.all[slot];
     keep_words(p, runs, run_count, bytes, byte_len);
     p->fonts = ui_text_fonts(g->text);
@@ -135,6 +161,109 @@ uint32_t ui_gpu_picture(
     if (!p->group) { drop_picture(p); g->pics.all[slot] = NULL; return 0; }
     if (quad_count) wgpuQueueWriteBuffer(g->queue, p->quad_buf, 0, quads, (size_t)quad_count * sizeof(QuadInst));
     return UI_IMAGE_PICTURE | (slot + 1u);
+}
+
+static void shape_layer(UiGpu *g, Picture *p) {
+    Layer *l = p->layer;
+    uint32_t cn = l->clips;
+    p->glyphs = 0;
+    for (uint32_t i = 0; i < l->bands; i++) {
+        LayerBand *b = &l->order[i];
+        b->glyphs = ui_text_shape_band(g->text, p->runs, p->run_count, p->bytes, p->byte_len, false,
+            l->glyph, p->glyphs, p->glyph_cap, l->clip, &cn, l->clips + p->run_count, l->clips, b->band);
+        p->glyphs += b->glyphs;
+    }
+    if (cn) wgpuQueueWriteBuffer(g->queue, l->clip_buf, 0, l->clip, (size_t)cn * sizeof(ClipRect));
+    if (p->glyphs) wgpuQueueWriteBuffer(g->queue, p->glyph_buf, 0, l->glyph, (size_t)p->glyphs * sizeof(GlyphInst));
+    p->epoch = ui_text_epoch(g->text);
+    p->fonts = ui_text_fonts(g->text);
+    p->raster = g->scale;
+}
+
+static bool overlaps(blood_f32x4 a, blood_f32x4 b) {
+    return a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1];
+}
+
+static void batch_images(ImageInst *all, uint32_t first, uint32_t end) {
+    for (uint32_t i = first + 1; i < end; i++) {
+        ImageInst m = all[i];
+        uint32_t j = i;
+        while (j > first && all[j-1].image != m.image && !overlaps(all[j-1].rect, m.rect)) j--;
+        if (j == i || j == first || all[j-1].image != m.image) continue;
+        memmove(&all[j+1], &all[j], (i - j) * sizeof(m));
+        all[j] = m;
+    }
+}
+
+uint32_t ui_gpu_layer(
+    UiGpu *g, uint32_t id, const QuadInst *quads, uint32_t quad_count,
+    const TextRun *runs, uint32_t run_count, const uint8_t *bytes, uint64_t byte_len,
+    const ImageInst *images, uint32_t image_count, const ClipRect *clips, uint32_t clip_count
+) {
+    if (!g || !g->device || clip_count > MAX_CLIPS || run_count > MAX_CLIPS - clip_count ||
+        image_count > MAX_IMAGE_INSTS || quad_count > MAX_GLYPHS) return 0;
+    uint32_t slot = (id & ~UI_IMAGE_PICTURE) - 1u;
+    if (!id) {
+        for (slot = 0; slot < MAX_PICTURES && g->pics.all[slot]; slot++) {}
+    } else if (!picture_at(g, id) || !picture_at(g, id)->layer) return 0;
+    if (slot >= MAX_PICTURES) return 0;
+    uint64_t glyphs = 0;
+    for (uint32_t i = 0; i < run_count; i++) glyphs += runs[i].byte_len + 1ull;
+    if (glyphs > MAX_GLYPHS) return 0;
+    Picture *p = calloc(1, sizeof(*p));
+    if (!p) return 0;
+    Layer *l = p->layer = calloc(1, sizeof(*l));
+    QuadInst *q = malloc((size_t)quad_count * sizeof(*q));
+    if (!l || (!q && quad_count)) goto fail;
+    keep_words(p, runs, run_count, bytes, byte_len);
+    if (p->run_count != run_count) goto fail;
+    p->glyph_cap = room_for((uint32_t)glyphs);
+    l->glyph = malloc((size_t)p->glyph_cap * sizeof(GlyphInst));
+    l->clip = malloc((size_t)(clip_count + run_count) * sizeof(ClipRect));
+    l->image = malloc((size_t)image_count * sizeof(ImageInst));
+    if (!l->glyph || (!l->clip && (clip_count || run_count)) || (!l->image && image_count)) goto fail;
+    l->clips = clip_count;
+    if (clip_count) memcpy(l->clip, clips, (size_t)clip_count * sizeof(ClipRect));
+    uint32_t mask[UI_BAND_MASK_WORDS], imask[UI_BAND_MASK_WORDS], over;
+    ui_partition_quads_banded(quads, quad_count, clip_count, q, quad_count, &p->quads, NULL, mask, &over, NULL, NULL);
+    if (p->quads != quad_count) goto fail;
+    ui_partition_images_banded(images, image_count, clip_count, l->image, image_count, &l->images, NULL, imask, &over, NULL, NULL);
+    if (l->images != image_count) goto fail;
+    ui_band_mask_or(mask, imask);
+    for (uint32_t i = 0; i < run_count; i++) {
+        if (runs[i].align & UI_RUN_OVERLAY) goto fail;
+        ui_band_mask_set(mask, ui_run_band(&runs[i]));
+    }
+    for (uint32_t i = 0; i < image_count; i++) {
+        if (images[i].image & UI_IMAGE_PICTURE) goto fail;
+        if (images[i].flags & (IMAGE_TURN | IMAGE_PULSE)) p->moves = true;
+    }
+    uint32_t qi = 0, ii = 0;
+    for (uint32_t band = ui_band_mask_next(mask, 0); band <= UI_MAX_DRAW_BAND; band = ui_band_mask_next(mask, band + 1)) {
+        uint32_t qe = ui_quad_band_end(q, qi, p->quads, band);
+        uint32_t ie = ui_image_band_end(l->image, ii, l->images, band);
+        batch_images(l->image, ii, ie);
+        l->order[l->bands++] = (LayerBand){ band, qe - qi, ie - ii, 0 };
+        qi = qe;
+        ii = ie;
+    }
+    p->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)room_for(quad_count) * sizeof(QuadInst));
+    p->glyph_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)p->glyph_cap * sizeof(GlyphInst));
+    l->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)room_for(clip_count + run_count) * sizeof(ClipRect));
+    l->image_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)room_for(image_count) * sizeof(ImageInst));
+    if (!p->quad_buf || !p->glyph_buf || !l->clip_buf || !l->image_buf) goto fail;
+    p->group = picture_group(g, p->quad_buf, p->glyph_buf, l->clip_buf, l->image_buf, g->nearest);
+    if (!p->group) goto fail;
+    if (quad_count) wgpuQueueWriteBuffer(g->queue, p->quad_buf, 0, q, (size_t)quad_count * sizeof(QuadInst));
+    if (image_count) wgpuQueueWriteBuffer(g->queue, l->image_buf, 0, l->image, (size_t)image_count * sizeof(ImageInst));
+    free(q);
+    drop_picture(g->pics.all[slot]);
+    g->pics.all[slot] = p;
+    return UI_IMAGE_PICTURE | (slot + 1u);
+fail:
+    free(q);
+    drop_picture(p);
+    return 0;
 }
 
 static bool like(float a, float b) { return fabsf(a - b) <= 0.0002f * b; }
@@ -179,7 +308,9 @@ static void prepare_pictures(UiGpu *g, uint32_t count, float clock) {
         float span = m->uv[2] - m->uv[0];
         float zoom = span > 0.0f ? m->rect[2] / span : 0.0f;
         if (!(zoom > 0.0f) || !isfinite(zoom) || g->pics.view_count >= MAX_VIEWS) { m->image = 0u; continue; }
-        if (p->fonts != ui_text_fonts(g->text)) lay_again(g, p);
+        if (p->layer) {
+            if (p->fonts != ui_text_fonts(g->text) || p->epoch != ui_text_epoch(g->text) || p->raster != g->scale) shape_layer(g, p);
+        } else if (p->fonts != ui_text_fonts(g->text)) lay_again(g, p);
         float want = g->scale * zoom;
         bool first = p->frame != g->frame_ix;
         if (first) {
@@ -193,7 +324,7 @@ static void prepare_pictures(UiGpu *g, uint32_t count, float clock) {
         bool moving = p->moved && began - p->moved < PICTURE_REST;
         bool loose = p->mixed || want < LEAST_RASTER || moving;
         bool fits = loose ? p->loose && want < p->raster * 1.25f && want > p->raster * 0.8f : !p->loose && like(p->raster, want);
-        if (lost || (!fits && (!moving || now_ns() - began < PLACE_BUDGET))) place_picture(g, p, want, loose);
+        if (!p->layer && (lost || (!fits && (!moving || now_ns() - began < PLACE_BUDGET)))) place_picture(g, p, want, loose);
         float x = m->rect[0] - m->uv[0] * zoom, y = m->rect[1] - m->uv[1] * zoom;
         if (!p->loose && like(p->raster, want)) {
             x = floorf(x * g->scale + 0.51f) / g->scale;
@@ -234,6 +365,32 @@ static void pictures_done(UiGpu *g, WGPURenderPassEncoder rp, PictureState *st) 
     picture_cut(g, rp, st, 0, 0, g->px_w, g->px_h);
 }
 
+static uint32_t image_index(uint32_t id);
+static void draw(WGPURenderPassEncoder rp, WGPURenderPipeline pso, uint32_t first, uint32_t count);
+
+static void draw_kept_layer(UiGpu *g, WGPURenderPassEncoder rp, const Layer *l) {
+    uint32_t q = 0, m = 0, t = 0;
+    for (uint32_t i = 0; i < l->bands; i++) {
+        const LayerBand *b = &l->order[i];
+        draw(rp, g->quad_pso, q, b->quads);
+        q += b->quads;
+        if (b->images) wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
+        uint32_t end = m + b->images;
+        while (m < end) {
+            uint32_t img = l->image[m].image;
+            uint32_t slot = image_index(img), j = m + 1;
+            while (j < end && l->image[j].image == img) j++;
+            if (slot < MAX_IMAGES && g->images[slot].group) {
+                wgpuRenderPassEncoderSetBindGroup(rp, 1, g->images[slot].group, 0, NULL);
+                wgpuRenderPassEncoderDraw(rp, 6, j - m, 0, m);
+            }
+            m = j;
+        }
+        draw(rp, g->glyph_pso, t, b->glyphs);
+        t += b->glyphs;
+    }
+}
+
 static void draw_picture(UiGpu *g, WGPURenderPassEncoder rp, const ImageInst *m, PictureState *st) {
     const Picture *p = picture_at(g, m->image);
     if (!p) return;
@@ -245,11 +402,29 @@ static void draw_picture(UiGpu *g, WGPURenderPassEncoder rp, const ImageInst *m,
         x1 = fminf(x1, roundf((c[0] + c[2]) * g->scale));
         y1 = fminf(y1, roundf((c[1] + c[3]) * g->scale));
     }
-    if (!(x1 > x0) || !(y1 > y0) || (!p->quads && !p->glyphs)) return;
+    if (!(x1 > x0) || !(y1 > y0) || (!p->quads && !p->glyphs && !(p->layer && p->layer->images))) return;
     uint32_t view = (uint32_t)m->uv[3] * VIEW_STRIDE;
     picture_cut(g, rp, st, (uint32_t)x0, (uint32_t)y0, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0));
     wgpuRenderPassEncoderSetBindGroup(rp, 0, p->group, 1, &view);
     st->away = true;
+    if (p->layer) {
+        if (p->moves && !g->pics.moves) {
+            const float *xf = ((ViewUniforms *)(g->pics.views + view))->xf;
+            for (uint32_t i = 0; i < p->layer->images && !g->pics.moves; i++) {
+                ImageInst im = p->layer->image[i];
+                if (!(im.flags & (IMAGE_TURN | IMAGE_PULSE))) continue;
+                blood_f32x4 clip = (im.flags & UI_FLAG_CLIP_INDEX) ? p->layer->clip[im.flags >> 16].rect : im.clip;
+                if ((clip[2] || clip[3]) && !overlaps(clip, im.rect)) continue;
+                im.rect[0] += xf[0];
+                im.rect[1] += xf[1];
+                im.clip = c;
+                im.flags &= ~UI_FLAG_CLIP_INDEX;
+                g->pics.moves = moving_image(g, &im);
+            }
+        }
+        draw_kept_layer(g, rp, p->layer);
+        return;
+    }
     if (p->quads) {
         wgpuRenderPassEncoderSetPipeline(rp, g->quad_pso);
         wgpuRenderPassEncoderDraw(rp, 6, p->quads, 0, 0);

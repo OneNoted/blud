@@ -1,0 +1,275 @@
+namespace ui.engine
+
+pub struct Kept<Msg> {
+    key: ui.Id
+    signature: u64
+    size: ui.Size
+    serial: u64
+    used: bool = true
+    decl: Decl
+    msgs: Vec<Msg>
+    fields: Vec<FieldBinding>
+    stops: Vec<ui.authority.GlyphStop>
+    springs: SpringBook
+    hover: ui.Id
+    hover_checks: Vec<ui.Id>
+    within_checks: Vec<ui.Id>
+    trail: Vec<ui.Id>
+    reads_viewport: bool
+    vw: f32
+    vh: f32
+}
+
+@derive(Copy)
+pub struct Placement {
+    key: ui.Id
+    serial: u64
+    first: u64
+    end: u64
+    slot: u64
+    dx: f32
+    dy: f32
+    picture: ui.ImageId = ui.ImageId.none()
+}
+
+pub struct Layout {
+    serial: u64
+    rects: Vec<ui.Rect>
+    base: Vec<f32>
+    line: Vec<f32>
+    nat: Vec<ui.Size>
+}
+
+fn same_layer<Msg: std.Eq>(k: Kept<Msg>, v: ui.View<Msg>) -> bool {
+    let a = k.decl
+    let b = v.decl
+    a.id == b.id && a.kind == b.kind && a.parent == b.parent && a.end == b.end && a.w == b.w && a.h == b.h &&
+        a.gap == b.gap && a.pad == b.pad && a.justify == b.justify && a.snap == b.snap && a.styles == b.styles && a.style == b.style &&
+        a.font == b.font && a.text_at == b.text_at && a.text_len == b.text_len && a.bytes == b.bytes &&
+        a.marks == b.marks && a.msg == b.msg && a.keys == b.keys && k.msgs == v.msgs && a.hangs == b.hangs &&
+        a.images == b.images && a.paints == b.paints && a.paint_texts == b.paint_texts && a.sparks == b.sparks
+}
+
+fn mount<Msg: std.Clone>(mut d: Decl, mut msgs: Vec<Msg>, mut fields: Vec<FieldBinding>, mut stops: Vec<ui.authority.GlyphStop>,
+    k: Kept<Msg>, parent: u32, slot: u64, dx: f32, dy: f32) {
+    let a = k.decl
+    let first = d.len().to_u32()
+    let bytes = d.bytes.len().to_u32()
+    let actions = msgs.len().to_u32()
+    let pos = stops.len().to_u32()
+    d.id.append_copy(a.id)
+    d.kind.append_copy(a.kind)
+    d.w.append_copy(a.w)
+    d.h.append_copy(a.h)
+    d.gap.append_copy(a.gap)
+    d.justify.append_copy(a.justify)
+    d.snap.append_copy(a.snap)
+    d.pad.append_copy(a.pad)
+    d.font.append_copy(a.font)
+    d.bytes.append_copy(a.bytes)
+    d.text_len.append_copy(a.text_len)
+    let styles: Vec<u32> = []
+    for s in a.styles { styles.push(d.intern_style(NO_SLOT, s)) }
+    for i in 0..a.len() {
+        d.parent.push(if i == 0 { parent } else { first + a.parent[i] })
+        d.end.push(first + a.end[i])
+        d.style.push(styles[a.style[i].to_u64()])
+        d.text_at.push(bytes + a.text_at[i])
+        d.msg.push(if a.msg[i] is .Some(m) { .Some(actions + m) } else { .None })
+    }
+    for m in a.marks {
+        let label: Option<(u32, u32)> = if m.field_label is .Some(l) { .Some((bytes + l.0, l.1)) } else { .None }
+        d.marks.push(Mark { node: first + m.node, value_at: bytes + m.value_at, field_label: label, ..m })
+    }
+    for m in a.hangs { d.hangs.push(HangAt { node: first + m.node, ..m }) }
+    for m in a.keys { d.keys.push(KeyBind { msg: actions + m.msg, ..m }) }
+    for m in a.images { d.images.push(ImageAt { node: first + m.node, ..m }) }
+    for m in a.paints { d.paints.push(PaintAt { node: first + m.node, ..m }) }
+    for m in a.paint_texts { d.paint_texts.push(PaintTextAt { node: first + m.node, byte_off: bytes + m.byte_off, ..m }) }
+    for m in a.sparks { d.sparks.push(SparkAt { node: first + m.node, ..m }) }
+    for f in k.fields { fields.push(FieldBinding { node: first + f.node, first_stop: pos + f.first_stop, ..f }) }
+    stops.append_copy(k.stops)
+    msgs.append_cloned(k.msgs)
+    d.has_routes = d.has_routes || a.has_routes
+    d.layers.push(Placement { key: k.key, serial: k.serial, first: first.to_u64(), end: d.len(), slot, dx, dy })
+}
+
+namespace ui
+
+priv fn layer_body<Msg>(mut v: View<Msg>, id: Id, scope: Id, size: Size, body: |mut View<Msg>| -> ()) {
+    let g = open_box_id(mut v, id, .Stack, 0.0, Box { w: .Fixed(size.w), h: .Fixed(size.h) })
+    v.scopes.push(ui.engine.KeyScope { depth: v.open.len(), id: scope })
+    if !v.is_probe || ui.engine.probe_enter(v) { body(mut v) }
+    v.scopes.truncate(v.scopes.len() - 1)
+    v.end(move g)
+}
+
+priv fn changed_inside<Msg>(k: ui.engine.Kept<Msg>, v: View<Msg>) -> bool {
+    if k.hover == v.hovered { return false }
+    if k.hover_checks.contains(k.hover) || k.hover_checks.contains(v.hovered) { return true }
+    for id in k.within_checks {
+        if (k.hover == id || k.trail.contains(id)) != (v.hovered == id || v.hover_trail.contains(id)) { return true }
+    }
+    false
+}
+
+pub fn View.keep<Msg: std.Clone + std.Eq>(mut v: View<Msg>, id: Id, signature: u64, at: Rect, body: |mut View<Msg>| -> ()) {
+    let scope = v.scope_id()
+    let size = Size { w: at.w, h: at.h }
+    if v.is_probe || v.request is .Some(_) || v.input_request is .Some(_) || v.request_consumed {
+        return layer_body(mut v, id, scope, size, body)
+    }
+    let slot = v.kept.find_index({ k => k.key == id && !k.used }) ?? v.kept.len()
+    let hover = v.hovered
+    let hit = slot < v.kept.len() && v.kept[slot].signature == signature && v.kept[slot].size == size &&
+        !v.kept[slot].springs.moving && v.kept[slot].springs.pref == v.springs.pref &&
+        !changed_inside(v.kept[slot], v) &&
+        (!v.kept[slot].reads_viewport || (v.kept[slot].vw == v.vw && v.kept[slot].vh == v.vh))
+    if !hit || v.check_layers {
+        let part = View.new<Msg>(v.vw, v.vh)
+        part.now_ns = v.now_ns
+        part.window = v.window
+        part.hovered = v.hovered
+        part.hover_trail = v.hover_trail.clone()
+        if slot < v.kept.len() { part.springs = std.mem.replace(mut v.kept[slot].springs, ui.engine.SpringBook {}) }
+        part.springs.pref = v.springs.pref
+        part.springs.begin()
+        layer_body(mut part, id, scope, size, body)
+        part.finish_build()
+        part.springs.commit(v.now_ns)
+        if hit {
+            assert ui.engine.same_layer(v.kept[slot], part)
+            v.kept[slot].springs = move part.springs
+        } else {
+            let item = ui.engine.Kept<Msg> {
+                key: id, signature, size, serial: next_group_gen(), decl: move part.decl,
+                msgs: move part.msgs, fields: move part.fields, stops: move part.field_stops,
+                springs: move part.springs, hover, trail: move part.hover_trail,
+                hover_checks: move part.hover_checks, within_checks: move part.within_checks,
+                reads_viewport: part.reads_viewport, vw: v.vw, vh: v.vh
+            }
+            if slot < v.kept.len() { v.kept[slot] = move item } else { v.kept.push(move item) }
+        }
+    }
+    v.kept[slot].used = true
+    v.hover_checks.append_copy(v.kept[slot].hover_checks)
+    v.within_checks.append_copy(v.kept[slot].within_checks)
+    v.reads_viewport = v.reads_viewport || v.kept[slot].reads_viewport
+    if v.kept[slot].springs.moving { v.draw_until(v.now_ns.saturating_add(1)) }
+    let parent = if v.open.is_empty() { NO_NODE } else { v.open[v.open.len() - 1] }
+    v.last_closed = v.decl.len().to_u32()
+    ui.engine.mount(mut v.decl, mut v.msgs, mut v.fields, mut v.field_stops, v.kept[slot], parent, slot, at.x, at.y)
+    v.edit_gen = v.edit_gen.wrapping_add(1)
+}
+
+namespace ui.engine
+
+pub struct Print {
+    key: ui.Id
+    serial: u64
+    image: ui.ImageId
+    state: Vec<u8>
+    alpha: Vec<f32>
+    focus: bool
+    fonts: u64
+}
+
+fn print_layer<Msg>(host: u64, fonts: u64, mut prints: Vec<Print>, p: Placement, k: Kept<Msg>, l: Laid, s: Shown, eph: Ephemera, now: u64) -> ui.ImageId needs { ui.WindowHost } {
+    let none = ui.ImageId.none()
+    if host == 0 || !k.fields.is_empty() || k.decl.has_overlay || !k.decl.hangs.is_empty() || s.zoom_at(p.first) != 1.0 || ui.has_clip_radii(s.clip_radii_at(p.first)) { return none }
+    let slot = prints.find_index({ old => old.key == p.key }) ?? prints.len()
+    let focus = s.focus_anchor.to_u64() >= p.first && s.focus_anchor.to_u64() < p.end
+    if slot < prints.len() && prints[slot].serial == p.serial && prints[slot].focus == focus && prints[slot].fonts == fonts {
+        let same = true
+        for i in p.first..p.end {
+            let n = i - p.first
+            if s.state[i] != prints[slot].state[n] || s.alpha[i] != prints[slot].alpha[n] { same = false; break }
+        }
+        if same { return prints[slot].image }
+    }
+    let index = l.layers.find_index({ a => a.serial == p.serial }) ?? return none
+    let local = Laid { target: l.layers[index].rects.clone(), cell_medium: l.is_cell_medium(), ..Laid.new() }
+    let shown = Shown {}
+    let motion = Tracks { pref: .Instant }
+    commit(k.decl, local, eph, Shown {}, mut motion, .Paint, now, mut shown)
+    for i in 0..k.decl.len() {
+        shown.state[i] = s.state[p.first + i]
+        shown.alpha[i] = s.alpha[p.first + i]
+    }
+    shown.focus_visible = s.focus_visible
+    shown.focus_anchor = if focus { s.focus_anchor - p.first.to_u32() } else { ui.NO_NODE }
+    let fb = FrameBuffers.new()
+    encode_gpu(k.decl, shown, mut fb)
+    let id = if slot < prints.len() { prints[slot].image } else { none }
+    let image = ui.ImageId { raw: ui.WindowHost.keep_layer(host, id.raw.to_u64(), fb.quads, fb.runs, k.decl.bytes, fb.images, fb.clips).to_u32() }
+    if image.is_none() { return none }
+    let result = Print { key: p.key, serial: p.serial, image, state: move shown.state, alpha: move shown.alpha, focus, fonts }
+    if slot < prints.len() { prints[slot] = move result } else { prints.push(move result) }
+    image
+}
+
+namespace ui
+
+fn Window.print_layers<Msg>(mut sh: Window, mut w: Scene<Msg>) needs { ui.WindowHost } {
+    let host = sh.host_handle()
+    for old in sh.prints {
+        if !w.slab.v.decl.layers.any({ p => p.key == old.key }) { sh.release_image(old.image) }
+    }
+    sh.prints.retain { old => w.slab.v.decl.layers.any { p => p.key == old.key } }
+    if w.slab.v.decl.layers.is_empty() { return }
+    for i in 0..w.slab.v.decl.layers.len() {
+        let p = w.slab.v.decl.layers[i]
+        let image = ui.engine.print_layer(host, sh.fontset_rev, mut sh.prints, p, w.slab.v.kept[p.slot], w.slab.laid, w.slab.shown, w.eph, w.now_ns)
+        w.slab.v.decl.layers[i].picture = image
+    }
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, mut sh.fb)
+}
+
+priv fn layer_button(mut v: View<u64>, revision: u64) {
+    v.stack("row", Box { w: .Fixed(60.0), h: .Fixed(24.0) }) { mut v =>
+        v.on_click(revision)
+        v.describe(0, "row $revision")
+        let _ = v.paint_text("row $revision", PaintText { at: Rect.new(0.0, 0.0, 60.0, 24.0), color: Color.from_rgb(0xffffff, 1.0), font: Font.body() })
+    }
+}
+
+test "moving a layer preserves its declaration and positions its live buttons" {
+    let w = Scene.open<u64>(240.0, 100.0)
+    let sh = FakeShell {}
+    let builds: u64 = 0
+    let row = key("root").child("row")
+    let serial: u64 = 0
+    for (x, revision) in [(0.0f32, 1u64), (90.0, 1), (100.0, 2)] {
+        w.invalidate()
+        let _ = w.step_with(revision, mut sh, OutlineText {}) { n, mut v =>
+            v.stack("root", Box.fill()) { mut v =>
+                v.keep(key("list"), n, Rect.new(x, 12.0, 60.0, 24.0)) { mut v =>
+                    builds += 1
+                    layer_button(mut v, n)
+                }
+            }
+        }
+        let rect = Rect.new(x, 12.0, 60.0, 24.0)
+        assert w.rect_of(row) == .Some(rect)
+        assert w.slab.out.hits.any({ h => h.id == row && h.at == rect })
+        assert w.seen().any({ h => h.id == row && h.name == "row $revision" })
+        assert builds == revision
+        if x == 0.0 { serial = w.slab.laid.layers[0].serial }
+        assert (w.slab.laid.layers[0].serial == serial) == (revision == 1)
+    }
+}
+
+test "layer checks compare actions and the actual paint" {
+    let v = View.new<u64>(240.0, 100.0)
+    let id = key("list")
+    let r = Rect.new(0.0, 0.0, 60.0, 24.0)
+    v.keep(id, 1, r) { mut v => layer_button(mut v, 1) }
+    let probe = View.new<u64>(240.0, 100.0)
+    layer_body(mut probe, id, Id.root(), Size { w: r.w, h: r.h }) { mut p => layer_button(mut p, 1) }
+    assert ui.engine.same_layer(v.kept[0], probe)
+    probe.msgs[0] = 2
+    assert !ui.engine.same_layer(v.kept[0], probe)
+    probe.msgs[0] = 1
+    probe.decl.paint_texts[0].x += 2.0
+    assert !ui.engine.same_layer(v.kept[0], probe)
+}

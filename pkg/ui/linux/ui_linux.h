@@ -115,6 +115,7 @@ bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 uint32_t ui_gpu_picture(UiGpu *g, uint32_t id, const QuadInst *quads, uint32_t quad_count, const TextRun *runs, uint32_t run_count, const uint8_t *bytes, uint64_t byte_len);
+uint32_t ui_gpu_layer(UiGpu *g, uint32_t id, const QuadInst *quads, uint32_t quad_count, const TextRun *runs, uint32_t run_count, const uint8_t *bytes, uint64_t byte_len, const ImageInst *images, uint32_t image_count, const ClipRect *clips, uint32_t clip_count);
 UiText  *ui_gpu_text(UiGpu *g);
 bool     ui_gpu_save_png(UiGpu *g, const char *path, const uint32_t cut[4]);
 bool     ui_gpu_aside(UiGpu *g, bool on);
