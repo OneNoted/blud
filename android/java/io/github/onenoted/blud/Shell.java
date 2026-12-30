@@ -154,7 +154,7 @@ final class Shell {
             case PULL: ui(on -> on.view.pullKeyboard((int)n)); break;
             case LET_GO: ui(on -> on.view.releaseKeyboard(n == 1)); break;
             case FENCE: ui(on -> on.view.keepGestures((int)(n >>> 32), (int)n)); break;
-            case TELL_ALL: ui(Plain::report); break;
+            case TELL_ALL: ui(on -> Plain.report(on, text(data))); break;
         }
         return 0;
     }

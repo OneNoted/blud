@@ -1,0 +1,85 @@
+namespace blud.report
+
+pub const ADDRESS: str = ""
+
+pub enum Status { Ready, Asked, Sending(i64), Done(str) }
+
+pub struct Report {
+    pub text: str = ""
+    pub status: Status = .Ready
+}
+
+priv fn fault(line: str) -> Option<str> {
+    for name in ["ui wgpu error", "ui wgpu: no adapter", "ui wgpu: no device", "ui wgpu: invalid surface descriptor"] {
+        if !line.starts_with("$name (") { continue }
+        let number = line[name.len() + 2..].clone().split(")")[0].replace("kind=", "")
+        let kind = std.num.parse_u64(number) ?? return .None
+        return .Some("$name ($kind)")
+    }
+    if line.starts_with("ui wgpu: a frame is too large to draw whole: room for ") {
+        let w = line.split(" ")
+        if w.len() == 16 {
+            let room = std.num.parse_u64(w[12]) ?? return .None
+            let need = std.num.parse_u64(w[14]) ?? return .None
+            return .Some("large frame: room for $room of $need quads")
+        }
+    }
+    for name in ["blood trap:", "blood failure:", "ui wgpu: no memory to upload a frame", "ui wgpu: no surface for the window", "ui wgpu: could not read the adapter's limits", "ui wgpu: could not build the renderer", "the graphics card gave up, blud starts again", "could not save the desk", "could not save costs"] {
+        if line.starts_with(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+pub fn preview(s: blud.State, log: str) -> str {
+    let faults: Vec<str> = []
+    for line in log.lines() { if fault(line) is .Some(words) { faults.push(words) } }
+    if s.net is .Lost(_) { faults.push("connection lost") }
+    if s.net is .Barred(_) { faults.push("connection refused") }
+    let last = if faults.is_empty() { "none" } else { std.text.join(faults.slice(faults.len().saturating_sub(8), faults.len()), "\n") }
+    let slow = if s.thrift.recent.is_empty() { "none" } else { std.text.join(s.thrift.recent, "\n") }
+    "blud ${blud.version.VERSION} linux\ngraphics: wgpu vulkan\nwindow: ${s.w.to_u64()}x${s.h.to_u64()}\nslow frames (mean CPU >10 ms):\n$slow\nlast faults:\n$last\n"
+}
+
+pub fn log() -> str needs { std.sys.Fs, std.sys.Env } {
+    let text = ""
+    for name in ["last.txt.old", "last.txt"] {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(blud.memory.beside(name), 262_144) ?? continue
+        text.push(bytes.to_str() ?? "")
+        text.push("\n")
+    }
+    text
+}
+
+pub fn parts(p: Report) -> Vec<blud.parts.Part> {
+    let out: Vec<blud.parts.Part> = [.Head("a report"), .Say { words: p.text.clone() }]
+    out.push(.Row { name: "copy report", says: "", value: "", act: .Hub(.CopyReport) })
+    if ADDRESS != "" {
+        if p.status is .Done(result) { out.push(.Say { words: result.clone() }) }
+        else if !(p.status is .Ready) { out.push(.Say { words: "sending…", tone: .Busy }) }
+        else { out.push(.Row { name: "send to blud’s makers", says: "only the text above, kept for 30 days", value: "", act: .Hub(.SendReport) }) }
+    }
+    out
+}
+
+namespace blud.door
+
+pub fn send_report(text: str, stop: Atomic<u32>) -> str needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.ProcSys, blud.seal.Native } {
+    let failed = "no report code received. try again later."
+    let a = line.route.Address.read(blud.report.ADDRESS) ?? return failed
+    if !a.tls && !a.loopback() { return failed }
+    let req = line.http.request("POST", a.authority(), "/", [("Content-Type", "text/plain; charset=utf-8")], std.bytes.of_str(text)) ?? return failed
+    let w = Watch { poll: std.sys.Poll.open() ?? return failed }
+    defer { let _ = try std.sys.Poll.close(mut w.poll) }
+    let until = std.sys.Clock.now() + 15 * SECOND
+    for addr in addresses(a) {
+        let wire = open(mut w, stop, a, addr, until) ?? continue
+        defer disconnect(move wire)
+        let rest: Vec<u8> = []
+        let r = wire.call(mut w, stop, req, until, mut rest, 64, true) ?? return failed
+        let code = r.text()
+        if r.status != 201 || code.len() != 7 || code.byte(3) != '-' { return failed }
+        for i in 0..code.len() { if i != 3 && !std.text.is_ascii_alnum(code.byte(i)) { return failed } }
+        return "report code $code"
+    }
+    failed
+}

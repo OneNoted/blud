@@ -13,16 +13,29 @@ final class Lines {
     private static final Pattern MAIL = Pattern.compile("\\S+@\\S+");
     private static final Pattern DOTTED = Pattern.compile("[A-Za-z0-9_$-]+(\\.[A-Za-z0-9_$<>-]+)+");
     private static final Pattern LONG = Pattern.compile("[A-Za-z0-9_+/=-]{24,}");
-    private static final Pattern OURS = Pattern.compile("(java|javax|android|androidx|com\\.android|dalvik|libcore|sun|jdk|org\\.bloodlang|io\\.github\\.onenoted\\.blud|blud|droid|ui|std|http)\\..*|.*\\.(blood|java|so|c|apk|jar)|[0-9.]+|TLSv[0-9.]+");
+    private static final Pattern OURS = Pattern.compile("(java|javax|android|androidx|com\\.android|dalvik|libcore|sun|jdk|org\\.bloodlang|io\\.github\\.onenoted\\.blud|blud|droid|ui|std|http)\\..*|[0-9.]+|TLSv[0-9.]+");
+
+    private static final Pattern DETAIL = Pattern.compile("(not saved|not written|the key of the files is lost|a folder was not synced|there is no key|nothing was signed|camera|the update failed|picture not loaded, [^:]+): ([\\w.]+).*");
+    private static final Pattern PRIVATE = Pattern.compile("(?i)\\b(?:token|bearer|key)[ :=]+\\S+|\\S*[/\\\\]\\S+|\\b0x[0-9a-f]+");
+    private static final Pattern STAMP = Pattern.compile("^\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3} ");
 
     private Lines() { }
 
     static String clean(String said) {
-        String s = String.valueOf(said).replaceAll("[\\r\\n\\t]+", " ");
+        String s = String.valueOf(said).replaceAll("[\\p{Cc}\\p{Cf}]+", " ");
+        Matcher stamp = STAMP.matcher(s);
+        if (stamp.find()) return stamp.group() + clean(s.substring(stamp.end()));
+        if (s.contains(" can not be read: ")) return "a file can not be read";
+        if (s.startsWith("the end of ")) s = s.replaceFirst("the end of .* is damaged", "the end of a file is damaged");
+        if (s.startsWith("stopped by an exception on ")) return "stopped by an exception";
+        if (s.startsWith("said ")) return "said (words)";
+        if (s.startsWith("thread wire")) return "thread wire";
+        s = DETAIL.matcher(s).replaceFirst("$1: $2");
         s = ADDRESS.matcher(s).replaceAll("(address)");
         s = QUOTED.matcher(s).replaceAll("(words)");
         s = MAIL.matcher(s).replaceAll("(name)");
         s = NUMBERS.matcher(s).replaceAll("(address)");
+        s = PRIVATE.matcher(s).replaceAll("(private)");
         s = swap(DOTTED, s, "(name)");
         s = swap(LONG, s, "(code)");
         return s.length() > 220 ? s.substring(0, 220) : s;
@@ -34,6 +47,14 @@ final class Lines {
         while (m.find()) m.appendReplacement(out, Matcher.quoteReplacement(OURS.matcher(m.group()).matches() || (what == LONG && m.start() > 0 && in.charAt(m.start() - 1) == '.') ? m.group() : to));
         m.appendTail(out);
         return out.toString();
+    }
+
+    static String report(String head, Iterable<String> lines) {
+        byte[] body = (String.join("\n", lines) + "\n").getBytes(StandardCharsets.UTF_8);
+        int start = body.length + head.getBytes(StandardCharsets.UTF_8).length - 256 * 1024;
+        if (start < 0) start = 0;
+        while (start > 0 && start < body.length && body[start - 1] != '\n') start++;
+        return head + new String(body, start, body.length - start, StandardCharsets.UTF_8);
     }
 
     static List<String> fault(Throwable bad) {
@@ -55,7 +76,7 @@ final class Lines {
                 String name = line.substring(1, Math.max(line.indexOf('"', 1), 1));
                 boolean ours = name.equals("main") || name.equals("BloodView") || name.startsWith("wire");
                 left = ours ? 24 : 0;
-                if (ours) out.add("thread " + name);
+                if (ours) out.add(name.startsWith("wire") ? "thread wire" : "thread " + name);
             } else if (left > 0 && (line.startsWith("  at ") || line.startsWith("  native: "))) {
                 left--;
                 out.add("  " + clean(line.trim().replaceAll("\\(BuildId: [0-9a-f]+\\)", "").replaceAll("\\S*/([^/ ]+)", "$1")));
@@ -128,7 +149,7 @@ final class Lines {
             signal = name + " " + code;
         }
         out.add("signal " + clean(signal));
-        if (!why.isEmpty()) out.add("said " + clean(why));
+        if (!why.isEmpty()) out.add("said (words)");
         for (Proto p = new Proto(raw, 0, raw.length); p.next(); ) if ((p.field == 16 || p.field == 25) && p.kind == 2) thread(p.inside(), tid, p.field == 25, out);
         return out;
     }
@@ -156,7 +177,7 @@ final class Lines {
             }
             file = file.substring(file.lastIndexOf('/') + 1).replaceAll("[^A-Za-z0-9_.!-]", "");
             name = name.replaceAll("[^A-Za-z0-9_.$:<>~]", "");
-            out.add("  #" + n++ + " " + Long.toHexString(pc) + " " + (file.length() > 60 ? file.substring(0, 60) : file) + " " + (name.length() > 90 ? name.substring(0, 90) : name) + (off > 0 ? "+" + off : "") + (file.contains("blud") && build.matches("[0-9a-f]{8,}") ? " build " + build.substring(0, 8) : ""));
+            out.add("  #" + n++ + " " + Long.toHexString(pc) + " " + (file.contains("blud") ? "blud" : "system") + " " + (name.length() > 90 ? name.substring(0, 90) : name) + (off > 0 ? "+" + off : "") + (file.contains("blud") && build.matches("[0-9a-f]{8,}") ? " build " + build.substring(0, 8) : ""));
         }
     }
 }
