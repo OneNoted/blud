@@ -8,7 +8,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 
 ## What it feels like
 
-- **You know who needs you.** The list puts every request on top with a red stamp, and you can approve or answer it right there. Below are results you haven't read, with their first sentence, and what is being worked on right now.
+- **You know who needs you.** The list puts every request on top with a red drop, and you can approve or answer it right there. Below are results you haven't read, with their first sentence, and what is being worked on right now.
 - **You find it by typing.** `Ctrl K` opens the finder. Type `#` for projects or `>` for commands. Write a few letters, also with a typing slip, or combine filters: `project:web is:waiting`, `by:codex has:pr since:monday`. It suggests what may follow, `Tab` takes one, and a minus in front leaves something out. What you used lately comes first, branches, agents and messages are searched as well, and accents do not matter.
 - **You tell things apart before you read.** Each row shows its project's icon, the kind of agent, the branch, the pull request with its checks, and the lines changed. Your own messages stand on the right in the project's colour. Group the list by project, and give a project an icon that T3 Code shows as well.
 - **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first. Words you typed and didn't send are offered on your phone.
@@ -195,4 +195,4 @@ The desktop app is Linux only. The Android app is new and comes as a download, n
 
 ## Reading the code
 
-blud is written in [Blood](https://blood-lang.org). Start with [panes.blood](app/stage/panes.blood), which places the sessions and their tabs, then [ink.blood](app/look/ink.blood), which draws the stamps and comets, and [net.blood](app/net/net.blood), which talks to T3 Code. The phone app is in [android](android), and [line](line) is how it stays connected, or finds its way back. `blood test app line android pkg/moat` runs the tests.
+blud is written in [Blood](https://blood-lang.org). Start with [panes.blood](app/stage/panes.blood), which places the sessions and their tabs, then [app/parts](app/parts), the buttons, texts and signs everything is made of, and [net.blood](app/net/net.blood), which talks to T3 Code. The phone app is in [android](android), and [line](line) is how it stays connected, or finds its way back. `blood test app line android pkg/moat` runs the tests.
