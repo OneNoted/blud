@@ -66,7 +66,7 @@ public final class Check extends JobService {
     static void delivered(Context on, String core) { if (!open.containsKey(number(core))) on.getSystemService(JobScheduler.class).cancel(number(core)); }
 
     private static JSONObject kept() {
-        try { return new JSONObject(new String(Vault.get("places.json"), StandardCharsets.UTF_8)); } catch (JSONException none) { return new JSONObject(); }
+        try { return new JSONObject(new String(Vault.load("places.json", false), StandardCharsets.UTF_8)); } catch (JSONException none) { return new JSONObject(); }
     }
 
     static String place() {

@@ -278,7 +278,7 @@ final class Core {
                 }
                 return one == null || one.over ? new byte[] { STOP } : one.next(ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).getLong());
             }
-            case LOAD: return Vault.get(new String(data, StandardCharsets.UTF_8));
+            case LOAD: return Vault.load(new String(data, StandardCharsets.UTF_8), n != 0);
             case KEY: return n == 0 ? Vault.halves() : Vault.sign(data);
             default: return new byte[0];
         }
