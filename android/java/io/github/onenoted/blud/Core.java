@@ -117,7 +117,7 @@ final class Core {
         return made.near;
     }
 
-    static synchronized void drop(String name) {
+    static synchronized void drop(String name, boolean erase) {
         for (Core one : new ArrayList<>(all.values())) if (one.name.equals(name)) {
             all.remove(one.id);
             for (Pipe pipe : one.pipes.values()) pipe.close();
@@ -127,15 +127,7 @@ final class Core {
         }
         Bell.forget(on, name);
         Check.delivered(on, name);
-        files.execute(() -> Vault.wipe(name));
-    }
-
-    static void sweep(String known) {
-        List<String> keep = Arrays.asList(known.split("\n"));
-        files.execute(() -> {
-            String[] rooms = on.getFilesDir().list((dir, name) -> name.startsWith("c-"));
-            if (rooms != null) for (String room : rooms) if (!keep.contains(room.substring(2)) && named(room) == null) Vault.wipe(room);
-        });
+        if (erase) files.execute(() -> Vault.wipe(name));
     }
 
     static boolean put(byte[] asked) {
