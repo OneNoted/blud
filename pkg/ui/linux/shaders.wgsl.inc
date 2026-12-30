@@ -439,7 +439,7 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     if (m.image >= 1u && m.image <= 256u) {
         let r = regions[m.image - 1u];
         if (r.z > 0.0) {
-            let at = clamp(uv * r.zw, vec2<f32>(0.5), r.zw - vec2<f32>(0.5));
+            let at = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * r.zw;
             uv = (r.xy + at) / vec2<f32>(textureDimensions(image_tex));
         }
     }
