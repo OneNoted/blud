@@ -31,7 +31,7 @@ public final class MainActivity extends Activity {
 
     private boolean whole;
 
-    private static final float UNIT = 16f / 14f;
+    private static final float UNIT = 1f;
     private static final float NARROWEST = 262;
     BloodView view;
     FrameLayout glass;
@@ -97,7 +97,7 @@ public final class MainActivity extends Activity {
     private boolean fresh(Intent asked) {
         if (Bell.OPEN.equals(asked.getAction())) return true;
         android.content.SharedPreferences kept = getPreferences(0);
-        int mark = (asked.getAction() + "\n" + asked.getDataString() + "\n" + asked.getStringExtra(Intent.EXTRA_TEXT) + "\n" + asked.getParcelableExtra(Intent.EXTRA_STREAM)).hashCode();
+        int mark = (asked.getAction() + "\n" + asked.getDataString() + "\n" + asked.getStringExtra(Intent.EXTRA_TEXT) + "\n" + (asked.getExtras() == null ? "" : asked.getExtras().get(Intent.EXTRA_STREAM))).hashCode();
         boolean before = kept.contains("asked") ? kept.getInt("asked", 0) == mark : updated();
         kept.edit().putInt("asked", mark).apply();
         return !before;
@@ -162,13 +162,13 @@ public final class MainActivity extends Activity {
             if (session != null && core != null) view.post(() -> Shell.send(Shell.AT, core + "\n" + session));
             return;
         }
-        if (Intent.ACTION_SEND.equals(asked.getAction())) {
+        boolean several = Intent.ACTION_SEND_MULTIPLE.equals(asked.getAction());
+        if (several || Intent.ACTION_SEND.equals(asked.getAction())) {
             String words = asked.getStringExtra(Intent.EXTRA_TEXT);
-            Uri picture = asked.getParcelableExtra(Intent.EXTRA_STREAM);
-            view.post(() -> {
-                Shell.send(Shell.SHARED, words == null ? "" : words.substring(0, Math.min(words.length(), 100_000)));
-                if (picture != null) Media.take(picture);
-            });
+            java.util.List<Uri> files = several ? asked.getParcelableArrayListExtra(Intent.EXTRA_STREAM) : java.util.Collections.singletonList(asked.getParcelableExtra(Intent.EXTRA_STREAM));
+            java.util.List<Uri> all = new java.util.ArrayList<>();
+            if (files != null) for (Uri one : files) if (one != null) all.add(one);
+            view.post(() -> Shell.send(Shell.SHARED, Media.hold(all) + "\n" + (words == null ? "" : words.substring(0, Math.min(words.length(), 100_000)))));
             return;
         }
         Uri to = asked.getData();
@@ -203,9 +203,9 @@ public final class MainActivity extends Activity {
 
     float zoom() {
         Configuration now = getResources().getConfiguration();
-        float wanted = UNIT * Math.max(now.fontScale, 0.85f) * size / 1000f;
+        float wanted = UNIT * Math.max(now.fontScale, 0.7f) * size / 1000f;
         float room = Math.min(now.screenWidthDp, now.screenHeightDp);
-        return Math.max(Math.min(wanted, room / NARROWEST), 0.9f);
+        return Math.max(Math.min(wanted, room / NARROWEST), 0.75f);
     }
 
     void resize(int next) {

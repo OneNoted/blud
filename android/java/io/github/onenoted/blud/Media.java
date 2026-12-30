@@ -201,8 +201,12 @@ final class Media {
         if (n > 0) Shell.send(Shell.CHOSEN, String.valueOf(n));
     }
 
-    static void take(Uri from) {
-        if ("content".equals(from.getScheme()) && !Attic.name(Core.on).equals(from.getAuthority())) add(from);
+    static int hold(java.util.List<Uri> all) {
+        synchronized (picked) {
+            picked.clear();
+            for (Uri one : all) if (picked.size() < 20 && "content".equals(one.getScheme()) && !Attic.name(Core.on).equals(one.getAuthority())) picked.add(one);
+            return picked.size();
+        }
     }
 
     static void add(Uri from) {
@@ -390,6 +394,7 @@ final class Media {
     }
 
     static void forget(Context on, long id) {
+        if (id == 0) synchronized (picked) { picked.clear(); return; }
         kinds.remove(id);
         if (on != null) hands.execute(() -> shot(on, id).delete());
     }
