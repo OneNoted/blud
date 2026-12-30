@@ -84,8 +84,24 @@ __attribute__((constructor)) static void start(void) {
 
 #define APP ((uintptr_t)__builtin_return_address(0) >= lo && (uintptr_t)__builtin_return_address(0) < hi && gettid() == getpid())
 
+static int done(const void *impl, void *target, uint32_t op, const struct wl_message *msg, union wl_argument *args) {
+    const struct wl_callback_listener *listener = impl;
+    listener->done(wl_proxy_get_user_data(target), target, now / 1000000);
+    return 0;
+}
+
+int wl_proxy_add_listener(struct wl_proxy *p, void (**impl)(void), void *data) {
+    if (APP && !strcmp(wl_proxy_get_class(p), "wl_callback"))
+        return wl_proxy_add_dispatcher(p, done, impl, data);
+    int (*next)(struct wl_proxy *, void (**)(void), void *) = dlsym(RTLD_NEXT, "wl_proxy_add_listener");
+    return next(p, impl, data);
+}
+
 int clock_gettime(clockid_t id, struct timespec *t) {
-    if (id == CLOCK_PROCESS_CPUTIME_ID && APP) { *t = (struct timespec){0}; return 0; }
+    if ((id == CLOCK_PROCESS_CPUTIME_ID || id == CLOCK_THREAD_CPUTIME_ID) && APP) {
+        *t = (struct timespec){0};
+        return 0;
+    }
     if ((id == CLOCK_MONOTONIC || id == CLOCK_REALTIME) && APP) {
         t->tv_sec = now / 1000000000 + (id == CLOCK_REALTIME ? 1798118400 : 0);
         t->tv_nsec = now % 1000000000;
