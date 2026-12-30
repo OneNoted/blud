@@ -8,8 +8,14 @@ import subprocess as sp
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
+from typing import NamedTuple
 
 from PIL import Image, ImageChops
+
+
+class Drag(NamedTuple):
+    start: tuple[int, int]
+    end: tuple[int, int]
 
 
 class Desk:
@@ -24,6 +30,7 @@ class Desk:
                 check=True,
                 env=self.env,
             )
+        self.extent = width, height
         self.binary = binary
         ready = room / "ready"
         os.mkfifo(ready)
@@ -71,10 +78,25 @@ exec sh -c 'echo "$WAYLAND_DISPLAY $SWAYSOCK" > "$XDG_RUNTIME_DIR/ready"'
         if frames > 1:
             raise RuntimeError(f"missed {frames - 1} frames")
 
-    def step(self, ns, scroll=None):
+    def step(self, ns, scroll=None, *, at=None, down=None):
         self.now += ns
-        self.sock.sendall(struct.pack("QQ", self.now, 0 if scroll is None else scroll + 1))
+        op = 1 if at else 2 if down is not None else 3 if scroll is not None else 0
+        self.sock.sendall(struct.pack("Q6I", self.now, op, down or scroll or 0, *(at or (0, 0)), *self.extent))
         self.wait()
+
+    def drag(self, path):
+        self.step(100_000_000, at=path.start)
+        self.settle(5)
+        before = self.shot()
+        self.step(4_000_000, down=True)
+        x, y = path.start
+        dx, dy = path.end[0] - x, path.end[1] - y
+        for i in range(1, 11):
+            t = i / 10
+            t = t * t * (3 - 2 * t)
+            self.step(4_000_000, at=(round(x + dx * t), round(y + dy * t)))
+        self.step(4_000_000, down=False)
+        return before
 
     def settle(self, n=9):
         for _ in range(n):
@@ -265,21 +287,37 @@ def small(d):
 
 def narrow(d):
     yield "start", None
-    d.act((377, 460))
-    d.run("seat seat0 cursor press button1")
-    d.settle(2)
-    d.act((302, 460))
-    d.settle(2)
-    yield "narrow", "seat seat0 cursor release button1"
+    yield "narrow", Drag((377, 460), (302, 460))
     yield "hidden", "ctrl+b"
     yield "shown", "ctrl+b"
     yield "new", "ctrl+n"
 
 
+def drag(d):
+    yield "text", Drag((572, 222), (860, 245))
+    d.run("Escape")
+    d.settle()
+    yield "row", Drag((155, 709), (1380, 405))
+    yield "pane", Drag((909, 328), (987, 327))
+    yield "sidebar", Drag((377, 360), (313, 360))
+
+
+def canvas(d):
+    d.run("alt+v")
+    d.settle()
+    yield "window", Drag((790, 120), (936, 192))
+
+
+def scrollbar(d):
+    yield "thumb", Drag((1351, 480), (1351, 240))
+
+
 def replay(d, plan, reference):
     previous = None
     for name, action, *frames in plan(d):
-        if action:
+        if isinstance(action, Drag):
+            previous = d.drag(action)
+        elif action:
             d.act(action)
         for k in range(frames[0] if frames else 0):
             scroll = (8 if k < 22 else 0) if name == "scroll" and k <= 22 else None
@@ -290,7 +328,7 @@ def replay(d, plan, reference):
         if reference:
             if previous is None and current.convert("L").getextrema()[1] < 100:
                 raise RuntimeError(f"empty reference at {name}")
-            if frames and mask(previous, current).histogram()[255] < 2500:
+            if (frames or isinstance(action, Drag)) and mask(previous, current).histogram()[255] < 2500:
                 raise RuntimeError(f"reference did not move at {name}")
         previous = current
         yield name, current
@@ -328,6 +366,9 @@ PLANS = {
     wide: ("crew", 2304, 960, 1.5),
     small: ("crew", 540, 720, 2),
     narrow: ("crew", 1152, 768, 1.5),
+    drag: ("crew", 1440, 900, 1),
+    canvas: ("crew", 1440, 900, 1),
+    scrollbar: ("steps-full-done", 1600, 720, 1),
     motion: ("crew", 1440, 900, 1),
 }
 

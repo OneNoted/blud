@@ -15,6 +15,7 @@ static struct wl_proxy *mouse;
 
 static void seat(void *unused, struct wl_registry *registry, uint32_t name, const char *type, uint32_t version) {
     static const struct wl_message moves[] = {
+        [1] = {"motion_absolute", "uuuuu", NULL}, [2] = {"button", "uuu", NULL},
         [3] = {"axis", "uuf", NULL}, [4] = {"frame", "", NULL},
         [5] = {"axis_source", "u", NULL}, [6] = {"axis_stop", "uu", NULL}
     };
@@ -37,10 +38,20 @@ static void pointer(void) {
     if (wl_display_roundtrip(d) < 0 || !mouse || wl_display_roundtrip(d) < 0) _exit(1);
 }
 
-static void scroll(int dy, uint32_t time) {
-    wl_proxy_marshal(mouse, 5, WL_POINTER_AXIS_SOURCE_FINGER);
-    if (dy) wl_proxy_marshal(mouse, 3, time, 0, wl_fixed_from_int(dy));
-    else wl_proxy_marshal(mouse, 6, time, 0);
+struct step {
+    uint64_t now;
+    uint32_t op, value, x, y, width, height;
+};
+
+static void send_pointer(struct step s) {
+    uint32_t time = s.now / 1000000;
+    if (s.op == 1) wl_proxy_marshal(mouse, 1, time, s.x, s.y, s.width, s.height);
+    else if (s.op == 2) wl_proxy_marshal(mouse, 2, time, 0x110u, s.value);
+    else {
+        wl_proxy_marshal(mouse, 5, WL_POINTER_AXIS_SOURCE_FINGER);
+        if (s.value) wl_proxy_marshal(mouse, 3, time, 0, wl_fixed_from_int(s.value));
+        else wl_proxy_marshal(mouse, 6, time, 0);
+    }
     wl_proxy_marshal(mouse, 4);
     if (wl_display_roundtrip(d) < 0) _exit(1);
 }
@@ -93,10 +104,10 @@ int wgpuSurfacePresent(void *s) {
 int poll(struct pollfd *p, nfds_t n, int timeout) {
     if (n == 2 && APP) {
         if (frames || (timeout && !syscall(SYS_poll, p, n, 0))) {
-            uint64_t msg[2];
-            if (write(fd, &frames, sizeof frames) != sizeof frames || read(fd, msg, sizeof msg) != sizeof msg) _exit(1);
-            now = msg[0];
-            if (msg[1]) scroll(msg[1] - 1, now / 1000000);
+            struct step msg;
+            if (write(fd, &frames, sizeof frames) != sizeof frames || read(fd, &msg, sizeof msg) != sizeof msg) _exit(1);
+            now = msg.now;
+            if (msg.op) send_pointer(msg);
             frames = 0;
         }
         timeout = 0;
