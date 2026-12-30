@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/onenoted/blud.svg)](https://bloodpkg.org/pkg/onenoted/blud/)
+
 <img src="docs/banner.webp" alt="blud, all your T3 Code sessions, side by side">
 
 **All your coding agents, one calm place.** blud is a native desktop app for [T3 Code](https://t3.codes). A list on the left says which session needs you. The session you open fills the room, with up to three next to each other, or all of them lie freely on a canvas.
