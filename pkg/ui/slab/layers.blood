@@ -180,25 +180,13 @@ pub struct Print {
     focus: u32
     focus_visible: bool
     fonts: u64
+    ground: f32
 }
 
-fn print_layer<Msg>(host: u64, fonts: u64, mut prints: Vec<Print>, p: Placement, k: Kept<Msg>, l: Laid, s: Shown, eph: Ephemera, now: u64) -> ui.ImageId needs { ui.WindowHost } {
-    let none = ui.ImageId.none()
-    if host == 0 || !k.fields.is_empty() || k.decl.has_overlay || !k.decl.hangs.is_empty() || s.zoom_at(p.first) != 1.0 || ui.has_clip_radii(s.clip_radii_at(p.first)) { return none }
-    let slot = prints.find_index({ old => old.key == p.key }) ?? prints.len()
-    let focus = if s.focus_anchor.to_u64() >= p.first && s.focus_anchor.to_u64() < p.end { s.focus_anchor - p.first.to_u32() } else { ui.NO_NODE }
-    let focus_visible = focus != ui.NO_NODE && s.focus_visible
-    if slot < prints.len() && prints[slot].serial == p.serial && prints[slot].focus == focus && prints[slot].focus_visible == focus_visible && prints[slot].fonts == fonts {
-        let same = true
-        for i in p.first..p.end {
-            let n = i - p.first
-            if s.state[i] != prints[slot].state[n] || s.alpha[i] != prints[slot].alpha[n] { same = false; break }
-        }
-        if same { return prints[slot].image }
-    }
-    let index = l.layers.find_index({ a => a.serial == p.serial }) ?? return none
+fn layer_shown<Msg>(p: Placement, k: Kept<Msg>, l: Laid, s: Shown, ground: f32, eph: Ephemera, now: u64) -> Option<Shown> {
+    let index = l.layers.find_index({ a => a.serial == p.serial })?
     let local = Laid { target: l.layers[index].rects.clone(), cell_medium: l.is_cell_medium(), ..Laid.new() }
-    let shown = Shown {}
+    let shown = Shown { ground: .Some(ground) }
     let motion = Tracks { pref: .Instant }
     commit(k.decl, local, eph, Shown {}, mut motion, .Paint, now, mut shown)
     for i in 0..k.decl.len() {
@@ -206,13 +194,32 @@ fn print_layer<Msg>(host: u64, fonts: u64, mut prints: Vec<Print>, p: Placement,
         shown.alpha[i] = s.alpha[p.first + i]
     }
     shown.focus_visible = s.focus_visible
+    .Some(shown)
+}
+
+fn print_layer<Msg>(host: u64, fonts: u64, mut prints: Vec<Print>, p: Placement, k: Kept<Msg>, d: Decl, l: Laid, s: Shown, eph: Ephemera, now: u64) -> ui.ImageId needs { ui.WindowHost } {
+    let none = ui.ImageId.none()
+    if host == 0 || !k.fields.is_empty() || k.decl.has_overlay || !k.decl.hangs.is_empty() || s.zoom_at(p.first) != 1.0 || ui.has_clip_radii(s.clip_radii_at(p.first)) { return none }
+    let slot = prints.find_index({ old => old.key == p.key }) ?? prints.len()
+    let focus = if s.focus_anchor.to_u64() >= p.first && s.focus_anchor.to_u64() < p.end { s.focus_anchor - p.first.to_u32() } else { ui.NO_NODE }
+    let focus_visible = focus != ui.NO_NODE && s.focus_visible
+    let ground = resolve_backdrop_lin_y(d, s, p.first, false)
+    if slot < prints.len() && prints[slot].serial == p.serial && prints[slot].focus == focus && prints[slot].focus_visible == focus_visible && prints[slot].fonts == fonts && prints[slot].ground == ground {
+        let same = true
+        for i in p.first..p.end {
+            let n = i - p.first
+            if s.state[i] != prints[slot].state[n] || s.alpha[i] != prints[slot].alpha[n] { same = false; break }
+        }
+        if same { return prints[slot].image }
+    }
+    let shown = layer_shown(p, k, l, s, ground, eph, now) ?? return none
     shown.focus_anchor = focus
     let fb = FrameBuffers.new()
     encode_gpu(k.decl, shown, mut fb)
     let id = if slot < prints.len() { prints[slot].image } else { none }
     let image = ui.ImageId { raw: ui.WindowHost.keep_layer(host, id.raw.to_u64(), fb.quads, fb.runs, k.decl.bytes, fb.images, fb.clips).to_u32() }
     if image.is_none() { return none }
-    let result = Print { key: p.key, serial: p.serial, image, state: move shown.state, alpha: move shown.alpha, focus, focus_visible, fonts }
+    let result = Print { key: p.key, serial: p.serial, image, state: move shown.state, alpha: move shown.alpha, focus, focus_visible, fonts, ground }
     if slot < prints.len() { prints[slot] = move result } else { prints.push(move result) }
     image
 }
@@ -229,7 +236,7 @@ fn Window.print_layers<Msg>(mut sh: Window, mut w: Scene<Msg>) needs { ui.Window
     for i in 0..w.slab.v.decl.layers.len() {
         let p = w.slab.v.decl.layers[i]
         let image = if p.slot < w.slab.v.kept.len() && w.slab.v.kept[p.slot].serial == p.serial {
-            ui.engine.print_layer(host, sh.fontset_rev, mut sh.prints, p, w.slab.v.kept[p.slot], w.slab.laid, w.slab.shown, w.eph, w.now_ns)
+            ui.engine.print_layer(host, sh.fontset_rev, mut sh.prints, p, w.slab.v.kept[p.slot], w.slab.v.decl, w.slab.laid, w.slab.shown, w.eph, w.now_ns)
         } else { ImageId.none() }
         w.slab.v.decl.layers[i].picture = image
     }
@@ -283,6 +290,30 @@ test "layer checks compare actions and the actual paint" {
     probe.msgs[0] = 1
     probe.decl.paint_texts[0].x += 2.0
     assert !ui.engine.same_layer(v.kept[0], probe)
+}
+
+test "text in a kept layer is weighed for the ground the layer lies on" {
+    let w = Scene.open<u64>(240.0, 100.0)
+    let sh = FakeShell {}
+    for (paper, ink, run) in [(0xf6f5f1u32, 0x57534cu32, ui.engine.RUN_ON_LIGHT), (0x0a0a0a, 0xa8a5a0, ui.engine.RUN_ON_DARK)] {
+        w.invalidate()
+        let _ = w.step_with(ink.to_u64(), mut sh, OutlineText {}) { n, mut v =>
+            let ground = v.style(Style { bg: Color.from_rgb(paper, 1.0) })
+            v.stack("root", Box { style: ground, ..Box.fill() }) { mut v =>
+                v.keep(key("list"), n, Rect.new(0.0, 12.0, 60.0, 24.0)) { mut v =>
+                    v.stack("row", Box { w: .Fixed(60.0), h: .Fixed(24.0) }) { mut v =>
+                        let _ = v.paint_text("row", PaintText { at: Rect.new(0.0, 0.0, 60.0, 24.0), color: Color.from_rgb(ink, 1.0), font: Font.body() })
+                    }
+                }
+            }
+        }
+        let p = w.slab.v.decl.layers[0]
+        let beneath = ui.engine.resolve_backdrop_lin_y(w.slab.v.decl, w.slab.shown, p.first, false)
+        let .Some(shown) = ui.engine.layer_shown(p, w.slab.v.kept[p.slot], w.slab.laid, w.slab.shown, beneath, w.eph, w.now_ns) else { assert false; return }
+        let fb = ui.engine.FrameBuffers.new()
+        ui.engine.encode_gpu(w.slab.v.kept[p.slot].decl, shown, mut fb)
+        assert fb.runs.len() == 1 && fb.runs[0].align & run != 0
+    }
 }
 
 priv fn draft_layer(mut v: View<u64>, n: u64, mut builds: u64) {
