@@ -37,6 +37,7 @@ pub struct Part {
     pub doses: Vec<Dose> = []
     pub duration: i64 = 0
     pub last: Option<Dose> = .None
+    pub last_paid: Option<f64> = .None
     pub paid: Map<str, f64> = Map.new()
 }
 
@@ -119,19 +120,7 @@ pub struct Sum {
     pub waiting: u64 = 0
     pub silent: u64 = 0
     pub live: bool = false
-    pub unsplit: Bill = Bill {}
-}
-
-pub fn Sum.all(s: Sum) -> Bill {
-    let b = s.main.clone()
-    b.add(s.helpers)
-    b.add(s.other)
-    b.add(s.unsplit)
-    b
-}
-
-priv fn plus(a: blud.spend.Tokens, b: blud.spend.Tokens) -> blud.spend.Tokens {
-    blud.spend.Tokens { plain: a.plain + b.plain, cached: a.cached + b.cached, wrote: a.wrote + b.wrote, out: a.out + b.out, thought: a.thought + b.thought }
+    pub total: Bill = Bill {}
 }
 
 pub fn tidy(model: str) -> str {
@@ -162,7 +151,9 @@ pub fn prices_of(all: [blud.spend.Bucket]) -> Map<str, Rate> {
         let .Some(k) = b.split else { continue }
         if b.told || b.bare > 0 { continue }
         let had = sums.get_cloned_str(key(b.kind, tidy(b.model))) ?? (blud.spend.Tokens {}, blud.spend.Split {})
-        sums.insert(key(b.kind, tidy(b.model)), (plus(had.0, b.tokens), blud.spend.Split { input: had.1.input + k.input, cached: had.1.cached + k.cached, wrote: had.1.wrote + k.wrote, out: had.1.out + k.out }))
+        let t = had.0
+        t.add(b.tokens)
+        sums.insert(key(b.kind, tidy(b.model)), (t, blud.spend.Split { input: had.1.input + k.input, cached: had.1.cached + k.cached, wrote: had.1.wrote + k.wrote, out: had.1.out + k.out }))
     }
     let out: Map<str, Rate> = Map.new()
     for entry in sums.entries() {
@@ -252,7 +243,7 @@ priv fn dose(u: std.json.Cursor, model: str) -> Dose {
     d
 }
 
-pub struct Turn { pub provider: str, pub start: i64, pub end: i64, pub usage: Option<Dose> }
+pub struct Turn { pub provider: str, pub driver: str, pub paid: Option<f64> = .None, pub start: i64, pub end: i64, pub usage: Option<Dose> }
 
 pub fn turns(c: std.json.Cursor, mut paid: Map<str, f64>) -> Vec<Turn> {
     let drivers: Map<str, str> = Map.new()
@@ -267,23 +258,33 @@ pub fn turns(c: std.json.Cursor, mut paid: Map<str, f64>) -> Vec<Turn> {
         }
     }
     let out: Vec<Turn> = []
+    let seen: Set<str> = Set.new()
+    let single = paid.clone()
     for raw in blud.pulls.items(c, "providerTurns") {
         let turn = std.json.Cursor.new(raw)
         let start = blud.session.millis(blud.pulls.field(turn, "startedAt"))
         let end = blud.session.millis(blud.pulls.field(turn, "completedAt"))
         if start <= 0 || end < start { continue }
         let provider = blud.pulls.field(turn, "providerThreadId")
+        let driver = drivers.get_cloned_str(provider) ?? ""
         let usage: Option<Dose> = .None
         if (try turn.opt_field("turnTokenUsage")) is .Ok(.Some(u)) {
             if blud.pulls.flag(u, "localCommand") { continue }
             if blud.pulls.field(u, "usageStatus") != "unavailable" {
                 let d = dose(u, blud.pulls.field(turn, "model"))
                 d.provider = provider.clone()
-                d.driver = drivers.get_cloned_str(provider) ?? ""
+                d.driver = driver.clone()
                 usage = .Some(move d)
             }
         }
-        out.push(Turn { provider, start, end, usage })
+        if single.contains(provider) && !seen.insert(provider.clone()) { let _ = single.remove(provider) }
+        out.push(Turn { provider, driver, start, end, usage })
+    }
+    if !single.is_empty() {
+        for i in 0..out.len() {
+            let amount = single.get_cloned_str(out[i].provider)
+            out[i].paid = amount
+        }
     }
     out
 }
@@ -305,6 +306,7 @@ pub fn read(id: str, body: str) -> Part {
             p.duration = turn.end - turn.start
             latest = turn.end
             p.last = .Some(d.clone())
+            p.last_paid = turn.paid
         }
         if d.loose_in + d.loose_out == 0 && p.doses.find_index({ x => x.model == d.model && x.provider == d.provider && x.loose_in + x.loose_out == 0 && x.tokens.missing == d.tokens.missing }) is .Some(i) {
             p.doses[i].turns += 1
@@ -340,6 +342,7 @@ priv fn account(mut z: Sum, t: Tally, p: Part, helper: bool) -> Bill {
     let total = Bill {}
     if p.silent > 0 { total.tokens.missing = blud.spend.TOTAL; total.partial = p.unknown }
     let left = p.paid.clone()
+    let shared = false
     for d in p.doses {
         let model = tidy(d.model)
         let paid = p.paid.get_cloned_str(d.provider)
@@ -352,6 +355,8 @@ priv fn account(mut z: Sum, t: Tally, p: Part, helper: bool) -> Bill {
                 let _ = left.remove(d.provider)
             }
         }
+        z.total.add(extra)
+        if paid.is_some() && loose > 0 { extra.partial = true; shared = true }
         let i = row_for(mut z, if model == "" { "unknown model" } else { model }, d.driver)
         z.models[i].bill.add(b)
         if paid.is_some() && !b.priced { z.models[i].bill.partial = true }
@@ -369,8 +374,10 @@ priv fn account(mut z: Sum, t: Tally, p: Part, helper: bool) -> Bill {
         let charge = Bill { cost: amount, priced: true }
         let j = row_for(mut z, "unsplit cost", "")
         z.models[j].bill.add(charge)
-        z.unsplit.add(charge)
+        if shared { z.total.add(charge) } else { total.add(charge) }
     }
+    z.total.add(total)
+    if shared { total.partial = true }
     total
 }
 
@@ -388,9 +395,13 @@ pub fn sum(s: blud.State, session: str) -> Sum {
     out.main = move main
     out.duration = own.duration
     if own.last is .Some(d) {
-        let (b, extra) = t.estimate(d)
-        b.add(extra)
-        out.last = .Some(move b)
+        if own.last_paid is .Some(cost) {
+            out.last = .Some(Bill { tokens: d.tokens, loose: d.loose_in + d.loose_out, cost, priced: true })
+        } else {
+            let (b, extra) = t.estimate(d)
+            b.add(extra)
+            out.last = .Some(move b)
+        }
     }
     if current { out.count = t.kin.len() }
     for k in t.kin {
