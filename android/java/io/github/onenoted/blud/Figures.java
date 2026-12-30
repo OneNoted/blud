@@ -271,7 +271,7 @@ final class Figures {
 
     private static void share(Context on, String name, File from) throws IOException {
         String safe = named(name, from);
-        File to = new File(Attic.room(on), "file-" + safe);
+        File to = Shares.fresh(Attic.room(on), safe);
         Files.copy(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
         if (on instanceof MainActivity) Media.hand((MainActivity)on, Attic.uri(to), kind(safe));
     }
@@ -283,7 +283,7 @@ final class Figures {
     }
 
     static void copy(Context on, Bitmap seen) throws IOException {
-        File to = new File(Attic.room(on), "copied.png");
+        File to = Shares.fresh(Attic.room(on), "copied.png");
         try (OutputStream out = new FileOutputStream(to)) { seen.compress(Bitmap.CompressFormat.PNG, 100, out); }
         on.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newUri(on.getContentResolver(), "picture", Attic.uri(to)));
     }

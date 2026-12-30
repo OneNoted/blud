@@ -446,10 +446,10 @@ final class Media {
         String name = new File(asked.substring(0, cut)).getName();
         hands.execute(() -> {
             try {
-                File to = new File(Attic.room(on), "file-" + name);
+                File to = Shares.fresh(Attic.room(on), name);
                 Files.write(to.toPath(), asked.substring(cut + 1).getBytes(StandardCharsets.UTF_8));
                 hand(on, Attic.uri(to), Figures.kind(name));
-            } catch (IOException ignored) { }
+            } catch (IOException failed) { Shell.send(Shell.KEPT, "\nthat file couldn’t be shared"); }
         });
     }
 
@@ -464,10 +464,10 @@ final class Media {
         if (from == null) return;
         hands.execute(() -> {
             try {
-                File to = new File(Attic.room(on), "picture.png");
+                File to = Shares.fresh(Attic.room(on), "picture.png");
                 Files.copy(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 hand(on, Attic.uri(to), "image/*");
-            } catch (IOException ignored) { }
+            } catch (IOException failed) { Shell.send(Shell.KEPT, "\nthat picture couldn’t be shared"); }
         });
     }
 }
