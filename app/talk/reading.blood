@@ -105,6 +105,18 @@ pub fn hear(s: blud.State, t: blud.Tile, room: f32, e: ui.InputEvent) -> ui.Repl
     }
 }
 
+pub fn drags(s: blud.State, tile: u64, e: ui.InputEvent) -> ui.Reply<blud.Msg> {
+    let (ax, ay) = (e.rect.x + e.x, e.rect.y + e.y)
+    match e.kind {
+        .Down { button, clicks } if button is .Left => .Send(.Transcript(.Down { tile, x: e.x, y: e.y, ax, ay, clicks, keep: e.mods.shift }))
+        .Move if s.read.press is .Some(_) => .Send(.Transcript(.Drag { x: e.x, y: e.y, ax, ay }))
+        .Up { .. } | .Cancel if s.read.press is .Some(_) => .Send(.Transcript(.Up))
+        _ => .Pass
+    }
+}
+
+pub fn Press.unit(p: Press) -> blud.composer.Unit { match p.clicks % 3 { 2 => .Word, 0 => .Line, _ => .Cell } }
+
 pub fn passes(e: ui.InputEvent) -> Option<ui.Reply<blud.Msg>> {
     let .Key { key, .. } = e.kind else { return .None }
     if key is .Home | .End && e.mods.cmd && !e.mods.shift { return .Some(.Pass) }
@@ -146,6 +158,7 @@ pub fn State.reading(mut s: State, act: blud.reading.Act, mut cmds: ui.Cmds<Msg>
         .Edge { tile, end } => { if s.collection(tile) { let _ = s.roll_things(if end { 1e9 } else { -1e9 }); return }; if s.tile_at(tile) is .Some(i) { s.glide(i, if end { s.tiles[i].flow.most(s.room_of(i)) } else { 0.0 }) } }
         .Hop { tile, up } => { if s.tile_at(tile) is .Some(i) { s.hop(i, up) } }
         .Copy => {
+            if s.read.pick is .Some(p) && p.tile >= blud.reader.OWN { return s.out.push(.Copy(s.picked_words())) }
             if s.read.pick is .Some(p) { cmds.send(.Bar(.Press(blud.scene.picked_lit(p.tile)))) }
         }
         .Clear => s.read.pick = .None
@@ -157,6 +170,11 @@ priv fn State.room_of(s: State, i: u64) -> f32 { s.tiles[i].room() }
 priv fn State.press_down(mut s: State, tile: u64, move p: blud.reading.Press, mut cmds: ui.Cmds<Msg>) {
     s.read.ax = p.ax
     s.read.ay = p.ay
+    if blud.reader.of_tile(s, tile) is .Some(k) {
+        s.read.press = .Some(p)
+        s.read.pick = picks(s.read.pick, p, blud.reader.reach(s, k, p.x, p.y, p.unit())) { a, b => blud.reader.join(s, k, a, b) }
+        return
+    }
     let .Some(i) = s.tile_at(tile) else { return }
     let room = s.room_of(i)
     s.pages.focus = ""
@@ -180,29 +198,29 @@ priv fn State.press_down(mut s: State, tile: u64, move p: blud.reading.Press, mu
     if s.desk.focused() != .Some(tile) && s.desk.focus_tile(tile) { s.settle_in(mut cmds) }
 }
 
+priv fn picks(had: Option<blud.select.Pick>, p: blud.reading.Press, reach: Option<blud.select.Reach>, join: |blud.select.Reach, blud.select.Reach| -> blud.select.Reach) -> Option<blud.select.Pick> {
+    let .Some(new) = reach.clone() else { return .None }
+    if p.keep && had is .Some(k) && k.tile == p.tile { return .Some(blud.select.Pick { tile: p.tile, unit: k.unit, hold: k.hold.clone(), reach: join(k.hold, new) }) }
+    .Some(blud.select.Pick { tile: p.tile, unit: p.unit(), hold: new.clone(), reach: new })
+}
+
 priv fn State.pick_from(mut s: State, i: u64, p: blud.reading.Press) {
-    let unit: blud.composer.Unit = match p.clicks % 3 {
-        2 => .Word
-        0 => .Line
-        _ => .Cell
-    }
     s.tiles[i].draft.mark = s.tiles[i].draft.caret
-    let .Some(spot) = s.tiles[i].flow.spot(s.tiles[i].thread, p.x, p.y, unit) else {
-        s.read.pick = .None
-        return
-    }
-    let reach = s.tiles[i].flow.around(s.tiles[i].thread, spot, unit)
-    let had = std.mem.replace(mut s.read.pick, .None)
-    if p.keep && had is .Some(k) && k.tile == p.tile {
-        let whole = s.tiles[i].flow.join(k.hold, reach)
-        s.read.pick = .Some(blud.select.Pick { tile: p.tile, unit: k.unit, hold: k.hold.clone(), reach: move whole })
-        return
-    }
-    s.read.pick = .Some(blud.select.Pick { tile: p.tile, unit, hold: reach.clone(), reach })
+    let t = s.tiles[i]
+    let reach = if t.flow.spot(t.thread, p.x, p.y, p.unit()) is .Some(spot) { Option.Some(t.flow.around(t.thread, spot, p.unit())) } else { Option<blud.select.Reach>.None }
+    s.read.pick = picks(s.read.pick, p, reach) { a, b => t.flow.join(a, b) }
 }
 
 priv fn State.press_drag(mut s: State, x: f32, y: f32, ax: f32, ay: f32) {
     let .Some(p) = s.read.press else { return }
+    if blud.reader.of_tile(s, p.tile) is .Some(k) {
+        if !p.moved && (ax - p.ax).abs() + (ay - p.ay).abs() < blud.reading.SLACK { return }
+        s.read.press = .Some(blud.reading.Press { x, y, moved: true, ..p })
+        let h = blud.reader.high(s, k)
+        if y < 0.0 || y > h { let _ = blud.reader.roll(mut s, s.readers[k].id, if y < 0.0 { y } else { y - h }) }
+        if s.read.pick is .Some(had) && blud.reader.reach(s, k, x, std.num.clamp(y, 0.0, h - 1.0), had.unit) is .Some(to) { s.read.pick = .Some(blud.select.Pick { reach: blud.reader.join(s, k, had.hold, to), ..had.clone() }) }
+        return
+    }
     let .Some(i) = s.tile_at(p.tile) else { return }
     s.read.ax = ax
     s.read.ay = ay
@@ -271,6 +289,7 @@ pub fn State.rolled(mut s: State, tile: u64) {
 
 pub fn State.tapped(mut s: State, tile: u64, mut cmds: ui.Cmds<Msg>) -> bool {
     let .Some(p) = std.mem.replace(mut s.read.press, .None) else { return false }
+    if blud.reader.of_tile(s, tile) is .Some(k) { blud.reader.tapped(mut s, s.readers[k].id, p.x, p.y); return true }
     let .Some(i) = s.tile_at(tile) else { return true }
     if s.desk.focused() == .Some(tile) { s.lets_go(tile, mut cmds) }
     if p.part is .Text | .Blank && s.tiles[i].flow.snip(s.tiles[i].thread, p.x, p.y, s.room_of(i)) is .Some(q) && !q.line {
@@ -303,6 +322,7 @@ pub fn State.picked_text(s: State) -> str {
 
 pub fn State.picked_words(s: State) -> str {
     let .Some(p) = s.read.pick else { return "" }
+    if p.tile >= blud.reader.OWN { return blud.reader.words(s, p) }
     let .Some(i) = s.tile_at(p.tile) else { return "" }
     s.tiles[i].flow.words(s.tiles[i].thread, p.reach)
 }

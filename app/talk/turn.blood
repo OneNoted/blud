@@ -112,16 +112,6 @@ priv fn halves(s: str) -> (str, str) {
 
 priv fn here(path: str, folder: str) -> str { if folder != "" && path.starts_with("$folder/") { path[folder.len() + 1..].clone() } else { path.clone() } }
 
-pub fn name_of(path: str) -> str {
-    let parts = path.trim().split("/")
-    let i = parts.len()
-    while i > 0 {
-        i -= 1
-        if parts[i] != "" { return parts[i].clone() }
-    }
-    path.clone()
-}
-
 priv fn site(url: str) -> str {
     let s = url.trim()
     for lead in ["https://", "http://", "www."] { if s.starts_with(lead) { s = s[lead.len()..].clone() } }
@@ -235,8 +225,8 @@ pub fn program(line: str) -> str {
         }
         if skip || i >= words.len() { continue }
         for k in ["for", "while", "until", "if", "case", "do", "{", "(", "[", "[["] { if words[i] == k { return "a script" } }
-        let name = name_of(words[i].replace("\"", "").replace("'", ""))
-        if i + 1 < words.len() && (name == "npx" || name == "bunx" || name == "pnpx") && !words[i + 1].starts_with("-") { return name_of(words[i + 1]) }
+        let name = blud.content.name(words[i].replace("\"", "").replace("'", ""))
+        if i + 1 < words.len() && (name == "npx" || name == "bunx" || name == "pnpx") && !words[i + 1].starts_with("-") { return blud.content.name(words[i + 1]) }
         if i + 2 < words.len() && (name == "python" || name == "python3") && words[i + 1] == "-m" { return words[i + 2].clone() }
         if TRICKS.any({ t => t == name }) && i + 1 < words.len() {
             let k = i + 1
@@ -351,11 +341,11 @@ pub fn sum(t: blud.thread.Thread, from: u64, to: u64, leads: str = "") -> Vec<Pa
     }
     if held > 0 { out.push(Part { words: "$held more steps" }) }
     if thoughts > 0 { out.push(Part { words: if thinking >= 1000 { "thought for ${blud.clock.took(thinking)}" } else { "thought about it" }, of: .Some(.Thought) }) }
-    if !reads.is_empty() { out.push(Part { words: "read ${some(reads.len(), name_of(reads[0]), "files")}", of: .Some(.Read) }) }
+    if !reads.is_empty() { out.push(Part { words: "read ${some(reads.len(), blud.content.name(reads[0]), "files")}", of: .Some(.Read) }) }
     if searches > 0 { out.push(Part { words: if searches == 1 { "searched once" } else { "searched $searches times" }, of: .Some(.Search) }) }
     if looks > 0 { out.push(Part { words: if looks == 1 { "searched the web" } else { "searched the web $looks times" }, of: .Some(.Web) }) }
     if sites > 0 { out.push(Part { words: if sites == 1 { "read $read_at" } else { "read $sites pages on the web" }, of: .Some(.Web) }) }
-    if !edits.is_empty() { out.push(Part { words: "changed ${some(edits.len(), name_of(edits[0]), "files")}", of: .Some(.Edit) }) }
+    if !edits.is_empty() { out.push(Part { words: "changed ${some(edits.len(), blud.content.name(edits[0]), "files")}", of: .Some(.Edit) }) }
     if news > 0 { out.push(Part { words: "$news updates from the background", of: .Some(.News) }) }
     if commands > 0 { out.push(Part { words: if commands == 1 { "ran $ran" } else { "ran $commands commands" }, of: .Some(.Command(.Terminal)) }) }
     if failed > 0 { out.push(Part { words: "$failed failed", bad: true }) }
@@ -425,34 +415,91 @@ priv fn held_up(t: blud.thread.Thread, r: blud.thread.Row, now: i64) -> i64 {
 
 pub fn began(t: blud.thread.Thread, r: blud.thread.Row, now: i64) -> i64 { if r.begun == 0 { 0 } else { r.begun + held_up(t, r, now) } }
 
-pub fn waited(t: blud.thread.Thread, run: str, from: i64, to: i64) -> i64 {
-    let spans: Vec<(i64, i64)> = []
-    for i in 0..t.len() {
-        let r = t.row(i)
-        if r.run != run || !(r.what is .Approval(_) | .Question(_)) || r.begun == 0 { continue }
-        let end = if r.ended > 0 { r.ended } else { to }
-        if end > from && r.begun < to { spans.push((std.num.max(r.begun, from), std.num.min(end, to))) }
-    }
-    for a in t.asks { if a.run == run && a.at > 0 && a.at < to { spans.push((std.num.max(a.at, from), to)) } }
-    if spans.is_empty() { return 0 }
-    spans.sort_by { a, b => a.0.cmp(b.0) }
-    let asked = [t.row(i).text.clone() for i in 0..t.len() if t.row(i).run == run && t.row(i).what is .Approval(_)]
-    let sum: i64 = 0
-    let done = from
-    for s in spans {
-        let start = std.num.max(s.0, done)
-        if s.1 <= start { continue }
-        sum += s.1 - start
-        done = s.1
-    }
-    for i in 0..t.len() {
-        let r = t.row(i)
-        if r.run != run || r.begun == 0 || !(r.what.steps() || r.what is .Reply(_)) || asked.contains(r.text) { continue }
-        let end = if r.ended > 0 { r.ended } else if r.state.busy() { to } else { continue }
-        for s in spans { if r.begun >= s.0 && overlap(r.begun, end, s.0, s.1) > 0 { sum -= overlap(r.begun, end, s.0, s.1) } }
-    }
-    std.num.max(sum, 0)
+priv struct Pauses {
+    spans: Vec<(i64, i64)> = []
+    asked: Set<str> = Set.new()
+    work: Vec<(i64, i64)> = []
 }
+
+@derive(Copy)
+priv struct Idle { from: i64, to: i64, before: i64 }
+
+priv fn Pauses.idle(mut p: Pauses) -> Vec<Idle> {
+    p.spans.sort_by { a, b => a.0.cmp(b.0) }
+    p.work.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<Idle> = []
+    let total: i64 = 0
+    let (i, k) = (0u64, 0u64)
+    while i < p.spans.len() {
+        let (from, to) = p.spans[i]
+        i += 1
+        while i < p.spans.len() && p.spans[i].0 <= to {
+            to = std.num.max(to, p.spans[i].1)
+            i += 1
+        }
+        let start = from
+        while k < p.work.len() && p.work[k].0 < to {
+            let (a, b) = p.work[k]
+            k += 1
+            if a < from { continue }
+            if a > start {
+                out.push(Idle { from: start, to: a, before: total })
+                total += a - start
+            }
+            start = std.num.max(start, b)
+        }
+        if to > start {
+            out.push(Idle { from: start, to, before: total })
+            total += to - start
+        }
+    }
+    out
+}
+
+priv fn pauses(t: blud.thread.Thread, only: str = "") -> Map<str, Vec<Idle>> {
+    let runs: Map<str, Pauses> = Map.new()
+    for i in 0..t.len() {
+        let r = t.row(i)
+        if !(r.what is .Approval(_) | .Question(_)) || r.begun == 0 || only != "" && only != r.run { continue }
+        let k = runs.ensure_str(r.run, Pauses {})
+        runs.with_value_mut(k) { mut p =>
+            p.spans.push((r.begun, if r.ended > 0 { r.ended } else { std.i64.MAX }))
+            if r.what is .Approval(_) { let _ = p.asked.insert(r.text.clone()) }
+        }
+    }
+    for a in t.asks {
+        if a.at <= 0 || only != "" && only != a.run { continue }
+        let k = runs.ensure_str(a.run, Pauses {})
+        runs.with_value_mut(k) { mut p => p.spans.push((a.at, std.i64.MAX)) }
+    }
+    let out: Map<str, Vec<Idle>> = Map.new()
+    if runs.is_empty() { return out }
+    for i in 0..t.len() {
+        let r = t.row(i)
+        if r.begun == 0 || !(r.what.steps() || r.what is .Reply(_)) { continue }
+        let k = runs.index_of_str_opt(r.run) ?? continue
+        let end = if r.ended > 0 { r.ended } else if r.state.busy() { std.i64.MAX } else { continue }
+        runs.with_value_mut(k) { mut p =>
+            if !p.asked.contains_str(r.text) { p.work.push((r.begun, end)) }
+        }
+    }
+    runs.for_each_mut { id, mut p => out.insert(id.clone(), p.idle()) }
+    out
+}
+
+priv fn elapsed(idle: Vec<Idle>, at: i64) -> i64 {
+    let k = std.slice.partition_point(idle.view_of()) { s => s.from < at }
+    if k == 0 { return 0 }
+    let s = idle[k - 1]
+    s.before + (std.num.min(at, s.to) - s.from)
+}
+
+priv fn waited_in(all: Map<str, Vec<Idle>>, run: str, from: i64, to: i64) -> i64 {
+    let .Some(idle) = all.get_view_str(run) else { return 0 }
+    if to > from { elapsed(idle, to) - elapsed(idle, from) } else { 0 }
+}
+
+pub fn waited(t: blud.thread.Thread, run: str, from: i64, to: i64) -> i64 { waited_in(pauses(t, run), run, from, to) }
 
 priv fn stretch(t: blud.thread.Thread, run: str, begun: i64) -> i64 {
     let last = begun

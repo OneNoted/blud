@@ -36,7 +36,7 @@ priv struct Watched {
     follow: line.follow.Follow = line.follow.Follow.from(0)
     restarts: u64 = 0
     resting: bool = false
-    early: u64 = 0
+    early: bool = false
     glimpsed: bool = false
     again: i64 = 0
 }
@@ -149,14 +149,16 @@ priv fn Talk.now(t: Talk) -> i64 { (t.clock / 1_000_000).to_i64() }
 
 priv fn Talk.ask_thread(mut t: Talk, i: u64) {
     t.watched[i].again = 0
-    t.watched[i].follow.asked(t.now())
+    t.watched[i].follow.asked(t.now(), t.slow)
     let w = t.watched[i].clone()
     if t.slow && w.follow.cursor == 0 && !w.glimpsed {
         t.watched[i].glimpsed = true
         let early = t.request(line.GLIMPSE, line.glimpse_of(w.id))
-        t.watched[i].early = early
+        t.watched[i].request = early
+        t.watched[i].early = true
         return
     }
+    t.watched[i].early = false
     let from = if w.follow.cursor > 0 { ",\"afterSequence\":${w.follow.cursor}" } else { "" }
     let deltas = if w.restarts < 2 { ",\"acceptTextDeltas\":true" } else { "" }
     let payload = "{\"threadId\":${blud.live.quote(w.id)},\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true,\"acceptDeferredWork\":true,\"acceptCompactTurnItems\":true$deltas$from}"
@@ -351,6 +353,7 @@ pub fn Talk.order(mut t: Talk, move order: blud.link.Order, now: u64) {
             if t.watched[i].resting { return }
             t.interrupt(t.watched[i].request)
             t.watched[i].request = 0
+            t.watched[i].again = 0
             t.watched[i].resting = true
             t.watched[i].follow.rests()
         }
@@ -390,7 +393,7 @@ pub fn Talk.expire(mut t: Talk, now: u64) {
         let w = t.watched[i].clone()
         if w.resting { continue }
         if w.again > 0 && w.again <= t.now() { t.ask_thread(i) }
-        if t.slow || !t.parts.is_empty() || w.request == 0 || t.now() < w.follow.due() { continue }
+        if !t.parts.is_empty() || w.request == 0 || t.now() < w.follow.due() { continue }
         let _ = t.watched[i].follow.missed()
         t.interrupt(w.request)
         t.ask_thread(i)
@@ -450,10 +453,14 @@ priv fn Talk.chunk(mut t: Talk, request: u64, values: std.json.Cursor) fails { s
         return
     }
     if t.watched.find_index({ w => w.request == request }) is .Some(i) {
-        let read = try t.thread_items(i, values)
-        if read is .Ok(_) { return t.ack(request) }
+        if t.watched[i].early { return }
+        if t.thread_items(i, values) { return t.ack(request) }
         t.interrupt(request)
-        t.give_up(i, "blud cannot read this session.")
+        t.watched[i].request = 0
+        t.watched[i].restarts += 1
+        let .Some(at) = t.watched[i].follow.unread(t.now()) else { return t.give_up(i, line.follow.UNREADABLE) }
+        t.watched[i].again = at
+        t.notes.push(.Odd("messages"))
         return
     }
     if t.kept.find_index({ k => k.request == request }) is .Some(i) {
@@ -619,18 +626,15 @@ priv fn Talk.shell_items(mut t: Talk, values: std.json.Cursor) fails { std.json.
     t.flush(mut b)
 }
 
-priv fn Talk.thread_items(mut t: Talk, i: u64, values: std.json.Cursor) fails { std.json.Bad } {
+priv fn Talk.thread_items(mut t: Talk, i: u64, values: std.json.Cursor) -> bool {
     let items: Vec<blud.thread.Event> = []
-    let each = values
-    while each.next_elem()? is .Some(item) {
-        let kind = item.str_or("kind", "")?
-        let whole = kind == "snapshot"
-        if kind == "synchronized" { t.watched[i].follow.current() } else if !whole && !t.watched[i].follow.heard(item.u64_or("sequence", 0)?) { continue }
-        let event = if whole { blud.thread.decode(item)? } else { blud.thread.decode(item) ?? { t.notes.push(.Odd("messages")); .None } }
+    let ok = t.watched[i].follow.read(values) { item =>
+        let .Ok(event) = try blud.thread.decode(item) else { return false }
         if move event is .Some(e) && !(e is .Passed(_)) { items.push(move e) }
-        if whole { t.watched[i].follow.whole(item.u64_or("snapshotSequence", 0)?) }
+        true
     }
-    if items.len() > 0 { t.notes.push(.Thread { id: t.watched[i].id.clone(), items }) }
+    if !items.is_empty() { t.notes.push(.Thread { id: t.watched[i].id.clone(), items }) }
+    ok
 }
 
 priv fn Talk.give_up(mut t: Talk, i: u64, why: str) {
@@ -646,8 +650,7 @@ priv fn answer(exit: std.json.Cursor) -> str fails { std.json.Bad } {
 priv fn Talk.exit(mut t: Talk, request: u64, exit: std.json.Cursor) fails { Broken, Barred, std.json.Bad } {
     if request == 0 { return }
     let fine = exit.str_or("_tag", "")? == "Success"
-    if t.watched.find_index({ w => w.early == request }) is .Some(i) {
-        t.watched[i].early = 0
+    if t.watched.find_index({ w => w.early && w.request == request }) is .Some(i) {
         if fine && exit.get_field("value")? is .Some(v) {
             let read = try blud.thread.glimpse(v)
             if move read is .Ok(e) {

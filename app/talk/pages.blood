@@ -305,7 +305,7 @@ pub enum Ask {
     Visit(str)
     Film(str)
     App { key: str, what: blud.mcp.What, call: blud.commands.Call }
-    Figure { to: blud.Computer, key: str, fit: blud.attach.Fit, big: bool, call: blud.commands.Call }
+    Figure { to: blud.Computer, job: blud.figures.Job, call: blud.commands.Call }
 }
 
 @derive(Copy, Eq)
@@ -357,9 +357,9 @@ struct Want { far: str = "", key: str, sheet: Sheet, w: f32, h: f32, from: f32, 
 
 pub fn Pages.new() -> Pages { Pages {} }
 
-pub fn Pages.lay(mut p: Pages, key: str, sheet: Sheet) {
+pub fn Pages.lay(mut p: Pages, key: str, sheet: Sheet, far: str = "") {
     p.leaves.retain { l => l.key != key }
-    p.leaves.push(Leaf { key: key.clone(), sheet: sheet.clone() })
+    p.leaves.push(Leaf { key: key.clone(), far: far.clone(), sheet: sheet.clone() })
 }
 
 pub fn Pages.at(p: Pages, key: str) -> Option<u64> { p.leaves.find_index { l => l.key == key } }
@@ -387,8 +387,14 @@ priv fn arts(s: blud.State, t: blud.Tile, room: f32, mut out: Vec<Want>) {
 priv fn wanted(s: blud.State) -> Vec<Want> {
     let out: Vec<Want> = []
     if !s.here.visible { return out }
-    for x in s.panes.viewers { if blud.viewer.visible(s, x.owner) { arts(s, x.tile, x.tile.h, mut out) } }
-    if s.viewer is .Some(x) { arts(s, x.tile, x.tile.h, mut out) }
+    for r in s.readers {
+        if !blud.reader.seen(s, r) { continue }
+        if r.tile() is .Some(t) { arts(s, t, t.h, mut out) }
+        let .Leaf(key) = r.body else { continue }
+        let i = s.pages.at(key) ?? continue
+        let a = blud.reader.leaf_box(s, r)
+        out.push(Want { far: s.pages.leaves[i].far.clone(), key: expanded(s, key), sheet: s.pages.leaves[i].sheet.clone(), w: a.w, h: a.h, from: 0.0, to: a.h })
+    }
     for p in sights(s) {
         let .Some(i) = s.tile_at(p.tile) else { continue }
         let t = s.tiles[i]
@@ -405,13 +411,6 @@ priv fn wanted(s: blud.State) -> Vec<Want> {
             out.push(Want { far: s.far_of(t.session), key: b.key.clone(), sheet: sheet.clone(), w, h, from: std.num.clamp(0.0 - y, 0.0, h), to: std.num.clamp(room - y, 0.0, h) })
         }
     }
-    for p in s.panes.visible {
-        if blud.panes.tab(s, p.id) != .File { continue }
-        let key = s.panes.pages.get_cloned(p.id) ?? continue
-        let i = s.pages.at(key) ?? continue
-        let h = p.detail.h - 40.0
-        out.push(Want { far: s.pages.leaves[i].far.clone(), key: expanded(s, key), sheet: s.pages.leaves[i].sheet.clone(), w: p.detail.w, h, from: 0.0, to: h })
-    }
     if s.pages.big != "" && s.pages.at(s.pages.big) is .Some(k) {
         let r = whole(s, s.pages.big)
         out.push(Want { far: s.pages.leaves[k].far.clone(), key: grand(s), sheet: s.pages.leaves[k].sheet.clone(), w: r.w, h: r.h, from: 0.0, to: r.h })
@@ -421,7 +420,7 @@ priv fn wanted(s: blud.State) -> Vec<Want> {
 
 priv fn grows(s: blud.State, key: str) -> bool { s.pages.at(key) is .Some(i) && (s.pages.leaves[i].sheet.kind is .App || (s.pages.leaves[i].sheet.kind is .Film && !s.hand.on)) }
 
-priv fn expanded(s: blud.State, key: str) -> str { if grows(s, key) { key.clone() } else { "big $key" } }
+pub fn expanded(s: blud.State, key: str) -> str { if grows(s, key) { key.clone() } else { "big $key" } }
 
 pub fn grand(s: blud.State) -> str {
     if s.pages.big == "" { return "" }
@@ -510,7 +509,7 @@ pub fn call(s: blud.State, a: Ask, id: str) -> Option<blud.commands.Call> {
 pub fn answered(mut s: blud.State, a: Ask, body: str, far: str) {
     if a is .App { key, what, .. } { return blud.mcp.answered(mut s, key, what, body) }
     if a is .Tabs(thread) { return blud.shared.listed(mut s, thread, body) }
-    if a is .Figure { key, fit, big, .. } { return blud.figures.answered(mut s, key, fit, big, body, far) }
+    if a is .Figure { job, .. } { return blud.figures.answered(mut s, job, body, far) }
     if a is .Film(key) { return filmed(mut s, key, body) }
     let c = std.json.Cursor.new(body)
     let path = c.str_or("relativeUrl", "") ?? ""
@@ -550,7 +549,7 @@ priv fn filmed(mut s: blud.State, key: str, body: str) {
 pub fn refused(mut s: blud.State, a: Ask, err: blud.Fault) {
     match a {
         .App { key, what, .. } => blud.mcp.refused(mut s, key, what, err.reason())
-        .Figure { key, big, .. } => blud.figures.refused(mut s, key, big, err)
+        .Figure { job, .. } => blud.figures.refused(mut s, job, err)
         .Tabs(thread) => { if err.fate is .Unknown { blud.shared.unlisted(mut s, thread) } }
         .Visit(_) => s.tell("the page could not be opened: ${blud.start.first(err.reason())}")
         .Address(key) | .Film(key) => {
@@ -1093,11 +1092,7 @@ pub fn on(mut s: blud.State, move a: Act, mut cmds: ui.Cmds<blud.Msg>) {
         .Big(key) => {
             let film = s.pages.at(key) is .Some(i) && s.pages.leaves[i].sheet.kind is .Film
             if !s.hand.on && !film && s.desk.focused() is .Some(_) {
-                let home = if s.pages.at(key) is .Some(i) { s.pages.leaves[i].sheet.home.clone() } else { "" }
-                let id = blud.viewer.owner(s, home) ?? return
-                s.panes.viewers.retain { x => x.owner != id }
-                s.panes.pages.insert(id, key.clone())
-                blud.panes.file(mut s, id)
+                if !blud.reader.hold(mut s, key) { return }
                 return s.settle_in(mut cmds)
             }
             fly(mut s, key, false)
@@ -1213,12 +1208,9 @@ priv fn touch(mut s: blud.State, tile: u64, key: str, e: ui.InputEvent, mut cmds
             if k is .Escape {
                 send(mut s, key, .Key { key: "Escape", code: "Escape", number: 27, text: "", mods: 0 })
                 send(mut s, key, .KeyUp { key: "Escape", code: "Escape", number: 27, mods: 0 })
-                if s.panes.viewers.find_index({ v => v.tile.id == tile }) is .Some(n) {
+                if blud.reader.of_tile(s, tile) is .Some(n) {
                     s.pages.focus = ""
-                    cmds.send(.Focus(s.panes.viewers[n].owner))
-                } else if tile == blud.viewer.OWN {
-                    s.pages.focus = ""
-                    cmds.focus(blud.viewer.focus())
+                    cmds.send(.Focus(s.readers[n].id))
                 } else if tile > 0 {
                     s.pages.focus = ""
                     cmds.focus(blud.stage.reply_id(s, tile))
@@ -1446,12 +1438,7 @@ priv fn paper(mut v: ui.View<blud.Msg>, s: blud.State, l: Leaf, w: f32, h: f32) 
     let still = v.style(ui.Style { bg: .Some(s.look.raised), clip_children: true, radius: blud.size.ROUND })
     v.stack("leaf", ui.Box { w: .Fixed(w), h: .Fixed(h), style: if l.image.is_none() { still } else { style } }) { mut v =>
         if l.stage is .Lost {
-            v.col("lost", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                v.row("words", ui.Box { w: .Hug, h: .Hug }) { mut v =>
-                    say(mut v, "t", l.why, blud.look.SIDE, s.look.quiet)
-                    blud.parts.word(mut v, s, "try again", .Page(.Again(l.key.clone())))
-                }
-            }
+            blud.parts.failed(mut v, s, w, l.why, [blud.parts.Button { words: "try again", act: .Page(.Again(l.key.clone())) }])
         } else if l.image.is_none() {
             blud.parts.wait(mut v, s, "page ${l.key}", "loading")
         } else {
@@ -1513,35 +1500,17 @@ priv fn sheet_in(mut v: ui.View<blud.Msg>, s: blud.State, f: Fly, p: f32) {
     }
 }
 
-pub fn detail(mut v: ui.View<blud.Msg>, s: blud.State, p: blud.panes.Pane) {
-    let original = s.panes.pages.get_cloned(p.id) ?? return
+pub fn sheet(mut v: ui.View<blud.Msg>, s: blud.State, original: str, w: f32, h: f32) {
     let key = expanded(s, original)
-    let (w, h) = (p.detail.w, p.detail.h - 40.0)
-    let x = if s.desk.free { p.detail.x } else { s.side() + p.detail.x }
-    let y = if s.desk.free { p.detail.y } else { s.h - s.frame().h + p.detail.y }
-    v.col_at("detail", p.id, blud.sidebar.at(x, y, w, h + 40.0)) { mut v =>
-        v.col("page", ui.Box { w: .Fixed(w), h: .Fixed(h + 40.0) }) { mut v =>
-            v.row("buttons", ui.Box { w: .Fixed(w), h: .Fixed(40.0), align: .Center }) { mut v =>
-                v.space()
-                if original != key {
-                    blud.parts.sign(mut v, s, "layers", "copy picture", "", .Page(.Snap(key.clone())))
-                    blud.parts.sign(mut v, s, "panel-left", "open in browser", "", .Page(.Visit(original.clone())))
-                }
-                blud.parts.sign(mut v, s, "x", "close page", "esc", .Pane(.Choose { id: p.id, tab: .Talk }))
-            }
-            if s.pages.at(key) is .Some(i) { paper(mut v, s, s.pages.leaves[i], w, h) } else { paper(mut v, s, Leaf { key: key.clone(), sheet: Sheet {} }, w, h) }
-        }
-    }
-    if s.pages.at(key) is .Some(i) && s.pages.leaves[i].menu is .Some(m) { choices(mut v, s, m, x, y + 40.0, y + 40.0 + h) { at => .Page(.Pick { key: key.clone(), menu: m.id.clone(), at }) } }
+    if s.pages.at(key) is .Some(i) { paper(mut v, s, s.pages.leaves[i], w, h) } else { paper(mut v, s, Leaf { key, sheet: Sheet {} }, w, h) }
+}
+
+pub fn menu(mut v: ui.View<blud.Msg>, s: blud.State, original: str, x: f32, y: f32, room: f32) {
+    let key = expanded(s, original)
+    if s.pages.at(key) is .Some(i) && s.pages.leaves[i].menu is .Some(m) { choices(mut v, s, m, x, y, room) { at => .Page(.Pick { key: key.clone(), menu: m.id.clone(), at }) } }
 }
 
 pub fn draw(mut v: ui.View<blud.Msg>, s: blud.State) {
-    if !s.desk.free && !s.hand.on && !(s.slender() && s.at_inbox) {
-        for p in blud.panes.shown(s) {
-            if blud.panes.tab(s, p.id) != .File { continue }
-            detail(mut v, s, p)
-        }
-    }
     let flying: Option<Fly> = if s.pages.fly is .Some(f) && !s.scene.world.calm && s.scene.now < f.at + blud.grown.LONG { s.pages.fly } else { .None }
     if s.pages.big == "" {
         let .Some(f) = flying else { return }
