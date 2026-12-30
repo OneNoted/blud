@@ -18,6 +18,8 @@ namespace ui
 pub struct View<Msg> {
     window: u64 = 1
     decl: ui.engine.Decl
+    kept: Vec<ui.engine.Kept<Msg>> = []
+    check_layers: bool = false
     priv simple_fields: ui.engine.SimpleFieldBook = ui.engine.SimpleFieldBook {}
     springs: ui.engine.SpringBook = ui.engine.SpringBook {}
     msgs: Vec<Msg> = []
@@ -43,7 +45,8 @@ pub struct View<Msg> {
     now_ns: u64
     priv hovered: ui.Id = ui.Id.none()
     reads_viewport: bool
-    reads_hover: bool = false
+    priv hover_checks: Vec<ui.Id> = []
+    priv within_checks: Vec<ui.Id> = []
     edit_gen: u64 = 0u64
     priv group_gen: u64 = 0u64
 }
@@ -84,7 +87,6 @@ pub fn View.new<Msg>(vw: f32, vh: f32) -> ui.View<Msg> {
         now_ns: 0u64
         hovered: ui.Id.none()
         reads_viewport: false
-        reads_hover: false
         group_gen: next_group_gen()
     }
 }
@@ -95,6 +97,8 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     }
     v.simple_fields.begin_frame()
     v.springs.begin()
+    v.kept.retain { k => k.used }
+    for k in mut v.kept { k.used = false }
     v.decl.clear()
     v.msgs.clear()
     v.fields.clear()
@@ -116,7 +120,8 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.hover_trail.clear()
     v.hovered = ui.Id.none()
     v.reads_viewport = false
-    v.reads_hover = false
+    v.hover_checks.clear()
+    v.within_checks.clear()
     v.edit_gen = v.edit_gen.wrapping_add(1u64)
     v.group_gen = next_group_gen()
 }
@@ -136,13 +141,14 @@ pub fn View.height<Msg>(mut v: ui.View<Msg>) -> f32 {
 }
 
 pub fn View.is_hovered<Msg>(mut v: ui.View<Msg>, id: ui.Id) -> bool {
-    v.reads_hover = true
-    !id.is_none() && v.hovered == id
+    if id.is_none() { return false }
+    if !v.is_probe { v.hover_checks.push(id) }
+    v.hovered == id
 }
 
 pub fn View.hover_within<Msg>(mut v: ui.View<Msg>, id: ui.Id) -> bool {
-    v.reads_hover = true
     if id.is_none() { return false }
+    if !v.is_probe { v.within_checks.push(id) }
     if v.hovered == id { return true }
     for i in 0u64..v.hover_trail.len() {
         if v.hover_trail[i] == id { return true }
@@ -563,18 +569,29 @@ pub fn InputEvent.point(e: ui.InputEvent) -> ui.Anchor { .At(ui.Rect { x: e.rect
 pub fn View.hang<Msg>(mut v: ui.View<Msg>, h: ui.Hang) { if v.last_closed != ui.NO_NODE { v.decl.hangs.push(ui.engine.HangAt { node: v.last_closed, hang: h }) } }
 
 @inline
+pub fn View.on_drag<Msg>(mut v: ui.View<Msg>, send: |move ui.InputEvent| -> ui.Reply<Msg>) {
+    if ui.engine.mark_input_last(mut v, true) && ui.engine.take_input_event(mut v) is .Some(ev) {
+        v.answer_input(send(move ev))
+    }
+}
+
+@inline
 pub fn View.on_input<Msg>(mut v: ui.View<Msg>, send: |move ui.InputEvent| -> ui.Reply<Msg>) {
-    if ui.engine.mark_input_last(mut v) {
-        if ui.engine.take_input_event(mut v) is .Some(ev) {
-            match send(move ev) {
-                .Send(msg) => {
-                    v.reply = .Some(move msg)
-                    v.input_reply = ui.engine.INPUT_REPLY_SEND
-                }
-                .Take => { v.input_reply = ui.engine.INPUT_REPLY_TAKE }
-                .Pass => { v.input_reply = ui.engine.INPUT_REPLY_PASS }
-            }
+    if ui.engine.mark_input_last(mut v) && ui.engine.take_input_event(mut v) is .Some(ev) {
+        v.answer_input(send(move ev))
+    }
+}
+
+pub fn View.answer_input<Msg>(mut v: ui.View<Msg>, move reply: ui.Reply<Msg>) {
+    v.input_request = .None
+    v.request_consumed = true
+    match move reply {
+        .Send(msg) => {
+            v.reply = .Some(move msg)
+            v.input_reply = ui.engine.INPUT_REPLY_SEND
         }
+        .Take => v.input_reply = ui.engine.INPUT_REPLY_TAKE
+        .Pass => v.input_reply = ui.engine.INPUT_REPLY_PASS
     }
 }
 
@@ -685,7 +702,7 @@ pub fn insert_mark_sorted(mut d: ui.engine.Decl, m: ui.engine.Mark) {
     d.marks[lo] = m
 }
 
-pub fn mark_input_last<Msg>(mut v: ui.View<Msg>) -> bool {
+pub fn mark_input_last<Msg>(mut v: ui.View<Msg>, drag_only: bool = false) -> bool {
     if v.last_closed == ui.NO_NODE { return false }
     let node = v.last_closed
     let ix = node.to_u64()
@@ -703,7 +720,7 @@ pub fn mark_input_last<Msg>(mut v: ui.View<Msg>) -> bool {
         pos = pos + 1u64
     }
     if !already {
-        let fresh = ui.engine.Mark { node, input_handler: true, flags: 0u8, value_at: 0u32, value_len: 0u32 }
+        let fresh = ui.engine.Mark { node, input_handler: true, drag_only, flags: 0u8, value_at: 0u32, value_len: 0u32 }
         v.decl.marks.push(fresh)
         let k = n
         loop {
@@ -746,7 +763,6 @@ pub fn take_input_event<Msg>(mut v: ui.View<Msg>) -> Option<ui.InputEvent> {
     let req = std.mem.replace(mut v.input_request, .None)
     match move req {
         .Some(r) => if r.key == want {
-            v.request_consumed = true
             .Some(move r.event)
         } else {
             v.input_request = .Some(move r)
@@ -1169,8 +1185,13 @@ pub fn View.style<Msg>(mut v: ui.View<Msg>, s: ui.Style) -> ui.StyleId {
     style_id_from_raw(slot)
 }
 
-pub fn View.spring<Msg>(mut v: ui.View<Msg>, name: str, target: f32, token: ui.motion.Token) -> f32 {
-    v.springs.at(scope_id(v).child(name), target, token, v.now_ns)
+pub fn View.spring<Msg>(mut v: ui.View<Msg>, name: str, target: f32, token: ui.motion.Token, snap: bool = false) -> f32 {
+    let id = scope_id(v).child(name)
+    v.springs.at(id, target, token, v.now_ns, snap)
+}
+
+pub fn View.spring_at<Msg>(mut v: View<Msg>, id: ui.Id, target: f32, token: ui.motion.Token) -> f32 {
+    v.springs.at(id, target, token, v.now_ns)
 }
 
 pub fn View.spacer<Msg>(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing) {
@@ -1222,7 +1243,7 @@ pub fn View.on_key<Msg>(mut v: ui.View<Msg>, key: ui.KeyIn, mods: ui.Mods, move 
 
 namespace ui.engine
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Mark {
     node: u32
     is_switch: bool = false
@@ -1231,6 +1252,7 @@ pub struct Mark {
     field_label: Option<(u32, u32)> = Option.None
     decorative: bool = false
     input_handler: bool = false
+    drag_only: bool = false
     flags: u8
     value_at: u32
     value_len: u32

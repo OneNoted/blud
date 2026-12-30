@@ -1196,6 +1196,17 @@ uint64_t blood_ui_picture(
     if (!s || !s->gpu || id > UINT32_MAX || quad_count > UINT32_MAX || run_count > UINT32_MAX) return 0;
     return ui_gpu_picture(s->gpu, (uint32_t)id, quads, (uint32_t)quad_count, runs, (uint32_t)run_count, bytes, byte_len);
 }
+uint64_t blood_ui_layer(
+    uint64_t host, uint64_t id, const QuadInst *quads, uint64_t quad_count,
+    const TextRun *runs, uint64_t run_count, const uint8_t *bytes, uint64_t byte_len,
+    const ImageInst *images, uint64_t image_count, const ClipRect *clips, uint64_t clip_count
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || id > UINT32_MAX || quad_count > UINT32_MAX || run_count > UINT32_MAX ||
+        image_count > UINT32_MAX || clip_count > UINT32_MAX) return 0;
+    return ui_gpu_layer(s->gpu, (uint32_t)id, quads, (uint32_t)quad_count, runs, (uint32_t)run_count, bytes, byte_len,
+                        images, (uint32_t)image_count, clips, (uint32_t)clip_count);
+}
 float blood_ui_scale(uint64_t host) {
     BORROW_SHELL(s, host);
     return s ? s->scale : 0.0f;
