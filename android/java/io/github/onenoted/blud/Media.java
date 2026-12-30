@@ -47,7 +47,8 @@ final class Media {
     static final ThreadPoolExecutor looks = pool(8, new LinkedBlockingDeque<Runnable>() {
         @Override public boolean offer(Runnable next) { return offerFirst(next); }
     });
-    private static final ArrayDeque<Uri> picked = new ArrayDeque<>();
+    private static final Picks<Uri> picked = new Picks<>();
+    private static String destination = "";
     private static final Map<Long, String> kinds = new ConcurrentHashMap<>();
     private static Uri film;
     private static String[] asks;
@@ -60,11 +61,12 @@ final class Media {
     }
 
     static void shoot(MainActivity on, boolean may) {
-        if (may) choose(on, 0);
+        if (may) choose(on, 0, destination);
         else Shell.send(Shell.CHOSEN, "0");
     }
 
-    static void choose(MainActivity on, int what) {
+    static void choose(MainActivity on, int what, String owner) {
+        destination = owner;
         try {
             if (what == 0 && on.checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 on.requestPermissions(new String[] { android.Manifest.permission.CAMERA }, CAMERA);
@@ -186,39 +188,27 @@ final class Media {
             return;
         }
         if (how != Activity.RESULT_OK) return;
-        int n = 0;
-        synchronized (picked) {
-            if (code == CAMERA && film != null) {
-                picked.add(film);
-                n = 1;
-            } else if (data != null && data.getClipData() != null) {
-                for (n = 0; n < Math.min(data.getClipData().getItemCount(), 20); n++) picked.add(data.getClipData().getItemAt(n).getUri());
-            } else if (data != null && data.getData() != null) {
-                picked.add(data.getData());
-                n = 1;
-            }
-        }
-        if (n > 0) Shell.send(Shell.CHOSEN, String.valueOf(n));
+        List<String> ids = new java.util.ArrayList<>();
+        if (code == CAMERA && film != null) ids.add(picked.add(film));
+        else if (data != null && data.getClipData() != null) {
+            for (int i = 0; i < Math.min(data.getClipData().getItemCount(), 20); i++) ids.add(picked.add(data.getClipData().getItemAt(i).getUri()));
+        } else if (data != null && data.getData() != null) ids.add(picked.add(data.getData()));
+        if (!ids.isEmpty()) Shell.send(Shell.CHOSEN, String.join(" ", ids) + "\n" + destination);
     }
 
-    static int hold(java.util.List<Uri> all) {
-        synchronized (picked) {
-            picked.clear();
-            for (Uri one : all) if (picked.size() < 20 && "content".equals(one.getScheme()) && !Attic.name(Core.on).equals(one.getAuthority())) picked.add(one);
-            return picked.size();
-        }
+    static String hold(List<Uri> all) {
+        List<String> ids = new java.util.ArrayList<>();
+        for (Uri one : all) if (ids.size() < 20 && "content".equals(one.getScheme()) && !Attic.name(Core.on).equals(one.getAuthority())) ids.add(picked.add(one));
+        return String.join(" ", ids);
     }
 
-    static void add(Uri from) {
-        synchronized (picked) { picked.add(from); }
-        Shell.send(Shell.CHOSEN, "1");
-    }
+    static void add(Uri from, String owner) { Shell.send(Shell.CHOSEN, picked.add(from) + "\n" + owner); }
 
     private static File shot(Context on, long id) { return new File(Attic.room(on), "shot-" + id); }
 
     static void read(Context on, long id, String fit) {
-        Uri from;
-        synchronized (picked) { from = picked.poll(); }
+        String[] parts = fit.split(" ", 3);
+        Uri from = parts.length == 3 ? picked.take(parts[2]) : null;
         if (on == null || from == null) {
             Shell.send(Shell.READY, id + "\n0\nthat file could not be opened\n");
             return;
@@ -234,7 +224,7 @@ final class Media {
                         kind = shrink(on, from, to);
                         name = name.replaceAll("\\.[A-Za-z0-9]{1,5}$", "") + "." + kind.substring(6).replace("jpeg", "jpg");
                     }
-                    pixels(ImageDecoder.createSource(to), "shot:" + id, false, Integer.parseInt(fit.split(" ")[0]), Integer.parseInt(fit.split(" ")[1]));
+                    pixels(ImageDecoder.createSource(to), "shot:" + id, false, Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
                 } else copy(on, from, to);
                 long most = kind.startsWith("image/") ? LARGEST : BIGGEST;
                 if (to.length() == 0 || to.length() > most) throw new IOException(to.length() == 0 ? "that file is empty" : "that file is over " + most / 1_048_576 + " MB");
@@ -394,8 +384,11 @@ final class Media {
         });
     }
 
-    static void forget(Context on, long id) {
-        if (id == 0) synchronized (picked) { picked.clear(); return; }
+    static void forget(Context on, long id, String ids) {
+        if (id == 0) {
+            for (String token : ids.split(" ")) picked.take(token);
+            return;
+        }
         kinds.remove(id);
         if (on != null) hands.execute(() -> shot(on, id).delete());
     }

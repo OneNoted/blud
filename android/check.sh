@@ -28,3 +28,5 @@ javac -nowarn -d "$out/Delivery" "$blud/Delivery.java" "$here/checks/DeliveryChe
 java -cp "$out/Delivery" io.github.onenoted.blud.DeliveryCheck "$out"
 javac -nowarn -d "$out/Shares" "$blud/Shares.java" "$here/checks/SharesCheck.java"
 java -cp "$out/Shares" io.github.onenoted.blud.SharesCheck "$out"
+javac -nowarn -d "$out/Picks" "$blud/Picks.java" "$here/checks/PicksCheck.java"
+java -cp "$out/Picks" io.github.onenoted.blud.PicksCheck "$out"

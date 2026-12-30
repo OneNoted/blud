@@ -212,11 +212,15 @@ final class Film {
         if (still == null) return;
         int s = player.getCurrentPosition() / 1000;
         String name = (title.isEmpty() ? "video" : title.replaceAll("[/\\\\\\n]", " ")) + " at " + s / 60 + "m" + (s % 60 < 10 ? "0" : "") + s % 60 + "s.png";
-        face.pulse("in your message", 0);
+        String owner = Core.composer;
         Media.hands.execute(() -> {
-            File to = new File(Attic.room(on), "file-" + name);
-            try (FileOutputStream out = new FileOutputStream(to)) { still.compress(Bitmap.CompressFormat.PNG, 100, out); } catch (IOException full) { return; }
-            Media.add(Attic.uri(to));
+            try {
+                File to = Shares.fresh(Attic.room(on), name);
+                try (FileOutputStream out = new FileOutputStream(to)) {
+                    if (!still.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new IOException();
+                }
+                Media.add(Attic.uri(to), owner);
+            } catch (IOException full) { on.runOnUiThread(() -> face.pulse("couldn’t save the picture", 0)); }
         });
     }
 

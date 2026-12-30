@@ -42,6 +42,7 @@ final class Core {
     private static final ExecutorService keys = Executors.newSingleThreadExecutor(), files = Executors.newSingleThreadExecutor();
     static Context on;
     static volatile boolean seen;
+    static volatile String composer = "";
     private static volatile boolean wide;
     private static volatile boolean rings;
     private static volatile String current = "", visible = "";
