@@ -55,6 +55,7 @@ env -u BLOOD_CC ANDROID_HOME="$sdk" BLOOD_JOBS="${BLOOD_JOBS:-12}" BLOOD_JOBSERV
 cp assets/fonts/*.ttf "$work/assets/fonts/"
 mkdir -p "$work/assets/plates"
 cp assets/plates/plates.js "$work/assets/plates/"
+install -Dm644 -t "$work/assets/licenses" LICENSE licenses/*.txt assets/plates/*-LICENSE.txt
 
 cd "$work"
 cp -R "$here/res" res
