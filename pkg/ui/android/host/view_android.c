@@ -35,7 +35,7 @@ _Static_assert(
 typedef struct BloodAndroidHost {
     ANativeWindow              *window;
     uint64_t                    handle;
-    uint64_t                    frame_token;
+    uint64_t                    frame_token, present_ns;
     uint32_t                    pin_depth;
     BloodAndroidRenderer       *renderer;
     BloodAndroidRendererOps     renderer_ops;
@@ -360,7 +360,7 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
         (uint32_t)images_len,
         clips_ptr,
         (uint32_t)clips_len,
-        offscreen);
+        offscreen, s->present_ns);
     if (s->configured && s->renderer == r &&
         r_ops.dropped_frames != NULL) {
         uint64_t dropped_after = r_ops.dropped_frames(r);

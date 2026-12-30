@@ -3,6 +3,7 @@
 layout(push_constant) uniform Pc {
     vec2 viewport_dp;
     float scale;
+    float clock;
     uint flags;
 } pc;
 
@@ -112,7 +113,9 @@ vec4 finalize_color(vec4 premul, float cov) {
     return vec4(max(premul.rgb, vec3(0.0)), clamp(premul.a, 0.0, 1.0)) * cov;
 }
 
-const uint IMAGE = 101u;
+const uint IMAGE = 256u;
+const uint TURN = 64u;
+const uint PULSE = 128u;
 
 layout(set = 0, binding = 0, std430) readonly buffer Pixels { uint pixels[]; };
 vec4 texel(ivec2 pos) {
@@ -142,7 +145,19 @@ void main() {
     if (cov <= 0.0) {
         discard;
     }
-    if (v_meta.x == IMAGE) {
+    if ((v_meta.x & IMAGE) != 0u) {
+        if ((v_meta.x & PULSE) != 0u) cov *= 0.79 + 0.21 * sin(3.14159265 * pc.clock);
+        if ((v_meta.x & TURN) != 0u) {
+            vec2 p = v_pt - (v_rect.xy + 0.5 * v_rect.zw);
+            float radius = v_radii.x * v_rect.z;
+            float angle = 6.28318531 * (pc.clock / 1.2 + v_radii.w);
+            vec2 axis = vec2(sin(angle), -cos(angle));
+            vec2 q = vec2(dot(p, axis), abs(dot(p, vec2(-axis.y, axis.x))));
+            vec2 tip = radius * vec2(cos(v_radii.z), sin(v_radii.z));
+            float d = q.y * tip.x < q.x * tip.y ? length(q - tip) : abs(length(p) - radius);
+            out_color = v_fill * cov * clamp(0.5 + (v_radii.y * v_rect.z - d) * pc.scale, 0.0, 1.0);
+            return;
+        }
         out_color = image_color() * cov;
         return;
     }

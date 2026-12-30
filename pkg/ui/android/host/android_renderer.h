@@ -35,7 +35,7 @@ typedef struct BloodAndroidRendererOps {
         uint32_t nm,
         const ClipRect *clips,
         uint32_t nc,
-        bool offscreen);
+        bool offscreen, uint64_t present_ns);
     float (*measure_text)(
         BloodAndroidRenderer *r,
         const uint8_t *p,

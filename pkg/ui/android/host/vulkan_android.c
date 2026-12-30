@@ -57,8 +57,8 @@ _Static_assert(offsetof(VkQuadGpu, clip_radii) == 128u, "VkQuadGpu.clip_radii of
 _Static_assert(sizeof(blood_f16x4) == sizeof(uint16_t[4]), "blood_f16x4 must be 8 bytes");
 _Static_assert(sizeof(blood_f32x4) == sizeof(float[4]), "blood_f32x4 must be 16 bytes");
 
-typedef struct VkQuadPushConstants { float viewport_dp[2], scale; uint32_t flags; } VkQuadPushConstants;
-_Static_assert(sizeof(VkQuadPushConstants) == 16u, "VkQuadPushConstants must be 16 bytes");
+typedef struct VkQuadPushConstants { float viewport_dp[2], scale, clock; uint32_t flags; } VkQuadPushConstants;
+_Static_assert(sizeof(VkQuadPushConstants) == 20u, "VkQuadPushConstants must be 20 bytes");
 
 typedef struct VkChosenFormat {
     VkFormat swapchain_format;
@@ -1134,7 +1134,7 @@ typedef struct VkDraws {
     uint32_t counts[DRAW_TYPES][BLOOD_VK_TEXT_BUCKETS];
 } VkDraws;
 
-enum { VK_IMAGE = 101 };
+enum { VK_IMAGE = 256 };
 
 static void vk_set_clip(VkQuadGpu *g, const ClipRect *clips, uint32_t ix) {
     if (ix == UI_NO_CLIP) return;
@@ -1159,7 +1159,7 @@ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws 
         AndroidImage image = r->images->slots[ix];
         if (!image.rgba) continue;
         VkQuadGpu *g = &dst[n++];
-        *g = (VkQuadGpu){ .meta = { VK_IMAGE, r->pixels_held[ix].at / 4u }, .border = { image.width, image.height } };
+        *g = (VkQuadGpu){ .meta = { VK_IMAGE | (m->flags & (IMAGE_TURN | IMAGE_PULSE)), r->pixels_held[ix].at / 4u }, .border = { image.width, image.height } };
         memcpy(g->rect, &m->rect, sizeof(g->rect));
         memcpy(g->radii, &m->uv, sizeof(g->radii));
         vk_unpack_f16x4(g->fill, &m->tint);
@@ -1172,7 +1172,7 @@ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws 
 
 static bool vk_record_frame(
     BloodAndroidRenderer *r, const BloodVkFrame *f, uint32_t frame_idx, uint32_t img_idx,
-    uint32_t draw_nq, VkDraws *draws,
+    uint32_t draw_nq, VkDraws *draws, uint64_t present_ns,
     const BloodVkTextFramePrep *tprep) {
     const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VkResult rc = r->vk.ResetCommandPool(r->device, f->cmd_pool, 0u);
@@ -1195,7 +1195,8 @@ static bool vk_record_frame(
         float vp_w = (float)(swap_axes ? r->extent.height : r->extent.width) / s;
         float vp_h = (float)(swap_axes ? r->extent.width : r->extent.height) / s;
         uint32_t rot = vk_transform_rot_bits(r->pre_transform);
-        const VkQuadPushConstants pc = { { vp_w, vp_h }, s, rot | (vk_encoded(r->view_format) ? 4u : 0u) };
+        float clock = (float)(present_ns % 6000000000ull) * 1e-9f;
+        const VkQuadPushConstants pc = { { vp_w, vp_h }, s, clock, rot | (vk_encoded(r->view_format) ? 4u : 0u) };
         const BloodVkTextPush tpc = { { vp_w, vp_h }, s, rot };
         const VkDeviceSize off = 0u;
         uint32_t bound = 0u, t_off = 0u;
@@ -1435,7 +1436,7 @@ static void blood_vk_resize(BloodAndroidRenderer *r, uint32_t w_px, uint32_t h_p
 static uint64_t blood_vk_present(
     BloodAndroidRenderer *r, const QuadInst *q, uint32_t nq, const TextRun *runs, uint32_t nr, const uint8_t *bytes,
     uint64_t nb, const ImageInst *images, uint32_t nm,
-    const ClipRect *clips, uint32_t nc, bool offscreen) {
+    const ClipRect *clips, uint32_t nc, bool offscreen, uint64_t present_ns) {
     if (nm && !images) return 0;
     if (r == NULL || offscreen || r->device_lost || (nq > 0u && q == NULL)) return 0uLL;
 
@@ -1532,7 +1533,7 @@ static uint64_t blood_vk_present(
     }
     r->images_in_flight[img_idx] = f->in_flight;
 
-    if (!vk_record_frame(r, f, r->frame_index, img_idx, draw_nq, &draws, &tprep)) {
+    if (!vk_record_frame(r, f, r->frame_index, img_idx, draw_nq, &draws, present_ns, &tprep)) {
         (void)vk_recover_sync(r, f, false);
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
