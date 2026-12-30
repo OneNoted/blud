@@ -6,7 +6,7 @@ pub const ENDED: u32 = 5
 pub const DROPPED: u32 = 6
 const FLICK: f32 = 420.0
 const REACH: f32 = 92.0
-const PULL: f32 = 74.0
+const PULL: f32 = 152.0
 
 pub const STOP: u32 = ui.android.REQ_CAPTURE
 
@@ -28,7 +28,6 @@ pub fn Phone.down(mut p: Phone, x: f32, y: f32) {
         }
     }
     if p.talks() && p.over is .None && p.pick is .None && !p.collecting() { p.touch_part(x, y) }
-    if p.home.over.moves(p.clock) { p.home.over.hold(p.home.over.x(p.clock)) }
 }
 
 pub fn Phone.up(mut p: Phone, tapped: bool) {
@@ -160,7 +159,9 @@ pub fn Phone.drag(mut p: Phone, phase: u32, coast: u32, dx: f32, dy: f32, vx: f3
         .Roll => {
             if coast == 0 && ends && p.drops_keys(vy, phase == DROPPED) { return STOP }
             if coast == 0 && !ends && p.tugs(dy) { return 0 }
-            return p.roll(phase, coast, dy, vy)
+            p.leafed = p.over_list(p.finger.x, p.finger.y)
+            let lane: Lane = if p.leafed && p.aside() is .None { .Home } else if p.leaf() is .Talk { .Talk } else { .Page }
+            return p.roll(lane, phase, coast, dy, vy)
         }
         .Row(_) => {
             if ends { p.let_row(vx) } else {
@@ -220,34 +221,20 @@ pub fn Phone.drag(mut p: Phone, phase: u32, coast: u32, dx: f32, dy: f32, vx: f3
             p.roll_tabs(dx)
             return 0
         }
-        .Hints => {
-            p.hint_at = std.num.clamp(p.hint_at - dy, 0.0, p.hints_most())
-            return 0
-        }
+        .Hints => return p.roll(.Hints, phase, coast, dy, vy)
         .Sheet => {
-            if ends {
-                if p.sheet > 0.0 && (vy > FLICK || p.sheet > 90.0) { p.let_down(std.num.max(vy, 0.0)) } else if p.sheet > 0.0 {
-                    p.sink.hold(p.sheet)
-                    p.sheet = 0.0
-                    p.sink.go(0.0, vy, GROW, p.clock)
-                }
-                return if p.sheet_roll > 0.0 || vy < 0.0 { 0 } else { STOP }
+            if p.in_rail(p.finger.x, p.finger.y) && p.rail_most(p.over ?? .Add) > 0.0 { return p.roll(.Rail, phase, coast, dy, vy) }
+            if p.sheet > 0.0 {
+                if !ends { p.sheet = std.num.max(p.sheet + dy, 0.0) }
+                else if phase == ENDED && (vy > FLICK || p.sheet > 90.0) { p.let_down(std.num.max(vy, 0.0)) }
+                else { p.sink.hold(p.sheet); p.sheet = 0.0; p.sink.go(0.0, vy, GROW, p.clock) }
+                return STOP
             }
-            if coast > 0 {
-                p.sheet_roll = std.num.clamp(p.sheet_roll - dy, 0.0, p.over_most())
-                return if coast == ENDED { STOP } else { 0 }
+            if !ends && coast == 0 && dy > 0.0 && p.sheet_roll.at() <= 0.0 && !(p.writes() && p.finger.y > p.seek_box().y + 52.0) {
+                p.sheet = dy
+                return STOP
             }
-            if p.sheet <= 0.0 && p.in_rail(p.finger.x, p.finger.y) && p.rail_most(p.over ?? .Add) > 0.0 {
-                p.rail_roll = std.num.clamp(p.rail_roll - dy, 0.0, p.rail_most(p.over ?? .Add))
-                return 0
-            }
-            let give = std.num.min(p.sheet_roll, std.num.max(dy, 0.0))
-            if p.writes() && p.sheet <= 0.0 && p.finger.y > p.seek_box().y + 52.0 {
-                p.sheet_roll = std.num.clamp(p.sheet_roll - dy, 0.0, p.over_most())
-                return 0
-            }
-            if p.sheet > 0.0 || (dy > 0.0 && p.sheet_roll <= 0.0) { p.sheet = std.num.max(p.sheet + dy - give, 0.0) } else { p.sheet_roll = std.num.clamp(p.sheet_roll - dy, 0.0, p.over_most()) }
-            return 0
+            return p.roll(.Sheet, phase, coast, dy, vy)
         }
         .File => {
             if ends { p.let_file(vx) } else { p.file += dx }
@@ -307,7 +294,6 @@ pub fn Phone.turn(mut p: Phone, key: str, from: f32, vx: f32) {
     p.next = ""
     p.on = to.clone()
     p.pick = .None
-    p.rest = .None
     p.was = ""
     p.s.seat(to)
     blud.visits.opened(mut p.s, to)
@@ -326,74 +312,93 @@ pub fn Phone.turn(mut p: Phone, key: str, from: f32, vx: f32) {
     }
 }
 
-priv fn stiff(by: f32, pulled: f32, most: f32) -> f32 { by * (1.0 - std.num.min(pulled.abs() / most, 0.9)) }
+@derive(Copy, Eq)
+pub enum Lane { Home, Talk, Page, Sheet, Rail, Hints }
 
-priv fn Phone.roll(mut p: Phone, phase: u32, coast: u32, dy: f32, vy: f32) -> u32 {
-    if p.over_list(p.finger.x, p.finger.y) && p.aside() is .None { return p.roll_home(phase, coast, dy, vy) }
-    p.leafed = p.over_list(p.finger.x, p.finger.y)
+@derive(Copy)
+pub struct Edge {
+    pub lane: Lane = .Home
+    pub spring: ui.engine.EdgeStretch = ui.engine.EdgeStretch {}
+    pub top: bool = true
+    pub pull: f32 = 0.0
+}
+
+pub fn Phone.strain(p: Phone, lane: Lane) -> f32 {
+    if p.still || lane != p.edge.lane { return 0.0 }
+    let distance = p.edge.spring.distance
+    ui.engine.damp_stretch(if p.edge.top { distance } else { -distance })
+}
+
+priv fn Phone.roll(mut p: Phone, lane: Lane, phase: u32, coast: u32, dy: f32, vy: f32) -> u32 {
+    let e = p.edge
+    if e.lane != lane { e = Edge { lane } }
+    let scale = std.num.max(0.5, p.s.pics.scale)
+    let room = std.num.max(1.0, match lane {
+        .Home => p.home_room() - p.home_hidden()
+        .Talk => p.room()
+        .Hints => p.hints_box().h
+        .Sheet | .Rail => p.over_shape(p.over ?? .Add).0
+        .Page => p.h - p.side_low() - p.side_top() - 56.0
+    })
+    let height = room * scale
+    let now = p.clock
+    if phase == BEGAN {
+        e.pull = 0.0
+        if e.spring.is_active() { e.spring = e.spring.pull_distance(0.0, height, now).0 }
+    }
     if phase == ENDED || phase == DROPPED {
-        if p.stretch_y != 0.0 {
-            p.sink.hold(p.stretch_y)
-            p.stretch_y = 0.0
-            p.sink.go(0.0, vy * 0.4, SNAP, p.clock)
+        let refresh = phase == ENDED && e.pull >= PULL
+        if refresh { p.check(false) }
+        e.pull = 0.0
+        let hit = e.spring.is_active()
+        let speed = (if e.top { vy } else { -vy }) * scale
+        let relax = speed < 0.0 && ui.engine.stretch_fling_distance_px(scale, speed) > e.spring.distance * height
+        e.spring = if p.still { ui.engine.EdgeStretch {} } else if hit && phase == ENDED && !relax && !refresh { e.spring.absorb(speed, height, now) } else { e.spring.release(now) }
+        p.edge = e
+        return if refresh || p.still || phase == DROPPED || hit && !relax { STOP } else { 0 }
+    }
+    if dy == 0.0 { p.edge = e; return 0 }
+    let by = -dy
+    if e.spring.is_active() && e.top == (by > 0.0) {
+        let factor = if coast > 0 { ui.engine.STRETCH_FLING_DESTRETCH } else { 1.0 }
+        let (next, used) = e.spring.pull_distance(-by.abs() * factor / room, height, now)
+        e.spring = if coast > 0 { next.release(now) } else { next }
+        let rest = std.num.max(0.0, by.abs() + used * room / factor)
+        by = if next.is_active() { 0.0 } else if by < 0.0 { -rest } else { rest }
+    }
+    let left = if by == 0.0 { 0.0 } else { p.travel(lane, by) }
+    if left.abs() * scale >= ui.engine.STRETCH_MIN_PULL_PX {
+        e.top = left < 0.0
+        if coast > 0 {
+            if !p.still { e.spring = e.spring.absorb(vy.abs() * scale, height, now) }
+            p.edge = e
             return STOP
         }
-        return 0
+        if !p.still || lane == .Home && e.top { e.spring = e.spring.pull_distance(left.abs() / room, height, now).0 }
     }
-    if dy == 0.0 { return 0 }
-    if p.stretch_y != 0.0 && coast == 0 {
-        let next = p.stretch_y + stiff(dy * 0.42, p.stretch_y, 260.0)
-        p.stretch_y = if (p.stretch_y > 0.0) != (next > 0.0) { 0.0 } else { next }
-        return 0
+    if lane == .Home && coast == 0 {
+        let pull = if e.top { e.spring.distance * room } else { 0.0 }
+        if e.pull < PULL && pull >= PULL { p.acts.push(.Buzz(1)) }
+        e.pull = pull
     }
-    let left = p.roll_page(0.0 - dy)
-    if left == 0.0 { return 0 }
-    if coast > 0 {
-        p.sink.hold(0.0)
-        p.sink.go(0.0, std.num.clamp(vy, -1800.0, 1800.0) * 0.5, SNAP, p.clock)
-        return STOP
-    }
-    p.stretch_y -= stiff(left * 0.42, p.stretch_y, 260.0)
+    p.edge = e
     0
 }
 
-priv fn Phone.roll_home(mut p: Phone, phase: u32, coast: u32, dy: f32, vy: f32) -> u32 {
-    let most = p.home_most()
-    let over = p.home.over.x(p.clock)
-    if phase == ENDED || phase == DROPPED {
-        if over > PULL { p.check() }
-        if over != 0.0 {
-            p.home.over.go(0.0, vy * 0.3, SNAP, p.clock)
-            return STOP
-        }
-        return 0
+priv fn Phone.travel(mut p: Phone, lane: Lane, by: f32) -> f32 {
+    match lane {
+        .Talk | .Page => return p.roll_page(by)
+        .Home => p.roll_home(by)
+        .Sheet => p.sheet_roll.roll(by, p.over_most())
+        .Rail => p.rail_roll.roll(by, p.rail_most(p.over ?? .Add))
+        .Hints => p.hint_at.roll(by, p.hints_most())
     }
-    if dy == 0.0 { return 0 }
-    if over != 0.0 && coast == 0 {
-        let next = over + stiff(dy * 0.46, over, 320.0)
-        if (over > 0.0) != (next > 0.0) { p.home.over.hold(0.0) } else {
-            if (over > PULL) != (next > PULL) { p.acts.push(.Buzz(1)) }
-            p.home.over.hold(next)
-        }
-        return 0
-    }
-    let to = p.home.offset - dy
-    p.home.offset = std.num.clamp(to, 0.0, most)
-    p.s.hand.eye = p.home.offset
-    let left = to - p.home.offset
-    if left == 0.0 { return 0 }
-    if coast > 0 {
-        p.home.over.go(0.0, std.num.clamp(vy, -1800.0, 1800.0) * 0.5, SNAP, p.clock)
-        return STOP
-    }
-    p.home.over.hold(0.0 - left * 0.46)
-    0
 }
 
-pub fn Phone.check(mut p: Phone) {
+pub fn Phone.check(mut p: Phone, buzz: bool = true) {
     p.home.asking = true
     p.home.checked = 0
-    p.acts.push(.Buzz(2))
+    if buzz { p.acts.push(.Buzz(2)) }
     p.acts.push(.Retry)
 }
 
