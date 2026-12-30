@@ -64,6 +64,8 @@ typedef enum LookupStatus {
     LOOKUP_SKIP = 2,
 } LookupStatus;
 
+typedef struct Shelf { uint32_t x, y, h; uint64_t checked; } Shelf;
+
 struct BloodAndroidTextAtlas {
     uint32_t dim, height, stride;
     uint32_t strips, strip_h, strip_at;
@@ -75,9 +77,8 @@ struct BloodAndroidTextAtlas {
 
     uint8_t *pixels;
     float channel[256];
-    uint32_t cursor_x;
-    uint32_t shelf_y;
-    uint32_t shelf_h;
+    Shelf shelves[BLOOD_ATLAS_STRIPS];
+    BloodAndroidTextSpan dirty[BLOOD_ANDROID_ATLAS_MAX_DIM];
     uint32_t dirty_top;
     uint32_t dirty_bot;
     uint64_t generation;
@@ -144,12 +145,6 @@ static uint32_t strip_of(const BloodAndroidTextAtlas *a, uint32_t y) {
     return at % 2u == 0u ? at / 2u : a->strips - (at + 1u) / 2u;
 }
 
-static void start_strip(BloodAndroidTextAtlas *a) {
-    a->cursor_x = 1u;
-    a->shelf_y = strip_top(a) + 1u;
-    a->shelf_h = 0u;
-}
-
 static bool shelf_alloc(BloodAndroidTextAtlas *a, uint32_t w, uint32_t h,
                         uint32_t *out_x, uint32_t *out_y) {
     uint32_t limit = a->dim - 1u;
@@ -157,9 +152,11 @@ static bool shelf_alloc(BloodAndroidTextAtlas *a, uint32_t w, uint32_t h,
     if (w == 0u || h == 0u || w > max_item || h > max_item) return false;
 
     uint32_t floor_y = strip_top(a) + a->strip_h - 1u;
-    uint32_t cur_x = a->cursor_x;
-    uint32_t row_y = a->shelf_y;
-    uint32_t row_h = a->shelf_h;
+    Shelf *shelf = &a->shelves[a->strip_at];
+    if (!shelf->x) *shelf = (Shelf){ .x = 1u, .y = strip_top(a) + 1u, .checked = a->frame };
+    uint32_t cur_x = shelf->x;
+    uint32_t row_y = shelf->y;
+    uint32_t row_h = shelf->h;
     if (w > limit - cur_x) {
         uint32_t step = row_h + (row_h > 0u ? 1u : 0u);
         if (step > floor_y - row_y) return false;
@@ -169,18 +166,23 @@ static bool shelf_alloc(BloodAndroidTextAtlas *a, uint32_t w, uint32_t h,
     }
     if (h > floor_y - row_y) return false;
 
-    a->cursor_x = (w < limit - cur_x) ? (cur_x + w + 1u) : limit;
-    a->shelf_y = row_y;
-    a->shelf_h = (h > row_h) ? h : row_h;
-    if (row_y - 1u < a->dirty_top) a->dirty_top = row_y - 1u;
-    uint32_t bottom = row_y + h + 1u;
-    if (bottom > a->dirty_bot) a->dirty_bot = bottom;
+    shelf->x = (w < limit - cur_x) ? (cur_x + w + 1u) : limit;
+    shelf->y = row_y;
+    shelf->h = (h > row_h) ? h : row_h;
     *out_x = cur_x;
     *out_y = row_y;
     return true;
 }
 
 static void clear_edge(BloodAndroidTextAtlas *a, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (y - 1u < a->dirty_top) a->dirty_top = y - 1u;
+    uint32_t bottom = y + h + 1u;
+    if (bottom > a->dirty_bot) a->dirty_bot = bottom;
+    for (uint32_t i = y - 1u; i < bottom; i++) {
+        BloodAndroidTextSpan *span = &a->dirty[i];
+        if (!span->right || span->left > x - 1u) span->left = (uint16_t)(x - 1u);
+        if (span->right < x + w + 1u) span->right = (uint16_t)(x + w + 1u);
+    }
     size_t row = (size_t)a->dim * a->stride, from = (size_t)(x - 1u) * a->stride, wide = (size_t)(w + 2u) * a->stride;
     memset(a->pixels + (size_t)(y - 1u) * row + from, 0, wide);
     memset(a->pixels + (size_t)(y + h) * row + from, 0, wide);
@@ -210,9 +212,12 @@ static AtlasEntry *find_slot(BloodAndroidTextAtlas *a, uint64_t h, uint32_t face
     return NULL;
 }
 
+static bool take_strip(BloodAndroidTextAtlas *a);
+
 static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face, uint16_t size_milli,
                                         const uint8_t *text, uint32_t byte_len, const uint8_t rgba[4],
-                                        const AtlasEntry **out_entry, BloodAndroidTextAtlas **plane) {
+                                        const AtlasEntry **out_entry, BloodAndroidTextAtlas **plane,
+                                        bool reset_mask, bool *stale) {
     uint64_t h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len);
     uint32_t ink = 0xff000000u | ((uint32_t)rgba[0] << 16) | ((uint32_t)rgba[1] << 8) | rgba[2];
     uint32_t paint = a->src.encoded ? ink : UINT32_MAX;
@@ -268,18 +273,17 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
 
     bool keyed = color || a->src.encoded;
     uint32_t key_size = byte_len + (keyed ? sizeof(ink) : 0u);
-    if (empty == NULL
-        || a->entry_count >= BLOOD_ATLAS_MAX_LOAD
-        || key_size > a->key_cap - a->key_used) {
-        a->src.free_bitmap(&bmp);
-        return LOOKUP_FULL;
-    }
-
-    uint32_t ax = 0u;
-    uint32_t ay = 0u;
-    if (!shelf_alloc(a, bmp.width, bmp.height, &ax, &ay)) {
-        a->src.free_bitmap(&bmp);
-        return LOOKUP_FULL;
+    uint32_t ax, ay;
+    for (uint32_t tries = 0u; ; tries++) {
+        if (empty && a->entry_count < BLOOD_ATLAS_MAX_LOAD && key_size <= a->key_cap - a->key_used &&
+            shelf_alloc(a, bmp.width, bmp.height, &ax, &ay)) break;
+        if (a->strips == 1u || tries >= a->strips ||
+            (!reset_mask && a->strip_pass[(a->strip_at + 1u) % a->strips] == a->pass)) {
+            a->src.free_bitmap(&bmp);
+            return LOOKUP_FULL;
+        }
+        if (take_strip(a)) *stale = true;
+        empty = find_slot(a, h, face, size_milli, text, byte_len, keyed ? ink : 0);
     }
 
     clear_edge(a, ax, ay, bmp.width, bmp.height);
@@ -501,11 +505,8 @@ static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
     a->scale = scale;
     memcpy(&a->scale_bits, &scale, sizeof(a->scale_bits));
     a->src = *src;
-    a->cursor_x = 1u;
-    a->shelf_y = 1u;
     a->key_cap = BLOOD_ATLAS_KEY_ARENA_CAP;
-    a->dirty_top = 0u;
-    a->dirty_bot = color ? 0u : a->height;
+    a->dirty_top = a->height;
     a->generation = 1uLL;
     return a;
 }
@@ -524,9 +525,8 @@ static void clear_plane(BloodAndroidTextAtlas *a) {
     memset(a->pixels, 0, (size_t)a->dim * a->height * a->stride);
     a->strip_at = 0u;
     memset(a->strip_pass, 0, sizeof(a->strip_pass));
-    start_strip(a);
-    a->dirty_top = 0u;
-    a->dirty_bot = a->stride == 4u ? 0u : a->height;
+    memset(a->shelves, 0, sizeof(a->shelves));
+    blood_android_text_atlas_take_dirty(a, NULL, NULL);
     memset(a->entries, 0, sizeof(a->entries));
     a->entry_count = 0u;
     a->key_used = 0u;
@@ -541,12 +541,19 @@ static int by_place(const void *left, const void *right) {
 
 static bool take_strip(BloodAndroidTextAtlas *a) {
     a->strip_at = (a->strip_at + 1u) % a->strips;
+    Shelf *shelf = &a->shelves[a->strip_at];
+    if (shelf->checked == a->frame) return false;
+    shelf->checked = a->frame;
     uint32_t top = strip_top(a), bot = top + a->strip_h;
     size_t tail = a->src.encoded ? sizeof(uint32_t) : 0u, area = 0u;
+    bool evict = false;
     for (uint32_t i = 0u; i < BLOOD_ATLAS_HASH_CAP; ++i) {
         const AtlasEntry *e = &a->entries[i];
-        if (e->used && e->y >= top && e->y < bot && e->seen + 1u >= a->frame) area += (size_t)e->w * e->h;
+        if (!e->used || e->y < top || e->y >= bot) continue;
+        if (e->seen + 1u < a->frame) { evict = true; continue; }
+        area += (size_t)e->w * e->h;
     }
+    if (!evict) return false;
     AtlasEntry *all = malloc((a->entry_count + 1u) * sizeof(*all));
     uint8_t *keys = malloc(a->key_used + 1u), *old = malloc(area + 1u);
     if (all == NULL || keys == NULL || old == NULL) {
@@ -570,16 +577,18 @@ static bool take_strip(BloodAndroidTextAtlas *a) {
             memcpy(old + at_old, a->pixels + (size_t)(all[i].y + row) * a->dim + all[i].x, all[i].w);
     }
     at_old = 0u;
-    start_strip(a);
+    a->shelves[a->strip_at] = (Shelf){0};
     for (uint32_t i = live; i < a->entry_count; ++i) {
         AtlasEntry e = all[i];
         const uint8_t *kept = old + at_old;
         at_old += (size_t)e.w * e.h;
         uint32_t x = 0u, y = 0u;
         if (!shelf_alloc(a, e.w, e.h, &x, &y)) continue;
-        clear_edge(a, x, y, e.w, e.h);
-        for (uint32_t row = 0u; row < e.h; ++row)
-            memcpy(a->pixels + (size_t)(y + row) * a->dim + x, kept + (size_t)row * e.w, e.w);
+        if (x != e.x || y != e.y) {
+            clear_edge(a, x, y, e.w, e.h);
+            for (uint32_t row = 0u; row < e.h; ++row)
+                memcpy(a->pixels + (size_t)(y + row) * a->dim + x, kept + (size_t)row * e.w, e.w);
+        }
         e.x = (uint16_t)x;
         e.y = (uint16_t)y;
         all[stay++] = e;
@@ -711,15 +720,9 @@ restart:
         }
         const AtlasEntry *entry = NULL;
         BloodAndroidTextAtlas *plane = a;
-        LookupStatus st = atlas_get_or_insert(
-            a, face_slot, size_milli, text_bytes + byte_off, byte_len, tr->rgba, &entry, &plane);
         bool stale = false;
-        for (uint32_t tries = 0u; st == LOOKUP_FULL && plane == a && a->strips > 1u && tries < a->strips; ++tries) {
-            if (a->strip_pass[(a->strip_at + 1u) % a->strips] == a->pass && !reset_mask) break;
-            if (take_strip(a)) stale = true;
-            st = atlas_get_or_insert(
-                a, face_slot, size_milli, text_bytes + byte_off, byte_len, tr->rgba, &entry, &plane);
-        }
+        LookupStatus st = atlas_get_or_insert(
+            a, face_slot, size_milli, text_bytes + byte_off, byte_len, tr->rgba, &entry, &plane, reset_mask, &stale);
         if (stale) {
             reset_mask = false;
             a->pass++;
@@ -827,17 +830,20 @@ restart:
     return true;
 }
 
+const BloodAndroidTextSpan *blood_android_text_atlas_dirty(
+    const BloodAndroidTextAtlas *a, uint32_t *out_y0, uint32_t *out_y1) {
+    bool dirty = a && a->dirty_bot > a->dirty_top;
+    if (out_y0) *out_y0 = dirty ? a->dirty_top : 0u;
+    if (out_y1) *out_y1 = dirty ? a->dirty_bot : 0u;
+    return dirty ? a->dirty : NULL;
+}
+
 bool blood_android_text_atlas_take_dirty(BloodAndroidTextAtlas *a,
                                          uint32_t *out_y0, uint32_t *out_y1) {
-    if (out_y0 != NULL) *out_y0 = 0u;
-    if (out_y1 != NULL) *out_y1 = 0u;
-    if (a == NULL || a->dirty_bot <= a->dirty_top) return false;
-    uint32_t top = a->dirty_top;
-    uint32_t bot = a->dirty_bot > a->height ? a->height : a->dirty_bot;
+    if (!blood_android_text_atlas_dirty(a, out_y0, out_y1)) return false;
+    memset(a->dirty + a->dirty_top, 0, (a->dirty_bot - a->dirty_top) * sizeof(*a->dirty));
     a->dirty_top = a->height;
     a->dirty_bot = 0u;
-    if (out_y0 != NULL) *out_y0 = top;
-    if (out_y1 != NULL) *out_y1 = bot;
     return true;
 }
 

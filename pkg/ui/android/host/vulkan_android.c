@@ -1185,7 +1185,7 @@ static bool vk_record_frame(
     rc = r->vk.BeginCommandBuffer(f->cmd_buf, &bi);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
     if (tprep->has_upload) {
-        blood_vk_text_record_upload(r->text_pass, f->cmd_buf, vertex_slot, tprep->upload_y0, tprep->upload_y1);
+        blood_vk_text_record_upload(r->text_pass, f->cmd_buf, vertex_slot);
     }
     const VkClearValue clear = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, r->translucent ? 0.0f : 1.0f } } };
     const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = r->render_pass, .framebuffer = r->framebuffers[img_idx], .renderArea = { .extent = r->extent }, .clearValueCount = 1u, .pClearValues = &clear };
@@ -1578,7 +1578,7 @@ static uint64_t blood_vk_present(
     r->vertex_slot = vertex_slot;
     r->can_repeat = true;
     if (r->draws.text.has_upload) {
-        blood_vk_text_commit_submit(r->text_pass, true);
+        blood_vk_text_commit_submit(r->text_pass);
         r->draws.text.has_upload = false;
     }
     const VkPresentInfoKHR pres_ci = {
