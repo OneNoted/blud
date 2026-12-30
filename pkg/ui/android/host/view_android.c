@@ -293,6 +293,8 @@ BLOOD_ANDROID_EXPORT float blood_ui_scale(uint64_t host) {
     return scale;
 }
 
+#define UI_ANDROID_REPEAT 0x40u
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
     uint64_t host,
     const QuadInst *quads_ptr,
@@ -310,7 +312,7 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
     if (s == NULL) return 0uLL;
     uint64_t us = 0uLL;
     const uint64_t known_flags =
-        1uLL | 6uLL | (uint64_t)UI_PRESENT_OFFSCREEN | (uint64_t)UI_PRESENT_SYNC_TX;
+        1uLL | 6uLL | UI_ANDROID_REPEAT | (uint64_t)UI_PRESENT_SYNC_TX;
     if ((flags & ~known_flags) != 0uLL) goto done;
     if ((quads_len | runs_len | images_len | clips_len) >
         UINT32_MAX) {
@@ -330,7 +332,8 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
 
     BloodAndroidRenderer *r = s->renderer;
     BloodAndroidRendererOps r_ops = s->renderer_ops;
-    bool offscreen = (flags & (uint64_t)UI_PRESENT_OFFSCREEN) != 0uLL;
+    bool repeat = (flags & UI_ANDROID_REPEAT) != 0;
+    if (repeat && (quads_len || runs_len || text_bytes_len || images_len || clips_len)) goto done;
     uint64_t dropped_before = 0uLL;
     if (r_ops.dropped_frames != NULL) {
         dropped_before = r_ops.dropped_frames(r);
@@ -360,7 +363,7 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
         (uint32_t)images_len,
         clips_ptr,
         (uint32_t)clips_len,
-        offscreen, s->present_ns);
+        repeat, s->present_ns);
     if (s->configured && s->renderer == r &&
         r_ops.dropped_frames != NULL) {
         uint64_t dropped_after = r_ops.dropped_frames(r);
