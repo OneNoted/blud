@@ -1075,7 +1075,7 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
         uint64_t steps = (gap + beat / 2) / beat;
         uint64_t at = s->shown_ns + (steps ? steps : 1) * beat;
         int64_t drift = (int64_t)now - (int64_t)at;
-        s->shown_ns = llabs(drift) > (int64_t)beat ? now : at + drift / 16;
+        s->shown_ns = llabs(drift) > (int64_t)(2 * beat) ? now : at + drift / 4;
     } else s->shown_ns = now;
     s->hushed++;
     s->stirred = s->stirred || s->awaited;
