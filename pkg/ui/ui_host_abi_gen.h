@@ -43,6 +43,7 @@ extern float blood_ui_measure_text(uint64_t host, const uint8_t *text_ptr, uint6
 extern uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, float *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_image(uint64_t host, uint64_t id, const uint8_t *rgba_ptr, uint64_t rgba_len, uint64_t w, uint64_t h);
 extern uint64_t blood_ui_picture(uint64_t host, uint64_t id, const QuadInst *quads_ptr, uint64_t quads_len, const TextRun *runs_ptr, uint64_t runs_len, const uint8_t *text_bytes_ptr, uint64_t text_bytes_len);
+extern uint64_t blood_ui_layer(uint64_t host, uint64_t id, const QuadInst *quads_ptr, uint64_t quads_len, const TextRun *runs_ptr, uint64_t runs_len, const uint8_t *text_bytes_ptr, uint64_t text_bytes_len, const ImageInst *images_ptr, uint64_t images_len, const ClipRect *clips_ptr, uint64_t clips_len);
 extern uint64_t blood_ui_image_release(uint64_t host, uint64_t id);
 extern uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path_ptr, uint64_t path_len);
 extern uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli);
