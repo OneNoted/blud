@@ -169,6 +169,20 @@ final class Vault {
         }
     }
 
+    private static byte[] record(String name, byte[] raw, int at, long n) throws GeneralSecurityException, IOException {
+        int size = size(raw, at);
+        if (size < 0) return null;
+        Cipher box = Cipher.getInstance(SEAL);
+        box.init(Cipher.DECRYPT_MODE, key(false), new GCMParameterSpec(TAG * 8, raw, at + 4, NONCE));
+        box.updateAAD((name + " " + n).getBytes(StandardCharsets.UTF_8));
+        try { return box.doFinal(raw, at + 4 + NONCE, size); } catch (AEADBadTagException bad) { return null; }
+    }
+
+    private static int size(byte[] raw, int at) {
+        int size = raw.length - at < 4 ? -1 : ByteBuffer.wrap(raw, at, 4).getInt();
+        return size < TAG || size > raw.length - at - 4 - NONCE ? -1 : size;
+    }
+
     static synchronized byte[] get(String name) throws GeneralSecurityException, IOException {
         File from = inside(name);
         next.remove(name);
@@ -190,21 +204,16 @@ final class Vault {
         int at = MARK.length;
         long n = 0;
         while (at < raw.length) {
-            int size = raw.length - at < 4 ? -1 : ByteBuffer.wrap(raw, at, 4).getInt();
-            if (size >= TAG && size <= raw.length - at - 4 - NONCE) {
-                Cipher box = Cipher.getInstance(SEAL);
-                box.init(Cipher.DECRYPT_MODE, key(false), new GCMParameterSpec(TAG * 8, raw, at + 4, NONCE));
-                box.updateAAD((name + " " + n).getBytes(StandardCharsets.UTF_8));
-                try {
-                    out.write(box.doFinal(raw, at + 4 + NONCE, size));
-                    at += 4 + NONCE + size;
-                    n++;
-                    continue;
-                } catch (AEADBadTagException bad) {
-                    if (n == 0) throw bad;
-                }
+            byte[] one = record(name, raw, at, n);
+            int size = size(raw, at);
+            if (one != null) {
+                out.write(one);
+                at += 4 + NONCE + size;
+                n++;
+                continue;
             }
-            if (n == 0) throw new IOException("incomplete first record");
+            if (n == 0) throw new IOException("damaged first record");
+            if (size >= 0 && record(name, raw, at + 4 + NONCE + size, n + 1) != null) throw new IOException("damaged between records");
             preserve(from, ".interrupted-", false);
             write(from, Arrays.copyOf(raw, at));
             Report.add("kept a copy after an interrupted save of " + from.getName());
