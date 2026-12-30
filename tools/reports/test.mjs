@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
 import { timingSafeEqual } from "node:crypto"
 import { gzipSync } from "node:zlib"
@@ -9,9 +10,7 @@ import worker from "./worker.js"
 
 crypto.subtle.timingSafeEqual = timingSafeEqual
 const sql = new DatabaseSync(":memory:")
-sql.exec(`CREATE TABLE reports(code TEXT PRIMARY KEY, time INTEGER, size INTEGER, body TEXT);
-CREATE INDEX newest ON reports(time);
-CREATE TABLE quota(id TEXT PRIMARY KEY, expires INTEGER, n INTEGER);`)
+sql.exec(readFileSync(new URL("schema.sql", import.meta.url), "utf8"))
 const DB = {
   prepare(query) {
     const stmt = sql.prepare(query)
