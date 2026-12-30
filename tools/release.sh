@@ -28,7 +28,8 @@ head=$(git rev-parse HEAD)
 git diff --quiet HEAD || stop "commit changes before preparing or releasing"
 git fetch -q origin main --tags
 git merge-base --is-ancestor origin/main "$head" || stop "main has moved on, rebase first"
-! git rev-parse -q --verify "refs/tags/v$version" >/dev/null || stop "v$version exists"
+tag=$(git rev-parse -q --verify "refs/tags/v$version" || true)
+[ -z "$tag" ] || [ "$tag" = "$head" ] || stop "v$version belongs to another commit"
 latest=$(gh release view -R "$repo" --json tagName -q .tagName)
 curl -fsSL "https://github.com/$repo/releases/download/$latest/latest.json" -o "$here/before.json"
 build=$(python3 - "$here/before.json" "$version" <<'PY'
@@ -43,8 +44,18 @@ ready=$PWD/dist/release/$version
 tarball=blud-$version-linux-x86_64.tar.gz
 apk=blud-$version.apk
 set -- "$tarball" "$tarball.sha256" "blud_${version}_amd64.deb" "blud-$version-1.x86_64.rpm"
-sed "s/^pub const VERSION: str = \".*\"$/pub const VERSION: str = \"$version\"/" app/version.blood > "$here/version.blood"
-echo "$head $version $build" > "$here/source"
+source=$head
+if [ "$mode" != --prepare ] && [ -f "$ready/source" ]; then
+    read -r source _ < "$ready/source"
+    if [ "$source" != "$head" ]; then
+        [ "$source" = "$(git rev-parse HEAD^)" ] || stop "prepared a different commit"
+        git diff --quiet "$source" HEAD -- . ':!app/version.blood' || stop "prepared a different commit"
+    fi
+fi
+git show "$source:app/version.blood" > "$here/original"
+sed "s/^pub const VERSION: str = \".*\"$/pub const VERSION: str = \"$version\"/" "$here/original" > "$here/version.blood"
+if [ "$source" != "$head" ] || [ -n "$tag" ]; then cmp "$here/version.blood" app/version.blood || stop "version commit differs"; fi
+echo "$source $version $build" > "$here/source"
 
 desktop() {
     podman build -q --layers --iidfile "$here/image" -f "$here/src/tools/Containerfile" "$here/src"
@@ -129,10 +140,15 @@ fi
 git diff --quiet HEAD || stop "checkout changed"
 cp "$here/version.blood" app/version.blood
 git diff --quiet HEAD || git commit -q -m "${BLUD_TITLE:-blud $version}" -- app/version.blood
-git tag "v$version"
+[ -n "$tag" ] || git tag "v$version"
 git push -q --atomic origin HEAD:main "v$version"
 says "pushed"
 cd "$here"
-gh release create "v$version" -R "$repo" --verify-tag --title "blud $version" --notes-file "$notes" "$apk" "$@" latest.json >/dev/null
+if [ -n "$tag" ] && [ "$(gh release view "v$version" -R "$repo" --json isDraft -q .isDraft)" = true ]; then
+    gh release upload "v$version" -R "$repo" --clobber "$apk" "$@" latest.json
+    gh release edit "v$version" -R "$repo" --title "blud $version" --notes-file "$notes" --draft=false
+else
+    gh release create "v$version" -R "$repo" --verify-tag --title "blud $version" --notes-file "$notes" "$apk" "$@" latest.json >/dev/null
+fi
 says "phones and desktops can update"
 gh workflow run packages.yml -R OneNoted/aur >/dev/null && says "the aur repository is updating"

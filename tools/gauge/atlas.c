@@ -30,7 +30,7 @@ static void release(BloodAndroidTextBitmap *b) { free(b->alpha); }
 
 static int cmp(const void *a, const void *b) { return *(const unsigned *)a < *(const unsigned *)b ? -1 : *(const unsigned *)a > *(const unsigned *)b; }
 
-static void scroll(const char *name, unsigned cells, unsigned shown, unsigned beside, unsigned still) {
+static int scroll(const char *name, unsigned cells, unsigned shown, unsigned beside, unsigned still) {
     BloodAndroidTextSource src = { .rasterize = rasterize, .free_bitmap = release, .encoded = true };
     BloodAndroidTextAtlas *a = blood_android_text_atlas_create(0, SCALE, &src);
     static uint8_t bytes[1 << 20];
@@ -79,11 +79,12 @@ static void scroll(const char *name, unsigned cells, unsigned shown, unsigned be
     printf("%-22s lines redrawn in a frame: usual %u, 99th of 100 %u, worst %u | rows sent: 99th %u, worst %u | whole screens redrawn %u | wrong %u, missing %u\n", name, redrawn[frames / 2], redrawn[frames * 99 / 100], redrawn[frames - 1], rows[frames * 99 / 100], rows[frames - 1], wipes, wrong, missing);
     free(redrawn), free(rows);
     blood_android_text_atlas_destroy(a);
+    return wrong || missing;
 }
 
 int main(void) {
-    scroll("closed, 39 cells", 39, 32, 0, 14);
-    scroll("open, 50 cells", 50, 33, 30, 14);
-    scroll("open, large text", 74, 40, 30, 14);
-    return 0;
+    int failed = scroll("closed, 39 cells", 39, 32, 0, 14);
+    failed |= scroll("open, 50 cells", 50, 33, 30, 14);
+    failed |= scroll("open, large text", 74, 40, 30, 14);
+    return failed;
 }

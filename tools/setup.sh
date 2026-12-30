@@ -8,7 +8,10 @@ small="$version small"
 dest="$root/vendor/wgpu"
 have=$(cat "$dest/version" 2>/dev/null || true)
 cargo=$(command -v cargo || true)
-if [ -f "$dest/lib/libwgpu_native.so" ] && { [ "$have" = "$small" ] || { [ "$have" = "$version" ] && [ -z "$cargo" ]; }; }; then
+if [ -f "$dest/lib/libwgpu_native.so" ] && [ -x "$dest/bin/clang" ] &&
+    cmp -s "$root/tools/clang" "$dest/bin/clang" &&
+    (cd "$dest" && sha256sum --quiet -c headers 2>/dev/null) &&
+    { [ "$have" = "$small" ] || { [ "$have" = "$version" ] && [ -z "$cargo" ]; }; }; then
     echo "wgpu-native $have is ready"
     exit 0
 fi
@@ -50,6 +53,7 @@ elif build_small; then
 else
     echo "wgpu-native did not build from source, so blud uses the ready-made one, which takes about 180 MB more GPU memory" >&2
 fi
+(cd "$tmp/out" && sha256sum include/webgpu/webgpu.h include/webgpu/wgpu.h > headers)
 echo "$got" > "$tmp/out/version"
 if [ -e "$dest" ]; then mv "$dest" "$tmp/old"; fi
 mv "$tmp/out" "$dest"
