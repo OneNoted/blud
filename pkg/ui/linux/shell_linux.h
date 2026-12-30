@@ -125,6 +125,7 @@ typedef struct LinuxShell {
     int32_t               out_w_px[MAX_OUTPUTS];
     int32_t               out_h_px[MAX_OUTPUTS];
     int32_t               out_scale[MAX_OUTPUTS];
+    uint64_t              out_period[MAX_OUTPUTS];
     uint32_t              out_name[MAX_OUTPUTS];
     bool                  out_shows[MAX_OUTPUTS];
     uint32_t              out_n;
@@ -156,7 +157,10 @@ typedef struct LinuxShell {
     uint32_t              heard, hushed;
     bool                  stirred;
     uint64_t              sent_ns, shown_ns, beat_ns, frame_ns;
-    bool                  awaited;
+    uint32_t              callback_ms;
+    bool                  awaited, repeat;
+    uint64_t              repeat_cost, repeat_at;
+    uint32_t              skip;
     struct zwp_pointer_gesture_hold_v1 *hold;
 
     struct xkb_context   *xkb_ctx;

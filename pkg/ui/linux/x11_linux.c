@@ -929,7 +929,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
         x11_keymap_refresh(s, s->x11_min_kc, (uint8_t)(s->x11_max_kc - s->x11_min_kc + 1u), false);
         x11_keymap_refresh_mods(s);
     }
-    uint32_t ev_mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE
+    uint32_t ev_mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_VISIBILITY_CHANGE | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE
         | XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_FOCUS_CHANGE
         | XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION;
     if (!x11_create_window(s, scr, ev_mask)) return false;
@@ -1097,7 +1097,12 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             if (ex->window == s->xwin && ex->count == 0u) exposed = true;
         } else if (type == XCB_MAP_NOTIFY) {
             const xcb_map_notify_event_t *mn = (const xcb_map_notify_event_t *)ev;
-            if (mn->window == s->xwin) exposed = true;
+            if (mn->window == s->xwin) { s->unseen = false; exposed = true; }
+        } else if (type == XCB_UNMAP_NOTIFY) {
+            if (((xcb_unmap_notify_event_t *)ev)->window == s->xwin) s->unseen = true;
+        } else if (type == XCB_VISIBILITY_NOTIFY) {
+            const xcb_visibility_notify_event_t *vis = (const xcb_visibility_notify_event_t *)ev;
+            if (vis->window == s->xwin) s->unseen = vis->state == XCB_VISIBILITY_FULLY_OBSCURED;
         } else if (s->x11_xkb_ev != 0u && type == s->x11_xkb_ev) {
             uint8_t sub = ((const uint8_t *)ev)[1];
             if (sub == 0u) {

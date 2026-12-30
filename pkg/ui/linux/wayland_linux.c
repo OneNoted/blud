@@ -703,12 +703,12 @@ static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int
     }
 }
 static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, int32_t h, int32_t refresh) {
-    (void)refresh;
     LinuxShell *s = d;
     for (uint32_t i = 0; i < s->out_n; i++) {
         if (s->wl_out[i] == o && ((flags & WL_OUTPUT_MODE_CURRENT) != 0u || s->out_w_px[i] == 0)) {
             s->out_w_px[i] = w;
             s->out_h_px[i] = h;
+            s->out_period[i] = refresh > 0 ? 1000000000000ull / (uint32_t)refresh : 0;
         }
     }
 }
@@ -867,6 +867,7 @@ static void drop_output(LinuxShell *s, uint32_t i) {
     s->out_w_px[i] = 0;
     s->out_h_px[i] = 0;
     s->out_scale[i] = 0;
+    s->out_period[i] = 0;
     s->out_name[i] = 0u;
     s->out_shows[i] = false;
 }
@@ -1056,14 +1057,25 @@ UI_LINUX_INTERNAL void wayland_dispatch_pending(LinuxShell *s) {
 }
 
 static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
-    (void)t;
     LinuxShell *s = d;
     wl_callback_destroy(cb);
     if (s->frame_cb == cb) s->frame_cb = NULL;
     uint64_t now = mono_ns();
-    uint64_t gap = now - s->shown_ns;
-    if (gap > 3000000uLL && gap < 50000000uLL) s->beat_ns = s->beat_ns == 0uLL || gap < s->beat_ns * 3u / 4u ? gap : gap > s->beat_ns * 5u / 4u ? s->beat_ns : (s->beat_ns * 7u + gap) / 8u;
-    s->shown_ns = now;
+    uint64_t period = s->has_active_out ? s->out_period[s->active_out] : 0;
+    uint64_t gap = (uint32_t)(t - s->callback_ms) * 1000000ull;
+    s->callback_ms = t;
+    if (period) s->beat_ns = period;
+    else if (gap >= 2000000ull && gap < 50000000ull) {
+        if (!s->beat_ns || gap < s->beat_ns * 3 / 4) s->beat_ns = gap;
+        else if (gap < s->beat_ns * 5 / 4) s->beat_ns = (s->beat_ns * 7 + gap) / 8;
+    }
+    uint64_t beat = s->beat_ns;
+    if (beat && gap < beat * 4 && s->shown_ns) {
+        uint64_t steps = (gap + beat / 2) / beat;
+        uint64_t at = s->shown_ns + (steps ? steps : 1) * beat;
+        int64_t drift = (int64_t)now - (int64_t)at;
+        s->shown_ns = llabs(drift) > (int64_t)beat ? now : at + drift / 16;
+    } else s->shown_ns = now;
     s->hushed++;
     s->stirred = s->stirred || s->awaited;
     s->awaited = false;

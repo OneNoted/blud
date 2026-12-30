@@ -844,8 +844,8 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
 }
 
 static uint64_t frame_time(LinuxShell *s, uint64_t now) {
-    uint64_t since = now - s->shown_ns, at = now;
-    if (s->beat_ns != 0uLL && since < s->beat_ns * 4u) at = s->shown_ns + (s->frame_cb ? s->beat_ns : since / s->beat_ns * s->beat_ns);
+    uint64_t since = now > s->shown_ns ? now - s->shown_ns : 0, at = now;
+    if (s->beat_ns && since < s->beat_ns * 4u) at = s->shown_ns + (1 + since / s->beat_ns) * s->beat_ns;
     if (at > s->frame_ns || s->frame_ns > now + 50000000uLL) s->frame_ns = at;
     return s->frame_ns;
 }
@@ -871,6 +871,36 @@ static uint64_t tick_due_ns(const LinuxShell *s) {
     return shown ? s->next_tick_ns : s->next_tick_ns + WL_FRAME_WAIT_NS;
 }
 
+static bool can_repeat(const LinuxShell *s) {
+    return s->repeat && (!s->animating || s->calm) && !s->frame_cb && !s->awaited &&
+        !s->unseen && !s->suspended && !s->wl_scale_pending && ui_gpu_moves(s->gpu);
+}
+
+static void repeat_frame(LinuxShell *s, uint64_t now) {
+    bool wl = s->kind == UI_SURFACE_WAYLAND;
+    if (wl) {
+        wayland_request_frame(s);
+        if (!s->frame_cb) { s->repeat = false; return; }
+        if (s->skip) {
+            s->skip--;
+            wl_surface_commit(s->wl_surf);
+            return;
+        }
+    }
+    uint64_t at = wl ? frame_time(s, now) : now;
+    if (!ui_gpu_repeat(s->gpu, at)) {
+        s->repeat = false;
+        if (wl) wayland_drop_frame(s);
+        ui_linux_request_repaint(s);
+        return;
+    }
+    if (wl) {
+        uint64_t cost = mono_ns() - now;
+        s->repeat_cost = (s->repeat_cost * 31 + cost) / 32;
+        if (s->beat_ns) s->skip = (uint32_t)fmin(3, s->repeat_cost * 10 / s->beat_ns);
+    } else s->repeat_at = now + calm_pace(s);
+}
+
 static uint64_t poll_once(LinuxShell *s, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
     s->heard = s->hushed = 0u;
     s->stirred = false;
@@ -889,6 +919,10 @@ static uint64_t poll_once(LinuxShell *s, uint64_t wait_ms, HostEvent *ev_buf, ui
     bool read_wayland = s->kind == UI_SURFACE_WAYLAND && inbox_empty;
     if ((empty || read_wayland) && !ui_shell_core_is_closing(&s->core)) {
         int timeout = !empty ? 0 : (wait_ms > 2000u ? 2000 : (int)wait_ms);
+        if (can_repeat(s)) {
+            int t = s->kind == UI_SURFACE_WAYLAND ? 0 : ms_until(s->repeat_at, now);
+            if (t < timeout) timeout = t;
+        }
         if (drive_ticks) {
             int t = ms_until(tick_due_ns(s), now);
             if (t < timeout) timeout = t;
@@ -961,7 +995,10 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
         if (ui_shell_core_is_closing(&s->core)) return 0;
         uint64_t now = mono_ns();
         n = poll_once(s, until > now ? (until - now + 999999uLL) / 1000000uLL : 0u, ev_buf, ev_cap);
-        if (n > 0u || s->kind != UI_SURFACE_WAYLAND || s->dead || s->stirred || s->heard != s->hushed || mono_ns() >= until) return n;
+        now = mono_ns();
+        if (n || s->dead || s->stirred || s->heard != s->hushed || now >= until || ui_shell_core_is_closing(&s->core)) return n;
+        if (can_repeat(s) && now >= s->repeat_at) repeat_frame(s, now);
+        else if (s->kind != UI_SURFACE_WAYLAND && !s->repeat) return n;
     }
 }
 
@@ -976,8 +1013,10 @@ uint64_t blood_ui_present_frame(
 ) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0;
-    uint64_t frame_ns = s->kind == UI_SURFACE_WAYLAND ? frame_time(s, mono_ns()) : mono_ns();
+    s->repeat = false;
+    s->skip = 0;
     if (s->shoots[0]) {
+        uint64_t frame_ns = s->kind == UI_SURFACE_WAYLAND ? frame_time(s, mono_ns()) : mono_ns();
         bool aside = ui_gpu_aside(s->gpu, true);
         bool ok = ui_gpu_render_scene(s->gpu, frame_ns, quads, (uint32_t)quad_count, runs, (uint32_t)run_count, text_bytes, text_len, images, (uint32_t)image_count, clips, (uint32_t)clip_count) != 0u
             && ui_gpu_save_png(s->gpu, s->shoots, s->shoots_cut);
@@ -999,9 +1038,14 @@ uint64_t blood_ui_present_frame(
     uint32_t rn = (uint32_t)(run_count < UINT32_MAX ? run_count : UINT32_MAX);
     uint32_t in = (uint32_t)(image_count < UINT32_MAX ? image_count : UINT32_MAX);
     uint32_t cn = (uint32_t)(clip_count < UINT32_MAX ? clip_count : UINT32_MAX);
+    uint64_t frame_ns = s->kind == UI_SURFACE_WAYLAND ? frame_time(s, mono_ns()) : mono_ns();
     uint64_t us = ui_gpu_render_scene(s->gpu, frame_ns, quads, qn, runs, rn, text_bytes, text_len, images, in, clips, cn);
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
-    if (us > 0) s->wl_scale_pending = false;
+    if (us > 0) {
+        s->wl_scale_pending = false;
+        s->repeat = ui_gpu_moves(s->gpu);
+        s->repeat_at = s->kind == UI_SURFACE_XCB ? frame_ns + calm_pace(s) : 0;
+    }
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
     }
