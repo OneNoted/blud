@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.view.ActionMode;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
@@ -34,6 +35,7 @@ public final class MainActivity extends Activity {
     private static final float UNIT = 1f;
     private static final float NARROWEST = 262;
     BloodView view;
+    Selection selection;
     FrameLayout glass;
     private int size = 1000;
     private final BroadcastReceiver power = new BroadcastReceiver() {
@@ -62,6 +64,7 @@ public final class MainActivity extends Activity {
         Core.early();
         size = getPreferences(0).getInt("size", 1000);
         view = new BloodView(this, BloodView.Blending.SRGB);
+        selection = new Selection(view);
         view.setId(R.id.blood);
         view.setZoom(zoom());
         glass = new FrameLayout(this);
@@ -274,8 +277,14 @@ public final class MainActivity extends Activity {
         Media.chosen(this, code, how, data);
     }
 
+    @Override public void onActionModeStarted(ActionMode mode) {
+        super.onActionModeStarted(mode);
+        Web.quote(mode);
+    }
+
     @Override protected void onDestroy() {
         if (view != null) {
+            selection.close();
             Web.shut(this);
             Sheets.clear();
         }

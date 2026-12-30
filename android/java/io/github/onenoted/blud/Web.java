@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.net.Uri;
+import android.view.ActionMode;
 import android.view.View;
 import android.view.MotionEvent;
 import android.webkit.CookieManager;
@@ -221,6 +222,18 @@ final class Web {
             }
         });
         view.postWebMessage(new WebMessage("blud", new WebMessagePort[] { ends[1] }), Uri.parse(home));
+    }
+
+    static void quote(ActionMode mode) {
+        WebView web = page;
+        if (web == null || !web.hasFocus() || mode.getType() != ActionMode.TYPE_FLOATING) return;
+        mode.getMenu().add("Quote").setOnMenuItemClickListener(item -> {
+            web.evaluateJavascript("window.getSelection().toString()", text -> {
+                if (web == page && text != null) Shell.send(Shell.WEB_SAYS, "quote " + text);
+                mode.finish();
+            });
+            return true;
+        });
     }
 
     static void post(String script) { if (page != null && preview == null) page.evaluateJavascript(script, null); }
