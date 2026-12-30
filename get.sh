@@ -67,12 +67,29 @@ missing() {
 
 place() {
     install -d "$prefix/lib" "$prefix/bin" "$prefix/share/applications" "$prefix/share/icons/hicolor/scalable/apps"
-    rm -rf "$app.new" "$app.old"
-    cp -R "$1" "$app.new"
-    if [ -e "$app" ]; then mv "$app" "$app.old"; fi
-    mv "$app.new" "$app"
+    exec 9< "$prefix/lib"
+    flock -n 9 || stop "another installation is in progress"
     rm -rf "$app.old"
-    ln -sfn "$app/blud" "$prefix/bin/blud"
+    trap 'rm -rf "$app.old" "$work"' EXIT
+    cp -R "$1" "$app.old"
+    libraries "$app.old"
+    lacks=$(missing "$app.old" | sed '/^wl-paste$/d')
+    [ -z "$lacks" ] || stop "still missing: $lacks"
+    found=$("$app.old/blud" --version) || stop "the new program could not start"
+    version=${2:-${found#blud }}
+    [ -n "$version" ] && [ "$found" = "blud $version" ] || stop "unexpected version: $found"
+    [ -s "$app.old/blud.desktop" ] && [ -s "$app.old/icon.svg" ] || stop "incomplete installation"
+    if [ -e "$app" ]; then
+        python3 - "$app" "$app.old" <<'PYTHON'
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.renameat2(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2):
+    sys.exit("could not exchange installations: " + os.strerror(ctypes.get_errno()))
+PYTHON
+    else
+        mv "$app.old" "$app"
+    fi
+    ln -sfnT "$app/blud" "$prefix/bin/blud"
     cp "$app/icon.svg" "$prefix/share/icons/hicolor/scalable/apps/blud.svg"
     sed "s#^Exec=.*#Exec=\"$app/blud\"#" "$app/blud.desktop" > "$prefix/share/applications/blud.desktop"
     if has update-desktop-database; then update-desktop-database -q "$prefix/share/applications" 2>/dev/null || true; fi
@@ -150,16 +167,16 @@ main() {
         arch) [ -n "$quiet" ] || [ -n "${PREFIX:-}" ] || arch ;;
     esac
 
-    if [ -z "$quiet" ] && [ "$here" != "$app" ] && [ -x "$here/blud" ] && [ -e "$here/blud.desktop" ]; then
-        libraries "$here"
-        place "$here"
-        welcome "$("$app/blud" --version | sed 's/^blud //')" ""
-        return
-    fi
-
+    has python3 || stop "python3 is needed to install blud"
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     trap 'exit 1' INT TERM
+    if [ -z "$quiet" ] && [ "$here" != "$app" ] && [ -x "$here/blud" ] && [ -e "$here/blud.desktop" ]; then
+        place "$here"
+        welcome "$version" ""
+        return
+    fi
+
     get "$files/latest.json" "$work/latest.json" || stop "github could not be reached"
     name=$(sed -n 's/.*"file": *"\(blud-[^"]*-linux-x86_64\.tar\.gz\)".*/\1/p' "$work/latest.json" | head -n 1)
     [ -n "$name" ] || stop "the newest version is still being built, try again in a few minutes"
@@ -174,8 +191,7 @@ main() {
     mkdir "$work/new"
     tar -xzf "$work/$name" -C "$work/new" --strip-components=1
 
-    libraries "$work/new"
-    place "$work/new"
+    place "$work/new" "$version"
     welcome "$version" "$had"
 }
 
