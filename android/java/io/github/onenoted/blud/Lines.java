@@ -36,6 +36,33 @@ final class Lines {
         return out.toString();
     }
 
+    private static final Pattern SLOW = Pattern.compile("slow frame ([0-9]{1,6}\\.[0-9]): .*");
+    private static final Pattern GPU = Pattern.compile("graphics .*, driver ([0-9]+), vulkan ([0-9]+\\.[0-9]+\\.[0-9]+), vendor ([0-9]+)");
+    private static final Pattern EXIT = Pattern.compile("earlier end at [0-9: -]+: (java crash|native crash|did not respond|low memory|signal|could not start), status (-?[0-9]+), memory ([0-9]+) MB");
+
+    static String facts(Iterable<String> lines) {
+        String graphics = "";
+        List<String> faults = new ArrayList<>();
+        int slow = 0;
+        double worst = 0;
+        for (String line : lines) {
+            String event = line.replaceFirst("^[0-9]{2}-[0-9]{2} [0-9:]{8}\\.[0-9]{3} ", "");
+            Matcher frame = SLOW.matcher(event), gpu = GPU.matcher(event), exit = EXIT.matcher(event);
+            if (frame.matches()) {
+                slow++;
+                worst = Math.max(worst, Double.parseDouble(frame.group(1)));
+            } else if (gpu.matches()) {
+                graphics = "vulkan " + gpu.group(2) + ", vendor " + gpu.group(3) + ", driver " + gpu.group(1) + "\n";
+            } else if (exit.matches()) {
+                faults.add(exit.group(1) + ", status " + exit.group(2) + ", memory " + exit.group(3) + " MB");
+            } else if (event.startsWith("stopped by an exception on ")) faults.add("uncaught exception");
+            else if (event.startsWith("exception in ")) faults.add("exception");
+            else if (event.equals("vulkan could not be started") || event.equals("the library did not load")) faults.add(event);
+        }
+        String recent = faults.isEmpty() ? "none" : String.join("\n", faults.subList(Math.max(0, faults.size() - 5), faults.size()));
+        return graphics + "slow frames logged: " + slow + (slow == 0 ? "" : ", longest " + worst + " ms") + "\nlast faults: " + recent + "\n";
+    }
+
     static List<String> fault(Throwable bad) {
         List<String> out = new ArrayList<>();
         int deep = 0;

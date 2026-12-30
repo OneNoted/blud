@@ -37,6 +37,14 @@ public final class LinesCheck {
         keeps("no line after 10004 ms, kind 3, java.net.SocketTimeoutException");
         keeps("screen 2184x1968 px, 832x749 dp, density 2.625, text 1.0, portrait");
         keeps("index 7 is out of bounds in blud.inbox.recount");
+        String facts = Lines.facts(List.of(
+            "12-30 13:15:00.012 slow frame 29.4: private message",
+            "graphics computer-name, driver 42, vulkan 1.3.2, vendor 77",
+            "earlier end at 12-29 17:00:00: native crash, status 11, memory 50 MB",
+            "stopped by an exception on secret-thread", "exception in PrivateProject",
+            "said title plan the regatta", "  #0 1f45 private.so myKey", "private.java",
+            "192.168.0.1 user@example.org", "Bearer " + token, "key " + code));
+        if (!facts.equals("vulkan 1.3.2, vendor 77, driver 42\nslow frames logged: 1, longest 29.4 ms\nlast faults: native crash, status 11, memory 50 MB\nuncaught exception\nexception\n")) bad++;
         List<String> fault = Lines.fault(new IllegalStateException("cannot open https://box.example.net/" + code, new java.io.IOException("Plan the regatta")));
         for (String line : fault) if (line.contains("box") || line.contains(code) || line.contains("regatta") || line.contains("cannot")) {
             bad++;

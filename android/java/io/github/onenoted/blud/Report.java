@@ -16,6 +16,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
@@ -96,8 +98,8 @@ final class Report {
     private static String version(Context on) {
         try {
             android.content.pm.PackageInfo found = on.getPackageManager().getPackageInfo(on.getPackageName(), 0);
-            return "blud " + found.versionName + " (" + found.versionCode + ")";
-        } catch (PackageManager.NameNotFoundException none) { return "blud"; }
+            return "blud " + (String.valueOf(found.versionName).matches("[0-9.]{1,32}") ? found.versionName : "0");
+        } catch (PackageManager.NameNotFoundException none) { return "blud 0"; }
     }
 
     static String screen(Context on) {
@@ -172,15 +174,40 @@ final class Report {
     static void stands() { health.edit().putBoolean("starting", false).putInt("falls", 0).apply(); }
 
     static String text(Context on) {
-        StringBuilder out = new StringBuilder();
-        out.append("a report from ").append(version(on)).append("\n\nit holds technical lines only: no messages, no titles, no addresses, no codes. it is sent only if you share it.\n\n");
-        out.append("phone: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append(" (").append(Build.DEVICE).append(")\n");
-        out.append("android: ").append(Build.VERSION.RELEASE).append(", api ").append(Build.VERSION.SDK_INT).append(", patch ").append(Build.VERSION.SECURITY_PATCH).append("\n");
-        out.append("processor: ").append(String.join(", ", Build.SUPPORTED_ABIS)).append(Build.VERSION.SDK_INT >= 31 ? ", " + Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL : "").append(", pages of ").append(Os.sysconf(OsConstants._SC_PAGESIZE)).append("\n");
-        PackageManager has = on.getPackageManager();
-        out.append("vulkan 1.1 promised: ").append(has.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x401000) ? "yes" : "no").append("\n");
-        out.append(screen(on)).append("\n\n");
-        synchronized (ring) { for (String line : ring) out.append(line).append('\n'); }
-        return out.toString();
+        String facts;
+        synchronized (ring) { facts = Lines.facts(ring); }
+        return version(on) + " android\napi " + Build.VERSION.SDK_INT + ", page size " + Os.sysconf(OsConstants._SC_PAGESIZE)
+                + "\n" + screen(on) + "\nvulkan 1.1 supported: "
+                + (on.getPackageManager().hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x401000) ? "yes" : "no")
+                + "\n" + facts;
+    }
+
+    static String send(String address, String text) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(address);
+            if (!url.getProtocol().equals("https") && !url.getHost().equals("127.0.0.1")) throw new IOException();
+            conn = (HttpURLConnection)url.openConnection();
+            conn.setRequestProperty("User-Agent", "blud");
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(10000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
+            byte[] body = text.getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(body.length);
+            try (java.io.OutputStream out = conn.getOutputStream()) { out.write(body); }
+            if (conn.getResponseCode() == 201) {
+                try (InputStream in = conn.getInputStream()) {
+                    StringBuilder code = new StringBuilder();
+                    for (int c; code.length() < 8 && (c = in.read()) != -1; ) code.append((char)c);
+                    if (code.toString().matches("[A-Z2-9]{3}-[A-Z2-9]{3}")) return "report code " + code;
+                }
+            }
+        } catch (IOException | RuntimeException failed) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return "no report code received. try again later.";
     }
 }
