@@ -24,3 +24,5 @@ fi
 javac -nowarn -classpath "$jar" -d "$out/vault" "$blud/Vault.java" "$here/checks/pipe/Report.java" "$here/checks/vault/android/system/Os.java" "$here/checks/VaultCheck.java"
 mkdir "$out/home"
 java -cp "$out/vault:$jar" io.github.onenoted.blud.VaultCheck "$out/home"
+javac -nowarn -d "$out/Delivery" "$blud/Delivery.java" "$here/checks/DeliveryCheck.java"
+java -cp "$out/Delivery" io.github.onenoted.blud.DeliveryCheck "$out"
