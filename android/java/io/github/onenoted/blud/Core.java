@@ -423,6 +423,15 @@ final class Core {
         else Check.delivered(on, name);
     }
 
+    static boolean flush(byte[] asked) {
+        try {
+            return files.submit(() -> put(asked)).get();
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (java.util.concurrent.ExecutionException failed) { return false; }
+    }
+
     static void write(byte[] asked) {
         files.execute(() -> {
             if (!put(asked)) Shell.send(Shell.STORAGE, "couldn’t save changes on this phone. check the available storage");

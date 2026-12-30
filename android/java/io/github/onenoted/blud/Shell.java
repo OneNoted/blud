@@ -153,7 +153,7 @@ final class Shell {
             case READING: Core.visible(text(data)); break;
             case SOUND: ui(on -> Tones.choose(on, text(data))); break;
             case RING: ui(on -> on.rings((int)n)); break;
-            case PUT_FILE: return Core.put(data) ? 1 : 0;
+            case PUT_FILE: return (n == 1 ? Core.flush(data) : Core.put(data)) ? 1 : 0;
             case ZOOM: ui(on -> on.resize((int)n)); break;
             case WEB_LOCAL: ui(on -> Web.local(on, text(data))); break;
             case WEB_NAV: ui(on -> Web.navigate(n)); break;
