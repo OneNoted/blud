@@ -31,7 +31,7 @@ struct ImageInst {
 struct FrameUniforms {
     viewport_pt: vec2<f32>,
     scale: f32,
-    frame_ix: u32,
+    clock: f32,
     view: vec4<f32>,
 }
 
@@ -419,8 +419,22 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     } else if (clipped(m.clip, in.pt)) {
         discard;
     }
+    var ink = f16x4(m.tint) * clip_cov;
+    if ((m.flags & 128u) != 0u) {
+        ink *= 0.79 + 0.21 * sin(3.14159265 * u.clock);
+    }
+    if ((m.flags & 64u) != 0u) {
+        let p = in.pt - (m.rect.xy + 0.5 * m.rect.zw);
+        let radius = m.uv.x * m.rect.z;
+        let angle = 6.28318531 * (u.clock / 1.2 + m.uv.w);
+        let axis = vec2<f32>(sin(angle), -cos(angle));
+        let q = vec2<f32>(dot(p, axis), abs(dot(p, vec2<f32>(-axis.y, axis.x))));
+        let tip = radius * vec2<f32>(cos(m.uv.z), sin(m.uv.z));
+        let d = select(abs(length(p) - radius), length(q - tip), q.y * tip.x < q.x * tip.y);
+        return ink * clamp(0.5 + (m.uv.y * m.rect.z - d) * u.scale, 0.0, 1.0);
+    }
     let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
-    let out_col = vec4<f32>(c.rgb * c.a, c.a) * f16x4(m.tint) * clip_cov;
+    let out_col = vec4<f32>(c.rgb * c.a, c.a) * ink;
     if (out_col.a <= 0.0005) { discard; }
     return out_col;
 }

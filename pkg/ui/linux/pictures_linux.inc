@@ -152,11 +152,12 @@ static void place_picture(UiGpu *g, Picture *p, float raster, bool loose) {
     if (p->glyphs) wgpuQueueWriteBuffer(g->queue, p->glyph_buf, 0, g->pics.scratch, (size_t)p->glyphs * sizeof(GlyphInst));
 }
 
-static void prepare_pictures(UiGpu *g, uint32_t count) {
+static void prepare_pictures(UiGpu *g, uint32_t count, float clock) {
     uint64_t began = now_ns();
     float vw = (float)g->width_pt, vh = (float)g->height_pt;
     ViewUniforms *whole = (ViewUniforms *)g->pics.views;
-    *whole = (ViewUniforms){ { { vw, vh }, g->scale, g->frame_ix++ }, { 0.0f, 0.0f, 1.0f, 1.0f } };
+    g->frame_ix++;
+    *whole = (ViewUniforms){ { { vw, vh }, g->scale, clock }, { 0.0f, 0.0f, 1.0f, 1.0f } };
     g->pics.view_count = 1u;
     for (uint32_t i = 0; i < count; i++) {
         ImageInst *m = &g->imgs[i];

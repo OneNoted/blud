@@ -976,9 +976,10 @@ uint64_t blood_ui_present_frame(
 ) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0;
+    uint64_t frame_ns = s->kind == UI_SURFACE_WAYLAND ? frame_time(s, mono_ns()) : mono_ns();
     if (s->shoots[0]) {
         bool aside = ui_gpu_aside(s->gpu, true);
-        bool ok = ui_gpu_render_scene(s->gpu, quads, (uint32_t)quad_count, runs, (uint32_t)run_count, text_bytes, text_len, images, (uint32_t)image_count, clips, (uint32_t)clip_count) != 0u
+        bool ok = ui_gpu_render_scene(s->gpu, frame_ns, quads, (uint32_t)quad_count, runs, (uint32_t)run_count, text_bytes, text_len, images, (uint32_t)image_count, clips, (uint32_t)clip_count) != 0u
             && ui_gpu_save_png(s->gpu, s->shoots, s->shoots_cut);
         if (aside) ui_gpu_aside(s->gpu, false);
         s->shoots[0] = '\0';
@@ -998,7 +999,7 @@ uint64_t blood_ui_present_frame(
     uint32_t rn = (uint32_t)(run_count < UINT32_MAX ? run_count : UINT32_MAX);
     uint32_t in = (uint32_t)(image_count < UINT32_MAX ? image_count : UINT32_MAX);
     uint32_t cn = (uint32_t)(clip_count < UINT32_MAX ? clip_count : UINT32_MAX);
-    uint64_t us = ui_gpu_render_scene(s->gpu, quads, qn, runs, rn, text_bytes, text_len, images, in, clips, cn);
+    uint64_t us = ui_gpu_render_scene(s->gpu, frame_ns, quads, qn, runs, rn, text_bytes, text_len, images, in, clips, cn);
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
     if (us > 0) s->wl_scale_pending = false;
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {

@@ -102,7 +102,7 @@ UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height
 uint32_t ui_gpu_max_dim(const UiGpu *g);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
 uint64_t ui_gpu_render_scene(
-    UiGpu *g,
+    UiGpu *g, uint64_t frame_ns,
     const QuadInst *quads, uint32_t quad_count,
     const TextRun *runs, uint32_t run_count,
     const uint8_t *text_bytes, uint64_t text_len,

@@ -111,6 +111,8 @@ typedef __n128 blood_u32x4;
 #endif
 #endif
 
+enum { IMAGE_TURN = 64u, IMAGE_PULSE = 128u };
+
 typedef struct ImageInst {
     blood_f32x4 rect;
     blood_f32x4 clip;
@@ -173,13 +175,13 @@ _Static_assert(offsetof(HostEvent, t_ns) == 16, "HostEvent.t_ns: offset");
 typedef struct FrameUniforms {
     blood_f32x2 viewport_pt;
     float scale;
-    uint32_t frame_ix;
+    float clock;
 } FrameUniforms;
 _Static_assert(sizeof(FrameUniforms) == 16, "FrameUniforms: size");
 _Static_assert(_Alignof(FrameUniforms) == 8, "FrameUniforms: align");
 _Static_assert(offsetof(FrameUniforms, viewport_pt) == 0, "FrameUniforms.viewport_pt: offset");
 _Static_assert(offsetof(FrameUniforms, scale) == 8, "FrameUniforms.scale: offset");
-_Static_assert(offsetof(FrameUniforms, frame_ix) == 12, "FrameUniforms.frame_ix: offset");
+_Static_assert(offsetof(FrameUniforms, clock) == 12, "FrameUniforms.clock: offset");
 
 typedef struct ClipRect {
     blood_f32x4 rect;

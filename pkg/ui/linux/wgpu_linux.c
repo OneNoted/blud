@@ -1051,7 +1051,7 @@ static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
 }
 
 uint64_t ui_gpu_render_scene(
-    UiGpu *g,
+    UiGpu *g, uint64_t frame_ns,
     const QuadInst *quads, uint32_t quad_count,
     const TextRun *runs, uint32_t run_count,
     const uint8_t *text_bytes, uint64_t text_len,
@@ -1129,7 +1129,7 @@ uint64_t ui_gpu_render_scene(
         g->text_clips = cn;
         g->text_glyphs[0] = base_g;
         g->text_glyphs[1] = ov_g;
-        prepare_pictures(g, in_n);
+        prepare_pictures(g, in_n, (float)(frame_ns % 6000000000ull) * 1e-9f);
         if (fresh || !ui_text_begin_frame(g->text)) break;
         fresh = true;
         same_text = false;
