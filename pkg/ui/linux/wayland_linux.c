@@ -800,6 +800,7 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     xdg_surface_ack_configure(xs, ser);
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
     s->configured = true;
+    s->stirred = true;
     atomic_store_explicit(&s->suspended, s->pending_suspended, memory_order_release);
     if (s->pending_w > 0 && s->pending_h > 0) {
         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
@@ -1099,6 +1100,7 @@ static void probe_done(void *d, struct wl_callback *cb, uint32_t t) {
     LinuxShell *s = d;
     wl_callback_destroy(cb);
     if (s->probe_cb == cb) s->probe_cb = NULL;
+    if (s->unseen) s->stirred = true;
     s->unseen = false;
 }
 static const struct wl_callback_listener probe_l = { .done = probe_done };

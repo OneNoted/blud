@@ -978,6 +978,10 @@ static uint64_t poll_once(LinuxShell *s, uint64_t wait_ms, HostEvent *ev_buf, ui
         }
     }
     now = mono_ns();
+    if (s->awaited && !between_frames(s, now)) {
+        s->awaited = false;
+        s->stirred = true;
+    }
     if (s->rep_active && inbox_empty && now >= s->rep_next_ns) {
         if (s->rep_rate <= 0) {
             s->rep_active = false;
@@ -1016,7 +1020,7 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
         uint64_t now = mono_ns();
         n = poll_once(s, until > now ? (until - now + 999999uLL) / 1000000uLL : 0u, ev_buf, ev_cap);
         now = mono_ns();
-        if (n || s->dead || s->stirred || s->heard != s->hushed || now >= until || ui_shell_core_is_closing(&s->core)) return n;
+        if (n || s->dead || s->stirred || (!s->repeat && s->heard != s->hushed) || now >= until || ui_shell_core_is_closing(&s->core)) return n;
         if (can_repeat(s) && now >= s->repeat_at) repeat_frame(s, now);
         else if (s->kind != UI_SURFACE_WAYLAND && !s->repeat) return n;
     }
