@@ -190,24 +190,28 @@ fn quad_reach(st: ui.Style, focus: bool) -> f32 {
     pad + ui.nonneg_f32(st.border_w)
 }
 
-priv const BAND_BOX_CAP: u64 = 16u64
 const RANK_QUAD: u8 = 0
 const RANK_IMAGE: u8 = 1
 const RANK_GLYPH: u8 = 2
 
 @derive(Copy)
 struct BandBox {
-    x0: f32 = 0.0
-    y0: f32 = 0.0
-    x1: f32 = 0.0
-    y1: f32 = 0.0
-    max_rank: u8 = 0u8
+    x0: f32, y0: f32, x1: f32, y1: f32
+    band: u32, rank: u8, next: u32
 }
 
 struct LayerBand {
-    band: u32 = 0u32
-    count: u32 = 0u32
-    boxes: [BandBox; 16] = [BandBox {}; 16]
+    floor: u32 = 0
+    band: u32 = 0
+    rank: u8 = 0
+    last: u32 = 0
+    rows: [u32; 64] = [0u32; 64]
+    boxes: Vec<BandBox> = []
+}
+
+priv fn LayerBand.from_band(first: u32) -> LayerBand {
+    let band = std.num.min(first, MAX_DRAW_BAND)
+    LayerBand { band, floor: band, last: band }
 }
 
 @derive(Copy)
@@ -228,7 +232,7 @@ fn DrawBands.leave(mut b: DrawBands, node: u64) {
     b.islands[b.islands.len() - 1].band = b.base.band
     let top: u32 = 0
     for i in b.islands { top = std.num.max(top, i.band + 1) }
-    b.base = LayerBand { band: std.num.min(top, ui.engine.MAX_DRAW_BAND) }
+    b.base = LayerBand.from_band(top)
 }
 
 fn DrawBands.enter(mut b: DrawBands, at: ui.Rect, end: u64) {
@@ -236,7 +240,7 @@ fn DrawBands.enter(mut b: DrawBands, at: ui.Rect, end: u64) {
     let band = b.ground
     for i in b.islands { if at.x < i.at.right() && at.right() > i.at.x && at.y < i.at.bottom() && at.bottom() > i.at.y { band = std.num.max(band, i.band + 1) } }
     b.islands.push(Island { at, band })
-    b.base = LayerBand { band: std.num.min(band, ui.engine.MAX_DRAW_BAND) }
+    b.base = LayerBand.from_band(band)
     b.shore = end
 }
 
@@ -261,62 +265,47 @@ pub fn clip_aabb(x0: f32, y0: f32, x1: f32, y1: f32, clip: ui.Rect) -> (f32, f32
     }
 }
 
-fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f32) -> u32 {
-    if !(x1 > x0 && y1 > y0) || lb.band >= ui.engine.MAX_DRAW_BAND { return lb.band }
-    let n = lb.count.to_u64()
-    let clash = false
-    for k in 0u64..n {
-        let b = lb.boxes[k]
-        if b.max_rank > rank && x0 < b.x1 && x1 > b.x0 && y0 < b.y1 && y1 > b.y0 {
-            clash = true
-            break
-        }
-    }
-    if clash {
-        lb.band += 1u32
-        lb.count = 0u32
-        if lb.band >= ui.engine.MAX_DRAW_BAND { return lb.band }
-    }
-    if rank > 0u8 {
-        let cur = lb.count.to_u64()
-        if cur < BAND_BOX_CAP {
-            lb.boxes[cur] = BandBox { x0, y0, x1, y1, max_rank: rank }
-            lb.count += 1u32
-        } else {
-            let best: u64 = 0u64
-            let best_add: f64 = 0.0
-            let has_best = false
-            for k in 0u64..BAND_BOX_CAP {
-                let b = lb.boxes[k]
-                let ux0 = std.num.min<f32>(b.x0, x0).to_f64()
-                let uy0 = std.num.min<f32>(b.y0, y0).to_f64()
-                let ux1 = std.num.max<f32>(b.x1, x1).to_f64()
-                let uy1 = std.num.max<f32>(b.y1, y1).to_f64()
-                let add = (ux1 - ux0) * (uy1 - uy0)
-                    - (b.x1.to_f64() - b.x0.to_f64()) * (b.y1.to_f64() - b.y0.to_f64())
-                if !has_best || add < best_add {
-                    best = k
-                    best_add = add
-                    has_best = true
+@inline(always)
+priv fn band_row(y: f32) -> u64 { std.num.clamp(y / 64.0, 0.0, 63.0).to_u64() }
+
+fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f32, advance: bool = true) -> u32 {
+    if !(x1 > x0 && y1 > y0) { return lb.last }
+    let first = band_row(y0)
+    let end = band_row(y1) + 1
+    let band = if advance { lb.floor } else { lb.last }
+    let limit = lb.band + (if lb.rank > rank { 1u32 } else { 0u32 })
+    if advance {
+        for row in first..end {
+            if band >= limit { break }
+            let link = lb.rows[row]
+            while link != 0 {
+                let b = lb.boxes[link.to_u64() - 1]
+                if b.band >= band && x0 < b.x1 && x1 > b.x0 && y0 < b.y1 && y1 > b.y0 {
+                    band = b.band + (if b.rank > rank { 1u32 } else { 0u32 })
+                    if band >= limit { break }
                 }
-            }
-            let m = lb.boxes[best]
-            let mr = if rank > m.max_rank { rank } else { m.max_rank }
-            lb.boxes[best] = BandBox {
-                x0: std.num.min<f32>(m.x0, x0)
-                y0: std.num.min<f32>(m.y0, y0)
-                x1: std.num.max<f32>(m.x1, x1)
-                y1: std.num.max<f32>(m.y1, y1)
-                max_rank: mr
+                link = b.next
             }
         }
+        band = std.num.min(band, MAX_DRAW_BAND)
     }
-    lb.band
+    if band > lb.band || (band == lb.band && rank > lb.rank) {
+        lb.band = band
+        lb.rank = rank
+    }
+    lb.last = band
+    if band > lb.floor || rank > RANK_QUAD {
+        for row in first..end {
+            lb.boxes.push(BandBox { x0, y0, x1, y1, band, rank, next: lb.rows[row] })
+            lb.rows[row] = lb.boxes.len().to_u32()
+        }
+    }
+    band
 }
 
 @inline(always)
 pub fn band_current(bands: DrawBands, overlay: bool) -> u32 {
-    if overlay { bands.ov.band } else { bands.base.band }
+    if overlay { bands.ov.last } else { bands.base.last }
 }
 
 @inline
@@ -342,11 +331,8 @@ pub fn quad_flags_for_band(band: u32, overlay: bool) -> u32 {
 
 @inline
 fn quad_band_flags(mut bands: DrawBands, overlay: bool, r: ui.Rect, clip: ui.Rect, advance: bool) -> u32 {
-    let band: u32 = if advance {
-        band_place_rect(mut bands, overlay, RANK_QUAD, r, clip)
-    } else {
-        band_current(bands, overlay)
-    }
+    let (x0, y0, x1, y1) = clip_aabb(r.x, r.y, r.right(), r.bottom(), clip)
+    let band = if overlay { bands.ov.place(RANK_QUAD, x0, y0, x1, y1, advance) } else { bands.base.place(RANK_QUAD, x0, y0, x1, y1, advance) }
     quad_flags_for_band(band, overlay)
 }
 
