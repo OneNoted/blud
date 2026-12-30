@@ -7,6 +7,13 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
 final class Shares {
+    static final int MAX_FILES = 20;
+
+    static String issue(int count, String words) {
+        if (count > MAX_FILES) return "choose up to " + MAX_FILES + " files at a time";
+        if (words != null && words.length() > 100_000) return "share up to 100,000 characters at a time";
+        return "";
+    }
     static String mark(String words) {
         try {
             StringBuilder out = new StringBuilder();

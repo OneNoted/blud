@@ -175,10 +175,18 @@ final class Media {
     }
 
     static void chosen(Activity on, int code, int how, Intent data) {
+        if (how == Activity.RESULT_OK && data != null && data.getClipData() != null) {
+            String issue = Shares.issue(data.getClipData().getItemCount(), null);
+            if (!issue.isEmpty()) {
+                Shell.send(Shell.STORAGE, issue);
+                if (code == PAGE && asks != null) Shell.send(Shell.GIVEN, asks[0] + "\nnone");
+                return;
+            }
+        }
         if (code == PAGE) {
             ArrayDeque<Uri> all = new ArrayDeque<>();
             if (how == Activity.RESULT_OK && data != null) {
-                if (data.getClipData() != null) for (int i = 0; i < Math.min(data.getClipData().getItemCount(), 20); i++) all.add(data.getClipData().getItemAt(i).getUri());
+                if (data.getClipData() != null) for (int i = 0; i < data.getClipData().getItemCount(); i++) all.add(data.getClipData().getItemAt(i).getUri());
                 else if (data.getData() != null) all.add(data.getData());
             }
             if (asks == null) return;
@@ -190,14 +198,14 @@ final class Media {
         List<String> ids = new java.util.ArrayList<>();
         if (code == CAMERA && film != null) ids.add(picked.add(film));
         else if (data != null && data.getClipData() != null) {
-            for (int i = 0; i < Math.min(data.getClipData().getItemCount(), 20); i++) ids.add(picked.add(data.getClipData().getItemAt(i).getUri()));
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) ids.add(picked.add(data.getClipData().getItemAt(i).getUri()));
         } else if (data != null && data.getData() != null) ids.add(picked.add(data.getData()));
         if (!ids.isEmpty()) Shell.send(Shell.CHOSEN, String.join(" ", ids) + "\n" + destination);
     }
 
     static String hold(List<Uri> all) {
         List<String> ids = new java.util.ArrayList<>();
-        for (Uri one : all) if (ids.size() < 20 && "content".equals(one.getScheme()) && !Attic.name(Core.on).equals(one.getAuthority())) ids.add(picked.add(one));
+        for (Uri one : all) if ("content".equals(one.getScheme()) && !Attic.name(Core.on).equals(one.getAuthority())) ids.add(picked.add(one));
         return String.join(" ", ids);
     }
 

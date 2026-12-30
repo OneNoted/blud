@@ -171,7 +171,9 @@ public final class MainActivity extends Activity {
             java.util.List<Uri> files = several ? asked.getParcelableArrayListExtra(Intent.EXTRA_STREAM) : java.util.Collections.singletonList(asked.getParcelableExtra(Intent.EXTRA_STREAM));
             java.util.List<Uri> all = new java.util.ArrayList<>();
             if (files != null) for (Uri one : files) if (one != null) all.add(one);
-            view.post(() -> Shell.send(Shell.SHARED, Media.hold(all) + "\n" + (words == null ? "" : words.substring(0, Math.min(words.length(), 100_000)))));
+            String issue = Shares.issue(all.size(), words);
+            if (!issue.isEmpty()) view.post(() -> Shell.send(Shell.STORAGE, issue));
+            else view.post(() -> Shell.send(Shell.SHARED, Media.hold(all) + "\n" + (words == null ? "" : words)));
             return;
         }
         Uri to = asked.getData();
