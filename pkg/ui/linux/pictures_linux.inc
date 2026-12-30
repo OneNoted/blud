@@ -247,13 +247,27 @@ uint32_t ui_gpu_layer(
         qi = qe;
         ii = ie;
     }
-    p->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)room_for(quad_count) * sizeof(QuadInst));
-    p->glyph_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)p->glyph_cap * sizeof(GlyphInst));
-    l->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)room_for(clip_count + run_count) * sizeof(ClipRect));
-    l->image_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)room_for(image_count) * sizeof(ImageInst));
-    if (!p->quad_buf || !p->glyph_buf || !l->clip_buf || !l->image_buf) goto fail;
-    p->group = picture_group(g, p->quad_buf, p->glyph_buf, l->clip_buf, l->image_buf, g->nearest);
-    if (!p->group) goto fail;
+    Picture *old = g->pics.all[slot];
+    p->quad_cap = room_for(quad_count);
+    if (old && old->quad_cap == p->quad_cap && old->glyph_cap == p->glyph_cap &&
+        room_for(old->layer->clips + old->run_count) == room_for(clip_count + run_count) &&
+        room_for(old->layer->images) == room_for(image_count)) {
+        p->quad_buf = old->quad_buf;
+        p->glyph_buf = old->glyph_buf;
+        l->clip_buf = old->layer->clip_buf;
+        l->image_buf = old->layer->image_buf;
+        p->group = old->group;
+        old->quad_buf = old->glyph_buf = old->layer->clip_buf = old->layer->image_buf = NULL;
+        old->group = NULL;
+    } else {
+        p->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)p->quad_cap * sizeof(QuadInst));
+        p->glyph_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)p->glyph_cap * sizeof(GlyphInst));
+        l->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)room_for(clip_count + run_count) * sizeof(ClipRect));
+        l->image_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)room_for(image_count) * sizeof(ImageInst));
+        if (!p->quad_buf || !p->glyph_buf || !l->clip_buf || !l->image_buf) goto fail;
+        p->group = picture_group(g, p->quad_buf, p->glyph_buf, l->clip_buf, l->image_buf, g->nearest);
+        if (!p->group) goto fail;
+    }
     if (quad_count) wgpuQueueWriteBuffer(g->queue, p->quad_buf, 0, q, (size_t)quad_count * sizeof(QuadInst));
     if (image_count) wgpuQueueWriteBuffer(g->queue, l->image_buf, 0, l->image, (size_t)image_count * sizeof(ImageInst));
     free(q);
