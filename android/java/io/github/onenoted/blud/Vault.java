@@ -179,6 +179,7 @@ final class Vault {
             return null;
         }
         if (raw.length == 0 || raw[0] != MARK[0]) {
+            if (raw.length >= MARK.length && Arrays.equals(raw, 1, MARK.length, MARK, 1, MARK.length)) throw new IOException("damaged header");
             blocked.remove(name);
             return raw;
         }
@@ -187,17 +188,27 @@ final class Vault {
         int at = MARK.length;
         long n = 0;
         while (at < raw.length) {
-            if (raw.length - at < 4 + NONCE + TAG) throw new IOException("short record");
-            int size = ByteBuffer.wrap(raw, at, 4).getInt();
-            if (size < TAG || size > raw.length - at - 4 - NONCE) throw new IOException("bad record size");
-            Cipher box = Cipher.getInstance(SEAL);
-            box.init(Cipher.DECRYPT_MODE, key(false), new GCMParameterSpec(TAG * 8, raw, at + 4, NONCE));
-            box.updateAAD((name + " " + n).getBytes(StandardCharsets.UTF_8));
-            out.write(box.doFinal(raw, at + 4 + NONCE, size));
-            at += 4 + NONCE + size;
-            n++;
+            int size = raw.length - at < 4 ? -1 : ByteBuffer.wrap(raw, at, 4).getInt();
+            if (size >= TAG && size <= raw.length - at - 4 - NONCE) {
+                Cipher box = Cipher.getInstance(SEAL);
+                box.init(Cipher.DECRYPT_MODE, key(false), new GCMParameterSpec(TAG * 8, raw, at + 4, NONCE));
+                box.updateAAD((name + " " + n).getBytes(StandardCharsets.UTF_8));
+                try {
+                    out.write(box.doFinal(raw, at + 4 + NONCE, size));
+                    at += 4 + NONCE + size;
+                    n++;
+                    continue;
+                } catch (AEADBadTagException bad) {
+                    if (n == 0) throw bad;
+                }
+            }
+            if (n == 0) throw new IOException("incomplete first record");
+            preserve(from, ".interrupted-", false);
+            write(from, Arrays.copyOf(raw, at));
+            Report.add("kept a copy after an interrupted save of " + from.getName());
+            break;
         }
-        next.put(name, new End(n, raw.length));
+        next.put(name, new End(n, at));
         blocked.remove(name);
         return out.toByteArray();
     }
@@ -210,6 +221,35 @@ final class Vault {
         } catch (GeneralSecurityException | IOException | RuntimeException bad) {
             Report.add(new File(name).getName() + " can not be read: " + bad);
             return new byte[0];
+        }
+    }
+
+    private static void preserve(File from, String suffix, boolean move) throws IOException {
+        for (int n = 1; ; n++) {
+            File to = new File(from.getPath() + suffix + n);
+            try {
+                if (move) Files.move(from.toPath(), to.toPath());
+                else {
+                    Files.copy(from.toPath(), to.toPath());
+                    try (RandomAccessFile copy = new RandomAccessFile(to, "rw")) { copy.getFD().sync(); }
+                }
+                sync(from.getParentFile());
+                return;
+            } catch (java.nio.file.FileAlreadyExistsException taken) { }
+        }
+    }
+
+    static synchronized boolean aside(String name, long why) {
+        next.remove(name);
+        blocked.add(name);
+        File from = inside(name);
+        try {
+            preserve(from, why == 1 ? ".newer-" : ".unreadable-", true);
+            blocked.remove(name);
+            return true;
+        } catch (IOException failed) {
+            Report.add("could not set aside " + from.getName() + ": " + failed);
+            return false;
         }
     }
 

@@ -38,21 +38,51 @@ final class VaultCheck {
         refuses("wrong-key");
         var torn = new File(home, "torn").toPath();
         Vault.put("torn", new byte[] { 5 });
-        Files.write(torn, new byte[] { 6 }, java.nio.file.StandardOpenOption.APPEND);
-        byte[] damaged = Files.readAllBytes(torn);
+        byte[] head = Files.readAllBytes(torn);
+        Vault.add("torn", List.of(new byte[] { 6, 7 }));
+        byte[] whole = Files.readAllBytes(torn);
+        for (int cut = head.length + 1; cut <= whole.length; cut++) {
+            byte[] damaged = Arrays.copyOf(whole, cut);
+            if (cut == whole.length) damaged[cut - 1] ^= 1;
+            Files.write(torn, damaged);
+            if (!Arrays.equals(Vault.get("torn"), new byte[] { 5 })) throw new AssertionError("lost head at " + cut);
+            if (!Arrays.equals(Files.readAllBytes(torn), head)) throw new AssertionError("left a torn tail");
+            if (!Arrays.equals(Files.readAllBytes(Vault.inside("torn.interrupted-" + (cut - head.length)).toPath()), damaged)) throw new AssertionError("lost original");
+            Vault.add("torn", List.of(new byte[] { 7 }));
+            if (!Arrays.equals(Vault.get("torn"), new byte[] { 5, 7 })) throw new AssertionError();
+        }
+        byte[] damaged = whole.clone();
+        damaged[head.length - 1] ^= 1;
+        Files.write(torn, damaged);
         if (Vault.load("torn", true).length != 0) throw new AssertionError();
         refuses("torn");
         try {
             Vault.put("torn", new byte[0]);
             throw new AssertionError("wrote over a damaged file");
         } catch (IOException expected) { }
+        if (!Arrays.equals(Files.readAllBytes(torn), damaged)) throw new AssertionError("a read truncated the file");
+        if (!Vault.aside("torn", 0)) throw new AssertionError();
+        if (!Arrays.equals(Files.readAllBytes(Vault.inside("torn.unreadable-1").toPath()), damaged)) throw new AssertionError();
+        Vault.add("torn", List.of(new byte[] { 8 }));
+        if (!Arrays.equals(Vault.get("torn"), new byte[] { 8 })) throw new AssertionError();
         if (!Arrays.equals(Vault.load("missing", true), new byte[] { 1 })) throw new AssertionError();
         Vault.put("empty", new byte[0]);
         if (!Arrays.equals(Vault.load("empty", true), new byte[] { 2 })) throw new AssertionError();
+        Vault.put("desk", new byte[] { 1 });
+        byte[] desk = Files.readAllBytes(Vault.inside("desk").toPath());
+        if (!Vault.aside("desk", 1)) throw new AssertionError();
+        Vault.put("desk", new byte[] { 2 });
+        if (!Vault.aside("desk", 1)) throw new AssertionError();
+        if (!Arrays.equals(desk, Files.readAllBytes(Vault.inside("desk.newer-1").toPath()))) throw new AssertionError();
+        if (!Vault.inside("desk.newer-2").exists()) throw new AssertionError();
+        if (Vault.aside("unavailable", 0)) throw new AssertionError();
+        try {
+            Vault.put("unavailable", new byte[0]);
+            throw new AssertionError("saved after failing to set a file aside");
+        } catch (IOException expected) { }
         set("key", null);
         refuses("queue");
         if (new File(home, "key").exists()) throw new AssertionError("replaced a missing key");
-        if (!Arrays.equals(Files.readAllBytes(torn), damaged)) throw new AssertionError("a read truncated the file");
         System.out.println("vault: ok");
     }
 }
