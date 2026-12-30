@@ -3,6 +3,7 @@ set -eu
 
 home=https://github.com/OneNoted/blud
 files=${BLUD_FILES:-$home/releases/latest/download}
+recipe=https://raw.githubusercontent.com/OneNoted/aur/main/packages/blud-bin/PKGBUILD
 here=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo .)
 case $here in */lib/blud) prefix=${here%/lib/blud} ;; *) prefix=${PREFIX:-$HOME/.local} ;; esac
 app=$prefix/lib/blud
@@ -99,6 +100,7 @@ place() {
 }
 
 remove() {
+    [ "$prefix" != /usr ] || stop "remove it the way it was installed, on Arch with: sudo pacman -R blud-bin"
     [ -e "$app/blud" ] || stop "it is not installed in $prefix"
     rm -rf "$app" "$app.new" "$app.old"
     rm -f "$prefix/bin/blud" "$prefix/share/applications/blud.desktop" "$prefix/share/icons/hicolor/scalable/apps/blud.svg"
@@ -106,9 +108,10 @@ remove() {
 }
 
 arch() {
-    for helper in yay paru; do
-        if has $helper && [ -t 1 ]; then exec $helper -S blud-bin; fi
-    done
+    get "$recipe" "$work/recipe" || stop "github could not be reached"
+    { printf 'pkgver=%s\npkgrel=1\nsha256sums=(%s)\n' "$version" "$total"; cat "$work/recipe"; } > "$work/PKGBUILD"
+    cd "$work"
+    BUILDDIR=$work SRCDEST=$work PKGDEST=$work PKGEXT=.pkg.tar makepkg -si ${had:+--noconfirm} || stop "the package could not be installed"
 }
 
 libraries() {
@@ -169,13 +172,14 @@ main() {
     case $family in
         alpine) stop "it needs glibc, which Alpine does not have" ;;
         nixos) stop "NixOS keeps libraries elsewhere. Run this inside steam-run: steam-run sh get.sh" ;;
-        arch) [ -n "$quiet" ] || [ -n "${PREFIX:-}" ] || arch ;;
+        arch) if [ -z "$quiet" ] && [ -z "${PREFIX:-}" ] && [ -t 1 ] && [ "$(id -u)" != 0 ] && has makepkg; then prefix=/usr app=/usr/lib/blud; fi ;;
     esac
+    [ "$prefix" != /usr ] || [ "$family" = arch ] || stop "update it the way it was installed"
 
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     trap 'exit 1' INT TERM
-    if [ -z "$quiet" ] && [ "$here" != "$app" ] && [ -x "$here/blud" ] && [ -e "$here/blud.desktop" ]; then
+    if [ -z "$quiet" ] && [ "$prefix" != /usr ] && [ "$here" != "$app" ] && [ -x "$here/blud" ] && [ -e "$here/blud.desktop" ]; then
         place "$here"
         welcome "$version" ""
         return
@@ -193,6 +197,7 @@ main() {
     [ -n "$quiet" ] || say "fetching blud $version"
     get "$files/$name" "$work/$name" || stop "the download broke off, try again"
     [ "$(sha256sum "$work/$name" | cut -d' ' -f1)" = "$total" ] || stop "the download is damaged, nothing was changed"
+    if [ "$prefix" = /usr ]; then arch; return; fi
     mkdir "$work/new"
     tar -xzf "$work/$name" -C "$work/new" --strip-components=1
 
