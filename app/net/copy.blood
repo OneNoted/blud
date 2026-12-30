@@ -5,8 +5,8 @@ const PATIENCE: i64 = 60_000
 const APART: i64 = 3_000
 const KEPT: i64 = 5 * blud.clock.MINUTE
 
-@derive(Eq, Show)
-pub struct Question { pub far: str, pub tag: str, pub payload: str, pub again: str = "", pub pause: i64 = 0 }
+@derive(Show)
+pub struct Question { pub far: str, pub tag: str, pub payload: str, pub again: str = "", pub pause: i64 = 0, pub every: i64 = 0 }
 
 pub struct Copy {
     pub of: Question
@@ -19,9 +19,10 @@ pub struct Copy {
     seen: i64 = 0
     stale: bool = true
     owed: bool = false
+    new: bool = false
 }
 
-pub struct Copies { all: Vec<Copy> = [], pub rev: u64 = 0 }
+pub struct Copies { all: Vec<Copy> = [], news: Vec<str> = [] }
 
 pub fn ask(far: str, call: blud.commands.Call, again: str = "", pause: i64 = 0) -> Question { Question { far: far.clone(), tag: call.tag.clone(), payload: call.payload.clone(), again: again.clone(), pause } }
 
@@ -29,13 +30,19 @@ priv fn Question.call(q: Question, owed: bool) -> blud.commands.Call {
     blud.commands.Call { tag: q.tag.clone(), payload: if !owed || q.again == "" { q.payload.clone() } else if q.payload == "{}" { "{${q.again}}" } else { "{${q.again},${q.payload[1..]}" } }
 }
 
-priv fn Copies.spot(k: Copies, q: Question) -> Option<u64> { k.all.find_index { c => c.of == q } }
+priv fn Copies.spot(k: Copies, q: Question) -> Option<u64> { k.all.find_index { c => c.of.far == q.far && c.of.tag == q.tag && c.of.payload == q.payload } }
 
 pub fn body(s: blud.State, q: Question) -> str { if s.copies.spot(q) is .Some(i) { s.copies.all[i].body.clone() } else { "" } }
 
 pub fn known(s: blud.State, q: Question) -> bool { s.copies.spot(q) is .Some(i) && s.copies.all[i].got > 0 }
 
 pub fn fault(s: blud.State, q: Question) -> Option<blud.Fault> { s.copies.all[s.copies.spot(q)?].fault.clone() }
+
+pub fn take(mut s: blud.State, q: Question) -> Option<str> {
+    let i = s.copies.spot(q)?
+    if !std.mem.replace(mut s.copies.all[i].new, false) { return .None }
+    .Some(s.copies.all[i].body.clone())
+}
 
 pub fn reads(s: blud.State, q: Question) -> bool {
     let i = s.copies.spot(q) ?? return s.up(q.far)
@@ -44,21 +51,25 @@ pub fn reads(s: blud.State, q: Question) -> bool {
 
 priv fn wanted(s: blud.State) -> Vec<Question> {
     let out = blud.issues.wants(s)
-    out.append_move(blud.hunt.wants(s))
+    for one in [blud.hunt.wants(s), blud.machines.wants(s), blud.lanes.wants(s), blud.menu.wants(s)] { out.append_cloned(one) }
     out
 }
 
 priv fn mind(mut s: blud.State) {
-    blud.issues.mind(mut s)
-    blud.hunt.mind(mut s)
+    if s.copies.news.is_empty() { return }
+    let news = std.mem.take(mut s.copies.news)
+    if news.any({ t => t.starts_with("issue") }) { blud.issues.mind(mut s) }
+    if news.contains("orchestration.searchThreads") { blud.hunt.mind(mut s) }
+    if news.contains("server.getHostResources") { blud.machines.mind(mut s) }
+    if news.contains("orchestration.getThreadFamily") { blud.lanes.mind(mut s) }
+    if news.contains("orchestration.getArchivedShellSnapshot") || news.contains("orchestration.getOlderSettledThreads") { blud.menu.mind(mut s) }
 }
 
 pub fn tend(mut s: blud.State) {
-    let was = s.copies.rev
     for q in wanted(s) { look(mut s, q) }
     let now = s.now
     s.copies.all.retain { c => now - c.seen < KEPT }
-    if s.copies.rev != was { mind(mut s) }
+    mind(mut s)
 }
 
 priv fn look(mut s: blud.State, q: Question) {
@@ -68,7 +79,8 @@ priv fn look(mut s: blud.State, q: Question) {
     }
     let now = s.now
     let c = s.copies.all[i]
-    if now - c.seen > APART && (c.fault is .Some(_) || c.got > 0 && now - c.got > STALE) { s.copies.all[i].stale = true }
+    if now - c.seen > APART && (c.fault is .Some(_) || c.got > 0 && now - c.got > STALE) || q.every > 0 && c.sent > 0 && now - c.sent >= q.every { s.copies.all[i].stale = true }
+    s.copies.all[i].of = q.clone()
     if c.ticket != 0 && now - c.sent > PATIENCE { fails(mut s, i, blud.Fault { fate: .Unknown, tag: "timeout", why: "T3 Code did not answer in time." }) }
     s.copies.all[i].seen = now
     if !s.copies.all[i].stale || s.copies.all[i].ticket != 0 || !s.up(q.far) || now - s.copies.all[i].born < q.pause { return }
@@ -82,7 +94,7 @@ priv fn look(mut s: blud.State, q: Question) {
 priv fn fails(mut s: blud.State, i: u64, why: blud.Fault) {
     s.copies.all[i].ticket = 0
     s.copies.all[i].fault = .Some(why.clone())
-    s.copies.rev += 1
+    s.copies.news.push(s.copies.all[i].of.tag.clone())
 }
 
 pub fn heard(mut s: blud.State, ticket: u64, said: blud.Reply) {
@@ -91,7 +103,8 @@ pub fn heard(mut s: blud.State, ticket: u64, said: blud.Reply) {
         .Ok(body) => {
             if s.copies.all[i].body != body || s.copies.all[i].got == 0 || s.copies.all[i].fault is .Some(_) {
                 s.copies.all[i].body = body.clone()
-                s.copies.rev += 1
+                s.copies.all[i].new = true
+                s.copies.news.push(s.copies.all[i].of.tag.clone())
             }
             s.copies.all[i].fault = .None
             s.copies.all[i].got = s.now
@@ -99,7 +112,6 @@ pub fn heard(mut s: blud.State, ticket: u64, said: blud.Reply) {
         }
         .Err(e) => if s.up(s.copies.all[i].of.far) { fails(mut s, i, e) } else { s.copies.all[i].ticket = 0; s.copies.all[i].stale = true }
     }
-    mind(mut s)
     tend(mut s)
 }
 
@@ -107,7 +119,7 @@ pub fn next(s: blud.State) -> i64 {
     let first: i64 = 0
     for c in s.copies.all {
         if s.now - c.seen > APART { continue }
-        let at = if c.ticket != 0 { c.sent + PATIENCE } else if c.stale && s.up(c.of.far) { c.born + c.of.pause } else { continue }
+        let at = if c.ticket != 0 { c.sent + PATIENCE } else if c.stale && s.up(c.of.far) { c.born + c.of.pause } else if c.of.every > 0 && s.up(c.of.far) { c.sent + c.of.every } else { continue }
         if first == 0 || at < first { first = std.num.max(at, 1) }
     }
     first
