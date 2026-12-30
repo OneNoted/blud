@@ -8,12 +8,12 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 
 ## What it feels like
 
-- **You know who needs you.** The list puts every request on top with a red drop, and you can approve or answer it right there. Below are results you haven't read, with their first sentence, and what is being worked on right now.
+- **You know who needs you.** The list puts every request on top, and you can approve or answer it right there. Below are results you haven't read, with their first sentence, and what is being worked on right now.
 - **You find it by typing.** `Ctrl K` opens the finder. Type `#` for projects or `>` for commands. Write a few letters, also with a typing slip, or combine filters: `project:web is:waiting`, `by:codex has:pr since:monday`. It suggests what may follow, `Tab` takes one, and a minus in front leaves something out. What you used lately comes first, branches, agents and messages are searched as well, and accents do not matter.
 - **You tell things apart before you read.** Each row shows its project's icon, the kind of agent, the branch, the pull request with its checks, and the lines changed. Your own messages stand on the right in the project's colour. Group the list by project, and give a project an icon that T3 Code shows as well.
-- **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first. Words you typed and didn't send are offered on your phone.
+- **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first.
 - **All your computers are in one list.** Connect another machine that runs T3 Code with a pairing link, or with one press when the two are already linked there. Its sessions stand beside your own and do everything yours do: start, answer, terminal, files, changes, pictures. Put them side by side or on the same canvas. When a machine is off, its panes say so and your messages wait for it.
-- **Work moves between them.** Link two computers and a session can go on on the other one, with its conversation and the code you haven't pushed or committed. Your phone then offers the new computer as well. A page on the other machine's localhost opens in your own browser, and its files open in your own editor and are saved back.
+- **Work moves between them.** Link two computers and a session can go on on the other one, with its conversation and the code you haven't pushed or committed. Your phone then offers the new computer as well. A page on the other machine's localhost opens in your own browser, and its files open in blud.
 - **You can follow the work.** A light shows what the agent does right now, in words: thinking, running a command, paused, waiting for a limit to end. Its thinking can be read in full, and nothing jumps while you read further up. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
 - **A session keeps everything in its own pane.** Its conversation, terminal, files, changes, agents and pull request are tabs in it, and a picture grows out of its message over the view. Nothing you open moves or covers the session next to it.
 - **A new session is ready before you are.** `Ctrl N` opens it where every session is, with the same reply box: write and press Enter. Above it are your projects. Type to find one, or type a new name and Enter creates it, with its folder and git. A path opens a folder, an address clones it. New projects go into T3 Code's projects folder, or any other you choose there.
@@ -128,7 +128,7 @@ dist/blud
 <details>
 <summary>Try the Android app</summary>
 
-The [Android app](android) has the same inbox, approvals, agents, changes and pictures in one hand. On an unfolded phone the conversation has one half and everything else the other, and a half-closed one can stand on the table. It needs Android 9 and an arm64 phone.
+The [Android app](android) has the same inbox, approvals, agents, changes and pictures in one hand. On an unfolded phone the conversation has one half and everything else the other, and a half-closed one can stand on the table. It needs Android 9 and an arm64 phone with Vulkan 1.1.
 
 Download the `.apk` from the [latest release](https://github.com/OneNoted/blud/releases/latest), open it and allow your browser to install apps. Later versions come through the app itself. Choose "connect a phone" in blud's search (`Ctrl K`) and scan the code it shows. The code on T3 Code's own sharing page works too. It connects at home, over Tailscale or with T3 Connect, and several computers share one list.
 
