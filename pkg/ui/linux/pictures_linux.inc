@@ -184,17 +184,6 @@ static bool overlaps(blood_f32x4 a, blood_f32x4 b) {
     return a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1];
 }
 
-static void batch_images(ImageInst *all, uint32_t first, uint32_t end) {
-    for (uint32_t i = first + 1; i < end; i++) {
-        ImageInst m = all[i];
-        uint32_t j = i;
-        while (j > first && all[j-1].image != m.image && !overlaps(all[j-1].rect, m.rect)) j--;
-        if (j == i || j == first || all[j-1].image != m.image) continue;
-        memmove(&all[j+1], &all[j], (i - j) * sizeof(m));
-        all[j] = m;
-    }
-}
-
 uint32_t ui_gpu_layer(
     UiGpu *g, uint32_t id, const QuadInst *quads, uint32_t quad_count,
     const TextRun *runs, uint32_t run_count, const uint8_t *bytes, uint64_t byte_len,
@@ -242,7 +231,6 @@ uint32_t ui_gpu_layer(
     for (uint32_t band = ui_band_mask_next(mask, 0); band <= UI_MAX_DRAW_BAND; band = ui_band_mask_next(mask, band + 1)) {
         uint32_t qe = ui_quad_band_end(q, qi, p->quads, band);
         uint32_t ie = ui_image_band_end(l->image, ii, l->images, band);
-        batch_images(l->image, ii, ie);
         l->order[l->bands++] = (LayerBand){ band, qe - qi, ie - ii, 0 };
         qi = qe;
         ii = ie;
@@ -379,7 +367,6 @@ static void pictures_done(UiGpu *g, WGPURenderPassEncoder rp, PictureState *st) 
     picture_cut(g, rp, st, 0, 0, g->px_w, g->px_h);
 }
 
-static uint32_t image_index(uint32_t id);
 static void draw(WGPURenderPassEncoder rp, WGPURenderPipeline pso, uint32_t first, uint32_t count);
 
 static void draw_kept_layer(UiGpu *g, WGPURenderPassEncoder rp, const Layer *l) {
@@ -390,16 +377,7 @@ static void draw_kept_layer(UiGpu *g, WGPURenderPassEncoder rp, const Layer *l) 
         q += b->quads;
         if (b->images) wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
         uint32_t end = m + b->images;
-        while (m < end) {
-            uint32_t img = l->image[m].image;
-            uint32_t slot = image_index(img), j = m + 1;
-            while (j < end && l->image[j].image == img) j++;
-            if (slot < MAX_IMAGES && g->images[slot].group) {
-                wgpuRenderPassEncoderSetBindGroup(rp, 1, g->images[slot].group, 0, NULL);
-                wgpuRenderPassEncoderDraw(rp, 6, j - m, 0, m);
-            }
-            m = j;
-        }
+        while (m < end) m = draw_image_group(g, rp, l->image, m, end);
         draw(rp, g->glyph_pso, t, b->glyphs);
         t += b->glyphs;
     }
