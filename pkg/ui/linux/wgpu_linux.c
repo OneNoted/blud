@@ -84,6 +84,12 @@ typedef struct {
     uint32_t    scratch_cap;
 } Pictures;
 
+typedef struct {
+    uint32_t quads, images, glyphs, last;
+    uint32_t mask[UI_BAND_MASK_WORDS], glyph_mask[UI_BAND_MASK_WORDS];
+    uint32_t first[UI_MAX_DRAW_BAND + 1u], count[UI_MAX_DRAW_BAND + 1u];
+} DrawLayer;
+
 struct UiGpu {
     Pictures            pics;
     WGPUInstance        instance;
@@ -138,8 +144,9 @@ struct UiGpu {
     uint32_t            prev_clip_count;
     ImageInst          *imgs;
     uint64_t            text_key, quads_key, images_key;
-    uint32_t            text_clips, text_glyphs[2];
-    uint32_t            bands[4][UI_MAX_DRAW_BAND + 1u];
+    uint32_t            text_clips;
+    DrawLayer           base, overlay;
+    uint64_t            polled_ns;
 };
 
 static uint64_t mix_bytes(uint64_t key, const void *items, size_t size) {
@@ -237,8 +244,11 @@ static void on_device(WGPURequestDeviceStatus st, WGPUDevice d, WGPUStringView m
     device_wait_release(w);
 }
 
+static bool msg_is_device_lost(WGPUStringView msg);
+
 static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView msg, void *u1, void *u2) {
-    (void)d; (void)u1; (void)u2;
+    (void)d; (void)u2;
+    if (msg_is_device_lost(msg)) on_device_lost(d, WGPUDeviceLostReason_Unknown, msg, u1, NULL);
     fprintf(stderr, "ui wgpu error (%d): %.*s\n", (int)type, (int)msg.length, msg.data ? msg.data : "");
 }
 
@@ -756,6 +766,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     ddesc.deviceLostCallbackInfo.callback = on_device_lost;
     ddesc.deviceLostCallbackInfo.userdata1 = g->device_lost;
     ddesc.uncapturedErrorCallbackInfo.callback = on_error;
+    ddesc.uncapturedErrorCallbackInfo.userdata1 = g->device_lost;
     WGPURequestDeviceCallbackInfo dci = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     dci.mode = WGPUCallbackMode_AllowSpontaneous;
     dci.callback = on_device;
@@ -797,6 +808,7 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
     float next_sc = (isfinite(scale) && scale >= 0.25f) ? scale : g->scale;
     bool target_ready = g->headless ? (g->target_view != NULL) : g->surface_ok;
     if (next_w == g->width_pt && next_h == g->height_pt && next_sc == g->scale && target_ready) return;
+    g->pics.moves = false;
     g->width_pt = next_w;
     g->height_pt = next_h;
     if (next_sc != g->scale) {
@@ -968,24 +980,16 @@ static uint32_t shape_layer_glyphs(
     return total;
 }
 
-static void draw_layer(
-    UiGpu *g, WGPURenderPassEncoder rp,
-    uint32_t q_start, uint32_t q_count,
-    uint32_t i_start, uint32_t i_count,
-    uint32_t g_start, uint32_t g_count,
-    uint32_t max_band, const uint32_t mask[UI_BAND_MASK_WORDS],
-    const uint32_t g_mask[UI_BAND_MASK_WORDS],
-    const uint32_t *g_first, const uint32_t *g_count_by_band
-) {
-    if (max_band == 0u) {
-        draw(rp, g->quad_pso, q_start, q_count);
-        draw_images(g, rp, i_start, i_count);
-        draw(rp, g->glyph_pso, g_start, g_count);
+static void draw_layer(UiGpu *g, WGPURenderPassEncoder rp, const DrawLayer *layer, uint32_t q_start, uint32_t i_start, uint32_t g_start) {
+    if (layer->last == 0u) {
+        draw(rp, g->quad_pso, q_start, layer->quads);
+        draw_images(g, rp, i_start, layer->images);
+        draw(rp, g->glyph_pso, g_start, layer->glyphs);
         return;
     }
-    uint32_t qi = q_start, qe = q_start + q_count;
-    uint32_t ii = i_start, ie = i_start + i_count;
-    for (uint32_t b = ui_band_mask_next(mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(mask, b + 1u)) {
+    uint32_t qi = q_start, qe = q_start + layer->quads;
+    uint32_t ii = i_start, ie = i_start + layer->images;
+    for (uint32_t b = ui_band_mask_next(layer->mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(layer->mask, b + 1u)) {
         if (qi < qe) {
             uint32_t q_end = ui_quad_band_end(g->quads, qi, qe, b);
             draw(rp, g->quad_pso, qi, q_end - qi);
@@ -996,7 +1000,7 @@ static void draw_layer(
             draw_images(g, rp, ii, i_end - ii);
             ii = i_end;
         }
-        if (ui_band_mask_has(g_mask, b)) draw(rp, g->glyph_pso, g_first[b], g_count_by_band[b]);
+        if (ui_band_mask_has(layer->glyph_mask, b)) draw(rp, g->glyph_pso, layer->first[b], layer->count[b]);
     }
 }
 
@@ -1024,15 +1028,7 @@ static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
             vd.dimension = WGPUTextureViewDimension_2D;
             vd.mipLevelCount = 1;
             vd.arrayLayerCount = 1;
-            bool failed = false;
-            push_scopes(g);
-            WGPUTextureView view = wgpuTextureCreateView(st.texture, &vd);
-            pop_scopes(g, &failed);
-            if (failed || !view) {
-                if (view) wgpuTextureViewRelease(view);
-                return NULL;
-            }
-            return view;
+            return wgpuTextureCreateView(st.texture, &vd);
         }
         release_unpresented_frame(g, NULL, st.texture);
         if (is_device_lost(g)) return NULL;
@@ -1052,152 +1048,24 @@ static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
     return us > 0uLL ? us : 1uLL;
 }
 
-uint64_t ui_gpu_render_scene(
-    UiGpu *g, uint64_t frame_ns,
-    const QuadInst *quads, uint32_t quad_count,
-    const TextRun *runs, uint32_t run_count,
-    const uint8_t *text_bytes, uint64_t text_len,
-    const ImageInst *images, uint32_t image_count,
-    const ClipRect *clips, uint32_t clip_count
-) {
-    if (!g) return 0;
-    if (!g->device || is_device_lost(g) || !configure_targets(g)) return 0;
-    reserve_frame(g, quads ? quad_count : 0u);
-    if (is_device_lost(g)) return 0;
-    bool fresh = ui_text_begin_frame(g->text);
+static float frame_clock(uint64_t ns) { return (float)(ns % 6000000000ull) * 1e-9f; }
 
-    uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
-    uint32_t ov_mask[UI_BAND_MASK_WORDS] = { 0 };
-    uint32_t base_max_band = 0u, ov_max_band = 0u;
-    uint32_t prim_base_mask[UI_BAND_MASK_WORDS], prim_ov_mask[UI_BAND_MASK_WORDS];
-
-    uint32_t fb_cn = clips ? (clip_count < MAX_CLIPS ? clip_count : MAX_CLIPS) : 0u;
-    if (fb_cn > 0u) memcpy(g->clips, clips, (size_t)fb_cn * sizeof(ClipRect));
-
-    uint32_t base_q = 0u, ov_q = 0u;
-    ui_partition_quads_banded(quads, quad_count, fb_cn, g->quads, g->quad_cap,
-        &base_q, &base_max_band, base_mask, &ov_q, &ov_max_band, ov_mask);
-    uint32_t qn = base_q + ov_q;
-
-    uint32_t base_i = 0u, ov_i = 0u, base_i_max = 0u, ov_i_max = 0u;
-    ui_partition_images_banded(images, image_count, fb_cn, g->imgs, MAX_IMAGE_INSTS,
-        &base_i, &base_i_max, prim_base_mask, &ov_i, &ov_i_max, prim_ov_mask);
-    uint32_t in_n = base_i + ov_i;
-    ui_band_mask_or(base_mask, prim_base_mask);
-    ui_band_mask_or(ov_mask, prim_ov_mask);
-    if (base_i_max > base_max_band) base_max_band = base_i_max;
-    if (ov_i_max > ov_max_band) ov_max_band = ov_i_max;
-
-    uint32_t base_g_mask[UI_BAND_MASK_WORDS] = { 0 };
-    uint32_t ov_g_mask[UI_BAND_MASK_WORDS] = { 0 };
-    if (runs && run_count > 0u && text_bytes) {
-        for (uint32_t i = 0u; i < run_count; i++) {
-            bool over = (runs[i].align & UI_RUN_OVERLAY) != 0u;
-            uint32_t b = ui_run_band(&runs[i]);
-            uint32_t *most = over ? &ov_max_band : &base_max_band;
-            ui_band_mask_set(over ? ov_g_mask : base_g_mask, b);
-            if (b > *most) *most = b;
-        }
-        ui_band_mask_or(base_mask, base_g_mask);
-        ui_band_mask_or(ov_mask, ov_g_mask);
-    }
-
-    uint32_t *base_g_first = g->bands[0], *base_g_count = g->bands[1];
-    uint32_t *ov_g_first = g->bands[2], *ov_g_count = g->bands[3];
-    uint32_t cn, base_g, ov_g;
-    uint32_t shape[5] = { run_count, fb_cn, base_max_band, ov_max_band, 1u };
-    uint64_t text_key = mix_bytes(1u, shape, sizeof(shape));
-    if (runs && text_bytes) {
-        text_key = mix_bytes(text_key, runs, (size_t)run_count * sizeof(TextRun));
-        text_key = mix_bytes(text_key, text_bytes, (size_t)text_len);
-    }
-    if (fb_cn) text_key = mix_bytes(text_key, clips, (size_t)fb_cn * sizeof(ClipRect));
-    bool same_text = !fresh && text_key == g->text_key;
-    g->text_key = 0u;
-    uint32_t gn;
-    for (;;) {
-        if (same_text) {
-            cn = g->text_clips;
-            base_g = g->text_glyphs[0];
-            ov_g = g->text_glyphs[1];
-        } else do {
-            cn = fb_cn;
-            base_g = shape_layer_glyphs(g->text, runs, run_count, text_bytes, text_len, false,
-                g->glyphs, 0u, g->clips, &cn, fb_cn, base_max_band, base_g_mask, base_g_first, base_g_count);
-            ov_g = shape_layer_glyphs(g->text, runs, run_count, text_bytes, text_len, true,
-                g->glyphs, base_g, g->clips, &cn, fb_cn, ov_max_band, ov_g_mask, ov_g_first, ov_g_count);
-        } while (!fresh && (fresh = ui_text_begin_frame(g->text)));
-        gn = base_g + ov_g;
-        g->text_clips = cn;
-        g->text_glyphs[0] = base_g;
-        g->text_glyphs[1] = ov_g;
-        prepare_pictures(g, in_n, (float)(frame_ns % 6000000000ull) * 1e-9f);
-        if (fresh || !ui_text_begin_frame(g->text)) break;
-        fresh = true;
-        same_text = false;
-    }
-    uint32_t upload_cn = cn;
-    if (cn < g->prev_clip_count) {
-        memset(g->clips + cn, 0, (size_t)(g->prev_clip_count - cn) * sizeof(ClipRect));
-        upload_cn = g->prev_clip_count;
-    }
-    uint64_t images_key = mix_bytes(1u, g->imgs, (size_t)in_n * sizeof(ImageInst));
-    uint64_t quads_key = mix_bytes(1u, g->quads, (size_t)qn * sizeof(QuadInst));
-    bool same_images = images_key == g->images_key, same_quads = quads_key == g->quads_key;
-    g->images_key = g->quads_key = 0u;
-
-    if (is_device_lost(g) || (!g->headless && probe_device_lost(g))) return 0;
-    uint64_t t0 = now_ns();
-
+static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads) {
     WGPUTexture frame_tex = NULL;
-    WGPUTextureView view = acquire(g, &frame_tex);
-    if (!view) {
-        release_unpresented_frame(g, NULL, frame_tex);
-        return 0;
-    }
-
     bool failed = false;
     push_scopes(g);
-    uint32_t dy0 = 0, dy1 = 0;
-    if (ui_text_take_dirty(g->text, &dy0, &dy1)) {
-        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-        dst.texture = g->atlas_tex;
-        dst.origin = (WGPUOrigin3D){ 0, dy0, 0 };
-        WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-        lay.bytesPerRow = UI_ATLAS_DIM;
-        lay.rowsPerImage = dy1 - dy0;
-        WGPUExtent3D ext = { UI_ATLAS_DIM, dy1 - dy0, 1 };
-        wgpuQueueWriteTexture(g->queue, &dst, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM, (size_t)(dy1 - dy0) * UI_ATLAS_DIM, &lay, &ext);
-    }
-    if (in_n && !same_images) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
-    if (gn && !same_text) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
-    if (upload_cn && !same_text) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
-    pop_scopes(g, &failed);
-    if (failed) {
-        release_unpresented_frame(g, view, frame_tex);
-        mark_device_lost(g);
-        return 0;
-    }
-    g->prev_clip_count = cn;
-    g->text_key = text_key;
-    g->images_key = images_key;
-
-    WGPUCommandEncoder enc = create_encoder_checked(g);
+    WGPUTextureView view = acquire(g, &frame_tex);
+    WGPUCommandEncoder enc = view && !is_device_lost(g) ? wgpuDeviceCreateCommandEncoder(g->device, NULL) : NULL;
     if (!enc) {
-        release_unpresented_frame(g, view, frame_tex);
-        return 0;
-    }
-    failed = false;
-    push_scopes(g);
-    bool have_quads = !qn || same_quads || upload_instances(g, enc, g->quad_buf, g->quads, (size_t)qn * sizeof(QuadInst), "quads");
-    if (!have_quads) base_q = ov_q = 0u;
-    if (is_device_lost(g)) {
-        wgpuCommandEncoderRelease(enc);
         pop_scopes(g, &failed);
         release_unpresented_frame(g, view, frame_tex);
+        if (view || failed) mark_device_lost(g);
+        else probe_device_lost(g);
         return 0;
     }
-
+    if (upload_quads && !upload_instances(g, enc, g->quad_buf, g->quads, (size_t)upload_quads * sizeof(QuadInst), "quads")) {
+        g->base.quads = g->overlay.quads = 0;
+    }
     bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
                        g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -1218,8 +1086,8 @@ uint64_t ui_gpu_render_scene(
     }
     uint32_t whole = 0;
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 1, &whole);
-    draw_layer(g, rp, 0u, base_q, 0u, base_i, 0u, base_g, base_max_band, base_mask, base_g_mask, base_g_first, base_g_count);
-    draw_layer(g, rp, base_q, ov_q, base_i, ov_i, base_g, ov_g, ov_max_band, ov_mask, ov_g_mask, ov_g_first, ov_g_count);
+    draw_layer(g, rp, &g->base, 0, 0, 0);
+    draw_layer(g, rp, &g->overlay, g->base.quads, g->base.images, g->base.glyphs);
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
     WGPUCommandBuffer cb = is_device_lost(g) ? NULL : wgpuCommandEncoderFinish(enc, NULL);
@@ -1232,7 +1100,6 @@ uint64_t ui_gpu_render_scene(
     }
     wgpuQueueSubmit(g->queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
-    if (have_quads) g->quads_key = quads_key;
     bool presented = true;
     if (!g->headless) {
         if (is_device_lost(g)) {
@@ -1251,8 +1118,137 @@ uint64_t ui_gpu_render_scene(
         }
     }
     uint64_t t1 = now_ns();
-    if (!is_device_lost(g)) wgpuDevicePoll(g->device, g->headless, NULL);
-    return present_elapsed_us(presented, t0, t1);
+    if (!is_device_lost(g) && (g->headless || t1 - g->polled_ns >= 250000000ull)) {
+        wgpuDevicePoll(g->device, g->headless, NULL);
+        g->polled_ns = t1;
+    }
+    return present_elapsed_us(presented && !is_device_lost(g), t0, t1);
+}
+
+bool ui_gpu_moves(const UiGpu *g) { return g && g->pics.moves && !g->headless; }
+
+bool ui_gpu_repeat(UiGpu *g, uint64_t frame_ns) {
+    if (!ui_gpu_moves(g) || is_device_lost(g) || !configure_targets(g)) return false;
+    float clock = frame_clock(frame_ns);
+    wgpuQueueWriteBuffer(g->queue, g->uni_buf, offsetof(FrameUniforms, clock), &clock, sizeof(clock));
+    return submit_frame(g, now_ns(), 0) != 0;
+}
+
+uint64_t ui_gpu_render_scene(
+    UiGpu *g, uint64_t frame_ns,
+    const QuadInst *quads, uint32_t quad_count,
+    const TextRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    const ImageInst *images, uint32_t image_count,
+    const ClipRect *clips, uint32_t clip_count
+) {
+    if (!g) return 0;
+    if (!g->device || is_device_lost(g) || !configure_targets(g)) return 0;
+    reserve_frame(g, quads ? quad_count : 0u);
+    if (is_device_lost(g)) return 0;
+    bool fresh = ui_text_begin_frame(g->text);
+
+    DrawLayer *base = &g->base, *over = &g->overlay;
+    memset(base->glyph_mask, 0, sizeof(base->glyph_mask));
+    memset(over->glyph_mask, 0, sizeof(over->glyph_mask));
+    uint32_t prim_base_mask[UI_BAND_MASK_WORDS], prim_ov_mask[UI_BAND_MASK_WORDS];
+
+    uint32_t fb_cn = clips ? (clip_count < MAX_CLIPS ? clip_count : MAX_CLIPS) : 0u;
+    if (fb_cn > 0u) memcpy(g->clips, clips, (size_t)fb_cn * sizeof(ClipRect));
+
+    ui_partition_quads_banded(quads, quad_count, fb_cn, g->quads, g->quad_cap,
+        &base->quads, &base->last, base->mask, &over->quads, &over->last, over->mask);
+    uint32_t qn = base->quads + over->quads;
+
+    uint32_t base_i_max = 0u, ov_i_max = 0u;
+    ui_partition_images_banded(images, image_count, fb_cn, g->imgs, MAX_IMAGE_INSTS,
+        &base->images, &base_i_max, prim_base_mask, &over->images, &ov_i_max, prim_ov_mask);
+    uint32_t in_n = base->images + over->images;
+    ui_band_mask_or(base->mask, prim_base_mask);
+    ui_band_mask_or(over->mask, prim_ov_mask);
+    if (base_i_max > base->last) base->last = base_i_max;
+    if (ov_i_max > over->last) over->last = ov_i_max;
+
+    if (runs && run_count > 0u && text_bytes) {
+        for (uint32_t i = 0u; i < run_count; i++) {
+            DrawLayer *layer = (runs[i].align & UI_RUN_OVERLAY) ? over : base;
+            uint32_t b = ui_run_band(&runs[i]);
+            ui_band_mask_set(layer->glyph_mask, b);
+            if (b > layer->last) layer->last = b;
+        }
+        ui_band_mask_or(base->mask, base->glyph_mask);
+        ui_band_mask_or(over->mask, over->glyph_mask);
+    }
+
+    uint32_t cn;
+    uint32_t shape[5] = { run_count, fb_cn, base->last, over->last, 1u };
+    uint64_t text_key = mix_bytes(1u, shape, sizeof(shape));
+    if (runs && text_bytes) {
+        text_key = mix_bytes(text_key, runs, (size_t)run_count * sizeof(TextRun));
+        text_key = mix_bytes(text_key, text_bytes, (size_t)text_len);
+    }
+    if (fb_cn) text_key = mix_bytes(text_key, clips, (size_t)fb_cn * sizeof(ClipRect));
+    bool same_text = !fresh && text_key == g->text_key;
+    g->text_key = 0u;
+    uint32_t gn;
+    for (;;) {
+        if (same_text) {
+            cn = g->text_clips;
+        } else do {
+            cn = fb_cn;
+            base->glyphs = shape_layer_glyphs(g->text, runs, run_count, text_bytes, text_len, false,
+                g->glyphs, 0u, g->clips, &cn, fb_cn, base->last, base->glyph_mask, base->first, base->count);
+            over->glyphs = shape_layer_glyphs(g->text, runs, run_count, text_bytes, text_len, true,
+                g->glyphs, base->glyphs, g->clips, &cn, fb_cn, over->last, over->glyph_mask, over->first, over->count);
+        } while (!fresh && (fresh = ui_text_begin_frame(g->text)));
+        gn = base->glyphs + over->glyphs;
+        g->text_clips = cn;
+        prepare_pictures(g, in_n, frame_clock(frame_ns));
+        if (fresh || !ui_text_begin_frame(g->text)) break;
+        fresh = true;
+        same_text = false;
+    }
+    uint32_t upload_cn = cn;
+    if (cn < g->prev_clip_count) {
+        memset(g->clips + cn, 0, (size_t)(g->prev_clip_count - cn) * sizeof(ClipRect));
+        upload_cn = g->prev_clip_count;
+    }
+    uint64_t images_key = mix_bytes(1u, g->imgs, (size_t)in_n * sizeof(ImageInst));
+    uint64_t quads_key = mix_bytes(1u, g->quads, (size_t)qn * sizeof(QuadInst));
+    bool same_images = images_key == g->images_key, same_quads = quads_key == g->quads_key;
+    g->images_key = g->quads_key = 0u;
+
+    if (is_device_lost(g)) return 0;
+    uint64_t t0 = now_ns();
+    bool failed = false;
+    push_scopes(g);
+    uint32_t dy0 = 0, dy1 = 0;
+    if (ui_text_take_dirty(g->text, &dy0, &dy1)) {
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = g->atlas_tex;
+        dst.origin = (WGPUOrigin3D){ 0, dy0, 0 };
+        WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        lay.bytesPerRow = UI_ATLAS_DIM;
+        lay.rowsPerImage = dy1 - dy0;
+        WGPUExtent3D ext = { UI_ATLAS_DIM, dy1 - dy0, 1 };
+        wgpuQueueWriteTexture(g->queue, &dst, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM, (size_t)(dy1 - dy0) * UI_ATLAS_DIM, &lay, &ext);
+    }
+    if (in_n && !same_images) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
+    if (gn && !same_text) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
+    if (upload_cn && !same_text) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
+    pop_scopes(g, &failed);
+    if (failed) {
+        mark_device_lost(g);
+        return 0;
+    }
+    uint64_t us = submit_frame(g, t0, same_quads ? 0u : qn);
+    if (us) {
+        g->prev_clip_count = cn;
+        g->text_key = text_key;
+        g->images_key = images_key;
+        if (base->quads + over->quads == qn) g->quads_key = quads_key;
+    }
+    return us;
 }
 
 static uint32_t crc32_of(uint32_t crc, const uint8_t *p, size_t n) {

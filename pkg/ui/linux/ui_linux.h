@@ -101,6 +101,8 @@ typedef struct UiGpu UiGpu;
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 uint32_t ui_gpu_max_dim(const UiGpu *g);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
+bool     ui_gpu_moves(const UiGpu *g);
+bool     ui_gpu_repeat(UiGpu *g, uint64_t frame_ns);
 uint64_t ui_gpu_render_scene(
     UiGpu *g, uint64_t frame_ns,
     const QuadInst *quads, uint32_t quad_count,
