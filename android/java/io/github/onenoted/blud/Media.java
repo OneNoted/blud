@@ -221,9 +221,10 @@ final class Media {
         }
         hands.execute(() -> {
             try {
-                String name = name(on, from), kind = String.valueOf(on.getContentResolver().getType(from));
+                String name = name(on, from), kind = on.getContentResolver().getType(from);
+                if (kind == null) kind = "application/octet-stream";
                 File to = shot(on, id);
-                if (kind.startsWith("image/")) {
+                if (kind.startsWith("image/") && !kind.startsWith("image/svg")) {
                     if (KEPT.contains(kind)) copy(on, from, to);
                     if (!KEPT.contains(kind) || !fine(to, kind)) {
                         kind = shrink(on, from, to);

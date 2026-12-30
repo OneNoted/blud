@@ -12,7 +12,6 @@ const DEAD_AFTER: u64 = 15 * SECOND
 const OPEN_WITHIN: u64 = 15 * SECOND
 const SYNC_WITHIN: u64 = 75 * SECOND
 const ANSWER_WITHIN: u64 = 60 * SECOND
-const LOAD_WITHIN: u64 = 20 * SECOND
 const STEADY_AFTER: u64 = 30 * SECOND
 const TRIES: u64 = 5
 const RESENDS: u64 = 5
@@ -34,14 +33,12 @@ pub struct Barred { pub why: str }
 priv struct Watched {
     id: str
     request: u64 = 0
-    cursor: u64 = 0
-    strikes: u64 = 0
+    follow: line.follow.Follow = line.follow.Follow.from(0)
     restarts: u64 = 0
     resting: bool = false
     early: u64 = 0
     glimpsed: bool = false
-    since: u64 = 0
-    waits: u64 = 0
+    again: i64 = 0
 }
 
 priv struct Kept {
@@ -148,16 +145,19 @@ priv fn Talk.renew_shell(mut t: Talk) {
 
 priv fn Talk.ask_config(mut t: Talk) { t.config = t.request(CONFIG, "{\"omitKeybindings\":true,\"workspaceSnapshotsOnDemand\":true,\"usageLimitSources\":true}") }
 
+priv fn Talk.now(t: Talk) -> i64 { (t.clock / 1_000_000).to_i64() }
+
 priv fn Talk.ask_thread(mut t: Talk, i: u64) {
-    t.watched[i].since = 0
+    t.watched[i].again = 0
+    t.watched[i].follow.asked(t.now())
     let w = t.watched[i].clone()
-    if t.slow && w.cursor == 0 && !w.glimpsed {
+    if t.slow && w.follow.cursor == 0 && !w.glimpsed {
         t.watched[i].glimpsed = true
         let early = t.request(line.GLIMPSE, line.glimpse_of(w.id))
         t.watched[i].early = early
         return
     }
-    let from = if w.cursor > 0 { ",\"afterSequence\":${w.cursor}" } else { "" }
+    let from = if w.follow.cursor > 0 { ",\"afterSequence\":${w.follow.cursor}" } else { "" }
     let deltas = if w.restarts < 2 { ",\"acceptTextDeltas\":true" } else { "" }
     let payload = "{\"threadId\":${blud.live.quote(w.id)},\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true,\"acceptDeferredWork\":true,\"acceptCompactTurnItems\":true$deltas$from}"
     let request = t.request(THREAD, payload)
@@ -240,7 +240,6 @@ pub fn Talk.opened(mut t: Talk) {
     t.ask_config()
     t.ask_shell()
     for i in 0..t.watched.len() {
-        t.watched[i].strikes = 0
         if !t.watched[i].resting { t.ask_thread(i) }
     }
     for i in 0..t.kept.len() {
@@ -276,7 +275,11 @@ pub fn Talk.closed(mut t: Talk, now: u64 = 0) {
     for text in mut t.out { text.zeroize() }
     t.out.clear()
     t.parts.clear()
-    for w in mut t.watched { w.request = 0 }
+    for w in mut t.watched {
+        w.request = 0
+        w.again = 0
+        w.follow.rests()
+    }
     for k in mut t.kept {
         k.request = 0
         k.pause = 0
@@ -298,12 +301,12 @@ pub fn Talk.closed(mut t: Talk, now: u64 = 0) {
 }
 
 pub fn Talk.order(mut t: Talk, move order: blud.link.Order, now: u64) {
+    t.clock = std.num.max(t.clock, now)
     match move order {
         .Watch(id) => {
             if t.find(id) is .Some(i) {
                 t.interrupt(t.watched[i].request)
-                t.watched[i].cursor = 0
-                t.watched[i].strikes = 0
+                t.watched[i].follow = line.follow.Follow.from(0)
                 t.watched[i].restarts += 1
                 t.watched[i].resting = false
                 if t.open { t.ask_thread(i) }
@@ -327,7 +330,6 @@ pub fn Talk.order(mut t: Talk, move order: blud.link.Order, now: u64) {
             } else {
                 let request = t.request(tag, payload)
                 if lasts(tag, payload) { t.lasting.push(Sending { ticket, tag: tag.clone(), payload: payload.clone(), request }) }
-                t.clock = std.num.max(t.clock, now)
                 t.asked.push(Asked { request, ticket, project: tag is "projects.mutate" | "projects.createNew" | "projectClone.start" | "projectClone.retry" | "projectClone.cancel", until: now + ANSWER_WITHIN })
             }
             payload.zeroize()
@@ -350,12 +352,12 @@ pub fn Talk.order(mut t: Talk, move order: blud.link.Order, now: u64) {
             t.interrupt(t.watched[i].request)
             t.watched[i].request = 0
             t.watched[i].resting = true
+            t.watched[i].follow.rests()
         }
         .Wake(id) => {
             let .Some(i) = t.find(id) else { return t.order(.Watch(id), now) }
             if !t.watched[i].resting { return }
             t.watched[i].resting = false
-            t.watched[i].strikes = 0
             if t.open { t.ask_thread(i) }
         }
     }
@@ -384,13 +386,12 @@ pub fn Talk.expire(mut t: Talk, now: u64) {
         }
         if t.kept[i].again > 0 && t.kept[i].again <= now { t.ask_kept(i) }
     }
-    if t.slow || !t.parts.is_empty() { return }
     for i in 0..t.watched.len() {
         let w = t.watched[i].clone()
-        if w.cursor > 0 || w.resting || w.request == 0 { continue }
-        if w.since == 0 { t.watched[i].since = now }
-        if w.since == 0 || now < w.since + LOAD_WITHIN * (w.waits + 1) { continue }
-        t.watched[i].waits = std.num.min(w.waits + 1, 5)
+        if w.resting { continue }
+        if w.again > 0 && w.again <= t.now() { t.ask_thread(i) }
+        if t.slow || !t.parts.is_empty() || w.request == 0 || t.now() < w.follow.due() { continue }
+        let _ = t.watched[i].follow.missed()
         t.interrupt(w.request)
         t.ask_thread(i)
     }
@@ -610,6 +611,10 @@ priv fn Talk.shell_items(mut t: Talk, values: std.json.Cursor) fails { std.json.
         }
         t.cursor = at
         t.shell_strikes = 0
+        if kind == "thread.updated" || kind == "thread.patched" {
+            let id = if kind == "thread.patched" { item.str_or("threadId", "")? } else { item.field("thread")?.str_or("id", "")? }
+            if t.find(id) is .Some(i) { t.watched[i].follow.listed(at, t.now()) }
+        }
     }
     t.flush(mut b)
 }
@@ -619,15 +624,11 @@ priv fn Talk.thread_items(mut t: Talk, i: u64, values: std.json.Cursor) fails { 
     let each = values
     while each.next_elem()? is .Some(item) {
         let kind = item.str_or("kind", "")?
-        let whole_thread = kind == "snapshot"
-        let at = item.u64_or(if whole_thread { "snapshotSequence" } else { "sequence" }, 0)?
-        if !whole_thread && kind != "synchronized" {
-            if at <= t.watched[i].cursor { continue }
-            t.watched[i].strikes = 0
-        }
-        let event = if whole_thread { blud.thread.decode(item)? } else { blud.thread.decode(item) ?? { t.notes.push(.Odd("messages")); .None } }
+        let whole = kind == "snapshot"
+        if kind == "synchronized" { t.watched[i].follow.current() } else if !whole && !t.watched[i].follow.heard(item.u64_or("sequence", 0)?) { continue }
+        let event = if whole { blud.thread.decode(item)? } else { blud.thread.decode(item) ?? { t.notes.push(.Odd("messages")); .None } }
         if move event is .Some(e) && !(e is .Passed(_)) { items.push(move e) }
-        if at > 0 { t.watched[i].cursor = at }
+        if whole { t.watched[i].follow.whole(item.u64_or("snapshotSequence", 0)?) }
     }
     if items.len() > 0 { t.notes.push(.Thread { id: t.watched[i].id.clone(), items }) }
 }
@@ -692,10 +693,12 @@ priv fn Talk.exit(mut t: Talk, request: u64, exit: std.json.Cursor) fails { Brok
             t.ask_config()
         }
     } else if t.watched.find_index({ w => w.request == request }) is .Some(i) {
-        t.watched[i].strikes += 1
-        if barred || t.watched[i].strikes > 1 { return t.give_up(i, f.text) }
-        if f.tag == "Die" { t.watched[i].cursor = 0 }
-        t.ask_thread(i)
+        if f.tag == "Die" { t.watched[i].follow.cursor = 0 }
+        let rest = t.watched[i].follow.ended(true)
+        if barred || rest is .None { return t.give_up(i, f.text) }
+        t.watched[i].request = 0
+        t.watched[i].again = t.now() + (rest ?? 0)
+        if rest == .Some(0) { t.ask_thread(i) }
     } else if t.kept.find_index({ k => k.request == request }) is .Some(i) {
         t.kept_over(i, f, fine)
     }
@@ -858,6 +861,12 @@ priv fn next_beat(p: Pulse, t: Talk) -> u64 {
     if t.open && !t.synced { at = std.num.min(at, p.began + SYNC_WITHIN) }
     if t.asked.len() > 0 { at = std.num.min(at, t.asked[0].until) }
     for k in t.kept { if k.again > 0 { at = std.num.min(at, k.again) } }
+    if t.open {
+        for w in t.watched {
+            if w.again > 0 { at = std.num.min(at, w.again.to_u64() * 1_000_000) }
+            if !w.resting && w.follow.due() != line.NEVER { at = std.num.min(at, std.num.max(w.follow.due().to_u64() * 1_000_000, t.clock + SECOND)) }
+        }
+    }
     if t.quiet_until > 0 { at = std.num.min(at, t.quiet_until) }
     at
 }

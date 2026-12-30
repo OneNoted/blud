@@ -27,8 +27,7 @@ const QUIET_BURST: i64 = 30_000
 
 priv struct Watched {
     id: str
-    cursor: u64
-    strikes: u64 = 0
+    follow: line.follow.Follow
     restarts: u64 = 0
     glimpsed: bool = false
     again_at: i64 = 0
@@ -311,7 +310,7 @@ priv fn watch(mut l: Line, session: str, cursor: u64, late: bool) {
     let restarts = if l.watched.find_index({ w => w.id == session }) is .Some(i) { l.watched[i].restarts + 1 } else { 0 }
     l.watched.retain { w => w.id != session }
     for p in mut l.pipes { p.talk.stop(.Session(session.clone())) }
-    l.watched.push(Watched { id: session.clone(), cursor, restarts, glimpsed: restarts > 0 || cursor > 0 && !late })
+    l.watched.push(Watched { id: session.clone(), follow: line.follow.Follow.from(cursor), restarts, glimpsed: restarts > 0 || cursor > 0 && !late })
 }
 
 priv fn fetch(mut l: Line, move errand: Errand, mut out: Vec<Out>) {
@@ -370,6 +369,24 @@ priv fn ping(mut p: line.pipe.Pipe, now: i64) {
     p.pinged = now
 }
 
+priv fn chase_messages(mut l: Line, mut out: Vec<Out>) {
+    if l.pipes.any({ p => p.talk.gathers() }) { return }
+    for k in 0..l.watched.len() {
+        if l.now.mono < l.watched[k].follow.due() { continue }
+        let id = l.watched[k].id.clone()
+        if !l.pipes.any({ p => p.talk.asked(.Session(id.clone())) || p.talk.asked(.Glimpse(id.clone())) }) {
+            l.watched[k].follow.rests()
+            continue
+        }
+        out.push(.Note(.AskedAgain(l.watched[k].follow.missed())))
+        l.watched[k].glimpsed = true
+        for p in mut l.pipes {
+            p.talk.stop(.Session(id.clone()))
+            p.talk.stop(.Glimpse(id.clone()))
+        }
+    }
+}
+
 priv fn keep_time(mut l: Line, mut out: Vec<Out>) {
     let now = l.now.mono
     for n in [p.n for p in l.pipes] {
@@ -390,6 +407,7 @@ priv fn keep_time(mut l: Line, mut out: Vec<Out>) {
     l.questions.retain { q => now < q.until }
     drop_late_errands(mut l, mut out)
     chase_answers(mut l, mut out)
+    chase_messages(mut l, mut out)
     if now >= l.list_due { save_list(mut l, mut out) }
     if now >= thinks_again_at(l) {
         believe_again(mut l)
@@ -405,7 +423,10 @@ priv fn stop_unwanted(mut l: Line, i: u64) {
             .Hold(id) => l.holds.any({ h => h.id == id && (front || h.once) })
             _ => true
         }
-        if !kept { l.pipes[i].talk.stop(want) }
+        if !kept {
+            l.pipes[i].talk.stop(want)
+            if want is .Session(id) | .Glimpse(id) && l.watched.find_index({ w => w.id == id }) is .Some(k) { l.watched[k].follow.rests() }
+        }
     }
 }
 
@@ -433,15 +454,22 @@ priv fn move_to(mut l: Line, i: u64, want: line.talk.Want, tag: str, payload: st
 
 priv fn place_streams(mut l: Line) {
     if !(l.presence is .Front) { return }
-    for w in l.watched.clone() {
+    for k in 0..l.watched.len() {
+        let w = l.watched[k].clone()
         let want: line.talk.Want = .Session(w.id.clone())
         if l.now.mono < w.again_at { continue }
         if !w.glimpsed {
             let first: line.talk.Want = .Glimpse(w.id.clone())
-            if better_place(l, first) is .Some(i) { move_to(mut l, i, first, GLIMPSE, glimpse_of(w.id)) }
+            if better_place(l, first) is .Some(i) {
+                move_to(mut l, i, first, GLIMPSE, glimpse_of(w.id))
+                l.watched[k].follow.asked(l.now.mono)
+            }
             continue
         }
-        if better_place(l, want) is .Some(i) { move_to(mut l, i, want, "orchestration.subscribeThread", session_request(w)) }
+        if better_place(l, want) is .Some(i) {
+            move_to(mut l, i, want, "orchestration.subscribeThread", session_request(w))
+            l.watched[k].follow.asked(l.now.mono)
+        }
     }
     for n in 0..l.holds.len() {
         let want: line.talk.Want = .Hold(l.holds[n].id)
@@ -557,7 +585,10 @@ priv fn soonest(l: Line) -> i64 {
     }
     for q in l.questions { c.by(q.until) }
     if !l.pipes.any({ p => p.goal is .Fetch }) { for e in l.errands { c.by(e.until) } }
-    for w in l.watched { c.later(w.again_at) }
+    for w in l.watched {
+        c.later(w.again_at)
+        c.by(w.follow.due())
+    }
     for h in l.holds { c.later(h.again_at) }
     c.by(thinks_again_at(l))
     if !wanted(l) || l.network is .None { return c.at }
