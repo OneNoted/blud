@@ -62,30 +62,35 @@ missing() {
     [ -z "${WAYLAND_DISPLAY:-}" ] || has wl-paste || echo wl-paste
 }
 
+restore() {
+    if [ ! -e "$app" ] && [ -d "$app.old" ]; then mv "$app.old" "$app"; fi
+}
+
 place() {
     install -d "$prefix/lib" "$prefix/bin" "$prefix/share/applications" "$prefix/share/icons/hicolor/scalable/apps"
     exec 9< "$prefix/lib"
     flock -n 9 || stop "another installation is in progress"
-    rm -rf "$app.old"
-    trap 'rm -rf "$app.old" "$work"' EXIT
-    cp -R "$1" "$app.old"
-    libraries "$app.old"
-    lacks=$(missing "$app.old" | sed '/^wl-paste$/d')
+    restore
+    trap 'restore; rm -rf "$app.new" "$work"' EXIT
+    rm -rf "$app.new" "$app.old"
+    cp -R "$1" "$app.new"
+    libraries "$app.new"
+    lacks=$(missing "$app.new" | sed '/^wl-paste$/d')
     [ -z "$lacks" ] || stop "still missing: $lacks"
-    found=$("$app.old/blud" --version) || stop "the new program could not start"
+    found=$("$app.new/blud" --version) || stop "the new program could not start"
     version=${2:-${found#blud }}
     [ -n "$version" ] && [ "$found" = "blud $version" ] || stop "unexpected version: $found"
-    [ -s "$app.old/blud.desktop" ] && [ -s "$app.old/icon.svg" ] || stop "incomplete installation"
-    if [ -e "$app" ]; then
-        python3 - "$app" "$app.old" <<'PYTHON'
-import ctypes, os, sys
-libc = ctypes.CDLL(None, use_errno=True)
-if libc.renameat2(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2):
-    sys.exit("could not exchange installations: " + os.strerror(ctypes.get_errno()))
-PYTHON
+    [ -s "$app.new/blud.desktop" ] && [ -s "$app.new/icon.svg" ] || stop "incomplete installation"
+    if [ ! -e "$app" ]; then
+        mv "$app.new" "$app"
+    elif mv --help | grep -q -- --exchange; then
+        mv --exchange -T "$app.new" "$app"
+        mv "$app.new" "$app.old"
     else
-        mv "$app.old" "$app"
+        mv "$app" "$app.old"
+        mv "$app.new" "$app"
     fi
+    rm -rf "$app.old"
     ln -sfnT "$app/blud" "$prefix/bin/blud"
     cp "$app/icon.svg" "$prefix/share/icons/hicolor/scalable/apps/blud.svg"
     sed "s#^Exec=.*#Exec=\"$app/blud\"#" "$app/blud.desktop" > "$prefix/share/applications/blud.desktop"
@@ -167,7 +172,6 @@ main() {
         arch) [ -n "$quiet" ] || [ -n "${PREFIX:-}" ] || arch ;;
     esac
 
-    has python3 || stop "python3 is needed to install blud"
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     trap 'exit 1' INT TERM
@@ -178,19 +182,12 @@ main() {
     fi
 
     get "$files/latest.json" "$work/latest.json" || stop "github could not be reached"
-    release=$(python3 - "$work/latest.json" <<'PYTHON'
-import json, re, sys
-with open(sys.argv[1]) as f:
-    data = json.load(f)
-version, linux = data["version"], data["linux"]
-if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or linux["file"] != f"blud-{version}-linux-x86_64.tar.gz" or not re.fullmatch("[0-9a-f]{64}", linux["sha256"]):
-    sys.exit("invalid Linux release")
-print(version, linux["sha256"])
-PYTHON
-    ) || stop "could not read the Linux release"
-    version=${release% *}
-    total=${release#* }
-    name=blud-$version-linux-x86_64.tar.gz
+    release=$(tr -d '\r\n\t' < "$work/latest.json" | sed 's/\\./_/g')
+    version=$(say "$release" | sed -nE 's/.*"version" *: *"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p')
+    linux=$(say "$release" | sed -nE 's/.*"linux" *: *\{([^{}]*)\}.*/\1/p')
+    name=$(say "$linux" | sed -nE 's/.*"file" *: *"([^"]+)".*/\1/p')
+    total=$(say "$linux" | sed -nE 's/.*"sha256" *: *"([0-9a-f]{64})".*/\1/p')
+    [ -n "$version" ] && [ "$name" = "blud-$version-linux-x86_64.tar.gz" ] && [ -n "$total" ] || stop "could not read the Linux release"
     had=$("$app/blud" --version 2>/dev/null | sed 's/^blud //' || true)
     if [ "$had" = "$version" ] && [ -z "${BLUD_AGAIN:-}" ]; then say "blud $version is already the newest"; return; fi
     [ -n "$quiet" ] || say "fetching blud $version"
