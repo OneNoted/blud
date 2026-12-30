@@ -63,7 +63,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private volatile float density;
     private volatile boolean visible, ready;
     private volatile boolean reduced;
-    private boolean scheduled, inFlight, pending;
+    private static final int OVERLAP = 2;
+    private boolean scheduled, pending;
+    private int underWay;
     private Boolean darkIcons;
     private WindowInsets edges;
     private int animations;
@@ -131,6 +133,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     WindowInsetsAnimation.Bounds bounds) {
                 if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
                     keyboard = animation;
+                    slides(true);
                     low = bounds.getLowerBound().bottom;
                     high = bounds.getUpperBound().bottom;
                 }
@@ -138,12 +141,18 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             }
             @Override public WindowInsets onProgress(WindowInsets current, List<WindowInsetsAnimation> running) {
                 updateEdges(current);
-                if (keyboard != null && running.contains(keyboard)) reportKeyboard(current, 1);
+                if (keyboard != null && running.contains(keyboard)) {
+                    reportKeyboard(current, 1);
+                    followed = true;
+                    if (visible && ready && underWay < OVERLAP) paint(vsync);
+                    else pending = true;
+                }
                 return current;
             }
             @Override public void onEnd(WindowInsetsAnimation animation) {
                 if (keyboard == animation) {
                     keyboard = null;
+                    slides(false);
                     reportKeyboard(getRootWindowInsets(), 0);
                 }
                 if (--animations == 0) updateEdges(getRootWindowInsets());
@@ -310,7 +319,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         reader.detach();
         pendingKeys.clear();
         changingFocus = false;
-        ready = visible = inFlight = false;
+        ready = visible = false;
+        underWay = 0;
         getContext().getSystemService(DisplayManager.class).unregisterDisplayListener(this);
         super.onDetachedFromWindow();
     }
@@ -618,7 +628,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private Surface target;
     private float voted;
-    private boolean touching, flinging, animating, boosting, boostAnimations = true;
+    private boolean touching, flinging, animating, sliding, followed, boosting, boostAnimations = true;
+    private long vsync;
     private final Runnable releaseRate = () -> vote(0);
 
     public void setBoostAnimations(boolean enabled) {
@@ -628,7 +639,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private void updateRate() {
         if (!visible || !ready || target == null || Build.VERSION.SDK_INT < 30) return;
-        boolean active = touching || flinging || (animating && boostAnimations);
+        boolean active = touching || flinging || sliding || (animating && boostAnimations);
         if (active == boosting) return;
         boosting = active;
         if (active) {
@@ -668,14 +679,14 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     public void requestFrame() {
         pending = true;
-        if (!visible || !ready || scheduled || inFlight) return;
+        if (!visible || !ready || scheduled || underWay >= OVERLAP) return;
         scheduled = true;
         clock.postFrameCallback(frame);
     }
 
     private void stopFrames() {
         main.removeCallbacks(releaseRate);
-        touching = flinging = animating = boosting = false;
+        touching = flinging = animating = sliding = followed = boosting = false;
         vote(0);
         clock.removeFrameCallback(frame);
         scheduled = false;
@@ -692,10 +703,31 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
+    private void slides(boolean on) {
+        sliding = on;
+        followed = false;
+        updateRate();
+        requestFrame();
+    }
+
     private void drawFrame(long ns) {
+        vsync = ns;
+        if (!followed) {
+            paint(ns);
+            return;
+        }
+        followed = false;
+        clock.postFrameCallback(frame);
+    }
+
+    private void paint(long ns) {
         flushMove();
+        clock.removeFrameCallback(frame);
         scheduled = pending = false;
-        inFlight = true;
+        if (++underWay < OVERLAP && (flinging || animating || sliding)) {
+            scheduled = true;
+            clock.postFrameCallback(frame);
+        }
         boolean afterTab = changingFocus;
         boolean[] live = surfaceLive;
         Handler owner = worker;
@@ -718,7 +750,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     if (afterTab) resumeKeys();
                     if (tree != null) reader.update(tree, density);
                 }
-                inFlight = false;
+                underWay--;
                 if (pending || (flags & FRAME) != 0 || moving) requestFrame();
             });
         });
