@@ -917,6 +917,7 @@ static void repeat_frame(LinuxShell *s, uint64_t now) {
         ui_linux_request_repaint(s);
         return;
     }
+    s->repeated = true;
     if (wl) weigh_repeat(s, now, thread_ns() - began);
     else s->repeat_at = now + calm_pace(s);
 }
@@ -1037,7 +1038,7 @@ uint64_t blood_ui_present_frame(
 ) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0;
-    s->repeat = false;
+    s->repeat = s->repeated = false;
     s->skip = 0;
     if (s->shoots[0]) {
         uint64_t frame_ns = s->kind == UI_SURFACE_WAYLAND ? frame_time(s, mono_ns()) : mono_ns();
@@ -1270,7 +1271,7 @@ uint64_t blood_ui_log(const uint8_t *path, uint64_t len) {
 uint64_t blood_ui_frame_busy(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0uLL;
-    s->awaited = between_frames(s, mono_ns());
+    s->awaited = !s->repeated && between_frames(s, mono_ns());
     return s->awaited ? 1uLL : 0uLL;
 }
 
