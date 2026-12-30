@@ -39,7 +39,7 @@ pub struct Part {
     pub paid: Map<str, f64> = Map.new()
 }
 
-pub struct Kin { pub id: str = "", pub name: str = "", pub model: str = "", pub stamp: i64 = 0, pub live: bool = false, pub native: bool = false }
+pub struct Kin { pub id: str = "", pub name: str = "", pub stamp: i64 = 0, pub live: bool = false }
 
 pub struct Tally {
     pub on: str = ""
@@ -87,8 +87,9 @@ pub fn Bill.add(mut b: Bill, o: Bill) {
 pub fn Bill.incomplete(b: Bill) -> bool { b.partial || !b.bare.is_empty() }
 
 pub fn Bill.words(b: Bill) -> str {
+    if b.partial { return "unknown" }
     if !b.priced { return if b.incomplete() { "no price" } else { "" } }
-    let amount = blud.spend.usd(b.cost)
+    let amount = if b.cost > 0.0 && b.cost < 0.005 { "<$$0.01" } else { blud.spend.usd(b.cost) }
     if b.incomplete() { "partial $amount" } else if b.estimated { "≈$amount" } else { amount }
 }
 
@@ -125,7 +126,6 @@ pub fn Sum.all(s: Sum) -> Bill {
     b.add(s.helpers)
     b.add(s.other)
     b.add(s.unsplit)
-
     b
 }
 
@@ -180,21 +180,44 @@ pub fn Tally.rate(t: Tally, far: str, model: str, driver: str = "") -> Option<Ra
 
 priv fn cost(n: u64, rate: Option<f64>) -> Option<f64> { if n == 0 { .Some(0.0) } else { .Some(n.to_f64() * rate?) } }
 
-pub fn price(d: Dose, rate: Option<Rate>) -> Option<f64> {
+pub struct Price { pub split: blud.spend.Split, pub background: f64 }
+
+pub fn Price.main(p: Price) -> f64 { p.split.input + p.split.cached + p.split.wrote + p.split.out }
+
+pub fn Price.all(p: Price) -> f64 { p.main() + p.background }
+
+pub fn price(d: Dose, rate: Option<Rate>) -> Option<Price> {
     let r = rate?
     let t = d.tokens
-    if !t.known() || (t.input() > 0 && !t.known(blud.spend.PLAIN)) || d.loose_in > 0 || d.loose_out > 0 { return .None }
-    .Some(cost(t.plain, r.plain)? + cost(t.cached, r.cached)? + cost(t.wrote, r.wrote)? + cost(t.out, r.out)?)
+    if !t.known() { return .None }
+    let split = blud.spend.Split {
+        input: cost(t.plain, r.plain)?
+        cached: cost(t.cached, r.cached)?
+        wrote: cost(t.wrote, if r.wrote.is_none() { r.plain } else { r.wrote })?
+        out: cost(t.out, r.out)?
+    }
+    let background = cost(d.loose_out, r.out)?
+    if d.loose_in > 0 {
+        let read = split.input + split.cached + split.wrote
+        background += if t.input() > 0 { read / t.input().to_f64() * d.loose_in.to_f64() } else { cost(d.loose_in, r.plain)? }
+    }
+    .Some(Price { split, background })
 }
 
-priv fn Tally.estimate(t: Tally, d: Dose) -> Bill {
-    let b = Bill { tokens: d.tokens, loose: d.loose_in + d.loose_out }
+priv fn Tally.estimate(t: Tally, d: Dose) -> (Bill, Bill) {
+    let b = Bill { tokens: d.tokens }
+    let extra = Bill { loose: d.loose_in + d.loose_out }
     if price(d, t.rate(t.far, d.model, d.driver)) is .Some(c) {
-        b.cost = c
+        b.cost = c.main()
         b.priced = true
         b.estimated = true
-    } else { b.bare.push(if d.model == "" { "unknown model" } else { tidy(d.model) }) }
-    b
+        if extra.loose > 0 { extra.cost = c.background; extra.priced = true; extra.estimated = true }
+    } else if !d.tokens.known() { b.partial = true }
+    else if b.all() + extra.loose > 0 {
+        b.bare.push(if d.model == "" { "unknown model" } else { tidy(d.model) })
+        if extra.loose > 0 { extra.bare = b.bare.clone() }
+    }
+    (b, extra)
 }
 
 priv fn number(c: std.json.Cursor, key: str, bit: u64, mut t: blud.spend.Tokens) -> u64 {
@@ -282,12 +305,10 @@ pub fn read(id: str, body: str) -> Part {
             latest = turn.end
             p.last = .Some(d.clone())
         }
-        if p.doses.find_index({ x => x.model == d.model && x.provider == d.provider }) is .Some(i) {
+        if d.loose_in + d.loose_out == 0 && p.doses.find_index({ x => x.model == d.model && x.provider == d.provider && x.loose_in + x.loose_out == 0 && x.tokens.missing == d.tokens.missing }) is .Some(i) {
             p.doses[i].turns += 1
             p.doses[i].helped += d.helped
             p.doses[i].tokens.add(d.tokens)
-            p.doses[i].loose_in += d.loose_in
-            p.doses[i].loose_out += d.loose_out
         } else { p.doses.push(d.clone()) }
     }
     p
@@ -301,7 +322,7 @@ pub fn below(all: [blud.session.Session], top: str) -> Vec<Kin> {
         for x in all {
             if x.parent != ids[n] || !(x.kin is .Agent) || x.side || ids.contains(x.id) { continue }
             ids.push(x.id.clone())
-            out.push(Kin { id: x.id.clone(), name: x.title.clone(), model: x.model.clone(), stamp: x.updated, live: x.live is .Some(_), native: x.native })
+            out.push(Kin { id: x.id.clone(), name: x.title.clone(), stamp: x.updated, live: x.live is .Some(_) })
         }
         n += 1
     }
@@ -322,14 +343,14 @@ priv fn account(mut z: Sum, t: Tally, p: Part, helper: bool) -> Bill {
         let model = tidy(d.model)
         let paid = p.paid.get_cloned_str(d.provider)
         let loose = d.loose_in + d.loose_out
-        let b = Bill { tokens: d.tokens }
+        let (b, extra) = if paid.is_some() { (Bill { tokens: d.tokens }, Bill { loose }) } else { t.estimate(d) }
         if paid is .Some(amount) {
-            if loose == 0 && !p.doses.any({ x => x.provider == d.provider && x.model != d.model }) {
+            if loose == 0 && !p.doses.any({ x => x.provider == d.provider && (x.model != d.model || x.loose_in + x.loose_out > 0 || x.tokens.missing != d.tokens.missing) }) {
                 b.cost = amount
                 b.priced = true
                 let _ = left.remove(d.provider)
             }
-        } else { b = t.estimate(Dose { loose_in: 0, loose_out: 0, ..d.clone() }) }
+        }
         let i = row_for(mut z, if model == "" { "unknown model" } else { model }, d.driver)
         z.models[i].bill.add(b)
         if paid.is_some() && !b.priced { z.models[i].bill.partial = true }
@@ -338,9 +359,7 @@ priv fn account(mut z: Sum, t: Tally, p: Part, helper: bool) -> Bill {
         if helper { z.models[i].helpers += b.all() }
         total.add(b)
         if loose == 0 { continue }
-        let extra = Bill { loose }
-        if paid.is_none() { extra.bare.push("other usage") }
-        let j = row_for(mut z, "other usage", "")
+        let j = row_for(mut z, "background work", "")
         z.models[j].bill.add(extra)
         z.models[j].other_in += d.loose_in
         z.other.add(extra)
@@ -367,15 +386,17 @@ pub fn sum(s: blud.State, session: str) -> Sum {
     let main = account(mut out, t, own, false)
     out.main = move main
     out.duration = own.duration
-    if own.last is .Some(d) { out.last = .Some(t.estimate(d)) }
+    if own.last is .Some(d) {
+        let (b, extra) = t.estimate(d)
+        b.add(extra)
+        out.last = .Some(move b)
+    }
     if current { out.count = t.kin.len() }
     for k in t.kin {
         if !current { break }
         let part = t.parts.get_view_str(k.id)
         let .Some(p) = part else {
             out.waiting += 1
-            out.helpers.tokens.missing |= blud.spend.TOTAL
-            out.helpers.partial = true
             continue
         }
         let b = account(mut out, t, p, true)
@@ -383,7 +404,8 @@ pub fn sum(s: blud.State, session: str) -> Sum {
         out.helpers.add(b)
         out.lines.push(Line { id: k.id.clone(), name: k.name.clone(), bill: move b, live: k.live })
     }
-    if current && !t.known { out.helpers.tokens.missing |= blud.spend.TOTAL; out.helpers.partial = true }
+    if current && !t.known { out.ready = false }
+    if out.waiting > 0 { out.ready = false }
     let money = out.by_cost()
     out.models.sort_by { a, b => if money && a.bill.cost != b.bill.cost { blud.spend.down(a.bill.cost, b.bill.cost) } else { b.bill.all().cmp(a.bill.all()) } }
     out.lines.sort_by { a, b => if money && a.bill.cost != b.bill.cost { blud.spend.down(a.bill.cost, b.bill.cost) } else { b.bill.all().cmp(a.bill.all()) } }
