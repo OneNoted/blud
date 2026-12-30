@@ -9,7 +9,7 @@ case ${1:-} in
     read|delete)
         [ "$#" = 2 ] || usage
         code=$(printf %s "$2" | tr '[:lower:]' '[:upper:]')
-        case $code in [A-Z2-9][A-Z2-9][A-Z2-9]-[A-Z2-9][A-Z2-9][A-Z2-9]) ;; *) usage ;; esac
+        case $code in [2-9A-HJ-NP-Z][2-9A-HJ-NP-Z][2-9A-HJ-NP-Z]-[2-9A-HJ-NP-Z][2-9A-HJ-NP-Z][2-9A-HJ-NP-Z]) ;; *) usage ;; esac
         if [ "$1" = delete ]; then method=DELETE; fi ;;
     *) usage ;;
 esac
