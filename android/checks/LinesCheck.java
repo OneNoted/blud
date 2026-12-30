@@ -37,14 +37,18 @@ public final class LinesCheck {
         keeps("no line after 10004 ms, kind 3, java.net.SocketTimeoutException");
         keeps("screen 2184x1968 px, 832x749 dp, density 2.625, text 1.0, portrait");
         keeps("index 7 is out of bounds in blud.inbox.recount");
-        String facts = Lines.facts(List.of(
-            "12-30 13:15:00.012 slow frame 29.4: private message",
-            "graphics computer-name, driver 42, vulkan 1.3.2, vendor 77",
-            "earlier end at 12-29 17:00:00: native crash, status 11, memory 50 MB",
-            "stopped by an exception on secret-thread", "exception in PrivateProject",
-            "said title plan the regatta", "  #0 1f45 private.so myKey", "private.java",
-            "192.168.0.1 user@example.org", "Bearer " + token, "key " + code));
-        if (!facts.equals("vulkan 1.3.2, vendor 77, driver 42\nslow frames logged: 1, longest 29.4 ms\nlast faults: native crash, status 11, memory 50 MB\nuncaught exception\nexception\n")) bad++;
+        keeps("12-30 13:15:00.012 scrolling: 34 pictures in 281 ms, 120 a second, longest wait 8.2");
+        keeps("slow frame 45.6: before 42.9, draw 2.7");
+        keeps("ms for 240 frames: draw 0.6, show 1.3, after vsync 0.1, finger to queue 1.7");
+        hides("12-30 13:15:00.012 not saved: java.io.IOException: regatta-message PrivateProject office-pc", "regatta", "Private", "office");
+        hides("picture not loaded, from the computer: IOException private title", "private", "title");
+        hides("the end of Confidential is damaged, 27 bytes left out", "Confidential");
+        hides("my secret file can not be read: IOException", "secret");
+        hides("said private message", "private", "message");
+        hides("stopped by an exception on secret-thread", "secret");
+        hides("Bearer short token=quack key: trick /home/fred/project/private.java foo.so", "short", "quack", "trick", "fred", "project", "private.java", "foo");
+        String report = Lines.report("head\n", List.of("old", "新".repeat(87377), "latest"));
+        if (!report.startsWith("head\n新") || !report.endsWith("latest\n") || report.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 262144) bad++;
         List<String> fault = Lines.fault(new IllegalStateException("cannot open https://box.example.net/" + code, new java.io.IOException("Plan the regatta")));
         for (String line : fault) if (line.contains("box") || line.contains(code) || line.contains("regatta") || line.contains("cannot")) {
             bad++;

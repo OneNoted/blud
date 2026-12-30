@@ -47,12 +47,12 @@ final class Report {
         file = new File(on.getFilesDir(), "report.log");
         health = on.getSharedPreferences("health", 0);
         try {
-            for (String line : new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).split("\n")) if (!line.isEmpty()) push(line);
+            for (String line : new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).split("\n")) if (!line.isEmpty()) push(Lines.clean(line));
         } catch (IOException | RuntimeException none) { }
         Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, bad) -> {
             try {
-                add("stopped by an exception on " + thread.getName().replaceAll("[^A-Za-z0-9 _-]", ""));
+                add("stopped by an exception");
                 for (String line : Lines.fault(bad)) push(line);
                 save();
             } catch (Throwable worse) { }
@@ -80,8 +80,9 @@ final class Report {
     private static final android.os.Handler later = new android.os.Handler(android.os.Looper.getMainLooper());
 
     static void add(String line) {
-        push(new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.ROOT).format(new Date()) + " " + Lines.clean(line));
-        android.util.Log.i("blud", Lines.clean(line));
+        line = Lines.clean(line);
+        push(new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.ROOT).format(new Date()) + " " + line);
+        android.util.Log.i("blud", line);
         later.removeCallbacks(write);
         later.postDelayed(write, 400);
     }
@@ -174,12 +175,14 @@ final class Report {
     static void stands() { health.edit().putBoolean("starting", false).putInt("falls", 0).apply(); }
 
     static String text(Context on) {
-        String facts;
-        synchronized (ring) { facts = Lines.facts(ring); }
-        return version(on) + " android\napi " + Build.VERSION.SDK_INT + ", page size " + Os.sysconf(OsConstants._SC_PAGESIZE)
-                + "\n" + screen(on) + "\nvulkan 1.1 supported: "
-                + (on.getPackageManager().hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x401000) ? "yes" : "no")
-                + "\n" + facts;
+        StringBuilder out = new StringBuilder(version(on)).append(" android\n");
+        out.append("phone: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append(" (").append(Build.DEVICE).append(")\n");
+        out.append("android: ").append(Build.VERSION.RELEASE).append(", api ").append(Build.VERSION.SDK_INT).append(", patch ").append(Build.VERSION.SECURITY_PATCH).append("\n");
+        out.append("processor: ").append(String.join(", ", Build.SUPPORTED_ABIS)).append(Build.VERSION.SDK_INT >= 31 ? ", " + Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL : "").append(", pages of ").append(Os.sysconf(OsConstants._SC_PAGESIZE)).append("\n");
+        PackageManager has = on.getPackageManager();
+        out.append("vulkan 1.1 promised: ").append(has.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x401000) ? "yes" : "no").append("\n");
+        out.append(screen(on)).append("\n\n");
+        synchronized (ring) { return Lines.report(out.toString(), ring); }
     }
 
     static String send(String address, String text) {
