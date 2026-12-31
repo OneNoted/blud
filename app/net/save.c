@@ -4,6 +4,7 @@
 #include <linux/fs.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,6 +162,7 @@ int blud_save_url(Save *s, const char *url, uint64_t len) {
         curl_easy_setopt(s->easy, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(s->easy, CURLOPT_MAXREDIRS, 6L);
         curl_easy_setopt(s->easy, CURLOPT_PROXY, "");
+        curl_easy_setopt(s->easy, CURLOPT_USERAGENT, "blud");
         curl_easy_setopt(s->easy, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(s->easy, CURLOPT_CONNECTTIMEOUT, 10L);
         curl_easy_setopt(s->easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
