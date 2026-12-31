@@ -1,0 +1,244 @@
+namespace blud.figures
+
+@derive(Eq, Show)
+pub struct Save { pub key: str, pub name: str = "", pub tile: u64 = 0, pub bytes: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Progress {
+    pub id: u64
+    pub got: u64 = 0
+    pub total: u64 = 0
+    pub path: str = ""
+    pub why: str = ""
+}
+
+pub struct Transfer { pub key: str, pub state: Progress, pub until: i64 = 0 }
+
+pub fn Progress.busy(p: Progress) -> bool { p.path == "" && p.why == "" }
+
+pub fn Progress.hint(p: Progress) -> str {
+    if p.why != "" { return "${p.why}, try again" }
+    if p.path != "" { return "open the saved file" }
+    if p.total > 0 { return "stop saving, ${blud.attach.size(p.got)} of ${blud.attach.size(p.total)}" }
+    "stop saving"
+}
+
+pub fn progress(s: blud.State, key: str) -> Option<Progress> {
+    for t in s.figures.saving { if t.key == key { return .Some(t.state.clone()) } }
+    .None
+}
+
+pub fn update(mut s: blud.State, p: Progress) {
+    let k = s.figures.saving.find_index({ t => t.state.id == p.id && t.state.busy() }) ?? return
+    s.figures.saving[k].state = p.clone()
+    if p.path != "" { s.figures.saving[k].until = s.now + 6_000 }
+    s.scene.moved = true
+}
+
+pub fn saved_name(name: str, mime: str = "") -> (str, str) {
+    let safe = ""
+    for c in blud.content.name(name).chars() { if c >= 32 && c != 127 && c != '\\' { safe.push(std.text.from_scalar(c)) } }
+    safe = safe.trim()
+    while safe.starts_with(".") { safe = safe[1..].clone() }
+    if safe == "" { safe = "file" }
+    let end = blud.content.ending(safe)
+    let cut = if end != "" { safe.len() - end.len() - 1 } else { safe.len() }
+    let kind = blud.content.ends(mime)
+    if kind != "" && blud.content.mime(safe) != mime {
+        if blud.content.known(end) is .None { return (safe, kind) }
+        return (safe[..cut].clone(), kind)
+    }
+    (safe[..cut].clone(), safe[cut..].clone())
+}
+
+pub fn request(mut s: blud.State, j: Job) {
+    let .Save { id, .. } = j.aim else { return }
+    if !s.figures.saving.any({ t => t.state.id == id && t.state.busy() }) { return }
+    let from = from_id(j.key)
+    let .Some(to) = from.computer(s) else { return update(mut s, Progress { id, why: "the computer is offline" }) }
+    let call = if from is .File { thread, path } { whole_file(thread, path) } else { from.call() ?? return }
+    blud.pages.ask(mut s, .Figure { to, job: j.clone(), call })
+}
+
+pub fn save(mut s: blud.State, a: Save) {
+    if a.key == "" { return }
+    if progress(s, a.key) is .Some(p) {
+        if p.path != "" { return s.out.push(.Reveal(p.path.clone())) }
+        s.figures.saving.retain { t => t.state.id != p.id }
+        if p.busy() { s.scene.moved = true; return s.out.push(.Cancel(p.id)) }
+    }
+    let from = from_id(a.key)
+    let name = a.name.clone()
+    let mime = ""
+    let bytes = a.bytes
+    if a.key.starts_with("data ") || name == "" {
+        for o in shots(s, a.tile) { if o.key == a.key { from = o.from.clone(); name = o.name.clone(); break } }
+    }
+    if from is .File { path, .. } { name = blud.content.name(path) }
+    if from is .Web(url) { name = blud.content.name(url.split("?")[0].split("#")[0]) }
+    if from is .Data(url) { mime = url[5..url.find(";") ?? 5].clone(); name = "picture" }
+    if from is .Kept(file) && s.tile_at(a.tile) is .Some(i) {
+        for n in 0..s.tiles[i].thread.len() {
+            for f in s.tiles[i].thread.row(n).files {
+                if f.id == file { name = f.name.clone(); bytes = f.bytes; mime = f.mime.clone() }
+            }
+        }
+    }
+    let (base, end) = saved_name(name, mime)
+    s.figures.serial = std.num.max(s.scene.now, s.figures.serial + 1)
+    let id = s.figures.serial
+    s.figures.saving.push(Transfer { key: a.key.clone(), state: Progress { id, total: bytes } })
+    s.scene.moved = true
+    let j = Job { key: a.key.clone(), aim: .Save { id, name: "$base$end" } }
+    match from {
+        .Web(url) | .Data(url) => j.at = url.clone()
+        .File { path, .. } => {
+            if s.hand.on || from.computer(s) != .Some(.Here) { return request(mut s, j) }
+            j.local = path.clone()
+        }
+        .Kept(_) | .Tool { .. } => {}
+    }
+    s.out.push(.Figure(move j))
+}
+
+test "saving preserves a given name and case without accepting a path or a hidden name" {
+    assert saved_name("../.../Quay plan (2).JPG", "image/jpeg") == ("Quay plan (2)", ".JPG")
+    assert saved_name("a shot", "image/png") == ("a shot", ".png")
+    assert saved_name("LICENSE") == ("LICENSE", "") && saved_name("..") == ("file", "")
+    assert saved_name("motion.png", "image/gif") == ("motion", ".gif")
+}
+
+pub fn state_of(s: blud.State, m: blud.Msg) -> Option<Progress> {
+    if m is .Figure(.Save(a)) { return progress(s, a.key) }
+    if m is .Reader(id, .Save) {
+        for r in s.readers { if r.id == id { return progress(s, r.file.from.key()) } }
+    }
+    .None
+}
+
+pub fn Progress.picture(p: Progress, s: blud.State, x: f32, y: f32, side: f32 = 16.0) -> gui.PaintRect {
+    let i = s.scene.inks
+    let at = gui.Rect { x, y, w: side, h: side }
+    if !p.busy() {
+        let q = blud.signs.mark(if p.why == "" { .Tick } else { .Again }, i.signs, x, y, 16.0, i.scale, if p.why == "" { s.look.done } else { s.look.fail })
+        return gui.PaintRect { at, ..q }
+    }
+    if p.total == 0 && !s.scene.world.calm && !s.ink.still {
+        return gui.PaintRect { at, fill: s.look.work, image: i.signs, turn: .Some(gui.Turn { radius: 0.39, half_stroke: 0.05, half_gap: 1.1, phase: 0.0 }) }
+    }
+    let part = if p.total == 0 { 0.65f32 } else { p.got.to_f32() / p.total.to_f32() }
+    gui.PaintRect { at, ..blud.signs.arc(part, i.signs, x, y, i.scale, s.look.work) }
+}
+
+pub fn file_save(session: str, root: str, path: str) -> blud.Msg {
+    .Figure(.Save(Save { key: From.File { thread: session.clone(), path: blud.ways.whole(blud.hosts.bare(root), path) }.key() }))
+}
+
+pub fn target(s: blud.State) -> Option<blud.Msg> {
+    if s.figures.gallery is .Some(g) { return .Some(.Figure(.Save(Save { key: g.key.clone(), tile: g.tile }))) }
+    if s.pages.big != "" && s.pages.at(s.pages.big) is .Some(i) { return s.pages.leaves[i].sheet.saves(s.desk.focused() ?? 0) }
+    let l = s.bars.near
+    if l.sort is .Picture && l.key.starts_with("pic\n") { return .Some(.Figure(.Save(Save { key: l.key[4..].clone(), tile: l.tile }))) }
+    for key in [s.pages.warm.clone(), s.pages.hot.clone()] {
+        if key == "" { continue }
+        for leaf in s.pages.leaves { if key == leaf.key || key == "${leaf.key} ${blud.pages.SAVES}" { return leaf.sheet.saves(s.desk.focused() ?? 0) } }
+    }
+    for r in s.readers { if blud.reader.seen(s, r) && r.file.from.key() != "" { return .Some(.Reader(r.id, .Save)) } }
+    .None
+}
+
+pub fn in_message(t: blud.Tile, n: u64) -> Vec<Save> {
+    let b = t.flow.blocks[n]
+    let home = home_of(t, b.key)
+    let out: Vec<Save> = []
+    if b.hung > 0 || b.chips > 0 {
+        for f in hung_files(t.thread, b.key) { out.push(Save { key: f.id.clone(), name: f.name.clone(), bytes: f.bytes, tile: t.id }) }
+    }
+    if b.body is .Page && t.thread.row(b.from).what is .Page(sheet) && sheet.from() is .Some(from) {
+        out.push(Save { key: from.key(), name: sheet.called(), tile: t.id })
+    }
+    t.flow.pages(n) { _x, _down, _part, page =>
+        for a in page.arts {
+            if a.what is .Diagram | .Sum { continue }
+            let key = from_address(home, t.thread.folder, a.to).key()
+            if !out.any({ f => f.key == key }) { out.push(Save { key, tile: t.id, name: if a.to.starts_with("data:") { "" } else { blud.content.name(a.to) } }) }
+        }
+        for l in page.links {
+            if !l.file && !((l.to.starts_with("https://") || l.to.starts_with("http://")) && blud.content.known(blud.content.ending(l.to.split("?")[0])) is .Some(_)) { continue }
+            let key = from_address(home, t.thread.folder, l.to).key()
+            if !out.any({ f => f.key == key }) { out.push(Save { key, tile: t.id, name: blud.content.name(l.to) }) }
+        }
+    }
+    out
+}
+
+pub fn media_key(t: blud.Tile, l: blud.bars.Lit) -> str {
+    if l.sort is .Picture && l.key.starts_with("pic\n") { return l.key[4..].clone() }
+    if l.sort is .Attached { return l.key.clone() }
+    if l.sort is .File | .Web {
+        let path = l.key.split("\n").get_cloned(1) ?? return ""
+        return from_address(t.session, t.thread.folder, path).key()
+    }
+    ""
+}
+
+pub fn group(t: blud.Tile, l: blud.bars.Lit) -> Vec<Save> {
+    if l.sort is .Reply | .Between | .Yours | .Page && t.flow.find(l.key) is .Some(n) { return in_message(t, n) }
+    let key = media_key(t, l)
+    if key == "" { return [] }
+    let start = t.flow.first(t.flow.view.at())
+    for i in 0..t.flow.blocks.len() {
+        let n = (start + i) % t.flow.blocks.len()
+        let files = in_message(t, n)
+        if files.any({ f => f.key == key }) { return files }
+    }
+    []
+}
+
+pub fn sum(s: blud.State, files: Vec<Save>) -> Option<Progress> {
+    if files.is_empty() || s.figures.saving.is_empty() { return .None }
+    let state = Progress { id: 0 }
+    let known = true
+    let busy = false
+    for f in files {
+        let p = progress(s, f.key)?
+        if state.id == 0 { state.id = p.id }
+        state.got += p.got
+        state.total += p.total
+        if p.total == 0 && p.busy() { known = false }
+        if p.busy() { busy = true }
+        if p.why != "" { state.why = p.why.clone() }
+        if state.path == "" { state.path = p.path.clone() }
+    }
+    if !known { state.total = 0 }
+    if busy { state.why = "" }
+    if busy || state.why != "" { state.path = "" }
+    .Some(state)
+}
+
+pub fn save_all(mut s: blud.State, files: Vec<Save>) {
+    let before = sum(s, files)
+    if before is .Some(p) && p.path != "" { return s.out.push(.Reveal(p.path.clone())) }
+    let stop = before is .Some(p) && p.busy()
+    for f in files {
+        let one = progress(s, f.key)
+        if stop {
+            if one is .Some(p) && p.busy() { save(mut s, f) }
+        } else if one is .None || one is .Some(p) && p.why != "" { save(mut s, f) }
+    }
+}
+
+pub fn at_point(s: blud.State, i: u64, x: f32, y: f32, room: f32) -> Option<blud.bars.Lit> {
+    let t = s.tiles[i]
+    let laid = blud.pages.laid(s, t, t.flow.view.at(), room)
+    let leaf = ""
+    for p in laid.pages { if x >= p.at.x && x <= p.at.right() && y >= p.at.y && y <= p.at.bottom() { leaf = p.key.clone(); break } }
+    for c in laid.chips {
+        if (x >= c.at.x && x <= c.at.right() && y >= c.at.y && y <= c.at.bottom()) { leaf = c.key.clone(); break }
+    }
+    if leaf == "" { return .None }
+    for c in laid.chips {
+        if c.key == leaf && c.does is .Some(.Say(.Figure(.Save(a)))) { return .Some(blud.bars.Lit { tile: t.id, key: a.key.clone(), sort: .Attached }) }
+    }
+    .None
+}
