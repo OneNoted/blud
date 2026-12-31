@@ -153,7 +153,7 @@ void main() {
         if ((v_meta.x & (GRAINS | STILL)) != 0u) {
             float unit = v_rect.z / 16.0;
             vec2 p = (v_pt - (v_rect.xy + 0.5 * v_rect.zw)) / unit;
-            out_color = grains(p, unit * pc.scale, v_radii, v_fill, (v_meta.x & GRAINS) != 0u ? pc.clock : 0.0) * cov;
+            out_color = grains(p, unit * pc.scale, v_radii, v_fill, (v_meta.x & GRAINS) != 0u ? pc.clock : 0.0, (pc.flags & 4u) != 0u) * cov;
             return;
         }
         out_color = image_color() * cov;
