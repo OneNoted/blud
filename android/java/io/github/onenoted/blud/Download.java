@@ -153,7 +153,12 @@ final class Download {
             got = total = out.getChannel().position();
         } else if (url.startsWith("data:")) {
             int comma = url.indexOf(',');
-            if (comma < 0 || !url.substring(0, comma).contains(";base64")) throw new IOException();
+            if (comma < 0) throw new IOException();
+            if (!url.substring(0, comma).contains(";base64")) {
+                out.write(Uri.decode(url.substring(comma + 1)).getBytes(StandardCharsets.UTF_8));
+                got = total = out.getChannel().position();
+                return;
+            }
             InputStream data = new InputStream() {
                 int at = comma + 1;
                 public int read() { return at == url.length() ? -1 : url.charAt(at++); }
