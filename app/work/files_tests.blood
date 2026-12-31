@@ -2,58 +2,146 @@ namespace blud.files
 
 priv fn desk() -> blud.State {
     let s = blud.State { look: blud.look.Look.of(.Dark), sessions: [blud.session.Session { id: "acacia", project: "p", title: "harbour", worktree: "/bamboo grove" }], projects: [blud.session.Project { id: "p", title: "harbour", folder: "/harbour" }] }
+    s.w = 1440.0
+    s.h = 900.0
+    s.sized = true
+    s.now = 1_000_000
     s.net = .Open
     s.refresh()
+    let _ = s.desk.open("acacia")
+    act(mut s, .Open)
     s
 }
 
 priv fn act(mut s: blud.State, a: Act) {
     let cmds = gui.Cmds.new<blud.Msg>()
     on(mut s, "acacia", a, mut cmds)
+    if a is .Open { s.arrange() }
+    blud.copy.tend(mut s)
 }
 
-test "only immediate children are requested and reopened folders remember the place" {
+priv fn ticket(s: blud.State, tag: str, part: str = "") -> u64 {
+    let last = 0u64
+    for e in s.out { if e is .Call { ticket, rpc: .Ready(call), .. } && call.tag == tag && call.payload.contains(part) { last = ticket } }
+    last
+}
+
+const ROOT: str = r#"{"entries":[{"path":"z","kind":"file"},{"path":"bamboo","kind":"directory"},{"path":"á","kind":"file"},{"path":"Acacia grove","kind":"directory"},{"path":"gone","kind":"file","ignored":true}]}"#
+
+test "reopening a folder and refreshing ask again with the old children and the first visible file in place" {
     let s = desk()
-    open(mut s, "acacia")
-    assert s.out.len() == 2
-    let j = s.work.files[0].pending[0].clone()
-    assert call(j).tag == "projects.listEntries"
-    assert call(j).payload == r#"{"cwd":"/bamboo grove","directoryPath":""}"#
-    heard(mut s, j, .Ok(r#"{"entries":[{"path":"z","kind":"file"},{"path":"bamboo","kind":"directory"},{"path":"á","kind":"file"},{"path":"Acacia grove","kind":"directory"},{"path":"gone","kind":"file","ignored":true}]}"#))
+    let root = ticket(s, "projects.listEntries", r#"{"cwd":"/bamboo grove","directoryPath":""}"#)
+    assert root > 0
+    s.hear(.Reply { ticket: root, said: .Ok(ROOT) }, .Here)
     assert [r.path.clone() for r in s.work.files[0].rows] == ["Acacia grove", "bamboo", "z", "á"]
-    act(mut s, .Scroll { by: 30.0, height: 60.0 })
     act(mut s, .Pick(1))
-    assert s.out.len() == 3 && s.work.files[0].top.at() == 30.0
-    let j = s.work.files[0].pending[1].clone()
-    assert call(j).payload.contains(r#""directoryPath":"bamboo""#)
-    heard(mut s, j, .Ok(r#"{"entries":[{"path":"bamboo/å b.txt","kind":"file"}]}"#))
+    let first = ticket(s, "projects.listEntries", "bamboo\"")
+    assert first > root
+    s.hear(.Reply { ticket: first, said: .Ok(r#"{"entries":[{"path":"bamboo/å b.txt","kind":"file"}]}"#) }, .Here)
     act(mut s, .Pick(1))
     act(mut s, .Pick(1))
-    assert s.out.len() == 3 && s.work.files[0].rows[2].depth == 1
-    act(mut s, .Pick(2))
-    assert s.work.files[0].pending.len() == 1 && s.work.files[0].top.at() == 30.0 && blud.reader.at(s, 0) is .None
+    let reopened = ticket(s, "projects.listEntries")
+    assert reopened > first && s.work.files[0].rows[2].depth == 1
+    act(mut s, .Scroll { by: 90.0, height: 60.0 })
+    act(mut s, .Refresh)
+    let next = ticket(s, "projects.listEntries", "bamboo\"")
+    assert next > reopened && s.work.files[0].rows[2].path == "bamboo/å b.txt" && s.work.files[0].top.at() == 90.0
+    s.hear(.Reply { ticket: next, said: .Ok(r#"{"entries":[{"path":"bamboo/a"},{"path":"bamboo/b"}]}"#) }, .Here)
+    assert s.work.files[0].rows[4].path == "z" && s.work.files[0].top.at() == 120.0
 }
 
-test "a pending search is followed only by the latest query and its switches" {
+test "a hidden page asks nothing and opening again keeps its rows until the new answer" {
     let s = desk()
-    open(mut s, "acacia")
+    let first = ticket(s, "projects.listEntries")
+    s.hear(.Reply { ticket: first, said: .Ok(ROOT) }, .Here)
+    blud.panes.shut(mut s, s.desk.focused() ?? 0)
+    s.out = []
+    blud.copy.tend(mut s)
+    assert wants(s).is_empty() && ticket(s, "projects.listEntries") == 0
+    act(mut s, .Open)
+    let next = ticket(s, "projects.listEntries")
+    assert next > first && s.work.files[0].rows.len() == 4 && ticket(s, "vcs.refreshStatus") > 0
+    s.hear(.Reply { ticket: next, said: .Ok(r#"{"entries":[{"path":"new"}]}"#) }, .Here)
+    assert s.work.files[0].rows[0].path == "new"
+}
+
+test "two visible sessions sharing one folder both show an unchanged answer" {
+    let s = desk()
+    s.hear(.Reply { ticket: ticket(s, "projects.listEntries"), said: .Ok(ROOT) }, .Here)
+    s.sessions.push(blud.session.Session { id: "other", project: "p", title: "other", worktree: "/bamboo grove" })
+    s.refresh()
+    let _ = s.desk.open("other", true)
+    let cmds = gui.Cmds.new<blud.Msg>()
+    on(mut s, "other", .Open, mut cmds)
+    s.arrange()
+    blud.copy.tend(mut s)
+    assert s.work.files[1].rows.len() == 4
+    s.hear(.Reply { ticket: ticket(s, "projects.listEntries"), said: .Ok(ROOT) }, .Here)
+    assert s.work.files[0].rows.len() == 4 && s.work.files[1].rows.len() == 4
+}
+
+test "an unreadable folder shows its reason until the next good answer" {
+    let s = desk()
+    s.hear(.Reply { ticket: ticket(s, "projects.listEntries"), said: .Ok(ROOT) }, .Here)
+    act(mut s, .Pick(1))
+    s.hear(.Reply { ticket: ticket(s, "projects.listEntries"), said: .Err(blud.Fault { fate: .Refused, tag: "denied", why: "no access" }) }, .Here)
+    assert s.work.files[0].rows[2].words == "no access" && s.work.files[0].rows[3].path == "z"
+    act(mut s, .Refresh)
+    s.hear(.Reply { ticket: ticket(s, "projects.listEntries", "bamboo\""), said: .Ok(r#"{"entries":[{"path":"bamboo/a"}]}"#) }, .Here)
+    assert s.work.files[0].rows[2].path == "bamboo/a" && !s.work.files[0].rows[2].notice
+}
+
+test "offline folders say so until a reconnect asks again and known rows survive a drop" {
+    let s = desk()
+    let first = ticket(s, "projects.listEntries")
+    s.net = .Lost("asleep")
+    blud.copy.tend(mut s)
+    assert s.work.files[0].rows[0].words == "computer offline"
+    s.net = .Open
+    blud.copy.synced(mut s, "")
+    let next = ticket(s, "projects.listEntries")
+    assert next > first
+    s.hear(.Reply { ticket: next, said: .Ok(ROOT) }, .Here)
+    s.net = .Lost("asleep")
+    act(mut s, .Refresh)
+    assert s.work.files[0].rows.len() == 4
+}
+
+test "search waits for typing to stop and a late name search cannot replace content matches" {
+    let s = desk()
     act(mut s, .Search("a"))
-    let j = s.work.files[0].pending[2].clone()
-    assert call(j).tag == "projects.searchEntries"
+    assert ticket(s, "projects.searchEntries") == 0
+    s.now += 200
+    blud.copy.tend(mut s)
+    let old = ticket(s, "projects.searchEntries")
+    assert old > 0
     act(mut s, .Switch(.Contents))
     act(mut s, .Switch(.Case))
     act(mut s, .Switch(.Word))
     act(mut s, .Switch(.Pattern))
     act(mut s, .Search(" ab.* "))
-    assert s.out.len() == 3
-    heard(mut s, j, .Ok("{}"))
-    let job = s.work.files[0].pending[2].clone()
-    assert call(job).tag == "projects.searchContents"
-    assert call(job).payload.contains(r#""query":" ab.* ","limit":200,"caseSensitive":true,"wholeWord":true,"useRegex":true"#)
-    heard(mut s, job, .Ok(r#"{"matches":[{"path":"b","lineNumber":3,"lineContent":"ab"},{"path":"a","lineNumber":1,"lineContent":"abc"},{"path":"b","lineNumber":2,"lineContent":"abc"}]}"#))
+    assert ticket(s, "projects.searchContents") == 0
+    s.now += 200
+    blud.copy.tend(mut s)
+    let next = ticket(s, "projects.searchContents", r#""query":" ab.* ","limit":200,"caseSensitive":true,"wholeWord":true,"useRegex":true"#)
+    assert next > old
+    s.hear(.Reply { ticket: next, said: .Ok(r#"{"matches":[{"path":"b","lineNumber":3,"lineContent":"ab"},{"path":"a","lineNumber":1,"lineContent":"abc"},{"path":"b","lineNumber":2,"lineContent":"abc"}]}"#) }, .Here)
+    s.hear(.Reply { ticket: old, said: .Ok(ROOT) }, .Here)
     assert s.work.files[0].found.len() == 5 && s.work.files[0].found[3].line == 2
-    act(mut s, .Pick(4))
-    assert gui.Scroller.from(300000.0).window(900.0, 30.0, 50000) == (10000, 10032)
+}
+
+test "the sample shows the project files and their changes" {
+    let s = blud.rig.still(1440.0, 900.0)
+    s.sized = true
+    blud.demo.open(mut s, "crew")
+    s.arrange()
+    let home = s.open_session()
+    let cmds = gui.Cmds.new<blud.Msg>()
+    on(mut s, home, .Open, mut cmds)
+    s.arrange()
+    blud.demo.tend(mut s)
+    for e in std.mem.take(mut s.out) { blud.demo.answer(mut s, e) }
+    assert s.work.files[0].rows.any({ r => r.path == "src" }) && s.work.files[0].changed.contains("README.md")
 }
 
 test "a wheel over a file reaches a distant row without reading other files" {
@@ -69,7 +157,7 @@ test "a wheel over a file reaches a distant row without reading other files" {
         r.wait(20)
         r.feed(.Wheel { x: 1234.0, y: 380.0, dy: 300000.0 })
         assert r.s.work.files[0].top.at() == 300000.0
-        assert !r.s.out.any { e => e is .Call { rpc: .Work { job: .Files(_), .. }, .. } }
+        assert ticket(r.s, "projects.listEntries") == 0
         r.feed(.Down { x: 1234.0, y: 380.0 })
         r.feed(.Up { x: 1234.0, y: 380.0 })
         assert r.s.readers.len() == 1 && r.s.readers[0].file.path.contains("harbour1000")

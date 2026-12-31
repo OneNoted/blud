@@ -12,12 +12,6 @@ pub struct Filter {
     pub pattern: bool = false
 }
 
-@derive(Eq, Show)
-pub enum Request { List(str), Find(Filter), Status }
-
-@derive(Eq, Show)
-pub struct Job { pub session: str, pub root: str, pub request: Request, pub serial: u64 }
-
 @derive(Eq)
 pub enum Act {
     Open
@@ -48,32 +42,49 @@ pub struct Tree {
     pub dirs: Map<str, Vec<Row>> = Map.new()
     pub top: gui.Scroller = gui.Scroller.new()
     pub down: gui.Scroller = gui.Scroller.new()
-    pub pending: Vec<Job> = []
-    pub note: str = ""
+    offline: str = ""
+    message: str = ""
 }
 
 pub fn Tree.list(t: Tree) -> view Vec<Row> { if t.filter.query == "" { t.rows } else { t.found } }
+pub fn Tree.note(t: Tree) -> str {
+    if t.filter.query == "" || !t.found.is_empty() || t.message != "" { t.message.clone() } else if t.offline != "" { t.offline.clone() } else { "searching" }
+}
+
 pub fn Tree.position(t: Tree) -> gui.Scroller { if t.filter.query == "" { t.top } else { t.down } }
 pub fn at(s: blud.State, session: str) -> Option<u64> { s.work.files.find_index { t => t.session == session } }
 
-pub fn call(j: Job) -> blud.commands.Call {
-    match j.request {
-        .List(path) => blud.commands.read("projects.listEntries") { mut w =>
-            w.field_str("cwd", blud.hosts.bare(j.root))
-            w.field_str("directoryPath", path)
-        }
-        .Find(f) => blud.commands.read(if f.inside { "projects.searchContents" } else { "projects.searchEntries" }) { mut w =>
-            w.field_str("cwd", blud.hosts.bare(j.root))
-            w.field_str("query", f.query)
-            w.field_u64("limit", 200)
+priv fn Tree.visible(t: Tree, s: blud.State) -> bool {
+    if s.hand.on { return s.work.browse == t.session }
+    s.panes.visible.any { p => blud.panes.tab(s, p.id) is .Files && s.desk.session(p.id) == t.session && blud.reader.split(s, p) > 0.0 }
+}
+
+priv fn Tree.folder(t: Tree, far: str, path: str) -> blud.copy.Question {
+    blud.copy.ask(far, blud.commands.read("projects.listEntries") { mut w => w.field_str("cwd", blud.hosts.bare(t.root)); w.field_str("directoryPath", path) })
+}
+
+priv fn Tree.questions(t: Tree, s: blud.State) -> Vec<blud.copy.Question> {
+    if t.root == "" { return [] }
+    let far = s.far_of(t.session)
+    let out: Vec<blud.copy.Question> = [t.folder(far, ""), blud.copy.ask(far, blud.commands.folder_status(t.root))]
+    for path in t.opened.items_view() { out.push(t.folder(far, path)) }
+    let f = t.filter
+    if f.query != "" && blud.context.units(f.query) <= 256 {
+        let call = blud.commands.read(if f.inside { "projects.searchContents" } else { "projects.searchEntries" }) { mut w =>
+            w.field_str("cwd", blud.hosts.bare(t.root)); w.field_str("query", f.query); w.field_u64("limit", 200)
             if f.inside {
-                w.field_bool("caseSensitive", f.exact)
-                w.field_bool("wholeWord", f.word)
-                w.field_bool("useRegex", f.pattern)
+                w.field_bool("caseSensitive", f.exact); w.field_bool("wholeWord", f.word); w.field_bool("useRegex", f.pattern)
             } else { w.field_str("kind", "file") }
         }
-        .Status => blud.commands.folder_status(j.root)
+        out.push(blud.copy.ask(far, call, "", 200))
     }
+    out
+}
+
+pub fn wants(s: blud.State) -> Vec<blud.copy.Question> {
+    let out: Vec<blud.copy.Question> = []
+    for t in s.work.files { if t.visible(s) { out.append_move(t.questions(s)) } }
+    out
 }
 
 priv fn entries(c: std.json.Cursor, sort: bool) -> Vec<Row> fails { std.json.Bad } {
@@ -112,86 +123,79 @@ priv fn matches(c: std.json.Cursor) -> Vec<Row> fails { std.json.Bad } {
     out
 }
 
-priv fn branch(dirs: Map<str, Vec<Row>>, opened: Set<str>, path: str, depth: u64, mut out: Vec<Row>) {
+priv fn Tree.branch(t: Tree, path: str, depth: u64, mut out: Vec<Row>) {
     if depth > 128 { return }
-    let .Some(all) = dirs.get_view_str(path) else {
-        out.push(Row { path: path.clone(), depth, notice: true, words: "loading folder" })
+    let .Some(all) = t.dirs.get_view_str(path) else {
+        out.push(Row { path: path.clone(), depth, notice: true, words: if t.offline == "" { "loading folder" } else { t.offline.clone() } })
         return
     }
     for r in all.view_of() {
         out.push(Row { depth, ..r.clone() })
-        if r.folder && opened.contains(r.path) { branch(dirs, opened, r.path, depth + 1, mut out) }
+        if r.folder && t.opened.contains(r.path) { t.branch(r.path, depth + 1, mut out) }
     }
 }
 
 priv fn Tree.rebuild(mut t: Tree, hand: blud.Hand) {
-    t.rows = []
-    branch(t.dirs, t.opened, "", 0, mut t.rows)
-    t.locate(high(hand))
+    let rows: Vec<Row> = []
+    t.branch("", 0, mut rows)
+    t.rows = move rows
+    locate(mut t.top, t.rows, high(hand))
 }
 
 pub fn high(hand: blud.Hand) -> f32 { if hand.on { 48.0 } else { 30.0 } }
 
-priv fn Tree.locate(mut t: Tree, step: f32) {
-    let pos = t.top
-    pos.rows(t.rows.len(), gui.MAX_LAYOUT_F32) { i => (gui.key(t.rows[i].path).bits, i.to_f32() * step) }
-    t.top = pos
+priv fn locate(mut pos: gui.Scroller, rows: Vec<Row>, step: f32) {
+    pos.rows(rows.len(), std.num.max(0.0, rows.len().to_f32() - 1.0) * step) { i => (gui.key(rows[i].path).index(rows[i].line).bits, i.to_f32() * step) }
 }
 
 pub fn Tree.scroll(mut t: Tree, by: f32, height: f32, hand: blud.Hand) -> f32 {
     let step = high(hand)
     let most = std.num.max(t.list().len().to_f32() * step - height, 0.0)
-    if t.filter.query != "" { t.down.uniform(by, most, step) }
-    else { let left = t.top.roll(by, most); t.locate(step); left }
+    let pos = t.position()
+    let left = pos.roll(by, most)
+    locate(mut pos, t.list(), step)
+    if t.filter.query == "" { t.top = pos } else { t.down = pos }
+    left
 }
 
 priv fn lines_of(added: u64, removed: u64) -> str {
-    if added + removed == 0 { return "changed" }
-    if removed == 0 { "+$added" } else if added == 0 { "-$removed" } else { "+$added -$removed" }
+    if added + removed == 0 { "changed" } else if removed == 0 { "+$added" } else if added == 0 { "-$removed" } else { "+$added -$removed" }
 }
 
-priv fn Tree.accept(mut t: Tree, req: Request, said: blud.Reply, hand: blud.Hand) fails { std.json.Bad } {
-    let body = said.body()
-    let c = std.json.Cursor.new(body)
-    let problem = if said is .Err(e) { blud.start.first(e.reason()) } else { "" }
-    match req {
-        .Status => {
-            if said is .Err(_) { return }
-            let files = blud.git.read_files(c)?
+priv fn Tree.receive(mut t: Tree, s: blud.State) {
+    let offline = if t.root == "" { "no folder for this session" } else if s.up_for(t.session) { "" } else { "computer offline" }
+    let rebuild = t.rows.is_empty() || t.offline != offline
+    t.offline = offline
+    for q in t.questions(s) {
+        let search = q.tag is "projects.searchEntries" | "projects.searchContents"
+        let .Some(a) = blud.copy.answer(s, q, !search || !t.found.is_empty() || t.message != "") else { continue }
+        let c = std.json.Cursor.new(a.body)
+        let why = if a.fault is .Some(e) { blud.start.first(e.reason()) } else { "" }
+        if q.tag == "vcs.refreshStatus" {
+            if why != "" { continue }
+            let files = blud.git.read_files(c) ?? continue
             t.changed = Map.new()
             for f in files { t.changed.insert(f.path.clone(), lines_of(f.added, f.removed)) }
-        }
-        .List(path) => {
-            let rows = if said is .Err(_) { [] } else { entries(c, true)? }
-            let note = if said is .Err(_) { problem } else if c.bool_or("truncated", false)? { "some files omitted, try search" } else if rows.is_empty() { "empty folder" } else { "" }
-            if note != "" { rows.push(Row { path: path.clone(), notice: true, words: note }) }
-            t.dirs.insert(path.clone(), rows)
-            t.rebuild(hand)
-        }
-        .Find(f) => {
-            if t.filter != f { return }
-            t.found = if said is .Err(_) { [] } else if f.inside { matches(c)? } else { entries(c, false)? }
-            t.note = if said is .Err(_) { problem } else if c.str_or("regexFallbackError", "")? != "" { "invalid pattern, showing literal matches" } else if c.bool_or("truncated", false)? { "first 200 matches" } else if t.found.is_empty() { "no matches" } else { "" }
+        } else if q.tag == "projects.listEntries" {
+            let path = std.json.Cursor.new(q.payload).str_or("directoryPath", "") ?? continue
+            let rows = if why != "" { [] } else { entries(c, true) ?? { why = "could not read the answer"; [] } }
+            if why == "" { why = if c.bool_or("truncated", false) ?? false { "some files omitted, try search" } else if rows.is_empty() { "empty folder" } else { "" } }
+            if why != "" { rows.push(Row { path: path.clone(), notice: true, words: why }) }
+            t.dirs.insert(path, rows)
+            rebuild = true
+        } else {
+            t.found = if why != "" { [] } else if t.filter.inside { matches(c) ?? { why = "could not read the answer"; [] } } else { entries(c, false) ?? { why = "could not read the answer"; [] } }
+            t.message = if why != "" { why } else if (c.str_or("regexFallbackError", "") ?? "") != "" { "invalid pattern, showing literal matches" } else if c.bool_or("truncated", false) ?? false { "first 200 matches" } else if t.found.is_empty() { "no matches" } else { "" }
+            locate(mut t.down, t.found, high(s.hand))
         }
     }
+    if rebuild { t.rebuild(s.hand) }
 }
 
-pub fn heard(mut s: blud.State, j: Job, said: blud.Reply) {
-    let i = at(s, j.session) ?? return
-    if !s.work.files[i].pending.contains(j) { return }
-    s.work.files[i].pending.retain { a => a != j }
-    if j.request is .Find(f) && s.work.files[i].filter != f { let next = s.work.files[i].filter.clone(); return search(mut s, i, next) }
-    if (try s.work.files[i].accept(j.request, said, s.hand)).is_err() {
-        s.work.files[i].accept(j.request, .Err(blud.Fault { fate: .Unknown, tag: "unreadable", why: "could not read the answer" }), s.hand) ?? return
-    }
-}
-
-priv fn ask(mut s: blud.State, i: u64, move request: Request) {
-    let serial = s.ticket()
-    let j = Job { session: s.work.files[i].session.clone(), root: s.work.files[i].root.clone(), request, serial }
-    s.work.files[i].pending.push(j.clone())
-    if !s.up_for(j.session) || j.root == "" { return heard(mut s, j, .Err(blud.Fault { fate: .NotSent, tag: "offline", why: if j.root == "" { "no folder for this session" } else { "connect and refresh" } })) }
-    blud.work.ask(mut s, s.computer_of(j.session) ?? return, .Files(j))
+pub fn mind(mut s: blud.State) {
+    let trees = std.mem.take(mut s.work.files)
+    for t in mut trees { if t.visible(s) { t.receive(s) } }
+    s.work.files = move trees
 }
 
 pub fn open(mut s: blud.State, session: str) {
@@ -206,22 +210,15 @@ pub fn open(mut s: blud.State, session: str) {
         s.work.files.len() - 1
     }
     if s.work.files[i].root != root { s.work.files[i] = Tree { session: session.clone(), root } }
-    if s.work.files[i].rows.is_empty() {
-        s.work.files[i].rebuild(s.hand)
-        ask(mut s, i, .List(""))
-        ask(mut s, i, .Status)
-    }
+    for q in s.work.files[i].questions(s) { blud.copy.again(mut s, q, true) }
 }
 
-priv fn search(mut s: blud.State, i: u64, f: Filter) {
-    s.work.files[i].filter = f.clone()
-    s.work.files[i].down.jump(0.0)
-    s.work.files[i].found = []
-    s.work.files[i].note = ""
-    if f.query == "" { return }
-    if blud.context.units(f.query) > 256 { return s.work.files[i].note = "use up to 256 letters" }
-    s.work.files[i].note = "searching"
-    if !s.work.files[i].pending.any({ j => j.request is .Find(_) }) { ask(mut s, i, .Find(f.clone())) }
+priv fn Tree.search(mut t: Tree, move f: Filter) {
+    if f == t.filter { return }
+    t.down.jump(0.0)
+    t.found = []
+    t.message = if blud.context.units(f.query) > 256 { "use up to 256 letters" } else { "" }
+    t.filter = move f
 }
 
 pub fn on(mut s: blud.State, session: str, a: Act, mut cmds: gui.Cmds<blud.Msg>) {
@@ -236,16 +233,7 @@ pub fn on(mut s: blud.State, session: str, a: Act, mut cmds: gui.Cmds<blud.Msg>)
     if s.work.files[i].root != s.folder(session) { return open(mut s, session) }
     match a {
         .Open => {}
-        .Refresh => {
-            s.work.files[i].dirs = Map.new()
-            s.work.files[i].opened = []
-            s.work.files[i].pending = []
-            s.work.files[i].top.jump(0.0)
-            s.work.files[i].rows = []
-            open(mut s, session)
-            let f = s.work.files[i].filter.clone()
-            search(mut s, i, f)
-        }
+        .Refresh => for q in s.work.files[i].questions(s) { blud.copy.again(mut s, q) }
         .Switch(mode) => {
             let f = s.work.files[i].filter.clone()
             match mode {
@@ -255,9 +243,9 @@ pub fn on(mut s: blud.State, session: str, a: Act, mut cmds: gui.Cmds<blud.Msg>)
                 .Word => f.word = !f.word
                 .Pattern => f.pattern = !f.pattern
             }
-            search(mut s, i, f)
+            s.work.files[i].search(move f)
         }
-        .Search(q) => search(mut s, i, Filter { query: q.clone(), ..s.work.files[i].filter.clone() })
+        .Search(q) => s.work.files[i].search(Filter { query: q.clone(), ..s.work.files[i].filter.clone() })
         .Pick(n) => {
             if n >= s.work.files[i].list().len() { return }
             let r = s.work.files[i].list()[n].clone()
@@ -265,7 +253,7 @@ pub fn on(mut s: blud.State, session: str, a: Act, mut cmds: gui.Cmds<blud.Msg>)
             if r.folder {
                 if !s.work.files[i].opened.remove(r.path) {
                     let _ = s.work.files[i].opened.insert(r.path.clone())
-                    if !s.work.files[i].dirs.contains(r.path) && !s.work.files[i].pending.any({ j => j.request == .List(r.path.clone()) }) { ask(mut s, i, .List(r.path.clone())) }
+                    blud.copy.again(mut s, s.work.files[i].folder(s.far_of(session), r.path), true)
                 }
                 s.work.files[i].rebuild(s.hand)
                 return
