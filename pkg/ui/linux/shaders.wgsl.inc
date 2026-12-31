@@ -402,7 +402,9 @@ fn image_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     let m = images[iid];
     let o = unit_quad(vid);
     var out: ImageVOut;
-    out.pt = m.rect.xy + o * m.rect.zw;
+    var at = m.rect;
+    if ((m.flags & 8u) != 0u) { at = round(m.rect * u.scale) / max(u.scale, 1e-4); }
+    out.pt = at.xy + o * at.zw;
     out.pos = to_ndc(out.pt);
     out.uv = mix(m.uv.xy, m.uv.zw, o);
     out.iid = iid;

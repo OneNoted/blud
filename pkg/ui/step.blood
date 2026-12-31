@@ -227,6 +227,8 @@ pub fn Scene.hangs<Msg>(w: gui.Scene<Msg>) -> Vec<gui.Hanging> {
     [gui.Hanging { seat: w.slab.shown.presented[g.node.to_u64()], on: match g.hang.to { .Node { id, .. } | .Part { id, .. } => w.rect_of(id), .At(r) => .Some(r) }, follows: !(g.hang.to is .At(_)) } for g in d.hangs if g.node.to_u64() < w.slab.shown.presented.len()]
 }
 
+pub fn Scene.touch_of<Msg>(w: gui.Scene<Msg>, id: gui.Id) -> Option<gui.Rect> { .Some(w.slab.out.hits[w.slab.out.hits.find_index({ h => h.id == id })?].at) }
+
 pub fn Scene.rect_of<Msg>(w: gui.Scene<Msg>, id: gui.Id) -> Option<gui.Rect> {
     if id.is_none() { return .None }
     let .Some(ix) = w.slab.v.decl.find(id) else { return .None }
@@ -1183,6 +1185,7 @@ struct InputDriver {
     next_leave: Option<InputTarget> = .None
     check_ancestors: Option<(f32, f32)> = .None
     next_ancestor: u64 = 0
+    taken: bool = false
     ancestor_change: Option<(InputTarget, bool)> = .None
     pending_extra: PendingHostKey = .None
     prev_input_focused: Option<InputTarget> = .None
@@ -1555,7 +1558,7 @@ priv fn next_ancestor_probe<Msg>(mut d: InputDriver, mut w: gui.Scene<Msg>) -> O
         d.next_ancestor += 1
         if !input_owner_live(w.authority, w.members, target, true) { continue }
         let .Some(rect) = w.input_rect_for(target.owner.key) else { continue }
-        let ev = make_pos_ev(.Move, w.eph.pointer_x, w.eph.pointer_y, rect, meta.mods, meta.time_ns)
+        let ev = gui.InputEvent { taken: d.taken, ..make_pos_ev(.Move, w.eph.pointer_x, w.eph.pointer_y, rect, meta.mods, meta.time_ns) }
         return .Some(start_probe(mut d, mut w, target.owner.key, .Ancestor { target, leaving: false }, move ev))
     }
     if d.next_ancestor > 0 && w.routing.pointer_frozen { w.sync_pending_input_leave() }
@@ -1752,12 +1755,34 @@ fn apply_input_plan<Msg>(mut d: InputDriver, mut w: gui.Scene<Msg>, move plan: g
     }
 }
 
+fn field_shortcut<Msg>(w: gui.Scene<Msg>, key: gui.KeyIn, mods: gui.Mods) -> bool {
+    mods.cmd && !(key is .Home | .End) && !(gui.edit_key(key, mods) is .Pass) && focused_single_field(w).is_some()
+}
+
+priv fn field_button<Msg>(mut d: InputDriver, mut w: gui.Scene<Msg>, id: gui.Id, x: f32, y: f32) -> Pump<Msg> {
+    gui.clear_pending_focus(mut w)
+    w.eph.pointer_x = x
+    w.eph.pointer_y = y
+    w.eph.pointer_focus = true
+    let _ = gui.focus_button(mut w.eph, id)
+    let _ = place_field_hit(mut w, id, x, .None)
+    let edit = if d.input_meta.button is .Middle { field_paste(mut w, id) } else { field_select_all(w, id) }
+    apply_input_plan(mut d, mut w, .Ready { need: .Paint, action: gui.field_action(move edit) })
+}
+
 fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: gui.Scene<Msg>, ev: gui.Input) -> Pump<Msg> {
     match ev {
         gui.Input.Down { x, y } => {
             let meta = d.input_meta
+            let picked = w.pick(.Control, x, y)
+            if picked is .Some(p) && !(meta.button is .Left) && (meta.button is .Middle || !is_member_input_handler(w.members, p.target.owner)) {
+                let id = gui.Id { bits: p.target.owner.key }
+                if current_field(w, id) is .Some(f) && f.kind is .SingleLine && !f.read_only {
+                    w.eph.input_clicks.reset()
+                    return field_button(mut d, mut w, id, x, y)
+                }
+            }
             if meta.button is .Left {
-                let picked = w.pick(.Control, x, y)
                 if picked is .Some(p) && is_member_input_handler(w.members, p.target.owner)
                     && w.input_rect_for(p.target.owner.key) is .Some(rect) {
                     let clicks = w.eph.input_clicks.record(p.target.owner, p.target.epoch, .Left, x, y, meta.time_ns)
@@ -1765,9 +1790,11 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: gui.Scene
                     w.input_stashed = .Some(clone_input(ev))
                     return start_probe(mut d, mut w, p.target.owner.key, .DownLeft { grip, x, y }, make_pos_ev(.Down { button: .Left, clicks }, x, y, rect, meta.mods, meta.time_ns))
                 }
-                w.eph.input_clicks.reset()
+                if picked is .Some(p) && current_field(w, gui.Id { bits: p.target.owner.key }).is_some() {
+                    let _ = w.eph.input_clicks.record(p.target.owner, p.target.epoch, .Left, x, y, meta.time_ns)
+                } else { w.eph.input_clicks.reset() }
                 leave_if_outside_hover(mut d, mut w)
-                let plan = gui.input_begin(mut w, ev, d.input_serial)
+                let plan = gui.input_begin(mut w, ev, d.input_serial, meta.mods.shift)
                 return apply_input_plan(mut d, mut w, move plan)
             }
             if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
@@ -1798,7 +1825,7 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: gui.Scene
             apply_input_plan(mut d, mut w, move plan)
         }
         gui.Input.Key { key, mods } => {
-            if gui.bound_owned_key_slot(w, key, mods) is .None {
+            if !field_shortcut(w, key, mods) && gui.bound_owned_key_slot(w, key, mods) is .None {
                 if focused_input_target(w) is .Some((tgt, rect)) {
                     w.input_stashed = .Some(clone_input(ev))
                     let meta = d.input_meta
@@ -1908,7 +1935,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: gui.Scene<Msg>, ev: 
         w.refresh_pending_input_leave()
     }
     let d = InputDriver { floor: w.cmd_pending.len(), input_serial: serial, input_meta: meta }
-    let has_any = !w.eph.input_ancestors.is_empty() || w.has_input_handlers() || w.eph.input_grip is .Some(_) || w.eph.input_hover is .Some(_)
+    let has_any = !w.slab.v.fields.is_empty() || !w.eph.input_ancestors.is_empty() || w.has_input_handlers() || w.eph.input_grip is .Some(_) || w.eph.input_hover is .Some(_)
         || w.eph.input_focused is .Some(_) || !(w.routing.displayed.inputs.is_empty())
         || w.routing.displayed.focused_input is .Some(_)
     if !has_any {
@@ -2359,7 +2386,7 @@ priv fn InputDriver.resume<Msg: std.Clone>(mut d: InputDriver, mut w: gui.Scene<
                         let st = std.mem.replace(mut w.input_stashed, .None)
                         if st is .Some(ev) {
                             leave_if_outside_hover(mut d, mut w)
-                            let plan = gui.input_begin(mut w, ev, d.input_serial)
+                            let plan = gui.input_begin(mut w, ev, d.input_serial, d.input_meta.mods.shift)
                             return apply_input_plan(mut d, mut w, move plan)
                         }
                         w.eph.pointer_x = x
@@ -2372,6 +2399,8 @@ priv fn InputDriver.resume<Msg: std.Clone>(mut d: InputDriver, mut w: gui.Scene<
                     if handled {
                         let p = accept_input_down(mut d, mut w, grip, x, y, move reply)
                         if !(p is .Done) { return p }
+                    } else if current_field(w, gui.Id { bits: grip.owner.key }) is .Some(f) && f.kind is .SingleLine && !f.read_only {
+                        return field_button(mut d, mut w, f.id, x, y)
                     } else {
                         w.eph.pointer_x = x
                         w.eph.pointer_y = y
@@ -2389,6 +2418,7 @@ priv fn InputDriver.resume<Msg: std.Clone>(mut d: InputDriver, mut w: gui.Scene<
                 }
                 .Ancestor { target, leaving } => {
                     d.ancestor_change = .Some((target, leaving || reply_kind == INPUT_REPLY_NONE))
+                    d.taken = d.taken || handled && !leaving
                     if reply is .Some(msg) {
                         d.phase = .AfterDraw
                         return .On { msg: move msg }
@@ -2396,6 +2426,7 @@ priv fn InputDriver.resume<Msg: std.Clone>(mut d: InputDriver, mut w: gui.Scene<
                     commit_ancestor(mut d, mut w)
                 }
                 .MoveHover { target, x, y } => {
+                    d.taken = handled
                     let prev_h = w.eph.input_hover
                     if reply_kind != INPUT_REPLY_NONE {
                         if prev_h is .Some(prev) && prev != target { w.eph.track_ancestor(prev) }
@@ -2867,6 +2898,7 @@ priv fn bound_scope_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Opti
 }
 
 fn bound_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Option<(u64, u32)> {
+    if gui.engine.field_shortcut(w, key, mods) { return .None }
     if bound_owned_key_slot(w, key, mods) is .Some(slot) { return .Some(slot) }
     bound_scope_key_slot(w, key, mods)
 }
@@ -3056,7 +3088,7 @@ fn input_tick_need<Msg>(w: gui.Scene<Msg>) -> gui.engine.FrameKind {
     else { paint_if(moving(w)) }
 }
 
-fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> InputPlan<Msg> {
+fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, shift: bool = false) -> InputPlan<Msg> {
     if !(ev is .Move { .. } | .Tick { .. }) { w.hover_only_paint = false }
     let (need, action): (gui.engine.FrameKind, InputAction<Msg>) = match ev {
         gui.Input.Up { x, y } => {
@@ -3098,7 +3130,8 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             w.eph.pointer_focus = !id.is_none()
             let modality = w.eph.pointer_focus != was_ptr
             let placed = if id.is_none() { false } else { gui.engine.place_field_hit(mut w, id, x, keep) }
-            let down_need = paint_if(pressed || focused || modality || placed)
+            let selected = !id.is_none() && gui.engine.field_click(mut w, id, keep, shift)
+            let down_need = paint_if(pressed || focused || modality || placed || selected)
             (down_need, .Done)
         }
         gui.Input.Cancel => {
