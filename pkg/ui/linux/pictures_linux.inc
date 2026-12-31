@@ -225,7 +225,7 @@ uint32_t ui_gpu_layer(
     }
     for (uint32_t i = 0; i < image_count; i++) {
         if (images[i].image & UI_IMAGE_PICTURE) goto fail;
-        if (images[i].flags & (IMAGE_TURN | IMAGE_PULSE)) p->moves = true;
+        if (images[i].flags & (IMAGE_GRAINS | IMAGE_PULSE)) p->moves = true;
     }
     uint32_t qi = 0, ii = 0;
     for (uint32_t band = ui_band_mask_next(mask, 0); band <= UI_MAX_DRAW_BAND; band = ui_band_mask_next(mask, band + 1)) {
@@ -285,7 +285,7 @@ static void place_picture(UiGpu *g, Picture *p, float raster, bool loose) {
 }
 
 static bool moving_image(const UiGpu *g, const ImageInst *m) {
-    if (!(m->flags & (IMAGE_TURN | IMAGE_PULSE)) || !(m->tint[3] > 0)) return false;
+    if (!(m->flags & (IMAGE_GRAINS | IMAGE_PULSE)) || !(m->tint[3] > 0)) return false;
     blood_f32x4 r = m->rect;
     blood_f32x4 c = (m->flags & UI_FLAG_CLIP_INDEX) ? g->clips[m->flags >> 16u].rect : m->clip;
     if (c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 0) c = (blood_f32x4){ 0, 0, g->width_pt, g->height_pt };
@@ -404,7 +404,7 @@ static void draw_picture(UiGpu *g, WGPURenderPassEncoder rp, const ImageInst *m,
             const float *xf = ((ViewUniforms *)(g->pics.views + view))->xf;
             for (uint32_t i = 0; i < p->layer->images && !g->pics.moves; i++) {
                 ImageInst im = p->layer->image[i];
-                if (!(im.flags & (IMAGE_TURN | IMAGE_PULSE))) continue;
+                if (!(im.flags & (IMAGE_GRAINS | IMAGE_PULSE))) continue;
                 blood_f32x4 clip = (im.flags & UI_FLAG_CLIP_INDEX) ? p->layer->clip[im.flags >> 16].rect : im.clip;
                 if ((clip[2] || clip[3]) && !overlaps(clip, im.rect)) continue;
                 im.rect[0] += xf[0];

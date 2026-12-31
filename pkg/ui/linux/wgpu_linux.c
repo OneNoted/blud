@@ -1148,7 +1148,7 @@ static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
     return us > 0uLL ? us : 1uLL;
 }
 
-static float frame_clock(uint64_t ns) { return (float)(ns % 6000000000ull) * 1e-9f; }
+static float frame_clock(uint64_t ns) { return (float)(ns % 3600000000000ull) * 1e-9f; }
 
 static uint64_t submit_frame(UiGpu *g, uint64_t t0, uint32_t upload_quads, bool repeat) {
     WGPUTexture frame_tex = NULL;
