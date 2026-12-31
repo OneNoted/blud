@@ -144,7 +144,7 @@ fn crater(n: vec3f, longitude: f32, latitude: f32, rim: f32) -> f32 {
     return 1.0 - 0.42 * smoothstep(rim, rim + 0.05, dot(n, vec3f(at.y, v.y, at.x)));
 }
 
-fn moon(p: vec2f, scale: f32, t: f32, ink: vec4f, phase: f32) -> vec4f {
+fn moon(p: vec2f, scale: f32, t: f32, ink: vec4f, phase: f32, encoded: bool) -> vec4f {
     let r: f32 = 0.43 * 16.0;
     let d: f32 = length(p);
     let edge: f32 = clamp(0.5 + (r - d) * scale, 0.0, 1.0);
@@ -157,7 +157,12 @@ fn moon(p: vec2f, scale: f32, t: f32, ink: vec4f, phase: f32) -> vec4f {
     var lit: f32 = smoothstep(-0.12, 0.42, diffuse) * (0.55 + 0.4 * max(diffuse, 0.0));
     lit *= crater(n, spin, 0.25, 0.9) * crater(n, spin + 1.9, -0.45, 0.93);
     lit *= crater(n, spin + 3.4, 0.35, 0.88) * crater(n, spin + 4.8, -0.2, 0.92);
-    return ramp(ink, phase, 0.1 + 0.9 * lit) * edge;
+    var shadow: vec3f = ink.rgb * select(vec3f(0.21, 0.21, 0.275), vec3f(0.46, 0.48, 0.56), encoded);
+    if (phase < 0.0) {
+        shadow = mix(ink.rgb, vec3f(ink.a), select(vec3f(0.47, 0.52, 0.63), vec3f(0.667), encoded));
+    }
+    let sunlit: vec4f = ramp(ink, phase, 0.1 + 0.9 * lit);
+    return mix(vec4f(shadow, ink.a), sunlit, smoothstep(0.0, 0.26, lit)) * edge;
 }
 
 fn disc(start: f32, shape: f32, progress: f32) -> f32 {
@@ -165,7 +170,7 @@ fn disc(start: f32, shape: f32, progress: f32) -> f32 {
     return start * (1.0 - smoothstep(0.0, 1.0, progress * 3.0));
 }
 
-fn grains(p: vec2f, scale: f32, data: vec4f, ink: vec4f, clock_s: f32) -> vec4f {
+fn grains(p: vec2f, scale: f32, data: vec4f, ink: vec4f, clock_s: f32, encoded: bool) -> vec4f {
     let t: f32 = clock_s + abs(data.w);
     let before: f32 = floor(data.x / 65536.0);
     let prior: f32 = floor(data.x / 256.0) - 256.0 * before;
@@ -177,7 +182,7 @@ fn grains(p: vec2f, scale: f32, data: vec4f, ink: vec4f, clock_s: f32) -> vec4f 
     }
     var surface: vec4f = vec4f(0.0);
     if (amount > 0.0) {
-        surface = moon(p, scale, t, ink, data.w);
+        surface = moon(p, scale, t, ink, data.w, encoded);
         if (amount == 1.0) { return surface; }
     }
     let first: f32 = select(select(0.0, 1.0, data.z >= 1.0), 2.0, data.y >= 1.0);

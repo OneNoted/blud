@@ -428,7 +428,7 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     if ((m.flags & 80u) != 0u) {
         let unit = m.rect.z / 16.0;
         let p = (in.pt - (m.rect.xy + 0.5 * m.rect.zw)) / unit;
-        return grains(p, unit * u.scale, m.uv, ink, select(0.0, whole.clock, (m.flags & 64u) != 0u));
+        return grains(p, unit * u.scale, m.uv, ink, select(0.0, whole.clock, (m.flags & 64u) != 0u), false);
     }
     var uv = in.uv;
     if (m.image >= 1u && m.image <= 256u) {
