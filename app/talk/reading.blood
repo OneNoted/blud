@@ -5,6 +5,7 @@ const GLOW: u64 = 9
 
 @derive(Eq)
 pub enum Act {
+    Document(blud.board.Document, gui.InputEvent)
     Down { tile: u64, x: f32, y: f32, ax: f32, ay: f32, clicks: u32, keep: bool }
     Drag { x: f32, y: f32, ax: f32, ay: f32 }
     Up
@@ -41,6 +42,7 @@ pub struct Over {
 }
 
 pub struct Reading {
+    pub document: Option<blud.board.Document> = .None
     pub pick: Option<blud.select.Pick> = .None
     pub cursor: Option<blud.keys.Cursor> = .None
     pub reads: bool = false
@@ -106,10 +108,16 @@ pub fn hear(s: blud.State, t: blud.Tile, room: f32, e: gui.InputEvent) -> gui.Re
     }
 }
 
+pub fn over(s: blud.State, tile: u64, text: bool) -> gui.Reply<blud.Msg> {
+    let under = blud.transcript.Under { part: if text { .Text } else { .Blank } }
+    if s.read.over is .Some(o) && o.tile == tile && o.under == under { .Pass } else { .Send(.Transcript(.Over { tile, under })) }
+}
+
 pub fn drags(s: blud.State, tile: u64, e: gui.InputEvent) -> gui.Reply<blud.Msg> {
     let (ax, ay) = (e.rect.x + e.x, e.rect.y + e.y)
     match e.kind {
         .Down { button, clicks } if button is .Left => .Send(.Transcript(.Down { tile, x: e.x, y: e.y, ax, ay, clicks, keep: e.mods.shift }))
+        .Leave if s.read.over is .Some(o) && o.tile == tile => .Send(.Transcript(.Out))
         .Move if s.read.press is .Some(_) => .Send(.Transcript(.Drag { x: e.x, y: e.y, ax, ay }))
         .Up { .. } | .Cancel if s.read.press is .Some(_) => .Send(.Transcript(.Up))
         _ => .Pass
@@ -128,6 +136,14 @@ namespace blud
 
 pub fn State.reading(mut s: State, act: blud.reading.Act, mut cmds: gui.Cmds<Msg>) {
     match act {
+        .Document(d, e) => {
+            let .Down { clicks, .. } = e.kind else { return }
+            let tile = d.id()
+            let p = blud.reading.Press { tile, part: .Text, clicks, keep: e.mods.shift, x: e.x, y: e.y, ax: e.x + e.rect.x, ay: e.y + e.rect.y }
+            s.read.press = .Some(p)
+            s.read.pick = picks(s.read.pick, p, .Some(d.reach(e.x, e.y, p.unit()))) { a, b => a.join(b) { _key => 0 } }
+            s.read.document = .Some(d.clone())
+        }
         .Down { tile, x, y, ax, ay, clicks, keep } => s.press_down(tile, blud.reading.Press { tile, part: .Blank, clicks, keep, x, y, ax, ay }, mut cmds)
         .Drag { x, y, ax, ay } => s.press_drag(x, y, ax, ay)
         .Up => {
@@ -163,7 +179,7 @@ pub fn State.reading(mut s: State, act: blud.reading.Act, mut cmds: gui.Cmds<Msg
         .Edge { tile, end } => { if s.collection(tile) { let _ = s.roll_things(if end { 1e9 } else { -1e9 }); return }; if s.tile_at(tile) is .Some(i) { if end { let _ = s.jump_to(i, .Latest) } else { s.glide(i, 0.0) } } }
         .Hop { tile, up } => { if s.tile_at(tile) is .Some(i) { let _ = s.jump_to(i, if up { .Up } else { .Down }) } }
         .Copy => {
-            if s.read.pick is .Some(p) && p.tile >= blud.reader.OWN { return s.out.push(.Copy(s.picked_words())) }
+            if s.read.pick is .Some(p) && (p.tile >= blud.reader.OWN || s.read.document is .Some(d) && d.id() == p.tile) { return s.out.push(.Copy(s.picked_words())) }
             if s.read.pick is .Some(p) { cmds.send(.Bar(.Press(blud.scene.picked_lit(p.tile)))) }
         }
         .Clear => s.read.pick = .None
@@ -173,6 +189,7 @@ pub fn State.reading(mut s: State, act: blud.reading.Act, mut cmds: gui.Cmds<Msg
 priv fn State.room_of(s: State, i: u64) -> f32 { s.tiles[i].room() }
 
 priv fn State.press_down(mut s: State, tile: u64, move p: blud.reading.Press, mut cmds: gui.Cmds<Msg>) {
+    s.read.document = .None
     s.read.ax = p.ax
     s.read.ay = p.ay
     if blud.reader.of_tile(s, tile) is .Some(k) {
@@ -222,11 +239,19 @@ priv fn State.pick_from(mut s: State, i: u64, p: blud.reading.Press) {
 
 priv fn State.press_drag(mut s: State, x: f32, y: f32, ax: f32, ay: f32) {
     let .Some(p) = s.read.press else { return }
+    if s.read.document is .Some(d) && p.tile == d.id() && s.read.pick is .Some(had) {
+        if !p.moved && (x - p.x).abs() + (y - p.y).abs() < blud.reading.SLACK { return }
+        s.read.pull = y - std.num.clamp(y, 0.0, d.h)
+        s.read.press = .Some(blud.reading.Press { x, y, moved: true, ..p })
+        let reach = had.hold.join(d.reach(x, y, had.unit)) { _key => 0 }
+        s.read.pick = .Some(blud.select.Pick { reach, ..had.clone() })
+        return
+    }
     if blud.reader.of_tile(s, p.tile) is .Some(k) {
         if !p.moved && (ax - p.ax).abs() + (ay - p.ay).abs() < blud.reading.SLACK { return }
         s.read.press = .Some(blud.reading.Press { x, y, moved: true, ..p })
         let h = blud.reader.high(s, k)
-        if y < 0.0 || y > h { let _ = blud.reader.roll(mut s, s.readers[k].id, if y < 0.0 { y } else { y - h }) }
+        s.read.pull = y - std.num.clamp(y, 0.0, h)
         if s.read.pick is .Some(had) && blud.reader.reach(s, k, x, std.num.clamp(y, 0.0, h - 1.0), had.unit) is .Some(to) { s.read.pick = .Some(blud.select.Pick { reach: blud.reader.join(s, k, had.hold, to), ..had.clone() }) }
         return
     }
@@ -271,8 +296,19 @@ priv fn State.pull_on(mut s: State) {
         return
     }
     if s.read.pull == 0.0 { return }
-    let .Some(i) = s.tile_at(p.tile) else { return }
-    s.tiles[i].flow.scroll(std.num.clamp(s.read.pull * 0.3, -36.0, 36.0), s.room_of(i))
+    let by = std.num.clamp(s.read.pull * 0.3, -blud.size.FIELD, blud.size.FIELD)
+    if s.read.document is .Some(d) && p.tile == d.id() {
+        let .Some(doc) = std.mem.take(mut s.read.document) else { return }
+        doc.roll(mut s, by)
+        s.read.document = .Some(doc)
+        return s.press_drag(p.x, p.y, s.read.ax, s.read.ay)
+    }
+    if blud.reader.of_tile(s, p.tile) is .Some(k) {
+        let _ = blud.reader.roll(mut s, s.readers[k].id, by)
+        return s.press_drag(p.x, p.y, s.read.ax, s.read.ay)
+    }
+    let .Some(i) = s.tile_at(p.tile) else { s.read.pull = 0.0; return }
+    s.tiles[i].flow.scroll(by, s.room_of(i))
     s.read.shine(p.tile)
     s.reach_back(i)
     s.stretch(i, p.x, p.y)
@@ -333,6 +369,7 @@ pub fn State.picked_text(s: State) -> str {
 
 pub fn State.picked_words(s: State) -> str {
     let .Some(p) = s.read.pick else { return "" }
+    if s.read.document is .Some(d) && p.tile == d.id() { return d.sheet.slice(p.reach.from.at, p.reach.to.at) }
     if p.tile >= blud.reader.OWN { return blud.reader.words(s, p) }
     let .Some(i) = s.tile_at(p.tile) else { return "" }
     s.tiles[i].flow.words(s.tiles[i].thread, p.reach)
