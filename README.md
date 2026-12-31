@@ -178,6 +178,7 @@ Download the `.apk` from the [latest release](https://github.com/OneNoted/blud/r
 | `@`, `/`, `$` | Files, commands and skills, while you write |
 | `Up` in an empty box | What you sent before |
 | `Ctrl S` | Put what you wrote aside, or bring it back |
+| `Ctrl Shift S` | Save the picture, film, page or file that is open or under the pointer |
 | `Ctrl Shift E` | Open the project in your editor |
 | `Ctrl B` | Hide or show the list. In a narrow window, go between it and the session |
 | `Ctrl V` | Paste text, a picture or files. A very long text becomes a file, `Ctrl Shift V` keeps it as text |
