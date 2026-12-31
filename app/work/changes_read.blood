@@ -22,7 +22,7 @@ pub fn turns(t: blud.thread.Thread) -> (u64, u64, u64) {
 }
 
 pub fn files(s: blud.State, session: str, tile: Option<u64>) -> Vec<blud.thread.File> {
-    if s.work.changes.find_index({ c => c.session == session && c.ready && !c.late }) is .Some(k) { return [blud.thread.File { path: f.path.clone(), from: f.was.clone(), added: f.added, removed: f.removed } for f in s.work.changes[k].patch.files] }
+    if s.work.changes.find_index({ c => c.session == session && c.ready }) is .Some(k) { return [blud.thread.File { path: f.path.clone(), from: f.was.clone(), added: f.added, removed: f.removed } for f in s.work.changes[k].patch.files] }
     let out: Vec<blud.thread.File> = []
     let .Some(i) = tile else { return out }
     for c in s.tiles[i].thread.checkpoints {
@@ -42,24 +42,31 @@ pub fn totals(s: blud.State, session: str) -> (u64, u64, u64) {
     if s.tiles.find_index({ t => t.session == session }) is .Some(i) { turns(s.tiles[i].thread) } else { (0, 0, 0) }
 }
 
-pub fn wanted(s: blud.State, c: Sheet) -> Option<Job> {
-    let thread = c.session.clone()
-    if c.reach is .Loose | .Branch | .Commit {
-        let folder = s.folder(thread)
-        if folder == "" { return .None }
+priv fn Look.busy(c: Look) -> bool { c.sheet.pick.is_some() || c.sheet.press.is_some() || c.sheet.note.is_some() }
+
+priv fn bare(s: blud.State, c: Look) -> bool {
+    s.tiles.find_index({ t => t.session == c.session && t.thread.loaded }) is .Some(i) && !s.tiles[i].thread.checkpoints.any({ p => p.state != .Stale && p.ordinal > 0 })
+}
+
+priv fn automatic(s: blud.State, c: Look) -> bool {
+    !c.chosen && c.reach is .Session && (bare(s, c) || c.ready && c.patch.files.is_empty() && c.trouble == "") && s.repos.get_view_str(s.folder(c.session)) is .Some(r) && r.files > 0
+}
+
+priv fn diff(s: blud.State, c: Look) -> Option<blud.copy.Question> {
+    let reach = if automatic(s, c) { Reach.Loose } else { c.reach }
+    let far = s.far_of(c.session)
+    if reach is .Loose | .Branch | .Commit {
+        let folder = s.folder(c.session)
         let repo = s.repos.get_view_str(folder)
-        if repo is .Some(r) && !r.git { return .None }
-        if c.reach is .Loose && !c.compare.ignore && (repo.is_some() || s.scene.now < c.since + PATIENCE) {
-            let .Some(r) = repo else { return .None }
-            return .Some(.Loose { thread, folder, stamp: loose_stamp(r) })
-        }
-        let news = if c.reach is .Commit { c.compare.commit.clone() } else if repo is .Some(r) { "${loose_stamp(r)} ${r.ahead} ${r.behind} ${r.past_default}" } else { "" }
-        let stamp = "${c.reach} $news ${c.compare.base} ${c.compare.ignore}"
-        return .Some(.Request { thread, stamp, purpose: .Preview, call: preview(folder, c.reach, c.compare) })
+        if folder == "" || repo is .Some(r) && !r.git { return .None }
+        if repo.is_none() && reach is .Loose && !s.hand.on && s.scene.now < c.sheet.until { return .None }
+        let mark = if reach is .Commit { c.compare.commit.clone() } else if repo is .Some(r) {
+            if reach is .Loose { loose_stamp(r) } else { "${loose_stamp(r)} ${r.ahead} ${r.behind} ${r.past_default}" }
+        } else { "unknown" }
+        return .Some(blud.copy.Question { mark, ..blud.copy.ask(far, preview(folder, reach, c.compare)) })
     }
-    let .Some(i) = s.tiles.find_index { t => t.session == thread } else { return .None }
-    if !s.tiles[i].thread.loaded { return .None }
-    let turn: u64 = 0
+    let i = s.tiles.find_index({ t => t.session == c.session && t.thread.loaded })?
+    let turn = 0u64
     let mark = ""
     for p in s.tiles[i].thread.checkpoints {
         if p.state == .Stale || p.ordinal < turn { continue }
@@ -67,58 +74,126 @@ pub fn wanted(s: blud.State, c: Sheet) -> Option<Job> {
         mark = "${p.id} ${p.state.word()}"
     }
     if turn == 0 { return .None }
-    if c.compare.ignore { return .Some(.Request { thread: thread.clone(), stamp: "${c.reach} $turn $mark ignore", purpose: .Preview, call: checkpoint(thread, c.reach, turn, true) }) }
-    .Some(if c.reach is .Session { .Session { thread, turn, stamp: "session $turn $mark" } } else { .Turn { thread, turn, stamp: "turn $turn $mark" } })
+    .Some(blud.copy.Question { mark, ..blud.copy.ask(far, checkpoint(c.session, reach, turn, c.compare.ignore)) })
 }
 
-pub fn Job.stamp(j: Job) -> str { match j { .Request { stamp, .. } | .Session { stamp, .. } | .Turn { stamp, .. } | .Loose { stamp, .. } | .File { stamp, .. } => stamp.clone() } }
-
-priv fn Job.home(j: Job) -> str { match j { .Request { thread, .. } | .Session { thread, .. } | .Turn { thread, .. } | .Loose { thread, .. } | .File { thread, .. } => thread.clone() } }
-
-pub fn call(j: Job) -> blud.commands.Call {
-    match j {
-        .Request { call, .. } => call.clone()
-        .Session { thread, turn, .. } => blud.commands.full_diff(thread, turn)
-        .Turn { thread, turn, .. } => blud.commands.turn_diff(thread, turn)
-        .Loose { folder, .. } => blud.commands.loose_diff(folder)
-        .File { folder, path, .. } => blud.commands.read_file(folder, path)
+priv fn questions(s: blud.State, c: Look) -> Vec<blud.copy.Question> {
+    let out: Vec<blud.copy.Question> = []
+    let folder = s.folder(c.session)
+    let far = s.far_of(c.session)
+    if c.compare.menu is .Bases | .Commits && folder != "" { out.push(blud.copy.ask(far, c.compare.list(folder))) }
+    if c.busy() { return out }
+    let mark = "edit ${c.session}"
+    if !c.local {
+        let .Some(q) = diff(s, c) else { return out }
+        let waiting = (c.unfold.is_some() || c.compare.loading != "") && blud.copy.answer(s, q, false).is_none()
+        mark = q.mark.clone()
+        out.push(q)
+        if waiting { return out }
     }
+    if folder == "" { return out }
+    if c.compare.loading != "" && c.patch.files.find_index({ f => f.path == c.compare.loading }) is .Some(i) {
+        out.push(blud.copy.Question { mark: mark.clone(), ..blud.copy.ask(far, preview(folder, c.reach, c.compare, c.patch.files.get_cloned(i))) })
+    }
+    if c.unfold is .Some(row) && row < c.patch.rows.len() {
+        let f = c.patch.files[c.patch.file_of(row)]
+        let call = if c.reach is .Commit { context_call(folder, c.compare, f) } else { blud.commands.read_file(folder, f.path) }
+        out.push(blud.copy.Question { mark, ..blud.copy.ask(far, call) })
+    }
+    out
 }
 
-pub fn tend(mut s: blud.State) {
-    if s.work.changes.is_empty() { return }
+pub fn wants(s: blud.State) -> Vec<blud.copy.Question> {
+    let out: Vec<blud.copy.Question> = []
+    for c in s.work.changes { out.append_move(questions(s, c)) }
+    if s.work.look.session != "" { out.append_move(questions(s, s.work.look)) }
+    out
+}
+
+pub enum Update { Patch(blud.diff.Patch), File(str), Lines }
+
+priv fn Look.receive(mut c: Look, mut s: blud.State) -> Option<Update> {
+    let folder = s.folder(c.session)
+    if c.compare.menu is .Bases | .Commits {
+        if folder == "" || !s.up_for(c.session) { c.compare.why = if folder == "" { "no project folder" } else { "computer offline" } }
+    }
+    if !c.local && !c.busy() {
+        if automatic(s, c) { c.turn_to(.Loose, s.scene.now) }
+        if c.reach is .Session | .Turn && (!c.ready || !c.patch.files.is_empty()) && bare(s, c) {
+            c.trouble = ""
+            return .Some(.Patch(blud.diff.Patch {}))
+        }
+        if c.reach is .Loose | .Branch | .Commit && (folder == "" || s.repos.get_view_str(folder) is .Some(r) && !r.git) {
+            c.trouble = if folder == "" { "no project folder" } else { "this folder is not a git repository" }
+            if !c.ready { return .Some(.Patch(blud.diff.Patch {})) }
+        }
+    }
+    let previewed = false
+    for q in questions(s, c) {
+        let menu = q.tag is "vcs.listRefs" | "review.getBranchCommits"
+        let lines = q.tag is "projects.readFile" | "review.getDiffFileContents"
+        let file = q.tag == "review.getDiffPreview" && previewed
+        if q.tag == "review.getDiffPreview" { previewed = true }
+        let .Some(a) = blud.copy.answer(s, q, if menu { !c.compare.reading } else { !file && !lines && c.ready }) else { continue }
+        let why = if a.fault is .Some(e) { blud.start.first(e.reason()) } else { "" }
+        if menu {
+            c.compare.reading = false
+            c.compare.why = why.clone()
+            if why == "" {
+                c.compare.rows.truncate(c.compare.before)
+                c.compare.cursor = c.compare.page
+                if (try c.compare.receive(a.body, s.now)).is_err() { c.compare.why = "could not read the list" }
+            }
+            continue
+        }
+        c.trouble = why.clone()
+        if lines {
+            let row = c.unfold.take()?
+            if why != "" { blud.copy.again(mut s, q); c.trouble = "those lines could not be read: $why"; return .Some(.Lines) }
+            let text = std.json.Cursor.new(a.body).str_or(if c.reach is .Commit { "newContents" } else { "contents" }, "") ?? ""
+            if !c.patch.open(row, text.replace("\r\n", "\n").split("\n")) { c.trouble = "that file has changed since, so these lines can't be shown here" }
+            return .Some(.Lines)
+        }
+        if file {
+            let path = std.mem.take(mut c.compare.loading)
+            c.sheet.rev += 1
+            if why != "" { blud.copy.again(mut s, q); return .None }
+            let p = read_preview(a.body, c.reach, mut c.compare, true) ?? { c.trouble = "could not read the file"; return .None }
+            if !loaded(mut c.patch, path, move p) { c.trouble = "the file changed. try again"; return .None }
+            return .Some(.File(path))
+        }
+        if why != "" { if !c.ready { return .Some(.Patch(blud.diff.Patch {})) }; return .None }
+        let p = read_preview(a.body, c.reach, mut c.compare) ?? { c.trouble = "could not read these changes"; c.ready = true; return .None }
+        let shelved = !c.ready && !a.new
+        if c.reach is .Loose && !c.compare.ignore && !p.cut { s.work.sums.insert(folder.clone(), Sum { stamp: q.mark.clone(), files: p.files.len(), added: p.added, removed: p.removed }) }
+        c.compare.loading = ""
+        c.unfold = .None
+        if shelved { blud.copy.again(mut s, q) }
+        return .Some(.Patch(move p))
+    }
+    .None
+}
+
+pub fn mind(mut s: blud.State) {
     for i in 0..s.work.changes.len() {
-        let c = s.work.changes[i]
-        if !s.up_for(c.session) {
-            if s.work.changes[i].compare.asking != "" {
-                s.work.changes[i].compare.asking = ""
-                s.work.changes[i].compare.why = "computer offline"
-            }
-            s.work.changes[i].asked = ""
-            s.work.changes[i].compare.loading = ""
-            continue
+        let c = std.mem.replace(mut s.work.changes[i], Look {})
+        let first = !c.ready
+        let update = c.receive(mut s)
+        if update.is_some() { s.scene.moved = true }
+        match move update {
+            .Some(.Patch(p)) => c.install(move p)
+            .Some(_) => { c.loosen(); c.arrange(); c.settle() }
+            .None => {}
         }
-        if !c.chosen && c.reach is .Session && c.patch.files.is_empty() && s.tiles.find_index({ t => t.session == c.session && t.thread.loaded }) is .Some(n) {
-            let bare = !s.tiles[n].thread.checkpoints.any({ p => p.state != .Stale })
-            if (bare || c.ready) && s.repos.get_view_str(s.folder(c.session)) is .Some(r) && r.files > 0 { s.work.changes[i].look_at(.Loose, s.scene.now) }
-        }
-        let .Some(job) = wanted(s, s.work.changes[i]) else {
-            if s.work.changes[i].reach is .Loose | .Branch | .Commit {
-                if s.repos.get_view_str(s.folder(s.work.changes[i].session)) is .Some(r) && !r.git && !s.work.changes[i].ready { s.work.changes[i].take([]) }
-                continue
-            }
-            if s.tiles.any({ t => t.session == s.work.changes[i].session && t.thread.loaded }) {
-                if s.work.changes[i].late || !s.work.changes[i].patch.files.is_empty() { s.work.changes[i].take([]) }
-                s.work.changes[i].shown = ""
-                s.work.changes[i].ready = true
-            }
-            continue
-        }
-        let stamp = job.stamp()
-        if stamp == s.work.changes[i].shown || stamp == s.work.changes[i].asked { continue }
-        s.work.changes[i].asked = stamp
-        let far = s.far_of(s.work.changes[i].session)
-        blud.work.ask(mut s, blud.computer(far), .Changes(job))
+        s.work.changes[i] = move c
+        if first && s.work.changes[i].ready { s.sheet_grew(s.work.changes[i].tile) }
+        if s.work.changes[i].ready { blud.git.sort_out(mut s, s.work.changes[i].session.clone()) }
+    }
+    if s.work.look.session != "" && s.work.arrival.is_none() {
+        let c = std.mem.replace(mut s.work.look, Look {})
+        let next = c.receive(mut s)
+        s.work.arrival = move next
+        s.work.look = move c
     }
 }
 
@@ -131,84 +206,30 @@ pub fn read_diff(body: str) -> Vec<(str, str, bool)> fails { std.json.Bad } {
     out
 }
 
-pub fn Sheet.take(mut c: Sheet, all: Vec<(str, str, bool)>) {
-    c.install(patch_from(all))
-}
-
-priv fn Sheet.install(mut c: Sheet, move p: blud.diff.Patch) {
+fn Look.install(mut c: Look, move p: blud.diff.Patch) {
     let keep = anchor(c)
     let line = if keep is .Some(k) { c.patch.rows[k.0] } else { blud.diff.Row {} }
     let on = if keep is .Some(k) { c.patch.file_of(k.0) } else { c.current() }
-    let name = if c.ready && on < c.patch.files.len() && c.offset.at() > c.lay.list.to_f32() { c.patch.files[on].path.clone() } else { "" }
-    let past = if name == "" { 0.0 } else { c.offset.at() - c.lay.heads[on].to_f32() }
-    let kept = c.note.clone()
-    let was = if kept is .Some(n) { c.patch.note(n.from, n.to, "") } else { "" }
-    if !c.ready { c.offset.jump(0.0) }
+    let name = if c.ready && on < c.patch.files.len() && c.sheet.offset.at() > c.sheet.lay.list.to_f32() { c.patch.files[on].path.clone() } else { "" }
+    let past = if name == "" { 0.0 } else { c.sheet.offset.at() - c.sheet.lay.heads[on].to_f32() }
+    if !c.ready { c.sheet.offset.jump(0.0) }
     c.patch = move p
     c.compare.loading = ""
-    c.late = false
     c.loosen()
     c.arrange()
     if name != "" && c.patch.files.find_index({ f => f.path == name }) is .Some(i) {
-        c.offset.jump(c.lay.heads[i].to_f32() + past)
+        c.sheet.offset.jump(c.sheet.lay.heads[i].to_f32() + past)
         if keep is .Some(k) && !c.is_shut(i) {
             for j in c.patch.files[i].from..c.patch.files[i].to {
                 let r = c.patch.rows[j]
                 if r.kind == line.kind && (if r.kind is .Minus { line.old == r.old } else { line.new == r.new }) {
-                    c.offset.jump(c.lay.tops[j].to_f32() + k.1)
+                    c.sheet.offset.jump(c.sheet.lay.tops[j].to_f32() + k.1)
                     break
                 }
             }
         }
     }
-    if kept is .Some(n) && n.to < c.patch.rows.len() && c.patch.note(n.from, n.to, "") == was { c.note = .Some(n) }
     c.ready = true
-    c.trouble = ""
     c.settle()
     c.land()
-}
-
-pub fn heard(mut s: blud.State, j: Job, said: blud.Reply) {
-    let .Some(i) = s.work.changes.find_index { c => c.session == j.home() } else { return }
-    if special(mut s.work.changes[i], j, said, s.now) { if said is .Ok(_) { s.scene.moved = true }; return }
-    let body = match said { .Ok(b) => b, .Err(e) => return refused(mut s, j, e.reason()) }
-    if j is .File { row, stamp, .. } | .Request { purpose: .Context(row), stamp, .. } {
-        if s.work.changes[i].shown != stamp { return }
-        let text = (try std.json.Cursor.new(body).str_or(if j is .File { .. } { "contents" } else { "newContents" }, "")).ok() ?? ""
-        let lines = text.replace("\r\n", "\n").split("\n")
-        if !s.work.changes[i].patch.open(row, lines) {
-            s.work.changes[i].trouble = "that file has changed since, so these lines can't be shown here"
-            return
-        }
-        s.work.changes[i].loosen()
-        s.work.changes[i].arrange()
-        s.work.changes[i].settle()
-        return
-    }
-    let stamp = j.stamp()
-    if s.work.changes[i].asked != stamp { return }
-    let reach = s.work.changes[i].reach
-    let patch = read_preview(body, reach, mut s.work.changes[i].compare) ?? return refused(mut s, j, "could not read these changes")
-    s.work.changes[i].asked = ""
-    s.work.changes[i].shown = stamp
-    let fresh = std.mem.replace(mut s.work.changes[i].fresh, false)
-    s.work.changes[i].install(move patch)
-    if j is .Loose { folder, stamp, .. } && !s.work.changes[i].patch.cut { s.work.sums.insert(folder.clone(), Sum { stamp: stamp.clone(), files: s.work.changes[i].patch.files.len(), added: s.work.changes[i].patch.added, removed: s.work.changes[i].patch.removed }) }
-    blud.git.sort_out(mut s, s.work.changes[i].session.clone())
-    if fresh { s.sheet_grew(s.work.changes[i].tile) }
-    s.scene.moved = true
-}
-
-pub fn refused(mut s: blud.State, j: Job, why: str) {
-    let .Some(i) = s.work.changes.find_index { c => c.session == j.home() } else { return }
-    if j is .File { .. } | .Request { purpose: .Context(_), .. } {
-        s.work.changes[i].trouble = "those lines could not be read: ${blud.start.first(why)}"
-        return
-    }
-    if s.work.changes[i].asked != j.stamp() { return }
-    s.work.changes[i].asked = ""
-    s.work.changes[i].shown = j.stamp()
-    if !s.work.changes[i].ready { s.work.changes[i].take([]) }
-    s.work.changes[i].trouble = blud.start.first(why)
-    blud.git.sort_out(mut s, s.work.changes[i].session.clone())
 }
