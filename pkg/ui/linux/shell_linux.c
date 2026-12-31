@@ -1160,7 +1160,7 @@ uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_
 }
 
 uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    if (kind > UI_CURSOR_GRABBING) return 0u;
+    if (kind > UI_CURSOR_CROSSHAIR) return 0u;
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_cursor(s, kind);

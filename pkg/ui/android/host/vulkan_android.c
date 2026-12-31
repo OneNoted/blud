@@ -368,7 +368,7 @@ static uint32_t vk_unpack_quads(
         vk_unpack_f16x4(g->fill, &q[i].fill);
         vk_unpack_f16x4(g->second_ink, &q[i].second_ink);
         vk_unpack_f16x4(g->shadow, &q[i].shadow);
-        g->meta[0] = q[i].kind < 64 ? q[i].kind : 0;
+        g->meta[0] = q[i].kind < 64 || q[i].kind == 67 ? q[i].kind : 0;
         g->meta[1] = flags;
         g->pad[0] = 0u;
         g->pad[1] = 0u;

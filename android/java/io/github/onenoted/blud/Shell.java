@@ -22,7 +22,7 @@ final class Shell {
     static final int VERB = 38, NEWER = 37, THEME = 1, REPORT = 2, NEWS = 3, HERE = 4, PIXELS = 7, CHOSEN = 8,
             READY = 9, SAVER = 10, FRONT = 11, WEB_SAYS = 12, LINKED = 13, PUT = 14, SAMPLE = 15, GIVEN = 16, KEPT = 17, FOLD = 18, PASTED = 19, STORED = 20, STORAGE = 39, ROAD = 21, SHARED = 22, FELL = 23, AT = 24, RUNG = 25, FIGURE_LOST = 26, FIGURE_SAYS = 27, FIGURE_BYTES = 28, FIGURE_GOT = 30, SCANNED = 29, PROBED_PEER = 36;
     private static final int UPDATE = 84, COPY = 1, BUZZ = 2, WAKE = 3, SHARE = 4, LOG = 5, AGE = 6, SPAWN = 7, DIAL = 8, WAKE_UI = 9,
-            DYE = 10, GUARD = 11, BROWSE = 12, PICTURE = 14, CHOOSE = 15, COMPOSER = 57, READ = 16, UPLOAD = 17, FORGET = 18,
+            DYE = 10, GUARD = 11, BROWSE = 12, PICTURE = 14, BURN = 90, CHOOSE = 15, COMPOSER = 57, READ = 16, UPLOAD = 17, FORGET = 18,
             WRITE = 19, ZOOM = 20, WEB = 21, WEB_AT = 22, WEB_SHUT = 23, SHARE_PICTURE = 25,
             WEB_POST = 28, GIVE_PAGE = 29, KEEP = 30, SHEET = 31, PASTE = 32, COUNT = 33, JOT = 34, SHOWN = 35, TELL_ALL = 36, SPAWN_CORE = 50, NEAR = 51, TURN = 52, DROP_CORE = 53, PUT_FILE = 54, PROTECT = 58, RING = 55, FIGURE = 60, PLATE = 61, POSTER = 62, WEB_SNAP = 63, DENSE = 64, PULL = 65, LET_GO = 66, FENCE = 67, SCAN = 68, LOOK = 69, PROBE_PEER = 76, WEB_LOCAL = 80, WEB_NAV = 81, HALT = 82, FACE = 83, SHEET_SAY = 85, SHEET_SHUT = 86, READING = 87, SOUND = 88, SELECTION = 89;
     static final int CORE_OWES = 39, CORE_DIAL = 40, CORE_WRITE = 41, CORE_CLOSE = 42, CORE_KEEP = 43, CORE_ADD = 44, CORE_SIGN = 45, CORE_DOOR = 46, CORE_WAY = 47, CORE_STIR = 48, CORE_BELL = 49;
@@ -131,6 +131,7 @@ final class Shell {
             case GUARD: ui(on -> guard(on, n == 1)); break;
             case BROWSE: ui(on -> browse(on, Uri.parse(text(data)))); break;
             case PICTURE: Media.picture(home, (int)(n >>> 32), (int)n, text(data)); break;
+            case BURN: Media.burn(home, n, text(data)); break;
             case FIGURE: Figures.fetch(home, (int)(n >>> 32), (int)n, text(data)); break;
             case FACE: return face(text(data)) ? 1 : 0;
             case HALT: Figures.halt(text(data)); break;

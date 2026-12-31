@@ -114,6 +114,7 @@ vec4 finalize_color(vec4 premul, float cov) {
 }
 
 const uint IMAGE = 256u;
+const uint LINE = 67u;
 const uint STILL = 16u;
 const uint GRAINS = 64u;
 #define select(a,b,c) ((c) ? (b) : (a))
@@ -162,6 +163,13 @@ void main() {
 
     vec2 half_sz = v_rect.zw * 0.5;
     vec2 p = v_pt - (v_rect.xy + half_sz);
+    if (v_meta.x == LINE) {
+        vec2 b = half_sz - v_radii.x;
+        if (v_border.x > 0.0) b.y = -b.y;
+        float near = clamp(dot(p, b) / max(dot(b, b), 1e-6), -1.0, 1.0);
+        out_color = v_fill * clamp(0.5 + (v_radii.x - length(p - b * near)) * max(pc.scale, 1.0), 0.0, 1.0) * cov;
+        return;
+    }
 
     float rad = quad_corner_radius(p, v_radii);
     float max_rad = max(max(v_radii.x, v_radii.y), max(v_radii.z, v_radii.w));

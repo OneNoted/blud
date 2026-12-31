@@ -43,7 +43,7 @@ final class Media {
     private static final int PHOTOS = 2, FILES = 3, PAGE = 4, EDGE = 2000, PATIENCE = 20_000, REACH = 6_000;
     private static final long LARGEST = 10_485_760, BIGGEST = 52_428_800, ENOUGH = 1_048_576, RAW = 134_217_728, PARCEL = 104_857_600, SEEN = 268_435_456;
     private static final List<String> KEPT = Arrays.asList("image/png", "image/jpeg", "image/webp", "image/gif");
-    static final ThreadPoolExecutor hands = pool(3, new LinkedBlockingQueue<>()), ups = pool(3, new LinkedBlockingQueue<>());
+    static final ThreadPoolExecutor hands = pool(3, new LinkedBlockingQueue<>()), nibs = pool(1, new LinkedBlockingQueue<>()), ups = pool(3, new LinkedBlockingQueue<>());
     static final ThreadPoolExecutor looks = pool(8, new LinkedBlockingDeque<Runnable>() {
         @Override public boolean offer(Runnable next) { return offerFirst(next); }
     });
@@ -209,6 +209,36 @@ final class Media {
             } catch (IOException | RuntimeException bad) {
                 Shell.send(Shell.READY, id + "\n0\n" + why(bad, "that file could not be read") + "\n");
             }
+        });
+    }
+
+    static void burn(Context on, long id, String asked) {
+        String[] said = asked.split("\n", 7);
+        if (on == null || said.length < 7) return;
+        File own = said[2].startsWith("shot:") ? new File(Attic.room(on), "nib-" + id) : null;
+        if (own != null) shot(on, Long.parseLong(said[2].substring(5))).renameTo(own);
+        nibs.execute(() -> {
+            try {
+                String[] fit = said[0].split(" ");
+                File first = own != null ? own : Figures.place(on, said[1], said[2].replace('\u0001', '\n')), from = first.length() > 0 ? first : Figures.place(on, said[1], said[5]), to = shot(on, id);
+                if (from.length() == 0) throw new IOException("that file is no longer here");
+                if (!said[3].isEmpty() && !said[3].equals(said[2])) Files.copy(from.toPath(), Figures.place(on, said[1], said[3]).toPath(), StandardCopyOption.REPLACE_EXISTING);
+                android.graphics.BitmapFactory.Options seen = new android.graphics.BitmapFactory.Options();
+                seen.inJustDecodeBounds = true;
+                android.graphics.BitmapFactory.decodeFile(from.getPath(), seen);
+                String kind = seen.outMimeType == null ? "" : seen.outMimeType;
+                if (!said[6].isEmpty()) kind = Nib.draw(from, to, said[6].split("\n"), ENOUGH);
+                else {
+                    if (KEPT.contains(kind)) Files.copy(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    if (!KEPT.contains(kind) || !fine(to, kind)) kind = shrink(on, Uri.fromFile(from), to);
+                }
+                if (to.length() > LARGEST) throw new IOException("that file is over " + LARGEST / 1_048_576 + " MB");
+                pixels(ImageDecoder.createSource(to), "shot:" + id, false, Integer.parseInt(fit[0]), Integer.parseInt(fit[1]));
+                kinds.put(id, kind);
+                Shell.send(Shell.READY, id + "\n" + to.length() + "\n" + kind + "\n" + said[4]);
+            } catch (IOException | RuntimeException bad) {
+                Shell.send(Shell.READY, id + "\n0\n" + why(bad, "that file could not be read") + "\n");
+            } finally { if (own != null) own.delete(); }
         });
     }
 

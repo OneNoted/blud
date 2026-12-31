@@ -195,6 +195,15 @@ fn dots(q: QuadInst, pt: vec2<f32>, dev: f32) -> vec4<f32> {
     return select(f16x4(q.fill), f16x4(q.second_ink), main) * cov;
 }
 
+fn line(q: QuadInst, pt: vec2<f32>, dev: f32) -> vec4<f32> {
+    let r = f16x4(q.radii).x;
+    let half_run = q.rect.zw * 0.5 - r;
+    let b = select(half_run, vec2<f32>(half_run.x, -half_run.y), f16x4(q.border).x > 0.0);
+    let p = pt - (q.rect.xy + q.rect.zw * 0.5);
+    let near = clamp(dot(p, b) / max(dot(b, b), 1e-6), -1.0, 1.0);
+    return f16x4(q.fill) * clamp(0.5 + (r - length(p - b * near)) / dev, 0.0, 1.0);
+}
+
 @fragment
 fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
@@ -210,6 +219,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     } else if (clipped(q.clip, in.pt)) {
         discard;
     }
+    if (q.kind == 67u) { return line(q, in.pt, dev) * clip_cov; }
     if (q.kind > 64u) { return dots(q, in.pt, dev) * clip_cov; }
     let half_sz = q.rect.zw * 0.5;
     let p = in.pt - (q.rect.xy + half_sz) + 0.01 * dev;
