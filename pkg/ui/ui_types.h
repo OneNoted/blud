@@ -111,7 +111,7 @@ typedef __n128 blood_u32x4;
 #endif
 #endif
 
-enum { IMAGE_TURN = 64u, IMAGE_PULSE = 128u };
+enum { IMAGE_STILL = 16u, IMAGE_GRAINS = 64u, IMAGE_PULSE = 128u };
 
 typedef struct ImageInst {
     blood_f32x4 rect;

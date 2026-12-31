@@ -1163,7 +1163,7 @@ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws 
         AndroidImage image = r->images->slots[ix];
         if (!image.rgba) continue;
         VkQuadGpu *g = &dst[n++];
-        *g = (VkQuadGpu){ .meta = { VK_IMAGE | (m->flags & (IMAGE_TURN | IMAGE_PULSE)), r->pixels_held[ix].at / 4u }, .border = { image.width, image.height } };
+        *g = (VkQuadGpu){ .meta = { VK_IMAGE | (m->flags & (IMAGE_STILL | IMAGE_GRAINS | IMAGE_PULSE)), r->pixels_held[ix].at / 4u }, .border = { image.width, image.height } };
         memcpy(g->rect, &m->rect, sizeof(g->rect));
         memcpy(g->radii, &m->uv, sizeof(g->radii));
         vk_unpack_f16x4(g->fill, &m->tint);
@@ -1200,7 +1200,7 @@ static bool vk_record_frame(
         float vp_w = (float)(swap_axes ? r->extent.height : r->extent.width) / s;
         float vp_h = (float)(swap_axes ? r->extent.width : r->extent.height) / s;
         uint32_t rot = vk_transform_rot_bits(r->pre_transform);
-        float clock = (float)(present_ns % 6000000000ull) * 1e-9f;
+        float clock = (float)(present_ns % 3600000000000ull) * 1e-9f;
         const VkQuadPushConstants pc = { { vp_w, vp_h }, s, clock, rot | (vk_encoded(r->view_format) ? 4u : 0u) };
         const BloodVkTextPush tpc = { { vp_w, vp_h }, s, rot };
         const VkDeviceSize off = 0u;
