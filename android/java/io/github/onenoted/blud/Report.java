@@ -135,24 +135,32 @@ final class Report {
         return why == ApplicationExitInfo.REASON_CRASH || why == ApplicationExitInfo.REASON_CRASH_NATIVE || why == ApplicationExitInfo.REASON_ANR || why == ApplicationExitInfo.REASON_INITIALIZATION_FAILURE;
     }
 
-    private static List<ApplicationExitInfo> exits(Context on) { return on.getSystemService(ActivityManager.class).getHistoricalProcessExitReasons(on.getPackageName(), 0, 5); }
-
     private static boolean look(Context on) {
         if (Build.VERSION.SDK_INT < 30) return false;
-        List<ApplicationExitInfo> all = exits(on);
         long seen = health.getLong("seen", 0);
+        boolean recover = seen != 0 && !health.getBoolean("trapPlaces", false);
+        List<ApplicationExitInfo> all = on.getSystemService(ActivityManager.class).getHistoricalProcessExitReasons(on.getPackageName(), 0, recover ? 0 : 5);
+        SimpleDateFormat when = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.ROOT);
         boolean out = false;
         for (int i = all.size() - 1; i >= 0; i--) {
             ApplicationExitInfo one = all.get(i);
-            if (one.getTimestamp() <= seen) continue;
-            add("earlier end at " + new SimpleDateFormat("MM-dd HH:mm:ss", Locale.ROOT).format(new Date(one.getTimestamp())) + ": " + reason(one.getReason()) + ", status " + one.getStatus() + ", memory " + one.getPss() / 1024 + " MB");
+            if (one.getTimestamp() <= seen) {
+                if (recover && one.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                    for (String line : trace(one)) if (line.startsWith("blood trap:")) {
+                        add("earlier end at " + when.format(new Date(one.getTimestamp())) + ": native crash");
+                        push(line);
+                    }
+                }
+                continue;
+            }
+            add("earlier end at " + when.format(new Date(one.getTimestamp())) + ": " + reason(one.getReason()) + ", status " + one.getStatus() + ", memory " + one.getPss() / 1024 + " MB");
             if (bad(one.getReason())) {
                 out = i == 0;
                 for (String line : trace(one)) push(line);
             }
             seen = one.getTimestamp();
         }
-        health.edit().putLong("seen", seen).apply();
+        health.edit().putLong("seen", seen).putBoolean("trapPlaces", true).apply();
         return out;
     }
 
