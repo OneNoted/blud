@@ -71,7 +71,7 @@ final class Download {
                     Shell.send(Shell.FIGURE_LOST, "100\n" + key + "\n");
                     return;
                 }
-                if (!own && !url.startsWith("data:") && !Web.outside(Uri.parse(url))) {
+                if (!own && !url.startsWith("data:") && !url.startsWith("text:") && !Web.outside(Uri.parse(url))) {
                     job.why = "this address is inside your network";
                     throw new IOException();
                 }
@@ -148,6 +148,9 @@ final class Download {
         if (source != null && source.isFile()) {
             total = source.length();
             try (InputStream in = new FileInputStream(source)) { pour(in, out); }
+        } else if (url.startsWith("text:")) {
+            out.write(url.substring(5).getBytes(StandardCharsets.UTF_8));
+            got = total = out.getChannel().position();
         } else if (url.startsWith("data:")) {
             int comma = url.indexOf(',');
             if (comma < 0 || !url.substring(0, comma).contains(";base64")) throw new IOException();
