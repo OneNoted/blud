@@ -10,7 +10,7 @@ What the code cannot tell you. Everything else: `blood map 'app/usage/usage.bloo
 | Phone | `sh android/build.sh --fast` |
 | Release | From a clean commit, `tools/release.sh --prepare VERSION` builds both packages with Podman and the Android SDK. Then `tools/release.sh [--dry-run] VERSION NEWS [NOTES]` signs and publishes them. A dry run uses a debug key and stops before committing. |
 | Dead code | `blood lint --dead --entry desktop.main --entry gauge.main --entry preview.main --entry preview.desk.main --entry drive.main` |
-| Before a commit | `blood test app android line desktop pkg/moat pkg/vt pkg/tint pkg/vim & sh android/check.sh && wait $!` |
+| Before a commit | `blood test app android line desktop pkg/moat pkg/tint pkg/vim & sh android/check.sh && wait $!` |
 | Frame times | `blood --slot gauge build tools/gauge --symbols -o dist/gauge-sym`, `dist/gauge-sym replay DIR`; on a phone `adb logcat \| grep blud`, where `drawn for` must stop when nothing moves |
 
 The desktop preview uses demo data and the Linux renderer. It checks focus, keyboard input and overlapping controls, saves PNGs in `dist/desk` and prints only changed paths. For a comparison, run `LOOK_DIR=dist/before tools/preview/desk.sh` before editing, then `LOOK_BASE=dist/before tools/preview/desk.sh`. Keep the same machine, fonts and `LOOK_SIZE` (default `'1440 900'`) for both runs. A failed check exits nonzero and keeps the picture for inspection.
