@@ -19,6 +19,16 @@ public final class LinesCheck {
         System.out.println("lost a line: " + said + " -> " + Lines.clean(said));
     }
 
+    private static void trap(String why, String expected) {
+        byte[] text = why.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] tomb = new byte[text.length + 2];
+        tomb[0] = 114;
+        tomb[1] = (byte)text.length;
+        System.arraycopy(text, 0, tomb, 2, text.length);
+        String line = Lines.tomb(tomb).get(1);
+        if (!line.equals(expected) || !Lines.clean(line).equals(expected)) throw new AssertionError(line);
+    }
+
     public static void main(String[] none) {
         String code = "ABCD" + "EFGH" + "JKLM", token = "eyJ" + "hbGciOiJFUzI1NiJ9" + ".eyJzdWIiOiJ4In0" + ".c2lnbmF0dXJlLXNpZ25hdHVyZQ";
         hides("asked https://box.example.net/pair#token=" + code + " and failed", "box", "example", code);
@@ -47,6 +57,14 @@ public final class LinesCheck {
         hides("said private message", "private", "message");
         hides("stopped by an exception on secret-thread", "secret");
         hides("Bearer short token=quack key: trick /home/fred/project/private.java foo.so", "short", "quack", "trick", "fred", "project", "private.java", "foo");
+        trap("trap: bounds_check in blud.private at app/talk/pages.blood:12: index 4 out of bounds for len 3", "blood trap: bounds_check at app/talk/pages.blood:12");
+        trap("trap: utf8_boundary in #ab12 at std/text.blood:145", "blood trap: utf8_boundary at std/text.blood:145");
+        trap("trap: assertion_failed in secret (expr 19)", "blood trap: assertion_failed");
+        trap("trap: integer_overflow in secret at /home/fred/app/private.blood:9", "blood trap: integer_overflow");
+        trap("trap: bounds_check in secret at app/../private.blood:9", "blood trap: bounds_check");
+        trap("trap: private in secret at app/talk/pages.blood:12", "said (words)");
+        trap("private trap: bounds_check in secret at app/talk/pages.blood:12", "said (words)");
+        hides("blood trap: bounds_check at app/talk/pages.blood:12 private words", "private", "words");
         String report = Lines.report("head\n", List.of("old", "新".repeat(87377), "latest"));
         if (!report.startsWith("head\n新") || !report.endsWith("latest\n") || report.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 262144) bad++;
         List<String> fault = Lines.fault(new IllegalStateException("cannot open https://box.example.net/" + code, new java.io.IOException("Plan the regatta")));
