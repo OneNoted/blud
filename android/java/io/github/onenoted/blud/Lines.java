@@ -19,6 +19,12 @@ final class Lines {
     private static final Pattern PRIVATE = Pattern.compile("(?i)\\b(?:token|bearer|key)[ :=]+\\S+|\\S*[/\\\\]\\S+|\\b0x[0-9a-f]+");
     private static final Pattern STAMP = Pattern.compile("^\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3} ");
 
+    private static final String KIND = "(integer_overflow|division_by_zero|shift_out_of_bounds|bounds_check|requires_violation|ensures_violation|arena_out_of_memory|step_budget_exceeded|assertion_failed|utf8_boundary|heap_budget_exceeded|callback_off_thread|host_memory_limit|host_depth_limit|buffer_copy_budget_exceeded|host_step_limit|empty_read|use_after_free|double_free|change_under_view|deadlock)";
+    private static final String SOURCE = "((?:app|line|android|desktop|pkg|std)(?:/[a-z0-9_]{1,48}){1,8}\\.blood:[1-9][0-9]{0,5})";
+    private static final Pattern TRAP = Pattern.compile("(?:blood )?trap: " + KIND + " in \\S+ (?:at |\\()" + SOURCE + "(?=[: ]|$)");
+    private static final Pattern CODE = Pattern.compile("(?:blood )?trap: " + KIND + " in ");
+    private static final Pattern PLACE = Pattern.compile("blood trap: " + KIND + "(?: at " + SOURCE + ")?");
+
     private Lines() { }
 
     static String clean(String said) {
@@ -28,6 +34,7 @@ final class Lines {
         if (s.contains(" can not be read: ")) return "a file can not be read";
         if (s.startsWith("the end of ")) s = s.replaceFirst("the end of .* is damaged", "the end of a file is damaged");
         if (s.startsWith("stopped by an exception on ")) return "stopped by an exception";
+        if (s.startsWith("blood trap:")) return PLACE.matcher(s).matches() ? s : "blood trap:";
         if (s.startsWith("said ")) return "said (words)";
         if (s.startsWith("thread wire")) return "thread wire";
         s = DETAIL.matcher(s).replaceFirst("$1: $2");
@@ -149,7 +156,12 @@ final class Lines {
             signal = name + " " + code;
         }
         out.add("signal " + clean(signal));
-        if (!why.isEmpty()) out.add("said (words)");
+        if (!why.isEmpty()) {
+            Matcher place = TRAP.matcher(why), code = CODE.matcher(why);
+            if (place.lookingAt()) out.add("blood trap: " + place.group(1) + " at " + place.group(2));
+            else if (code.lookingAt()) out.add("blood trap: " + code.group(1));
+            else out.add("said (words)");
+        }
         for (Proto p = new Proto(raw, 0, raw.length); p.next(); ) if ((p.field == 16 || p.field == 25) && p.kind == 2) thread(p.inside(), tid, p.field == 25, out);
         return out;
     }
