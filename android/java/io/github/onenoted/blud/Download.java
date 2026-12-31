@@ -18,7 +18,6 @@ import android.provider.MediaStore;
 import android.util.Base64;
 import android.util.Base64InputStream;
 
-import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -40,6 +39,7 @@ final class Download {
     private volatile boolean stopped;
     private volatile HttpURLConnection line;
     private long got, total, told;
+    private String validator;
     private String why = "cannot write to downloads";
 
     private Download(String key, String name, String url, boolean browser) {
@@ -59,7 +59,7 @@ final class Download {
         if (c != null) Media.ups.execute(c::disconnect);
     }
 
-    static void start(Context on, String key, String name, String url, File source, boolean own) {
+    static void start(Context on, String key, String name, String url, File source, boolean own, String mark) {
         boolean browser = key.isEmpty();
         String id = browser ? "browser " + System.nanoTime() : "save " + key.split("\u0001", 3)[1];
         Download job = new Download(key, name, url, browser);
@@ -76,7 +76,7 @@ final class Download {
                     throw new IOException();
                 }
                 long began = SystemClock.elapsedRealtime();
-                Uri uri = job.write(on, source);
+                Uri uri = job.write(on, source != null && Figures.current(source, mark) ? source : null);
                 if (browser) Shell.send(Shell.KEPT, name + " in downloads\n");
                 else job.progress(uri.toString());
                 if (!Core.seen && SystemClock.elapsedRealtime() - began > 5000) job.notifyDone(on, uri);
@@ -154,7 +154,17 @@ final class Download {
         } else if (url.startsWith("data:")) {
             int comma = url.indexOf(',');
             if (comma < 0 || !url.substring(0, comma).contains(";base64")) throw new IOException();
-            try (InputStream in = new Base64InputStream(new ByteArrayInputStream(url.substring(comma + 1).getBytes(StandardCharsets.US_ASCII)), Base64.DEFAULT)) { pour(in, out); }
+            InputStream data = new InputStream() {
+                int at = comma + 1;
+                public int read() { return at == url.length() ? -1 : url.charAt(at++); }
+                public int read(byte[] b, int off, int len) {
+                    if (at == url.length()) return -1;
+                    int count = Math.min(len, url.length() - at);
+                    for (int i = 0; i < count; i++) b[off + i] = (byte)url.charAt(at++);
+                    return count;
+                }
+            };
+            try (InputStream in = new Base64InputStream(data, Base64.DEFAULT)) { pour(in, out); }
         } else {
             for (int attempt = 0; ; attempt++) {
                 if (stopped) throw new IOException();
@@ -180,16 +190,23 @@ final class Download {
         c.setReadTimeout(20000);
         c.setInstanceFollowRedirects(false);
         c.setRequestProperty("Accept-Encoding", "identity");
-        if (got > 0) c.setRequestProperty("Range", "bytes=" + got + "-");
+        if (got > 0) {
+            c.setRequestProperty("Range", "bytes=" + got + "-");
+            if (validator != null) c.setRequestProperty("If-Range", validator);
+        }
         int status = c.getResponseCode();
         if (status == 206) {
             Matcher m = range.matcher(String.valueOf(c.getHeaderField("Content-Range")));
             if (!m.matches() || Long.parseLong(m.group(1)) != got || total > 0 && total != Long.parseLong(m.group(3))) throw new IOException();
             total = Long.parseLong(m.group(3));
+            long end = Long.parseLong(m.group(2));
+            if (end < got || end >= total) throw new IOException();
         } else if (status == 200) {
             if (got > 0) out.getChannel().truncate(0).position(0);
             got = 0;
             total = Math.max(0, c.getContentLengthLong());
+            validator = c.getHeaderField("ETag");
+            if (validator == null || validator.startsWith("W/")) validator = c.getHeaderField("Last-Modified");
         } else {
             if (status < 500 && status != 408) why = "the server refused it (" + status + ")";
             throw new IOException();

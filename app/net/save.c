@@ -22,6 +22,8 @@ typedef struct Save {
     long status;
     CURL *easy;
     CURLM *multi;
+    struct curl_slist *request;
+    char validator[256];
     bool range, full;
 } Save;
 
@@ -56,6 +58,7 @@ void blud_save_free(Save *s) {
     if (s->easy && s->multi) curl_multi_remove_handle(s->multi, s->easy);
     if (s->easy) curl_easy_cleanup(s->easy);
     if (s->multi) curl_multi_cleanup(s->multi);
+    curl_slist_free_all(s->request);
     if (s->in >= 0) close(s->in);
     if (s->out >= 0) close(s->out);
     free(s);
@@ -69,7 +72,7 @@ int blud_save_open(Save *s, const char *path, uint64_t n) {
     return s->out < 0 ? -1 : 0;
 }
 
-int blud_save_file(Save *s, const char *path, uint64_t n, uint64_t cache) {
+int blud_save_file(Save *s, const char *path, uint64_t n, uint64_t cache, const char *mark, uint64_t len) {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     struct stat st;
     if (fd < 0) return -1;
@@ -78,7 +81,7 @@ int blud_save_file(Save *s, const char *path, uint64_t n, uint64_t cache) {
         char head[4096];
         ssize_t size = read(fd, head, sizeof head);
         char *cut = size > 0 ? memchr(head, '\n', size) : NULL;
-        if (!cut || lseek(fd, cut + 1 - head, SEEK_SET) < 0) { close(fd); return -1; }
+        if (!cut || (len && ((uint64_t)(cut - head) != len || memcmp(head, mark, len))) || lseek(fd, cut + 1 - head, SEEK_SET) < 0) { close(fd); return -1; }
         st.st_size -= cut + 1 - head;
     }
     s->in = fd;
@@ -122,6 +125,18 @@ static size_t headers(char *line, size_t size, size_t count, void *ctx) {
         if (s->status == 200) {
             if (s->got && (ftruncate(s->out, 0) || lseek(s->out, 0, SEEK_SET) < 0)) { s->full = true; return 0; }
             s->total = s->start = s->got = 0;
+            s->validator[0] = 0;
+        }
+    }
+    if (s->status == 200 && n > 6 && n < sizeof s->validator - 12) {
+        size_t start = !strncasecmp(line, "ETag:", 5) ? 5 :
+            n > 14 && !s->validator[0] && !strncasecmp(line, "Last-Modified:", 14) ? 14 : 0;
+        if (start) {
+            size_t end = n;
+            while (start < end && (line[start] == ' ' || line[start] == '\t')) start++;
+            while (end > start && (line[end - 1] == '\n' || line[end - 1] == '\r')) end--;
+            if (end > start && (end - start < 2 || strncmp(line + start, "W/", 2)))
+                snprintf(s->validator, sizeof s->validator, "If-Range: %.*s", (int)(end - start), line + start);
         }
     }
     if (n > 15 && !strncasecmp(line, "Content-Range:", 14) && s->status == 206) {
@@ -173,6 +188,13 @@ int blud_save_url(Save *s, const char *url, uint64_t len) {
         curl_easy_setopt(s->easy, CURLOPT_WRITEFUNCTION, body);
         curl_easy_setopt(s->easy, CURLOPT_WRITEDATA, s);
     } else curl_multi_remove_handle(s->multi, s->easy);
+    curl_slist_free_all(s->request);
+    s->request = NULL;
+    if (s->got && s->validator[0]) {
+        s->request = curl_slist_append(NULL, s->validator);
+        if (!s->request) return -4;
+    }
+    curl_easy_setopt(s->easy, CURLOPT_HTTPHEADER, s->request);
     s->start = s->got;
     s->status = 0;
     char range[32];

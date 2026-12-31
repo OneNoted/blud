@@ -105,7 +105,8 @@ final class Figures {
             String[] save = from.split("\n", 4);
             File file = null;
             if (at.isEmpty()) file = save[3].matches("shot:[0-9]+") ? Media.shot(on, Long.parseLong(save[3].substring(5))) : place(on, room, save[3]);
-            Download.start(on.getApplicationContext(), key, save[2], url, file, own || at.isEmpty());
+            if (own && !mark.isEmpty()) file = place(on, room, save[3]);
+            Download.start(on.getApplicationContext(), key, save[2], url, file, own || at.isEmpty(), mark);
             return;
         }
         if (from.startsWith(ICON) || from.startsWith(KEPT)) {
@@ -139,6 +140,7 @@ final class Figures {
                     if (said[1].equals("share")) share(on, said[2], here); else copy(on, here);
                     told(key, new byte[0]);
                 } else {
+                    if (!big) Shell.send(Shell.FIGURE_GOT, key + "\n" + here.length() + "\n" + here.length());
                     try { Media.pixels(ImageDecoder.createSource(here), "fig:" + key, big, w, h); } catch (ImageDecoder.DecodeException odd) {
                         here.delete();
                         throw new Bad("blud can't read this kind of picture", true);
@@ -154,6 +156,8 @@ final class Figures {
             }
         });
     }
+
+    static boolean current(File file, String mark) { return mark.isEmpty() || mark.equals(said(marked(file))); }
 
     private static File marked(File here) { return new File(here.getPath() + ".mark"); }
 

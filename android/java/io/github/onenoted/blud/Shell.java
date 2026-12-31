@@ -170,7 +170,7 @@ final class Shell {
                 if (n == 1) ui(on -> Download.open(on, text(data)));
                 else {
                     String[] parts = text(data).split("\n", 2);
-                    Download.start(Core.on, "", parts[0], parts[1], null, true);
+                    Download.start(Core.on, "", parts[0], parts[1], null, true, "");
                 }
                 break;
             }
