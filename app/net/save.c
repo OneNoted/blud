@@ -116,6 +116,16 @@ static int copy_step(Save *s) {
     return s->got == s->total;
 }
 
+static bool number(const char **at, uint64_t *out) {
+    const char *p = *at;
+    uint64_t n = 0;
+    while (*p >= '0' && *p <= '9' && n < UINT64_MAX / 100) n = n * 10 + (*p++ - '0');
+    bool read = p > *at && (*p < '0' || *p > '9');
+    *at = p;
+    *out = n;
+    return read;
+}
+
 static size_t headers(char *line, size_t size, size_t count, void *ctx) {
     Save *s = ctx;
     size_t n = size * count;
@@ -143,8 +153,11 @@ static size_t headers(char *line, size_t size, size_t count, void *ctx) {
         char value[128] = {0};
         if (n >= sizeof value) return 0;
         memcpy(value, line + 14, n - 14);
-        unsigned long long first, end, total;
-        if (sscanf(value, " bytes %llu-%llu/%llu", &first, &end, &total) != 3 ||
+        const char *at = value + strspn(value, " \t");
+        uint64_t first, end, total;
+        if (strncasecmp(at, "bytes ", 6)) return 0;
+        at += 6;
+        if (!number(&at, &first) || *at++ != '-' || !number(&at, &end) || *at++ != '/' || !number(&at, &total) ||
             first != s->start || end < first || end >= total || (s->total && total != s->total)) return 0;
         s->total = total;
         s->end = end + 1;
