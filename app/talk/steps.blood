@@ -18,30 +18,22 @@ pub fn Steps.switch(mut p: Steps, id: str) {
 
 pub fn State.show_steps(mut s: State, i: u64) {
     let t = s.tiles[i]
-    let full = s.steps.all(t.session) || s.read.seek is .Some(q) && q.tile == t.id && q.book.kind is .None && q.want != ""
+    let seek = s.read.seek is .Some(q) && q.tile == t.id && q.book.kind is .None && q.want != ""
+    let full = s.steps.all(t.session) || seek
+    if t.flow.seeking != seek { s.tiles[i].flow.seeking = seek; s.tiles[i].flow.stir() }
     s.tiles[i].flow.view_steps(if full { .Full } else { .Compact })
 }
 
 namespace blud.transcript
 
 @derive(Copy, Eq, Show)
-pub enum Steps { Grouped, Full, Compact }
-
-@derive(Eq, Show)
-struct Pack {
-    trail: Trail = Trail {}
-    key: str = ""
-    focus: str = ""
-    count: u64 = 0
-    open: bool = false
-}
+pub enum Steps { Full, Compact }
 
 struct Front {
     key: str = ""
     row: str = ""
     since: u64 = 0
     due: u64 = 0
-    fade: u64 = 0
 }
 
 const READ_NS: u64 = 400_000_000
@@ -49,6 +41,7 @@ const READ_NS: u64 = 400_000_000
 pub fn Flow.view_steps(mut f: Flow, view_as: Steps) {
     if f.steps_as == view_as { return }
     f.steps_as = view_as
+    f.reading = ""
     f.front = Front {}
     f.stir()
 }
@@ -69,103 +62,9 @@ priv fn Front.choose(mut a: Front, key: str, next: str, ns: u64, previous: bool)
             a.due = a.since + READ_NS
             return a.row.clone()
         }
-        a = Front { key: key.clone(), row: next.clone(), since: ns, fade: ns }
+        a = Front { key: key.clone(), row: next.clone(), since: ns }
     }
     a.row.clone()
-}
-
-priv fn grouped(r: blud.thread.Row) -> bool { (r.failed() || !blud.turn.stays(r)) && !blud.deed.away(r) }
-
-priv fn Flow.pack(mut f: Flow, t: blud.thread.Thread, mut out: Vec<Role>, from: u64, to: u64) {
-    let group_key = ""
-    let last: u64 = 0
-    let running: Option<u64> = .None
-    let previous = false
-    let failed = false
-    let count: u64 = 0
-    for i in from..to {
-        if out[i].hidden || !t.lines[i].steps() { continue }
-        for at in t.lines[i].from..t.lines[i].to {
-            let r = t.row(at)
-            if !grouped(r) { continue }
-            failed = r.failed()
-            last = at
-            if count == 0 { group_key = group(t.row(t.lines[i].from).id) }
-            count += 1
-            if r.live || r.state.busy() { running = .Some(at) }
-            if r.id == f.front.row { previous = true }
-        }
-    }
-    if count == 0 { return }
-    let open = f.opened.contains_str(group_key)
-    let focus = t.row(running ?? last).id.clone()
-    if (!failed || running.is_some()) && !open && to == t.lines.len() && f.tick > 0 { focus = f.front.choose(group_key, focus, f.tick, previous) }
-    if count < 2 { return }
-    let past = if open { Trail {} } else { trail(t, from, to, focus, f.calls) }
-    for i in from..to {
-        let l = t.lines[i]
-        if out[i].hidden || !l.steps() { continue }
-        out[i].pack = Pack { key: group_key.clone(), focus: focus.clone(), count, open }
-        if open { continue }
-        out[i].hidden = true
-        for at in l.from..l.to {
-            let r = t.row(at)
-            if r.id == focus { out[i].pack.trail = past.clone() }
-            if r.id == focus || !grouped(r) { out[i].hidden = false }
-        }
-    }
-}
-
-fn Flow.packs(mut f: Flow, t: blud.thread.Thread, mut out: Vec<Role>) {
-    let from: u64 = 0
-    for i in 0..t.lines.len() {
-        let r = t.row(t.lines[i].from)
-        let parts = r.what is .You(_) | .Reply(_) | .Plan || !t.lines[i].steps() && !out[i].hidden
-        if parts || i > from && t.row(t.lines[from].from).run != r.run {
-            f.pack(t, mut out, from, i)
-            from = if parts { i + 1 } else { i }
-        }
-    }
-    f.pack(t, mut out, from, t.lines.len())
-}
-
-fn Flow.listing(f: Flow, t: blud.thread.Thread, l: blud.thread.Line, key: str, role: Role) -> Block {
-    let pack = role.pack
-    let top = pack.open && pack.key == group(key)
-    let said: Vec<blud.turn.Part> = if top { [blud.turn.Part { words: "${pack.count} steps" }] } else { [] }
-    let details: Vec<Detail> = []
-    let n: u64 = if top { STEP } else { 0 }
-    for at in l.from..l.to {
-        let r = t.row(at)
-        let busy = r.state.busy() || r.live
-        if !l.thinks() && f.calls is .Failed && !busy && !r.failed() { continue }
-        let bundled = pack.count > 1 && !pack.open && r.id == pack.focus
-        if pack.count > 1 && !pack.open && !bundled && grouped(r) { continue }
-        let id = if bundled { pack.key.clone() } else { r.id.clone() }
-        let open = !bundled && f.opened.contains_str(id)
-        let page: Option<blud.prose.Page> = if !open { .None } else if l.thinks() {
-            f.facts.thought(r, key, details.len() + 1, f.thought_width())
-        } else { f.facts.detail(r, key, details.len() + 1, f.columns.saturating_sub(6), t.folder) }
-        let shuts = page is .Some(p) && p.lines.len() > LONG
-        let tall = if page is .Some(p) { if l.thinks() { thought_height(p, shuts) } else { p.height() + (if shuts { ROW * 2 } else { ROW }) } } else { 0 }
-        let d = Detail { high: if open || pack.open || f.steps_as is .Full { STEP } else if f.carets { 28 } else { 32 }, nth: at - l.from, id, tall, busy, page: move page, whole: open && l.thinks(), shuts, bundled }
-        if open && !l.thinks() { f.heading(mut d, blud.deed.of(t, at)) }
-        n += d.height()
-        details.push(move d)
-    }
-    if n > 0 && role.gap { n += 12 }
-    Block { key: key.clone(), rev: l.rev, tall: n, body: .Steps { open: top, live: l.tally.busy > 0, said, details } }
-}
-
-pub fn Flow.change_until(f: Flow) -> u64 { std.num.max(f.front.due, if f.front.fade == 0 { 0 } else { f.front.fade + blud.alive.ROLL_NS }) }
-
-pub fn Flow.changed(f: Flow, t: blud.thread.Thread, now: u64) -> Option<(f32, f32)> {
-    if f.front.fade == 0 || f.front.fade + blud.alive.ROLL_NS <= now { return .None }
-    let b = f.blocks.get_view(t.line_of(f.front.row)?)?
-    let .Steps { details, .. } = b.body else { return .None }
-    let y: Option<f32> = .None
-    b.each { n, line => if details[n].bundled { y = .Some((b.face() + line).to_f32()) } }
-    .Some((y?, blud.alive.fresh(now, f.front.fade)))
 }
 
 test "quick steps leave the previous words for four tenths of a second" {
@@ -203,10 +102,134 @@ test "find reaches commands inside a compact row and restores the session afterw
     let words = t.flow.sheet(t.thread, block).text
     let key = t.flow.blocks[block].key.clone()
     let reach = blud.select.Reach { from: blud.select.Spot { key: key.clone(), at: 0 }, to: blud.select.Spot { key, at: words.len() } }
-    assert words == "node check.js" && t.flow.markdown(t.thread, reach) == words
+    assert words.contains("bun test src/upload failed") && t.flow.markdown(t.thread, reach) == words
     s.begin_seek(i)
     s.seek_for("git status")
     assert s.read.seek is .Some(q) && !q.hits.is_empty() && s.tiles[i].flow.tall > compact
     s.finish_seek()
     assert s.tiles[i].flow.tall == compact && !s.steps.all("s20")
 }
+
+fn Flow.high(f: Flow) -> u64 { (if f.sideways && !f.carets { blud.alive.HAND.target } else { blud.alive.DESK.row }).to_u64() }
+
+fn Flow.project(mut f: Flow, t: blud.thread.Thread, start: u64) {
+    let a = std.mem.replace(mut f.record, Record {})
+    let before: Option<i64> = .None
+    if start > 0 {
+        let n = a.turns[start].from
+        while n > 0 {
+            n -= 1
+            if a.lines[n].you is .Some(time) && time != 0 { before = .Some(blud.clock.day(time, f.offset_ms)); break }
+        }
+    }
+    for k in start..a.turns.len() {
+        let d = a.turns[k]
+        let live = d.live || f.reading == d.run && d.run != "" || f.waits != "" && d.run == f.waits && d.to == a.lines.len()
+        let single = f.calls is .All && !live && (d.hides || d.stop != "")
+        let open = !single || f.is_open(t, d.key)
+        for i in d.from..d.to {
+            let e = a.lines[i]
+            let lead: Lead = .None
+            if e.you is .Some(time) && time != 0 && f.now != 0 {
+                let that = blud.clock.day(time, f.offset_ms)
+                if before != .Some(that) && (before is .Some(_) || that != blud.clock.day(f.now, f.offset_ms)) { lead = .Day(blud.clock.dated(time, f.now, f.offset_ms)) }
+                before = .Some(that)
+            }
+            let hidden = e.omit || !open && !d.keeps.contains(i) || f.calls is .Answers && e.answer && i != d.last
+            let acts = e.answer && i == d.last && !d.stamp.0.busy() && (f.ends || d.run != f.waits)
+            a.lines[i].lead = move lead
+            a.lines[i].hidden = hidden
+            a.lines[i].acts = acts
+            a.lines[i].air = if a.lines[i].you.is_some() && (i == 0 || !a.lines[i - 1].acts) { ROW } else { 0 }
+        }
+        if single {
+            let pace = if f.carets && (d.to == t.lines.len() || t.row(t.lines[d.to].from).run != d.run) { t.pace.done.get_cloned_str(d.run) ?? blud.pace.Mark {} } else { blud.pace.Mark {} }
+            a.lines[d.from].lead = .Worked { key: d.key.clone(), one: d.summary.clone(), signs: if open { [] } else { d.signs.clone() }, high: f.high(), open, hides: d.hides, pace }
+        } else if d.run != "" && f.calls is .All {
+            for span in d.spans {
+                let open = f.is_open(t, span.key)
+                let current = d.live && (span.end == a.lines.len() || a.deeds[span.focus].stand is .Works)
+                let at = span.focus
+                if current && !open && f.tick > 0 && !(a.deeds[at].stand is .Failed) {
+                    let old: Option<u64> = .None
+                    for n in span.from..span.to { if a.deeds[n].key == f.front.row { old = .Some(n); break } }
+                    let chosen = f.front.choose(span.key, a.deeds[at].key, f.tick, old.is_some())
+                    if chosen != a.deeds[at].key { at = old ?? at }
+                }
+                let one = if current { a.deeds[at].clone() } else { span.summary.clone() }
+                let signs = if open { [] } else { [n for n in span.signs if !current || n != at] }
+                a.lines[span.first].lead = .Worked { key: span.key.clone(), one, signs, high: f.high(), open, hides: true, current }
+                if !open { for k in span.first..span.end { a.lines[k].hidden = true } }
+            }
+        }
+    }
+    let below: Option<bool> = .None
+    let handed = false
+    let first = if start == 0 { 0 } else { a.turns[start].from }
+    for back in 1..a.lines.len() - first + 1 {
+        let i = a.lines.len() - back
+        let e = a.lines[i]
+        let steps = e.line.steps()
+        let hide = steps && !(f.calls is .All) && !(e.line.thinks() && !(f.calls is .Answers) || f.calls is .Failed && e.line.tally.failed > 0)
+        if (e.hidden || hide) && e.lead is .None { a.lines[i].hidden = true; continue }
+        let gap = if e.hand { !handed || e.acts } else { below == .Some(false) || below.is_none() && !steps }
+        handed = e.hand && e.lead is .None
+        below = .Some(steps)
+        a.lines[i].gap = gap
+    }
+    f.record = move a
+}
+
+fn Flow.layout_steps(f: Flow, t: blud.thread.Thread, e: Entry) -> Block {
+    let details: Vec<Detail> = []
+    let n: u64 = 0
+    for at in e.from..e.to {
+        let one = f.record.deeds[at]
+        if f.calls is .Failed && !(one.kind is .Thought || one.stand is .Failed | .Works) { continue }
+        let d = Detail { one: one.clone(), id: one.key.clone(), high: f.high(), busy: one.stand is .Works }
+        let width = if f.across > 0.0 { f.across } else { f.columns.to_f32() * CELL + blud.select.CODE }
+        let edge = one.edge(width - LINE, f.letters)
+        let clipped = !one.fits(edge - SLOT, f.letters)
+        d.can = clipped || one.inside || !one.pictures.is_empty()
+        if d.can && f.opened.contains_str(d.id) {
+            let r = t.row(one.row)
+            d.whole = one.kind is .Thought && one.inside
+            if one.inside || !one.pictures.is_empty() {
+                d.page = if d.whole { f.facts.thought(r, e.key, details.len() + 1, f.thought_width()) } else { f.facts.detail(r, e.key, details.len() + 1, f.columns.saturating_sub(6), t.folder, one.pictures) }
+            }
+            if d.whole && !blud.turn.titled(r.text) { d.one.says = [("thought", .Quiet)] }
+            else if clipped {
+                let title = one.words()
+                if one.kind is .Thought && r.text.trim() == "$title." { title.push(".") }
+                let room = std.num.max(4, cells_in(edge - SLOT, NOTED))
+                let by = if one.says.any({ x => x.1 is .Shell }) { blud.type.Set.Even } else { f.letters }
+                for part in blud.composer.wrap(title, room, by) { d.title.push(title[part.from..part.to].clone()) }
+            }
+            if d.page is .Some(p) {
+                d.shuts = p.lines.len() > LONG
+                d.tall = if d.whole { thought_height(p, d.shuts) } else { p.height() + (if d.shuts { ROW * 2 } else { ROW }) }
+            }
+        }
+        n += d.height()
+        details.push(move d)
+    }
+    Block { key: e.key.clone(), rev: e.line.rev, tall: n + (if n > 0 && e.gap { ROW } else { 0 }), body: .Steps { details } }
+}
+
+pub struct Positions { pub left: f32, pub first: f32, pub edge: f32, pub skip: u64, pub stride: f32 }
+
+pub fn positions(one: blud.deed.Deed, count: u64, w: f32, by: blud.type.Set, high: u64) -> Positions {
+    let edge = one.edge(w - blud.look.PAD - LINE, by)
+    let stride = if high.to_f32() == blud.alive.HAND.target { blud.alive.HAND.target } else { blud.size.CONTROL }
+    let space = std.num.max(0.0, (edge - blud.look.PAD - SLOT) * 0.5)
+    let show = std.num.min(count, std.num.min(12, (space / stride).floor().to_u64()))
+    loop {
+        let skip = count - show
+        let first = edge - stride * show.to_f32()
+        let left = first - (if skip > 0 { std.num.max(stride, blud.type.wide("+$skip", by, blud.look.SIDE) * NOTED + blud.size.GAP) } else { 0.0 })
+        if show == 0 || edge - left <= space { return Positions { left, first, edge, skip, stride } }
+        show -= 1
+    }
+}
+
+pub fn Flow.has_deeds(f: Flow, i: u64) -> bool { f.record.lines.get_view(i) is .Some(e) && e.to > e.from }

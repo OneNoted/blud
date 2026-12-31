@@ -8,25 +8,13 @@ const RETURNS: u64 = 8
 const TIDY: [str; 13] = ["watch_pull_request", "unwatch_pull_request", "link_pull_request", "link_pull_requests", "link_issue", "t3_background_wait", "taskstop", "manage_task", "t3_preview_close", "preview_close", "device_close", "t3_thread_organize", "unlink_pull_request"]
 const DOING: [str; 38] = ["check", "read", "look", "inspect", "run", "search", "edit", "update", "fix", "test", "verify", "start", "open", "create", "write", "build", "investigate", "fetch", "pull", "push", "commit", "wait", "watch", "review", "compare", "trace", "find", "grep", "scan", "query", "continue", "proceed", "try", "clean", "kill", "stop", "add", "use"]
 
-@derive(Eq, Show)
-pub struct Fold {
-    pub from: u64
-    pub to: u64
-    pub key: str
-    pub words: str
-    pub hides: bool = true
-    pub told: bool = true
-    pub live: bool = false
-    pub keeps: Vec<u64> = []
-}
-
 @derive(Copy, Eq, Show)
 priv enum Piece { Reply { line: u64, plain: bool, size: u64 }, Shown, Answered, Thought, Tidy, Work }
 
 pub fn stays(r: blud.thread.Row) -> bool {
     if !r.files.is_empty() { return true }
     match r.what {
-        .You(_) | .Page(_) | .Question(_) => true
+        .You(_) | .Page(_) | .Question(_) | .Approval(_) => true
         .Error(_) => recovered(r) is .None
         .Reply(p) => p is .Shown || r.card.len() > 0
         .Plan => r.card.len() > 0
@@ -105,7 +93,7 @@ priv fn pieces(t: blud.thread.Thread, from: u64, to: u64) -> Vec<Piece> {
     out
 }
 
-priv fn tidies(name: str) -> bool {
+pub fn tidies(name: str) -> bool {
     let own = std.text.lower(blud.pages.tool_name(name))
     TIDY.any { n => n == own }
 }
@@ -187,58 +175,159 @@ priv fn once_each(t: blud.thread.Thread, keeps: Vec<u64>) -> (Vec<u64>, u64) {
     (gone, left.len())
 }
 
-pub fn folds(t: blud.thread.Thread) -> Vec<Fold> {
-    let out: Vec<Fold> = []
-    let idle = pauses(t)
-    let i: u64 = 0
+pub fn duration(t: blud.thread.Thread, start: u64) -> Map<str, Vec<Idle>> { pauses(t, "", start) }
+
+pub fn segment(t: blud.thread.Thread, from: u64, idle: Map<str, Vec<Idle>>) -> blud.transcript.Turn {
+    let first = t.row(t.lines[from].from)
+    let id = first.run.clone()
+    let i = from + 1
+    let a = blud.transcript.Turn { from, to: i, stamp: (.Idle, 0, 0), run: id.clone(), key: "worked:${head(t, from, id)}" }
+    if first.what is .You(_) || wakes(first) && first.what is .Notice(n) && n.thread != "" { return a }
     while i < t.lines.len() {
-        let first = t.row(t.lines[i].from)
-        if first.what is .You(_) || first.run == "" || first.inherited {
-            i += 1
-            continue
-        }
-        let id = first.run.clone()
-        while i < t.lines.len() && wakes(t.row(t.lines[i].from)) && t.row(t.lines[i].from).run == id { i += 1 }
-        let from = i
-        while i < t.lines.len() {
-            let r = t.row(t.lines[i].from)
-            if r.what is .You(_) || r.run != id || r.inherited { break }
-            i += 1
-        }
-        if from == i { continue }
-        let .Some(run) = t.run(id) else { continue }
-        let steered = i < t.lines.len() && t.row(t.lines[i].from).run == id
-        if run.state.busy() && !steered {
-            out.push(Fold { from, to: i, key: "worked:${head(t, from, id)}", words: "working", hides: false, live: true })
-            continue
-        }
-        let last = i
-        for k in from..i { if !t.lines[k].steps() && ends(t.row(t.lines[k].from)) { last = k } }
-        let keeps = if last < i { kept_replies(t, from, i, last) } else { [] }
-        let hides = false
-        let stopped = false
-        for k in from..i {
-            let r = t.row(t.lines[k].from)
-            if quiet_stop(r) { stopped = true } else if k == last || stays(r) || (t.lines[k].steps() && t.lines[k].tally.busy > 0) { keeps.push(k) } else if !keeps.contains(k) { hides = true }
-        }
-        let (gone, many) = once_each(t, keeps)
-        if !gone.is_empty() {
-            keeps.retain { k => !gone.contains(k) }
-            hides = true
-        }
-        let again = from > 0 && t.row(t.lines[from - 1].from).what is .You(s) && s.intent is .Steer
-        let begun = if again { t.row(t.lines[from - 1].from).begun } else if run.begun > 0 { run.begun } else { run.asked }
-        let ended = if steered { t.row(t.lines[i].from).begun } else { run.ended }
-        let ms = ended - begun - (if begun > 0 && ended > begun { waited_in(idle, id, begun, ended) } else { 0 })
-        let told = hides
-        let said = if begun == 0 || ms <= 0 { "worked" } else if again { "went on for ${blud.clock.took(ms)}" } else { "worked ${blud.clock.took(ms)}" }
-        if many > 0 { said = "$said, $many agents" }
-        if !steered && (stopped || run.state is .Interrupted) {
-            let how = if run.state is .Completed { "stopped afterwards" } else { "you stopped it" }
-            said = if hides { "$said, $how" } else { how }
-            told = true
-        }
-        out.push(Fold { from, to: i, key: "worked:${head(t, from, id)}", words: said, hides, told, keeps })
+        let r = t.row(t.lines[i].from)
+        if r.what is .You(_) || r.run != id || r.inherited != first.inherited { break }
+        i += 1
     }
-    out
+    a.to = i
+    let run = t.run(id)
+    let steered = i < t.lines.len() && t.row(t.lines[i].from).run == id
+    if run is .Some(r) { a.stamp = (r.state, r.begun, r.ended) }
+    a.live = run is .None || first.inherited || a.stamp.0.busy() && !steered
+    let last = i
+    for k in from..i { if !t.lines[k].steps() && ends(t.row(t.lines[k].from)) { last = k } }
+    a.last = last
+    if a.live { return a }
+    let keeps = if last < i { kept_replies(t, from, i, last) } else { [] }
+    let stopped = false
+    for k in from..i {
+        let r = t.row(t.lines[k].from)
+        if quiet_stop(r) { stopped = true }
+        else if k == last || stays(r) || t.lines[k].steps() && t.lines[k].tally.busy > 0 { keeps.push(k) }
+        else if !keeps.contains(k) { a.hides = true }
+    }
+    let (gone, many) = once_each(t, keeps)
+    if !gone.is_empty() { keeps.retain { k => !gone.contains(k) }; a.hides = true }
+    a.keeps = move keeps
+    a.agents = many
+    let again = from > 0 && t.row(t.lines[from - 1].from).what is .You(s) && s.intent is .Steer
+    let begun = if again { t.row(t.lines[from - 1].from).begun } else if a.stamp.1 > 0 { a.stamp.1 } else if run is .Some(r) { r.asked } else { 0 }
+    let end = if steered { t.row(t.lines[i].from).begun } else { a.stamp.2 }
+    if begun > 0 && end > begun { a.ms = end - begun - waited_in(idle, id, begun, end) }
+    if !steered && (stopped || a.stamp.0 is .Interrupted | .Cancelled) { a.stop = if a.stamp.0 is .Completed { "stopped afterwards" } else { "you stopped it" } }
+    a
 }
+
+namespace blud.transcript
+
+pub struct Turn {
+    pub from: u64, pub to: u64, pub run: str, pub key: str
+    pub stamp: (blud.session.Run, i64, i64)
+    pub last: u64 = std.u64.MAX, pub live: bool = true, pub hides: bool = false
+    pub keeps: Vec<u64> = [], pub agents: u64 = 0, pub ms: i64 = 0, pub stop: str = ""
+    summary: blud.deed.Deed = blud.deed.Deed {}
+    signs: Vec<u64> = [], spans: Vec<Stretch> = []
+}
+
+struct Stretch {
+    first: u64, end: u64, from: u64, to: u64, key: str, focus: u64
+    summary: blud.deed.Deed, signs: Vec<u64>
+}
+
+struct Entry {
+    key: str, line: blud.thread.Line, from: u64, to: u64, turn: u64, span: u64
+    files: Vec<blud.thread.Attached> = [], you: Option<i64> = .None, answer: bool = false, hand: bool = false, omit: bool = false
+    lead: Lead = .None, hidden: bool = false, acts: bool = false, air: u64 = 0, gap: bool = false
+}
+
+pub struct Record {
+    pub turns: Vec<Turn> = [], pub deeds: Vec<blud.deed.Deed> = [], lines: Vec<Entry> = [], folder: str = ""
+}
+
+fn Record.changed(a: Record, t: blud.thread.Thread) -> u64 {
+    if t.folder != a.folder { return 0 }
+    for k in 0..a.turns.len() {
+        let d = a.turns[k]
+        if d.to > t.lines.len() { return k }
+        if d.last != std.u64.MAX {
+            let stamp = if t.run(d.run) is .Some(r) { (r.state, r.begun, r.ended) } else { (blud.session.Run.Idle, 0i64, 0i64) }
+            if stamp != d.stamp { return k }
+        }
+        for i in d.from..d.to {
+            if a.lines[i].line != t.lines[i] || a.lines[i].key != t.row(t.lines[i].from).id { return k }
+        }
+        if d.to == a.lines.len() && d.to < t.lines.len() && d.run == t.row(t.lines[d.to].from).run { return k }
+    }
+    a.turns.len()
+}
+
+fn Record.words(a: Record, from: u64, to: u64, signs: Vec<u64>, ms: i64 = 0, stop: str = "", agents: u64 = 0, failed: bool = false) -> blud.deed.Deed {
+    let line = blud.deed.summary(a.deeds, signs.view_of(), ms, stop, agents, failed)
+    if line.says.is_empty() {
+        if from < to && a.deeds[from].kind is .Thought {
+            line.says = [(if ms > 0 { "thought for ${blud.clock.lasting(ms)}" } else { "thought" }, .Quiet)]
+            line.took = 0
+        } else if from < to { line.says = a.deeds[from].says.clone() }
+        else { line.says = [("wrote an update", .Quiet)] }
+    }
+    line
+}
+
+fn Record.read(mut a: Record, t: blud.thread.Thread) -> u64 {
+    let keep = a.changed(t)
+    let i = if keep == 0 { 0 } else { a.turns[keep - 1].to }
+    let from = i
+    a.turns.truncate(keep)
+    a.lines.truncate(i)
+    a.deeds.truncate(if i > 0 { a.lines[i - 1].to } else { 0 })
+    a.folder = t.folder.clone()
+    if i == t.lines.len() { return i }
+    let idle = blud.turn.duration(t, t.lines[i].from)
+    while i < t.lines.len() {
+        let d = blud.turn.segment(t, i, idle)
+        let start = a.deeds.len()
+        while i < d.to {
+            let first = i
+            let steps = t.lines[i].steps()
+            let lo = a.deeds.len()
+            let focus = lo
+            let signs: Vec<u64> = []
+            loop {
+                let l = t.lines[i]
+                let r = t.row(l.from)
+                let e = Entry { key: r.id.clone(), line: l, from: a.deeds.len(), to: a.deeds.len(), turn: a.turns.len(), span: d.spans.len(), hand: blud.deed.away(r), answer: blud.turn.ends(r) && !r.live, omit: blud.turn.quiet_stop(r) || r.state.busy() && (r.what is .Error(_) || r.what is .Notice(n) && n.topic is .Compaction) }
+                if !steps { e.files = [x.clone() for x in r.files if !(r.what is .You(_) && x.plays())] }
+                if r.what is .You(_) { e.you = .Some(r.begun) }
+                if r.what is .Error(err) && err.class == "usage_limit" && blud.turn.last_run(t) is .Some(run) && run.id == r.run && run.state is .Failed { e.omit = true }
+                if steps {
+                    for j in l.from..l.to {
+                        let tool = t.row(j)
+                        for x in tool.files { e.files.push(x.clone()) }
+                        let one = blud.deed.of(t, j)
+                        if !one.pictures.is_empty() && tool.what is .Tool(k) && blud.tools.makes(k.name) {
+                            e.files.append_move(move std.mem.take(mut one.pictures))
+                        }
+                        let k = a.deeds.len()
+                        if one.stand is .Works || k == lo || !(a.deeds[focus].stand is .Works) { focus = k }
+                        if !(one.kind is .Thought) && (!one.tidy || one.stand is .Failed) { signs.push(k); d.signs.push(k) }
+                        a.deeds.push(move one)
+                    }
+                    e.to = a.deeds.len()
+                }
+                a.lines.push(move e)
+                i += 1
+                if !steps || i == d.to || !t.lines[i].steps() { break }
+            }
+            if !steps { continue }
+            let hi = a.deeds.len()
+            let key = "stretch:${a.deeds[lo].key}"
+            let ms = std.num.max(0, a.deeds[hi - 1].since + a.deeds[hi - 1].took - a.deeds[lo].since)
+            let summary = a.words(lo, hi, signs, ms)
+            d.spans.push(Stretch { first, end: i, from: lo, to: hi, key, focus, signs, summary })
+        }
+        if d.hides || d.stop != "" { d.summary = a.words(start, a.deeds.len(), d.signs, d.ms, d.stop, d.agents, d.stamp.0 is .Failed) }
+        a.turns.push(move d)
+    }
+    from
+}
+
+pub fn Flow.files(f: Flow, i: u64) -> Vec<blud.thread.Attached> { if f.record.lines.get_view(i) is .Some(e) { e.files.clone() } else { [] } }
