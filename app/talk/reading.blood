@@ -30,6 +30,7 @@ pub struct Press {
     pub y: f32
     pub ax: f32
     pub ay: f32
+    pub again: u64 = 0
     pub grip: f32 = 0.0
     pub moved: bool = false
 }
@@ -74,7 +75,7 @@ pub fn Reading.pointer(r: Reading) -> gui.PointerCursor {
     if r.press is .Some(p) && p.moved { return if p.part is .Bar { .Default } else { .Text } }
     let .Some(o) = r.over else { return .Default }
     match o.under.part {
-        .Link | .Step | .Latest | .Fold => .Pointer
+        .Link | .Step | .Jump(_) | .Fold => .Pointer
         .Text => if o.under.snips { .Pointer } else { .Text }
         _ => if o.under.snips { .Pointer } else { .Default }
     }
@@ -90,7 +91,7 @@ pub fn hear(s: blud.State, t: blud.Tile, room: f32, e: gui.InputEvent) -> gui.Re
         .Down { button, clicks } => if button is .Left { .Send(.Transcript(.Down { tile, x: e.x, y: e.y, ax, ay, clicks, keep: e.mods.shift })) } else { .Pass }
         .Move => {
             if s.read.press is .Some(_) { return .Send(.Transcript(.Drag { x: e.x, y: e.y, ax, ay })) }
-            let under = t.flow.under(t.thread, e.x, e.y, t.w, room)
+            let under = s.under(t, e.x, e.y, room)
             if s.read.over is .Some(o) && o.tile == tile && o.under == under { return .Pass }
             .Send(.Transcript(.Over { tile, under, at: gui.Rect { x: ax, y: ay, w: 1.0, h: 12.0 } }))
         }
@@ -143,6 +144,10 @@ pub fn State.reading(mut s: State, act: blud.reading.Act, mut cmds: gui.Cmds<Msg
         .Pull => s.pull_on()
         .Fade => {
             if s.read.glow > 0 && s.read.press is .None { s.read.glow -= 1 }
+            if s.read.press is .Some(p) && p.again > 0 && s.scene.now >= p.again && s.tile_at(p.tile) is .Some(i) && p.part is .Jump(key) {
+                let _ = s.jump_to(i, key)
+                s.read.press = .Some(blud.reading.Press { again: s.scene.now + blud.reading.REPEAT, ..p })
+            }
         }
         .Page { tile, by } => {
             if s.collection(tile) && s.read.seek is .Some(q) { let _ = s.roll_things(q.book.height * by.to_f32()); return }
@@ -156,7 +161,7 @@ pub fn State.reading(mut s: State, act: blud.reading.Act, mut cmds: gui.Cmds<Msg
             s.glide(i, from + by.to_f32() * step)
         }
         .Edge { tile, end } => { if s.collection(tile) { let _ = s.roll_things(if end { 1e9 } else { -1e9 }); return }; if s.tile_at(tile) is .Some(i) { s.glide(i, if end { s.tiles[i].flow.most(s.room_of(i)) } else { 0.0 }) } }
-        .Hop { tile, up } => { if s.tile_at(tile) is .Some(i) { s.hop(i, up) } }
+        .Hop { tile, up } => { if s.tile_at(tile) is .Some(i) { let _ = s.jump_to(i, if up { .Up } else { .Down }) } }
         .Copy => {
             if s.read.pick is .Some(p) && p.tile >= blud.reader.OWN { return s.out.push(.Copy(s.picked_words())) }
             if s.read.pick is .Some(p) { cmds.send(.Bar(.Press(blud.scene.picked_lit(p.tile)))) }
@@ -179,12 +184,16 @@ priv fn State.press_down(mut s: State, tile: u64, move p: blud.reading.Press, mu
     let room = s.room_of(i)
     s.pages.focus = ""
     s.shared.on = ""
-    s.halt(i)
-    let under = s.tiles[i].flow.under(s.tiles[i].thread, p.x, p.y, s.tiles[i].w, room)
+    let under = s.under(s.tiles[i], p.x, p.y, room)
+    if !(under.part is .Jump(_)) { s.halt(i); s.tiles[i].before = "" }
     p.part = under.part
     s.read.pull = 0.0
     match under.part {
-        .Latest => s.glide(i, s.tiles[i].flow.most(room))
+        .Jump(key) => {
+            s.read.shine(tile)
+            let _ = s.jump_to(i, key)
+            if !(key is .Latest) { p.again = s.scene.now + 380_000_000 }
+        }
         .Bar => {
             let at = s.tiles[i].flow.thumb(s.tiles[i].w, room) ?? gui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
             let held = p.y >= at.y && p.y < at.y + at.h
@@ -233,7 +242,7 @@ priv fn State.press_drag(mut s: State, x: f32, y: f32, ax: f32, ay: f32) {
             s.tiles[i].flow.pull_to(y - p.grip, room)
             s.reach_back(i)
         }
-        .Latest => {}
+        .Jump(_) => s.read.press = .Some(blud.reading.Press { again: 0, ..p })
         _ => {
             s.read.pull = if y < 0.0 { y } else if y > room { y - room } else { 0.0 }
             s.stretch(i, x, y)
@@ -268,13 +277,11 @@ priv fn State.pull_on(mut s: State) {
 
 pub fn State.glide(mut s: State, i: u64, to: f32) {
     let room = s.room_of(i)
-    s.read.over = .None
+    if !(s.read.over is .Some(o) && o.under.part is .Jump(_)) { s.read.over = .None }
     s.read.shine(s.tiles[i].id)
     s.roll_to(i, std.num.clamp(to, 0.0, s.tiles[i].flow.most(room)), blud.world.GLIDE)
     s.reach_back(i)
 }
-
-pub fn State.hop(mut s: State, i: u64, up: bool) { s.glide(i, s.tiles[i].flow.beside(s.tiles[i].thread, up, s.room_of(i))) }
 
 pub fn State.bring_up(mut s: State, i: u64, key: str) {
     let .Some(b) = s.tiles[i].flow.find(key) else { return }
