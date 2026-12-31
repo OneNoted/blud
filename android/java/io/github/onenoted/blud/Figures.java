@@ -86,6 +86,7 @@ final class Figures {
     }
 
     static void halt(String key) {
+        if (key.startsWith("save ")) { Download.stop(key); return; }
         turns.merge(key, 1, Integer::sum);
         HttpURLConnection line = lines.remove(key);
         if (line != null) snips.execute(line::disconnect);
@@ -100,6 +101,13 @@ final class Figures {
         String room = parts[0].substring(2), key = parts[1], from = key.replace('\u0001', '\n'), at = parts[4], mark = at.isEmpty() ? "" : parts[3], was = at.isEmpty() ? parts[3] : "";
         boolean words = from.startsWith("words\n"), take = from.startsWith("take\n"), own = at.startsWith("/");
         String url = own ? parts[2] + at : at;
+        if (from.startsWith("save\n")) {
+            String[] save = from.split("\n", 4);
+            File file = null;
+            if (at.isEmpty()) file = save[3].matches("shot:[0-9]+") ? Media.shot(on, Long.parseLong(save[3].substring(5))) : place(on, room, save[3]);
+            Download.start(on.getApplicationContext(), key, save[2], url, file, own || at.isEmpty());
+            return;
+        }
         if (from.startsWith(ICON) || from.startsWith(KEPT)) {
             Media.looks.execute(() -> icon(on, room, key, from.replace(KEPT, ICON), at, url));
             return;
@@ -128,7 +136,7 @@ final class Figures {
                     told(key, all);
                 } else if (take) {
                     String[] said = from.split("\n", 4);
-                    if (said[1].equals("keep")) save(on, said[2], here); else if (said[1].equals("share")) share(on, said[2], here); else copy(on, here);
+                    if (said[1].equals("share")) share(on, said[2], here); else copy(on, here);
                     told(key, new byte[0]);
                 } else {
                     try { Media.pixels(ImageDecoder.createSource(here), "fig:" + key, big, w, h); } catch (ImageDecoder.DecodeException odd) {
@@ -255,7 +263,7 @@ final class Figures {
     static String kind(String name) {
         int dot = name.lastIndexOf('.');
         String known = dot < 0 ? null : android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT));
-        return known == null ? "text/plain" : known;
+        return known == null ? "application/octet-stream" : known;
     }
 
     private static void share(Context on, String name, File from) throws IOException {
@@ -275,23 +283,6 @@ final class Figures {
         File to = Shares.fresh(Attic.room(on), "copied.png");
         try (OutputStream out = new FileOutputStream(to)) { seen.compress(Bitmap.CompressFormat.PNG, 100, out); }
         on.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newUri(on.getContentResolver(), "picture", Attic.uri(to)));
-    }
-
-    static void save(Context on, String name, File from) throws IOException {
-        String safe = named(name, from);
-        if (Build.VERSION.SDK_INT < 29) {
-            Files.copy(from.toPath(), new File(on.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), safe).toPath(), StandardCopyOption.REPLACE_EXISTING);
-            return;
-        }
-        ContentValues said = new ContentValues();
-        said.put(MediaStore.Downloads.DISPLAY_NAME, safe);
-        said.put(MediaStore.Downloads.MIME_TYPE, kind(safe));
-        Uri to = on.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, said);
-        if (to == null) throw new Bad("it could not be saved on this phone", false);
-        try (OutputStream out = on.getContentResolver().openOutputStream(to)) { Files.copy(from.toPath(), out); } catch (IOException full) {
-            on.getContentResolver().delete(to, null, null);
-            throw new Bad("it could not be saved on this phone", false);
-        }
     }
 
     static void poster(Context on, int wide, String asked) {
