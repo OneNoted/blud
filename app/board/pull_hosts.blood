@@ -8,8 +8,8 @@ priv fn feed(mut p: Pulls, far: str) -> u64 {
 }
 
 priv fn computers(s: blud.State) -> Vec<str> {
-    let ids = [""]
-    for p in s.far { ids.push(p.id.clone()) }
+    let ids: Vec<str> = [""]
+    ids.append_move([p.id.clone() for p in s.far])
     ids
 }
 
@@ -21,8 +21,7 @@ priv fn named(s: blud.State, far: str) -> str {
 
 priv fn owner(repo: str) -> str {
     let parts = repo.split("/")
-    if parts.len() != 2 { return "" }
-    std.text.lower(parts[0])
+    if parts.len() == 2 { std.text.lower(parts[0]) } else { "" }
 }
 
 priv fn identity(e: Entry) -> str { std.text.lower("${e.key.host}/${e.key.repo}#${e.key.number}") }
@@ -33,84 +32,111 @@ priv fn includes(filter: Filter, e: Entry) -> bool {
     filter.scope == "mine" && (e.mine() || e.viewer != "" && owner(e.key.repo) == std.text.lower(e.viewer))
 }
 
-priv fn ask_part(mut s: blud.State, i: u64, move part: Part) {
-    let key = Ref { far: s.pulls_page.feeds[i].far.clone() }
-    let state = s.pulls_page.filter.state.clone()
-    s.pulls_page.feeds[i].parts.push(part.clone())
-    queue(mut s, Job { owner: 0, key, method: "list", part, state })
-}
-
-priv fn owned(mut s: blud.State, i: u64) {
-    if s.pulls_page.filter.scope != "mine" || s.pulls_page.feeds[i].legacy { return }
+priv fn owned(s: blud.State, mut f: Feed) {
+    if s.pulls_page.filter.scope != "mine" || f.legacy || f.viewers.is_empty() { return }
     let ids: Vec<str> = []
-    let f = s.pulls_page.feeds[i]
     for p in s.projects {
-        if p.archived || p.repository == "" { continue }
-        if s.hand.on { if blud.hosts.lent(p.id) { continue } } else if p.host != f.far { continue }
+        if p.archived || p.repository == "" || (if s.hand.on { blud.hosts.lent(p.id) } else { p.host != f.far }) { continue }
         let parts = std.text.lower(p.repository).split("/")
-        if parts.len() != 3 || parts[1] == "" { continue }
-        if !f.viewers.contains("${parts[0]}/${parts[1]}") { continue }
+        if parts.len() != 3 || !f.viewers.contains("${parts[0]}/${parts[1]}") { continue }
         let id = blud.hosts.bare(p.id)
         if !f.parts.any({ a => a.projects.contains(id) }) { ids.push(id) }
     }
-    let at: u64 = 0
-    while at < ids.len() {
-        let end = std.num.min(at + 100, ids.len())
-        ask_part(mut s, i, Part { projects: ids.slice(at, end) })
-        at = end
-    }
+    for n in 0..((ids.len() + 99) / 100) { f.parts.push(Part { projects: ids.slice(n * 100, std.num.min(n * 100 + 100, ids.len())) }) }
 }
 
-priv fn reading(p: Pulls, far: str) -> bool { p.pending.any { j => j.method == "list" && j.key.far == far } }
+priv fn lists(f: Feed, state: str) -> Vec<blud.copy.Question> {
+    let out: Vec<blud.copy.Question> = []
+    for part in f.parts { for cursor in part.cursors { out.push(listed(f.far, state, part, cursor)) } }
+    out
+}
 
-priv fn read_list(mut s: blud.State, far: str, how: Fetch) {
-    if !s.up(far) || !s.host_at(far).may("orchestration:read") || reading(s.pulls_page, far) { return }
-    let i = feed(mut s.pulls_page, far)
-    let f = s.pulls_page.feeds[i]
-    if how is .Cached && f.updated != 0 && s.now < f.updated + 30_000 { return }
-    if how is .More {
-        for part in f.parts.clone() {
-            if part.cursor == "" { continue }
-            let state = s.pulls_page.filter.state.clone()
-            queue(mut s, Job { owner: 0, key: Ref { far: far.clone() }, method: "list", part: part.clone(), state })
+pub fn gather(mut s: blud.State) {
+    if !visible(s, 0) || !s.hand.aside && !s.pulls_page.panels[0].list() { return }
+    let redraw = false
+    for far in computers(s) {
+        if !s.host_at(far).may("orchestration:read") { continue }
+        let i = feed(mut s.pulls_page, far)
+        let f = std.mem.replace(mut s.pulls_page.feeds[i], Feed {})
+        let filter = s.pulls_page.filter
+        let begin = f.parts.is_empty()
+        if begin {
+            f.parts = if f.legacy { [Part { involvement: "" }] } else if filter.scope == "all" { [Part {}] } else { [Part { involvement: "reviewing" }] }
+            if !f.legacy && filter.scope == "mine" { f.parts.push(Part { involvement: "authored" }) }
+            owned(s, mut f)
         }
-        return
+        let rev = 0u64
+        for q in lists(f, filter.state) { if blud.copy.answer(s, q) is .Some(a) {
+            rev = std.num.max(rev, a.rev)
+            f.saved = std.num.max(f.saved, a.got)
+        } }
+        if begin || rev > f.rev { listing(s, mut f); redraw = true }
+        for a in s.copies.entries() {
+            if a.rev <= f.rev || a.of.far != far { continue }
+            if a.of.tag == "pullRequests.listStats" { stats(mut f, a); redraw = true }
+            else if a.of.tag == "pullRequests.detail" { s.due.touch(s.now) }
+            else { continue }
+            rev = std.num.max(rev, a.rev)
+        }
+        f.rev = std.num.max(rev, f.rev)
+        s.pulls_page.feeds[i] = move f
     }
-    s.pulls_page.pending.retain { j => j.method != "listStats" || j.key.far != far }
-    s.pulls_page.tried.clear()
-    s.pulls_page.counted.clear()
-    s.pulls_page.feeds[i].parts.clear()
-    s.pulls_page.feeds[i].fresh.clear()
-    s.pulls_page.feeds[i].problem = ""
-    if s.hand.aside { s.pulls_page.revision += 1 }
-    if s.pulls_page.feeds[i].legacy { return ask_part(mut s, i, Part { involvement: "" }) }
-    if s.pulls_page.filter.scope == "all" { return ask_part(mut s, i, Part {}) }
-    ask_part(mut s, i, Part { involvement: "reviewing" })
-    if s.pulls_page.filter.scope == "mine" {
-        ask_part(mut s, i, Part { involvement: "authored" })
-        owned(mut s, i)
-        s.pulls_page.feeds[i].viewers = Map.new()
+    if redraw { join_lists(mut s); s.due.touch(s.now) }
+}
+
+priv fn listing(s: blud.State, mut f: Feed) {
+    let filter = s.pulls_page.filter
+    let fresh: Map<str, Entry> = Map.new()
+    let complete = true
+    f.problem = ""
+    for i in 0..f.parts.len() {
+        for cursor in f.parts[i].cursors.clone() {
+            let q = listed(f.far, filter.state, f.parts[i], cursor)
+            let .Some(c) = blud.copy.answer(s, q) else { complete = false; continue }
+            if c.fault is .Some(err) {
+                if !f.legacy && (err.tag is "unsupported" | "invalid-input" | "invalid_request" || err.reason().contains("involvement") || err.reason().contains("projectIds")) {
+                    f.legacy = true
+                    f.parts = [Part { involvement: "" }]
+                    f.problem = ""
+                    return
+                }
+                f.problem = reason(err)
+            }
+            if c.got == 0 { complete = false; continue }
+            receive_list(mut f, filter, i, c.body, mut fresh)
+        }
+    }
+    let before = f.parts.len()
+    owned(s, mut f)
+    let keep = !complete || f.problem != "" || before != f.parts.len()
+    for e in move std.mem.take(mut f.list) {
+        if fresh.remove(identity(e)) is .Some(row) {
+            if !row.counted && e.counted && e.updated == row.updated { row.counted = true; row.added = e.added; row.removed = e.removed }
+            f.list.push(move row)
+        } else if keep { f.list.push(move e) }
+    }
+    for pair in move fresh.into_entries() { f.list.push(move pair.1) }
+}
+
+priv fn browse(mut s: blud.State, filter: Filter, more: bool = false) {
+    if more {
+        for f in mut s.pulls_page.feeds {
+            for part in mut f.parts {
+                let next = std.mem.take(mut part.next)
+                if next != "" { part.cursors.push(move next); f.rev = 0 }
+            }
+        }
+    } else if s.pulls_page.filter != filter {
+        s.pulls_page.nearby.clear()
+        s.pulls_page.guests.clear()
+        s.pulls_page.filter = filter.clone()
+        s.pulls_page.scroll.jump(0.0)
+        s.pulls_page.hover = .None
+        for f in mut s.pulls_page.feeds { f.parts.clear(); f.rev = 0; f.list.retain { e => includes(filter, e) } }
     }
 }
 
-priv fn change(mut s: blud.State, move filter: Filter) {
-    if s.pulls_page.filter == filter { return }
-    s.pulls_page.pending.retain { j => j.method != "list" }
-    for f in mut s.pulls_page.feeds {
-        f.parts.clear()
-        f.list.retain { e => includes(filter, e) }
-        f.updated = 0
-        f.problem = ""
-    }
-    s.pulls_page.guests.clear()
-    s.pulls_page.filter = move filter
-    s.pulls_page.scroll.jump(0.0)
-    join_lists(mut s)
-    for far in computers(s) { read_list(mut s, far, .Fresh) }
-    s.due.touch(s.now)
-}
-
-priv fn receive_list(mut p: Feed, filter: Filter, part: Part, body: str) {
+priv fn receive_list(mut p: Feed, filter: Filter, i: u64, body: str, mut fresh: Map<str, Entry>) {
     let c = std.json.Cursor.new(body)
     if !((try sub(c, "entries").kind()) is .Ok(.Array)) { return p.problem = problem(body) }
     let viewers = sub(c, "viewers")
@@ -120,8 +146,6 @@ priv fn receive_list(mut p: Feed, filter: Filter, part: Part, body: str) {
         let who = f.value.as_str() ?? continue
         if who != "" { p.viewers.insert(std.text.lower("$host/$who"), who.clone()) }
     }
-    let index: Map<str, u64> = Map.new()
-    for i in 0..p.list.len() { index.insert(identity(p.list[i]), i) }
     let entries = sub(c, "entries")
     while (entries.next_elem() ?? .None) is .Some(r) {
         let e = entry(r, "", field(viewers, field(r, "host")))
@@ -130,30 +154,12 @@ priv fn receive_list(mut p: Feed, filter: Filter, part: Part, body: str) {
         if e.viewer != "" && (e.mine() || e.asked || owner(e.key.repo) == std.text.lower(e.viewer)) {
             p.viewers.insert(std.text.lower("${e.key.host}/${e.viewer}"), e.viewer.clone())
         }
-        if !includes(filter, e) { continue }
-        let id = identity(e)
-        let _ = p.fresh.insert(id.clone())
-        if index.lookup(id) is .Some(k) {
-            let prev = p.list[k]
-            if !e.counted && prev.counted && prev.updated == e.updated {
-                e.added = prev.added
-                e.removed = prev.removed
-                e.counted = true
-            }
-            p.list[k] = move e
-        } else {
-            index.insert(id, p.list.len())
-            p.list.push(move e)
-        }
+        if includes(filter, e) { fresh.insert(identity(e), move e) }
     }
     let cursor = if flag(c, "truncated") { std.text.from_utf8_lossy(sub(c, "nextCursors").raw() ?? []) } else { "" }
     if cursor == "{}" || cursor == "null" { cursor = "" }
-    if p.parts.find_index({ a => a == part }) is .Some(k) { p.parts[k].cursor = cursor.clone() }
-    let errors: Vec<str> = []
-    for row in items(c, "errors") {
-        let r = std.json.Cursor.new(row)
-        errors.push("${field(r, "projectTitle")}: ${problem(row)}")
-    }
+    p.parts[i].next = if p.parts[i].cursors.contains(cursor) { "" } else { cursor.clone() }
+    let errors = ["${field(std.json.Cursor.new(row), "projectTitle")}: ${problem(row)}" for row in items(c, "errors")]
     for row in items(c, "providers") {
         let r = std.json.Cursor.new(row)
         if !flag(r, "configured") { errors.push("${field(r, "host")}: ${problem(field(r, "detail"))}") }
@@ -162,38 +168,16 @@ priv fn receive_list(mut p: Feed, filter: Filter, part: Part, body: str) {
     if !errors.is_empty() { p.problem = std.text.join(errors, "\n") }
 }
 
-priv fn received(mut s: blud.State, j: Job, body: str) {
-    let i = feed(mut s.pulls_page, j.key.far)
-    receive_list(mut s.pulls_page.feeds[i], s.pulls_page.filter, j.part, body)
-    owned(mut s, i)
-    if !reading(s.pulls_page, j.key.far) && s.pulls_page.feeds[i].problem == "" {
-        if j.part.cursor == "" {
-            let keep = std.mem.take(mut s.pulls_page.feeds[i].fresh)
-            s.pulls_page.feeds[i].list.retain { e => keep.contains(identity(e)) }
-        }
-        s.pulls_page.feeds[i].updated = s.now
-        s.pulls_page.feeds[i].saved = s.now
-    }
-    join_lists(mut s)
-    s.due.touch(s.now)
-}
-
 pub fn join_lists(mut s: blud.State) {
     let available: Map<str, Entry> = Map.new()
     for online in [true, false] {
         for f in s.pulls_page.feeds {
             if s.up(f.far) != online || !s.host_at(f.far).may("orchestration:read") { continue }
-            for e in f.list {
-                let key = identity(e)
-                if !available.contains(key) { available.insert(key, e.clone()) }
-            }
+            for e in f.list { if !available.contains(identity(e)) { available.insert(identity(e), e.clone()) } }
         }
         for g in s.pulls_page.guests {
             if g.online != online || !g.allowed { continue }
-            for e in g.list {
-                let key = identity(e)
-                if !available.contains(key) { available.insert(key, e.clone()) }
-            }
+            for e in g.list { if !available.contains(identity(e)) { available.insert(identity(e), e.clone()) } }
         }
     }
     let rows: Vec<Entry> = []
@@ -221,17 +205,6 @@ pub fn known(mut s: blud.State) {
     join_lists(mut s)
 }
 
-pub fn synced(mut s: blud.State, far: str) {
-    if s.hand.on { return }
-    join_lists(mut s)
-    for k in 0..s.pulls_page.panels.len() {
-        let p = s.pulls_page.panels[k]
-        if !visible(s, p.owner) || p.plan.is_some() { continue }
-        if p.list() { read_list(mut s, far, .Cached) }
-        else if p.key.far == far { refresh(mut s, k) }
-    }
-}
-
 pub fn stir(s: blud.State) -> blud.parts.Light {
     let all = s.pulls_page
     let several = !s.far.is_empty() || !all.guests.is_empty()
@@ -246,8 +219,8 @@ pub fn stir(s: blud.State) -> blud.parts.Light {
 priv fn progress(s: blud.State, far: str) -> str {
     if !s.up(far) { return if s.net_at(far) is .Starting { "connecting" } else if s.net_at(far) is .Barred(_) { "not allowed" } else { "offline" } }
     if !s.host_at(far).may("orchestration:read") { return "not allowed" }
-    if reading(s.pulls_page, far) { return "reading pull requests" }
     for f in s.pulls_page.feeds { if f.far == far {
+        if lists(f, s.pulls_page.filter.state).any({ q => blud.copy.reads(s, q) }) { return "reading pull requests" }
         if f.problem != "" { return f.problem.clone() }
         if f.list.is_empty() { return "no pull requests" }
         return "connected"
@@ -255,10 +228,12 @@ priv fn progress(s: blud.State, far: str) -> str {
     "ready"
 }
 
-pub fn side_list(mut s: blud.State, filter: Filter, how: Fetch) {
+pub fn side_list(mut s: blud.State, filter: Filter, a: Act) {
     recall(mut s)
-    if s.pulls_page.filter != filter { change(mut s, filter.clone()) }
-    else { read_list(mut s, "", how) }
+    s.pulls_page.open = true
+    browse(mut s, filter, a is .Next)
+    if a is .Refresh { refresh(mut s) }
+    blud.copy.tend(mut s)
 }
 
 pub fn guest(s: blud.State, id: str, name: str) -> Guest {
@@ -267,14 +242,8 @@ pub fn guest(s: blud.State, id: str, name: str) -> Guest {
     let g = Guest {
         id: id.clone(), name: name.clone(), revision: s.pulls_page.revision
         online: s.up(""), allowed, saved: f.saved, status: progress(s, "")
-        more: allowed && f.parts.any({ part => part.cursor != "" })
+        more: allowed && f.parts.any({ part => part.next != "" })
     }
-    if allowed {
-        for row in f.list {
-            let e = row.clone()
-            e.key.far = id.clone()
-            g.list.push(move e)
-        }
-    }
+    if allowed { g.list = f.list.clone(); for row in mut g.list { row.key.far = id.clone() } }
     g
 }

@@ -1,0 +1,83 @@
+namespace blud.pulls
+
+priv fn switch_panel(mut s: blud.State, k: u64, move key: Ref) {
+    let owner = s.pulls_page.panels[k].owner
+    let history = s.pulls_page.history.find_index { p => p.key == key && p.owner == owner }
+    let next = if history is .Some(i) { s.pulls_page.history.remove(i) ?? return } else { Panel { owner, key: key.clone() } }
+    if key.number != 0 && next.rev == 0 && s.host_at(key.far).may("orchestration:read") && s.pulls_page.list.find_index({ e => e.key == key }) is .Some(n) { next.summary = s.pulls_page.list[n].clone() }
+    s.pulls_page.hover = .None
+    let prev = std.mem.replace(mut s.pulls_page.panels[k], move next)
+    if prev.plan.is_some() || prev.note != "" {
+        prev.note = ""
+        prev.layout.w = 0.0
+        prev.plan = .None
+        prev.sure = false
+        prev.draft = blud.composer.Draft {}
+    }
+    s.pulls_page.history.push(move prev)
+    if s.pulls_page.history.len() > 7 { let _ = s.pulls_page.history.remove(0) ?? return }
+}
+
+priv fn matches_stat(r: Ref, x: std.json.Cursor) -> bool {
+    r.project == field(x, "projectId") && r.repo == field(x, "repository") && r.number == (x.u64_or("number", 0) ?? 0) && (field(x, "host") == "" || r.host == field(x, "host"))
+}
+
+priv fn stats(mut f: Feed, a: blud.copy.Copy) {
+    let refs = [ref_of(std.json.Cursor.new(row)) for row in items(std.json.Cursor.new(a.of.payload), "refs")]
+    for row in items(std.json.Cursor.new(a.body), "stats") {
+        let x = std.json.Cursor.new(row)
+        let hosts = [r.host.clone() for r in refs if matches_stat(r, x)]
+        if hosts.len() != 1 { continue }
+        for e in mut f.list { if e.key.host == hosts[0] && matches_stat(e.key, x) {
+            e.added = x.u64_or("additions", 0) ?? 0
+            e.removed = x.u64_or("deletions", 0) ?? 0
+            e.counted = true
+        } }
+    }
+}
+
+pub fn candidates(all: Pulls, side: str) -> Vec<(Ref, bool, bool)> {
+    let page = all.panels[0].layout
+    if page.w == 0.0 { return [] }
+    let h = all.room
+    let top = std.num.min(all.scroll.at(), std.num.max(page.y + 28.0 - h, 0.0))
+    let start = blud.board.first(page.entries.len(), top) { n => page.entries[n].2 }
+    let rows: Vec<(Ref, bool, bool)> = []
+    for n in start..page.entries.len() {
+        let row = page.entries[n]
+        if row.1 >= top + h { break }
+        let e = all.list[row.0]
+        if !all.guests.is_empty() && e.key.far != side { continue }
+        let near = if all.hover is .Some(k) { k == e.key || n == start } else { n < start + 2 }
+        if near || !e.counted {
+            let key = e.key.clone()
+            if side != "" { key.far = "" }
+            rows.push((key, e.counted, near))
+        }
+    }
+    rows
+}
+
+priv fn nearby(s: blud.State, rows: Vec<(Ref, bool, bool)>, mut out: Vec<blud.copy.Question>) {
+    let batch: Vec<Ref> = []
+    let pending = false
+    for (key, counted, near) in rows {
+        if !readable(s, key) { continue }
+        let detail = about(key, "detail")
+        if near && blud.copy.answer(s, detail).is_none() { out.push(detail.clone()) }
+        if counted || !s.up(key.far) || pending || batch.len() >= 25 || !batch.is_empty() && batch[0].far != key.far { continue }
+        let payload = detail.payload
+        if s.copies.entries().find_index({ c => c.of.tag == "pullRequests.listStats" && c.of.far == key.far && c.of.payload.contains(payload) }) is .Some(i) {
+            let q = s.copies.entries()[i].of
+            if blud.copy.reads(s, q) { out.push(q.clone()); pending = true }
+        } else { batch.push(key.clone()) }
+    }
+    if pending || batch.is_empty() { return }
+    let call = blud.commands.read("pullRequests.listStats") { mut w =>
+        w.field_array("refs") { mut w => for key in batch { w.object { mut w =>
+            w.field_str("projectId", key.project)
+            reference(mut w, key)
+        } } }
+    }
+    out.push(blud.copy.Question { rest: 60_000, ..blud.copy.ask(batch[0].far, call) })
+}
