@@ -49,12 +49,11 @@ fn grain(shape: f32, i: f32, t: f32) -> vec4f {
         let head: f32 = 3.9 + 0.35 * sin(tau * fract(t * 0.4));
         if (i == 0.0) { return vec4f(way * head, 6.0, 0.46); }
         if (i == 1.0) { return vec4f(way * (head + 0.96), 3.0, 0.98); }
-        let row: f32 = floor((i - 2.0) / 3.0);
-        let lane: f32 = i - 3.0 - row * 3.0;
-        let v: f32 = fract(t * select(1.0, 0.9, lane == 0.0) - row * 0.2 + lane * 0.31);
-        let size: f32 = 2.9 * (1.0 - 0.62 * v) * smoothstep(0.0, 0.08, v) * (1.0 - smoothstep(0.8, 1.0, v));
-        let side: vec2f = vec2f(way.y, -way.x) * (lane * 2.1 * (1.0 - 0.8 * v));
-        return vec4f(way * (3.5 - 12.5 * v) + side, size, 0.04 + 0.9 * pow(1.0 - v, 1.4));
+        let k: f32 = i - 2.0;
+        let v: f32 = fract(t * 0.8 - k / 14.0);
+        let lane: f32 = (k - floor(k / 3.0) * 3.0 - 1.0) * 1.5 * (1.0 - 0.9 * v);
+        let size: f32 = 3.9 * (1.0 - 0.75 * v) * smoothstep(0.0, 0.08, v) * (1.0 - smoothstep(0.8, 1.0, v));
+        return vec4f(way * (3.5 - 12.5 * v) + vec2f(way.y, -way.x) * lane, size, 0.56 - 0.52 * v);
     }
     if (shape == 6.0) {
         let side: f32 = select(-1.0, 1.0, fract(i * 0.5) > 0.0);
