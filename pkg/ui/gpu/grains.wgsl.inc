@@ -45,13 +45,16 @@ fn grain(shape: f32, i: f32, t: f32) -> vec4f {
         return vec4f((col - 2.0) * 2.9, (row - 1.0) * 4.25 - 1.9 * b, 1.65 + 1.3 * b, 0.23 + 0.74 * b + 0.44 * trail);
     }
     if (shape == 5.0) {
-        let angle: f32 = tau * fract(t * 0.8);
-        let head: vec2f = vec2f(3.65, 0.55 * sin(angle));
-        if (i == 0.0) { return vec4f(head, 6.4, 0.48); }
-        if (i == 1.0) { return vec4f(head + orbit(angle) * 1.35, 2.5, 0.96); }
-        let v: f32 = fract(t * 0.95 + (i - 2.0) * 0.357);
-        let y: f32 = 0.55 * sin(angle - v * 2.6) + sin((i - 2.0) * 2.39996) * 2.4 * (1.0 - 0.55 * v);
-        return vec4f(2.2 - 10.0 * v, y, 2.8 * (1.0 - v) * (0.8 + 0.2 * cos(i)) * smoothstep(0.0, 0.1, v), 0.66 * (1.0 - v));
+        let way: vec2f = vec2f(0.765, -0.644);
+        let head: f32 = 3.9 + 0.35 * sin(tau * fract(t * 0.4));
+        if (i == 0.0) { return vec4f(way * head, 6.0, 0.46); }
+        if (i == 1.0) { return vec4f(way * (head + 0.96), 3.0, 0.98); }
+        let row: f32 = floor((i - 2.0) / 3.0);
+        let lane: f32 = i - 3.0 - row * 3.0;
+        let v: f32 = fract(t * select(1.0, 0.9, lane == 0.0) - row * 0.2 + lane * 0.31);
+        let size: f32 = 2.9 * (1.0 - 0.62 * v) * smoothstep(0.0, 0.08, v) * (1.0 - smoothstep(0.8, 1.0, v));
+        let side: vec2f = vec2f(way.y, -way.x) * (lane * 2.1 * (1.0 - 0.8 * v));
+        return vec4f(way * (3.5 - 12.5 * v) + side, size, 0.04 + 0.9 * pow(1.0 - v, 1.4));
     }
     if (shape == 6.0) {
         let side: f32 = select(-1.0, 1.0, fract(i * 0.5) > 0.0);
