@@ -17,7 +17,7 @@ fn grain(shape: f32, i: f32, t: f32) -> vec4f {
         let y: f32 = up * tilt.x - xz.y * tilt.y;
         let d: f32 = 0.5 + 0.5 * (up * tilt.y + xz.y * tilt.x);
         let beat: f32 = 0.5 + 0.5 * sin(tau * fract(t * 0.375) - y * 2.6);
-        return vec4f(6.45 * vec2f(xz.x, y), 1.15 + d * d * (2.65 * d + 0.45 * beat), 0.025 + d * d * (0.63 + 0.34 * beat));
+        return vec4f(6.15 * vec2f(xz.x, y), 1.35 + d * (1.45 + d * (1.15 + 0.5 * beat)), 0.045 + d * d * (0.57 + 0.34 * beat));
     }
     if (shape == 2.0) {
         let d: f32 = fract(t / 3.0) * 19.0 - 1.0 - i;
@@ -57,14 +57,14 @@ fn grain(shape: f32, i: f32, t: f32) -> vec4f {
     }
     if (shape == 6.0) {
         let side: f32 = select(-1.0, 1.0, fract(i * 0.5) > 0.0);
-        if (i < 2.0) { return vec4f(side * 2.15, -6.35, 2.35, 0.54); }
-        if (i < 4.0) { return vec4f(side * 1.8, -3.55, 1.95, 0.33); }
-        if (i < 6.0) { return vec4f(side * 3.4, -0.5, 2.0, 0.33); }
-        if (i < 8.0) { return vec4f(side * 5.15, 2.55, 2.05, 0.33); }
-        if (i < 12.0) { return vec4f((i - 9.5) * 3.4, 5.75, 2.15, 0.42); }
+        if (i < 2.0) { return vec4f(side * 2.15, -6.25, 2.65, 0.49); }
+        if (i < 4.0) { return vec4f(side * 1.8, -3.6, 2.1, 0.33); }
+        if (i < 6.0) { return vec4f(side * 3.25, -0.55, 2.25, 0.33); }
+        if (i < 8.0) { return vec4f(side * 5.0, 2.55, 2.3, 0.33); }
+        if (i < 12.0) { return vec4f((i - 9.5) * 3.45, 5.65, 2.55, 0.42); }
         let v: f32 = fract(t * 0.45 + i * 0.25);
         let x: f32 = sin(i * 2.4 + tau * fract(t * 0.25)) * max(0.4, 2.8 - 3.6 * v);
-        return vec4f(x, 4.6 - 11.6 * v, (1.4 + v) * smoothstep(0.0, 0.12, v) * (1.0 - smoothstep(0.82, 1.0, v)), 0.56 + 0.44 * v);
+        return vec4f(x, 4.85 - 9.0 * v, (1.55 + 0.55 * v) * smoothstep(0.0, 0.12, v) * (1.0 - smoothstep(0.82, 1.0, v)), 0.56 + 0.44 * v);
     }
     if (shape == 7.0) {
         let base: vec2f = vec2f(-5.2, 5.2);
@@ -104,7 +104,8 @@ fn grain(shape: f32, i: f32, t: f32) -> vec4f {
     if (shape == 11.0) {
         let h: f32 = floor(i / 8.0);
         let k: f32 = (i - h * 8.0) / 7.0;
-        let angle: f32 = (smoothstep(0.05, 0.82, fract(t * 0.75)) + h - 0.5) * tau * 0.5 + k * 2.35;
+        let period: f32 = 2.0 * fract(t * 0.375);
+        let angle: f32 = (floor(period) + smoothstep(0.05, 0.82, fract(period)) + h - 0.5) * tau * 0.5 + k * 2.35;
         return vec4f(orbit(angle) * 5.5, 1.0 + 1.9 * k * k, 0.07 + 0.83 * k * k);
     }
     if (shape == 12.0) {
@@ -130,14 +131,16 @@ fn grains(p: vec2f, scale: f32, data: vec4f, ink: vec4f, clock_s: f32) -> vec4f 
     let before: f32 = floor(data.x / 65536.0);
     let prior: f32 = floor(data.x / 256.0) - 256.0 * before;
     let shape: f32 = data.x - floor(data.x / 256.0) * 256.0;
+    let first: f32 = select(select(0.0, 1.0, data.z >= 1.0), 2.0, data.y >= 1.0);
     var coverage: f32 = 0.0;
     var light: f32 = 0.0;
     for (var i: f32 = 0.0; i < 16.0; i += 1.0) {
-        var g: vec4f = grain(shape, i, t);
-        if (data.y < 1.0) {
-            var a: vec4f = grain(prior, i, t);
-            if (data.z < 1.0) { a = fly(grain(before, i, t), a, prior, i, data.z); }
-            g = fly(a, g, shape, i, data.y);
+        var g: vec4f = vec4f(0.0);
+        for (var j: f32 = first; j <= 2.0; j += 1.0) {
+            let which: f32 = select(select(before, prior, j == 1.0), shape, j == 2.0);
+            let next: vec4f = grain(which, i, t);
+            if (j == first) { g = next; }
+            else { g = fly(g, next, which, i, select(data.z, data.y, j == 2.0)); }
         }
         let a: f32 = clamp(0.5 + scale * (0.5 * g.z - length(p - g.xy)), 0.0, min(1.0, g.z * scale));
         coverage = max(coverage, a);
