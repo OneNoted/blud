@@ -116,12 +116,29 @@ fn grain(shape: f32, i: f32, t: f32) -> vec4f {
     return vec4f(x, select(x, -x, i < 8.0), 2.1, 0.34);
 }
 
+fn fly(a: vec4f, b: vec4f, shape: f32, i: f32, progress: f32) -> vec4f {
+    let k: f32 = smoothstep(0.0, 1.0, 1.45 * progress - 0.45 * fract(i * 0.4375));
+    let bow: f32 = 4.0 * k * (1.0 - k);
+    var bend: vec2f = orbit(i * 2.4) * 1.8;
+    if (shape == 12.0) { bend = a.xy * 0.45; }
+    if (shape == 13.0) { bend = vec2f(bend.x * 0.35, -2.6); }
+    return mix(a, b, k) + vec4f(bend, 0.0, 0.22) * bow;
+}
+
 fn grains(p: vec2f, scale: f32, data: vec4f, ink: vec4f, clock_s: f32) -> vec4f {
     let t: f32 = clock_s + abs(data.w);
+    let before: f32 = floor(data.x / 65536.0);
+    let prior: f32 = floor(data.x / 256.0) - 256.0 * before;
+    let shape: f32 = data.x - floor(data.x / 256.0) * 256.0;
     var coverage: f32 = 0.0;
     var light: f32 = 0.0;
     for (var i: f32 = 0.0; i < 16.0; i += 1.0) {
-        let g: vec4f = grain(data.x, i, t);
+        var g: vec4f = grain(shape, i, t);
+        if (data.y < 1.0) {
+            var a: vec4f = grain(prior, i, t);
+            if (data.z < 1.0) { a = fly(grain(before, i, t), a, prior, i, data.z); }
+            g = fly(a, g, shape, i, data.y);
+        }
         let a: f32 = clamp(0.5 + scale * (0.5 * g.z - length(p - g.xy)), 0.0, min(1.0, g.z * scale));
         coverage = max(coverage, a);
         light = max(light, g.w * a);
