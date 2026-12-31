@@ -95,6 +95,7 @@ pub struct Sheet {
     pub rev: u64 = 0
     pub until: u64 = 0
     pub aim: str = ""
+    pub resume: Option<(gui.Scroller, f32)> = .None
     pub only: str = ""
     pub overview: f32 = 0.0
 }
@@ -157,7 +158,6 @@ pub const SHEET: u64 = 1 << 40
 pub fn toggle(mut s: blud.State, session: str) {
     let id = s.desk.tile(blud.lanes.home(s, session)) ?? return
     blud.panes.choose(mut s, id, .Changes)
-    if at(s, id + SHEET) is .Some(i) { s.work.changes[i].alone("") }
 }
 
 pub fn show(mut s: blud.State, session: str, reach: Option<Reach>) {
@@ -173,19 +173,45 @@ pub fn show_file(mut s: blud.State, session: str, path: str) {
     show(mut s, session, .None)
     s.arrange()
     let .Some(i) = s.work.changes.find_index({ c => c.session == session }) else { return }
+    blud.places.go(mut s, s.work.changes[i].tile.saturating_sub(SHEET), .Change(path.clone()))
     s.work.changes[i].sheet.aim = path.clone()
     s.work.changes[i].land()
 }
 
+@derive(Eq)
+pub struct Comparison { pub reach: Reach, pub base: str, pub commit: str, pub subject: str, pub ignore: bool, pub chosen: bool }
+
+pub fn Look.comparison(c: Look) -> Comparison {
+    Comparison { reach: c.reach, base: c.compare.base.clone(), commit: c.compare.commit.clone(), subject: c.compare.subject.clone(), ignore: c.compare.ignore, chosen: c.chosen }
+}
+
+pub fn Look.resume(mut c: Look, move at: Comparison, name: str, top: gui.Scroller, overview: f32, now: u64) {
+    if at != c.comparison() {
+        c.compare = Compare { base: at.base, commit: at.commit, subject: at.subject, ignore: at.ignore }
+        c.turn_to(at.reach, now, true)
+        c.chosen = at.chosen
+    }
+    c.sheet.aim = name.clone()
+    c.sheet.resume = .Some((top, overview))
+    c.land()
+}
+
 fn Look.land(mut c: Look) {
-    if c.sheet.aim == "" || !c.ready { return }
-    let to = c.patch.files.find_index { f => f.path == c.sheet.aim || c.sheet.aim.ends_with("/${f.path}") }
-    c.sheet.aim = ""
-    if to is .Some(i) { c.alone(c.patch.files[i].path.clone()) }
+    if !c.ready || c.sheet.aim == "" && c.sheet.resume.is_none() { return }
+    let old = c.sheet.resume.take()
+    let path = std.mem.take(mut c.sheet.aim)
+    if path != "" && c.patch.files.find_index({ f => f.path == path || path.ends_with("/${f.path}") }) is .Some(i) { c.alone(c.patch.files[i].path.clone()) }
+    if old is .Some(b) {
+        c.arrange()
+        c.sheet.overview = b.1
+        c.sheet.offset = b.0
+        c.settle()
+    }
 }
 
 pub fn Look.alone(mut c: Look, path: str) {
     c.sheet.aim = ""
+    c.sheet.resume = .None
     if path == c.sheet.only { return }
     if c.sheet.only == "" { c.sheet.overview = c.sheet.offset.at() }
     c.sheet.only = path.clone()
@@ -204,6 +230,7 @@ pub fn Look.turn_to(mut c: Look, to: Reach, now: u64, reset: bool = false) {
     c.unfold = .None
     c.sheet.only = ""
     c.sheet.aim = ""
+    c.sheet.resume = .None
     c.reach = to
     c.trouble = ""
     c.ready = false
@@ -475,6 +502,10 @@ priv fn edit_at(mut s: blud.State, i: u64, k: u64) {
 pub fn on(mut s: blud.State, tile: u64, move a: Act, mut cmds: gui.Cmds<blud.Msg>) {
     let .Some(i) = at(s, tile) else { return }
     if a is .Down { .. } | .Reach(_) | .Go(_) | .Only(_) | .Fold(_) | .Select(_) { claim(mut s, tile.saturating_sub(SHEET), mut cmds) }
+    if a is .Step(_) | .Go(_) && s.work.changes[i].sheet.lay.single is .Some(now) {
+        let next = if a is .Step(by) { std.num.max(0, now.to_i64() + by).to_u64() } else if a is .Go(n) { n } else { now }
+        if next != now { return on(mut s, tile, .Only(next), mut cmds) }
+    }
     let room = s.work.changes[i].room()
     let from = s.glance(i)
     let glides = a is .Roll(_) | .Page(_) | .Edge(_) | .Step(_) | .Go(_)
@@ -495,7 +526,9 @@ pub fn on(mut s: blud.State, tile: u64, move a: Act, mut cmds: gui.Cmds<blud.Msg
         .Only(k) => {
             if k >= s.work.changes[i].patch.files.len() { return }
             let path = s.work.changes[i].patch.files[k].path.clone()
+            blud.places.go(mut s, tile.saturating_sub(SHEET), .Change(path.clone()))
             s.work.changes[i].alone(path)
+            s.arrange()
             if s.work.changes[i].patch.files[k].deferred { select(mut s, i, .Load(k)) }
         }
         .Fold(k) => if k < s.work.changes[i].patch.files.len() && s.work.changes[i].patch.files[k].deferred { select(mut s, i, .Load(k)) } else { fold(mut s.work.changes[i], k) }
@@ -588,8 +621,7 @@ pub fn on(mut s: blud.State, tile: u64, move a: Act, mut cmds: gui.Cmds<blud.Msg
         }
         .Edit(k) => { if k < s.work.changes[i].patch.files.len() { edit_at(mut s, i, k) } }
         .Escape => {
-            if s.work.changes[i].sheet.pick is .Some(_) { s.work.changes[i].sheet.pick = .None } else if blud.git.shut(mut s, s.work.changes[i].session.clone()) {} else if s.desk.tile(s.work.changes[i].session) is .Some(t) { blud.panes.choose(mut s, t, .Talk)
-                s.settle_in(mut cmds) }
+            if s.work.changes[i].sheet.pick is .Some(_) { s.work.changes[i].sheet.pick = .None } else if blud.git.shut(mut s, s.work.changes[i].session.clone()) {} else if s.desk.tile(s.work.changes[i].session) is .Some(t) { return blud.places.travel(mut s, t, false, mut cmds) }
         }
         .Write(e) => write(mut s, i, e, mut cmds)
     }
@@ -944,11 +976,14 @@ priv fn bar(s: blud.State, c: Look, w: f32) -> (Vec<Word>, bool) {
     (out, stacked)
 }
 
-pub fn brow(s: blud.State, k: u64, w: f32) -> f32 { BROW + (if bar(s, s.work.changes[k], w).1 { ROW } else { 0.0 }) }
+pub fn brow(s: blud.State, k: u64, w: f32) -> f32 {
+    if !s.hand.on && s.work.changes[k].sheet.only != "" && !writes(s, k) { return 0.0 }
+    BROW + (if bar(s, s.work.changes[k], w).1 { ROW } else { 0.0 })
+}
 
 pub fn says(s: blud.State, k: u64) -> str {
     let c = s.work.changes[k]
-    let out = "${c.sheet.split} ${c.sheet.lay.split} ${c.compare.menu} ${c.compare.resolved} ${c.compare.subject} ${c.compare.ignore} ${c.trouble}|${c.reach}|${c.patch.files.len()}|${c.patch.added}|${c.patch.removed}|${c.patch.cut}|${hush(s, c)}|${s.look.theme is .Dark}${s.look.skin}${s.look.letters}"
+    let out = "${c.sheet.brow} ${c.sheet.only} ${c.sheet.split} ${c.sheet.lay.split} ${c.compare.menu} ${c.compare.resolved} ${c.compare.subject} ${c.compare.ignore} ${c.trouble}|${c.reach}|${c.patch.files.len()}|${c.patch.added}|${c.patch.removed}|${c.patch.cut}|${hush(s, c)}|${s.look.theme is .Dark}${s.look.skin}${s.look.letters}"
     for d in blud.git.words(s, c.session) { out.push(d.1) }
     if s.session(c.session) is .Some(i) { out.push(s.sessions[i].title) }
     out
@@ -967,6 +1002,7 @@ priv fn total(c: Look) -> str {
 pub fn head(mut p: gui.Picture, mut q: gui.Picture, s: blud.State, k: u64, w: f32, lit: Option<u64>) -> blud.forms.Drawn {
     let c = s.work.changes[k]
     let d = blud.forms.Drawn { tall: c.sheet.brow, size: SIZE }
+    if c.sheet.brow == 0.0 { return d }
     if s.hand.on { blud.forms.caps(mut q, "CHANGES", blud.look.PAD, 0.0, TITLE, SIZE, s.look.text, s.look.letters) }
     let by = s.look.letters
     let all = bar(s, c, w).0

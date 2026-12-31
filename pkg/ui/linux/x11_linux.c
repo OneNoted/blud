@@ -1052,6 +1052,9 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                        mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
             const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
+            if (type == XCB_BUTTON_PRESS && (bp->detail == 8 || bp->detail == 9)) {
+                ui_linux_push(s, (HostEvent){ .kind = EV_KEY, .mods = UI_MOD_OPT, .a = bp->detail == 8 ? UI_KEY_LEFT : UI_KEY_RIGHT, .t_ns = mono_ns() });
+            }
             if (bp->detail >= 1 && bp->detail <= 3) {
                 uint32_t which = bp->detail == 1 ? 0u : bp->detail == 3 ? 1u : 2u;
                 push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (which << UI_BUTTON_SHIFT),

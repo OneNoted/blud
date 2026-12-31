@@ -565,6 +565,9 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     bool down = state == WL_POINTER_BUTTON_STATE_PRESSED;
     if (down) blood_ui_flow_stop(s->flow);
     if (button == 0x110u) s->ptr_down = down;
+    if (down && (button == 0x113u || button == 0x114u || button == 0x115u || button == 0x116u)) {
+        ui_linux_push(s, (HostEvent){ .kind = EV_KEY, .mods = UI_MOD_OPT, .a = button == 0x113u || button == 0x116u ? UI_KEY_LEFT : UI_KEY_RIGHT, .t_ns = mono_ns() });
+    }
     if (button >= 0x110u && button <= 0x112u) {
         push_point(s, down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | ((button - 0x110u) << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
     }

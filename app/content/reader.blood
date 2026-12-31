@@ -2,7 +2,6 @@ namespace blud.reader
 
 pub const OWN: u64 = 1 << 62
 pub const LONGEST: u64 = 1_048_576
-const HEAD: f32 = 38.0
 const LIST: f32 = 284.0
 const ROOMY: f32 = 700.0
 const ROWS: u64 = 2000
@@ -18,7 +17,34 @@ pub struct Job { pub id: u64, pub turn: u64, pub key: str, pub folder: str, pub 
 
 pub enum Body { Waits, Failed(str), Lines(blud.lines.Lines), Flow(blud.Tile), Picture, Leaf(str) }
 
+pub struct Bookmark {
+    pub listed: bool = false
+    pub plain: bool = false
+    pub wrap: bool = false
+    pub left: u64 = 0
+    pub top: gui.Scroller = gui.Scroller.new()
+    pub given: str = ""
+    pub turned: Map<str, Vec<u64>> = Map.new()
+    pub held: Vec<blud.transcript.Held> = []
+}
+
+pub fn Reader.bookmark(r: Reader) -> Bookmark {
+    let b = Bookmark { listed: r.listed, plain: r.plain }
+    if r.file.from is .Kept("") { b.given = r.text.clone() }
+    if r.body is .Flow(t) { b.top = t.flow.view; b.turned = t.flow.facts.turned.clone(); b.held = t.flow.anchor() }
+    if r.body is .Lines(l) { b.top = l.view; b.left = l.left; b.wrap = l.wrap }
+    b
+}
+
+pub fn restore(mut s: blud.State, session: str, id: u64, file: File, b: Bookmark) {
+    let r = Reader { id, session: session.clone(), file: file.clone(), kind: blud.content.kind(file.path, file.mime), listed: b.listed, plain: b.plain, resume: .Some(b.clone()) }
+    s.readers.retain { old => old.id != id }
+    if b.given != "" { r.kind = .Prose; r.fill(s, b.given, false) } else { load(mut s, mut r) }
+    s.readers.push(move r)
+}
+
 pub struct Reader {
+    priv resume: Option<Bookmark> = .None
     pub id: u64
     pub session: str
     pub file: File
@@ -81,7 +107,7 @@ priv fn area(s: blud.State, id: u64, listed: Option<bool> = .None) -> (f32, f32)
 
 pub fn high(s: blud.State, k: u64) -> f32 { area(s, s.readers[k].id).1 }
 
-priv fn room(p: blud.panes.Pane, listed: bool) -> (f32, f32) { (std.num.max(p.detail.w - beside(listed, p), 80.0), std.num.max(p.detail.h - HEAD, 80.0)) }
+priv fn room(p: blud.panes.Pane, listed: bool) -> (f32, f32) { (std.num.max(p.detail.w - beside(listed, p), 80.0), std.num.max(p.detail.h, 80.0)) }
 
 pub fn leaf_box(s: blud.State, r: Reader) -> gui.Rect {
     let (w, h) = area(s, r.id)
@@ -134,6 +160,7 @@ pub fn kept(f: blud.thread.Attached) -> File { File { from: .Kept(f.id.clone()),
 pub fn given(mut s: blud.State, session: str, title: str, text: str) {
     let id = owner(s, session) ?? return
     let r = Reader { id, session: session.clone(), file: File { from: .Kept(""), path: title.clone() }, kind: .Prose }
+    if blud.panes.tab(s, id) is .Files { blud.places.go(mut s, id, .File(r.file.clone())) }
     r.fill(s, text, false)
     s.readers.retain { x => x.id != id }
     s.readers.push(move r)
@@ -152,6 +179,7 @@ pub fn hold(mut s: blud.State, key: str) -> bool {
 
 priv fn stand(mut s: blud.State, move r: Reader) {
     let (id, listed) = (r.id, r.listed)
+    if blud.panes.tab(s, id) is .Files { blud.places.go(mut s, id, .File(r.file.clone())) }
     s.readers.retain { x => x.id != id && !s.hand.on }
     load(mut s, mut r)
     s.readers.push(move r)
@@ -220,18 +248,21 @@ priv fn Reader.fill(mut r: Reader, s: blud.State, text: str, cut: bool) {
         let l = blud.lines.Lines.of(r.file.path, text, cut)
         if s.hand.on { l.turn(w) }
         if r.file.line > 0 && r.file.line <= l.all.len() { l.reveal(r.file.line - 1, h) }
+        if std.mem.take(mut r.resume) is .Some(b) { if b.wrap != l.wrap { l.turn(w) }; l.left = b.left; l.view = b.top }
         r.body = .Lines(move l)
         return
     }
     let f = if s.hand.on { blud.transcript.Flow.wide() } else { blud.transcript.Flow.new() }
     if s.hand.on { f.zoomed(s.pics.scale) }
     f.whole = true
+    if r.resume is .Some(b) { f.facts.turned = b.turned.clone() }
     f.letters = s.look.letters
     f.facts.letters = s.look.letters
     f.facts.code_size = s.look.code_size
     let t = blud.Tile { id: OWN + r.id, session: r.session.clone(), thread: blud.thread.Thread.of_text(r.session, r.file.path, std.path.parent(r.place()) ?? "", shown), flow: move f, w, h }
     t.flow.view.follow(false)
     settle(mut t)
+    if std.mem.take(mut r.resume) is .Some(b) { t.flow.view = b.top; t.flow.hold(b.held) }
     r.body = .Flow(move t)
 }
 
@@ -425,15 +456,14 @@ pub fn on(mut s: blud.State, id: u64, act: Act, mut cmds: gui.Cmds<blud.Msg>) {
             if !s.hand.on { blud.panes.choose(mut s, id, .Talk); s.settle_in(mut cmds) }
         }
         .List => {
-            if s.panes.visible.any({ p => p.id == id && beside(true, p) > 0.0 }) { s.readers[k].listed = true } else { s.readers.retain { r => r.id != id } }
+            if s.panes.visible.any({ p => p.id == id && beside(true, p) > 0.0 }) { s.readers[k].listed = true } else { return blud.files.folder(mut s, id, "", .None) }
             blud.files.open(mut s, session)
         }
         .Look => s.settle_in(mut cmds)
         .Shut => {
-            let listed = s.readers[k].listed
+            if !s.hand.on { return blud.places.travel(mut s, id, false, mut cmds) }
             s.readers.retain { r => r.id != id }
             if s.read.pick is .Some(p) && p.tile == OWN + id { s.read.pick = .None }
-            if !listed && !s.hand.on { blud.panes.shut(mut s, id) }
             s.settle_in(mut cmds)
         }
     }
@@ -447,7 +477,11 @@ pub fn tend(mut s: blud.State) {
     }
 }
 
-priv fn tools(s: blud.State, r: Reader) -> Vec<blud.parts.Button> {
+pub fn detail(s: blud.State, r: Reader) -> str {
+    if r.body is .Picture && s.figures.prints.get_view_str(r.file.from.key()) is .Some(q) && q.stage is .Here { "${q.full.w} × ${q.full.h}" } else if r.body is .Lines(l) && l.cut { "only the start, it is long" } else { "" }
+}
+
+pub fn tools(s: blud.State, r: Reader) -> Vec<blud.parts.Button> {
     let out: Vec<blud.parts.Button> = []
     let id = r.id
     let file = r.file.from is .File { .. }
@@ -460,6 +494,7 @@ priv fn tools(s: blud.State, r: Reader) -> Vec<blud.parts.Button> {
     if file && s.far_of(r.session) == "" { out.push(blud.parts.Button.sign("square-pen", "open in your editor", "", .Reader(id, .Edit))) }
     if r.file.from.key() != "" { out.push(blud.parts.Button.sign("download", "save it on this computer", "", .Reader(id, .Save))) }
     if r.body is .Leaf(key) && !(leaf is .Some(.App)) { out.push(blud.parts.Button.sign("external-link", "open in the browser", "", .Page(.Visit(key.clone())))) }
+    out.push(blud.parts.Button.sign("link", "copy the path", "", .Reader(id, .Path)))
     if file && !r.listed { out.push(blud.parts.Button.sign("panel-left", "show the other files", "", .Reader(id, .List))) }
     out
 }
@@ -469,22 +504,11 @@ pub fn draw(mut v: gui.View<blud.Msg>, s: blud.State, p: blud.panes.Pane) {
     let r = s.readers[k]
     let left = split(s, p)
     let (w, h) = room(p, r.listed)
-    v.col("reader", gui.Box { w: .Fixed(w), h: .Fixed(h + HEAD), style: v.style(gui.Style { clip_children: true }) }) { mut v =>
+    v.col("reader", gui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(gui.Style { clip_children: true }) }) { mut v =>
         if s.desk.focused() == .Some(p.id) && p.body.w == 0.0 {
             for k in [(gui.KeyIn.PageDown, h - blud.lines.ROW * 2.0), (.PageUp, blud.lines.ROW * 2.0 - h), (.Down, blud.lines.ROW * 3.0), (.Up, blud.lines.ROW * -3.0)] { v.key(k.0, gui.Mods {}, .Reader(r.id, .Roll(k.1))) }
         }
-        v.row("name", gui.Box { h: .Fixed(HEAD), align: .Center, gap: blud.size.NEAR, pad: gui.Insets.xy(blud.size.GAP, 0.0) }) { mut v =>
-            if r.listed { blud.parts.sign(mut v, s, "arrow-left", "back to files", "esc", .Reader(r.id, .Shut)) }
-            let all = tools(s, r)
-            let full = if s.figures.prints.get_view_str(r.file.from.key()) is .Some(q) && r.body is .Picture && q.stage is .Here { "${q.full.w} × ${q.full.h}" } else if r.body is .Lines(l) && l.cut { "only the start, it is long" } else { "" }
-            let cells = (w - 52.0 - blud.parts.row_width(all, s.look.letters)) / 8.0 - blud.type.wide(full, s.look.letters)
-            v.stack("what", gui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { mut v => blud.icons.draw(mut v, s, blud.content.icon(r.file.path, r.file.mime), 2.0, 2.0, 16.0, s.look.teal) }
-            blud.parts.word(mut v, s, blud.type.fit(blud.ways.near(blud.hosts.bare(s.folder(r.session)), r.place()), std.num.max(cells, 8.0).floor().to_u64(), .Left, s.look.letters), .Reader(r.id, .Path), .Quiet, false, "copy the path")
-            if full != "" { v.text("size", full, v.style(blud.parts.NOTE.style(s.look.faint))) }
-            v.space()
-            blud.parts.choices(mut v, s, all)
-        }
-        body(mut v, s, r, w, h, p.left(s) + left, (if s.desk.free { p.detail.y } else { s.h - s.frame().h + p.detail.y }) + HEAD)
+        body(mut v, s, r, w, h, p.left(s) + left, (if s.desk.free { p.detail.y } else { s.h - s.frame().h + p.detail.y }))
     }
 }
 
