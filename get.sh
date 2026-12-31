@@ -36,6 +36,7 @@ libwayland-client.so.0 libwayland-client0 libwayland-client libwayland-client0
 libxkbcommon.so.0 libxkbcommon0 libxkbcommon libxkbcommon0
 libxcb.so.1 libxcb1 libxcb libxcb1
 libharfbuzz.so.0 libharfbuzz0b harfbuzz libharfbuzz0
+libcurl.so.4 libcurl4 libcurl libcurl4
 libfontconfig.so.1 libfontconfig1 fontconfig libfontconfig1
 libfreetype.so.6 libfreetype6 freetype libfreetype6
 libvulkan.so.1 libvulkan1 vulkan-loader libvulkan1

@@ -112,7 +112,7 @@ To let your agents know, put a line in your `AGENTS.md`: "`blud help` shows how 
 <details>
 <summary>Build it yourself</summary>
 
-You need the latest [Blood](https://blood-lang.org), Rust's Cargo, Clang 19 or newer, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig.
+You need the latest [Blood](https://blood-lang.org), Rust's Cargo, Clang 19 or newer, and the development packages for curl, Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig.
 
 ```sh
 git clone https://github.com/OneNoted/blud
