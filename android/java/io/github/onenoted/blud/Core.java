@@ -150,6 +150,8 @@ final class Core {
 
     static List<Core> all() { return new ArrayList<>(all.values()); }
 
+    static void afterDownload() { main.post(Core::hold); }
+
     static void hold() { for (Core one : all.values()) one.settle(); }
 
     static boolean looked(String name) { return seen && (wide || name.equals(current)); }
@@ -221,7 +223,7 @@ final class Core {
     }
 
     void settle() {
-        boolean stays = SystemClock.elapsedRealtime() < lingers || Check.holds(name) || Watch.runs || (seen && (rings || (!quit && holds)));
+        boolean stays = Download.busy() || SystemClock.elapsedRealtime() < lingers || Check.holds(name) || Watch.runs || (seen && (rings || (!quit && holds)));
         settle(looked(name) ? FRONT : stays ? BEHIND : AWAY);
     }
 

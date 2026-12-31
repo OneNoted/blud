@@ -166,7 +166,14 @@ final class Shell {
             case SHARE_PICTURE: ui(on -> Media.share(on, text(data))); break;
             case WEB_POST: ui(on -> Web.post(text(data))); break;
             case GIVE_PAGE: ui(on -> Media.give(on, (int)n, text(data))); break;
-            case KEEP: Media.keep(home, text(data)); break;
+            case KEEP: {
+                if (n == 1) ui(on -> Download.open(on, text(data)));
+                else {
+                    String[] parts = text(data).split("\n", 2);
+                    Download.start(Core.on, "", parts[0], parts[1], null, true, "");
+                }
+                break;
+            }
             case PASTE: ui(on -> paste(on)); break;
             case COUNT: Media.count(home, n == 1); break;
             case JOT: Report.add(text(data)); break;

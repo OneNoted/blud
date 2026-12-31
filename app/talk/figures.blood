@@ -2,7 +2,6 @@ namespace blud.figures
 
 const LINE: f32 = blud.select.LINE
 const RAW: u64 = 67_108_864
-const SAVED: u64 = 1_073_741_824
 const PIXELS: u64 = 120_000_000
 const SPARE: u64 = 16_777_216
 const STALE: i64 = 90_000
@@ -107,6 +106,9 @@ priv fn seen(s: blud.State, g: Gallery, key: str) -> Held {
 }
 
 pub struct Figures {
+    pub saving: Vec<Transfer> = []
+    pub serial: u64 = 0
+    pub revision: u64 = 0
     pub prints: Map<str, Print> = Map.new()
     pub fresh: Vec<blud.attach.Pixels> = []
     pub spent: Vec<gui.ImageId> = []
@@ -129,16 +131,17 @@ pub struct Size { pub of: str, pub w: u32, pub h: u32 }
 pub struct Known { pub session: str, pub all: Vec<Size> = [] }
 
 @derive(Copy, Eq, Show)
-pub enum How { Keep, Copy, Share }
+pub enum How { Copy, Share }
 
 @derive(Eq, Show)
-pub enum Aim { Small, Large, Text(u64), Take { how: How, name: str, tile: u64 }, Icon { kept: bool }, Release }
+pub enum Aim { Small, Large, Text(u64), Save { id: u64, name: str }, Take { how: How, name: str, tile: u64 }, Icon { kept: bool }, Release }
 
 @derive(Eq, Show)
-pub struct Job { pub far: str = "", pub key: str, pub aim: Aim = .Small, pub at: str = "", pub fit: blud.attach.Fit = blud.attach.Fit {}, pub mark: str = "", pub was: str = "", pub quiet: bool = false }
+pub struct Job { pub handle: u64 = 0, pub local: str = "", pub far: str = "", pub key: str, pub aim: Aim = .Small, pub at: str = "", pub fit: blud.attach.Fit = blud.attach.Fit {}, pub mark: str = "", pub was: str = "", pub quiet: bool = false }
 
 @derive(Eq, Show)
 pub enum News {
+    Saving(Progress)
     Print(blud.attach.Pixels)
     Lost { key: str, aim: Aim = .Small, why: str, odd: bool, passing: bool = false }
     Absent { key: str, aim: Aim }
@@ -159,7 +162,9 @@ pub enum Act {
     Original
     Visit(str)
     Unwatch { tile: u64, url: str }
-    Take { tile: u64, key: str, keep: bool, name: str = "" }
+    Save(Save)
+    Batch(Vec<Save>)
+    Copy { tile: u64, key: str }
 }
 
 pub fn part_key(block: str, part: str) -> str { if part == "" { block.clone() } else { "$block/$part" } }
@@ -298,7 +303,7 @@ pub fn From.key(f: From) -> str {
     }
 }
 
-priv fn From.computer(f: From, s: blud.State) -> Option<blud.Computer> {
+pub fn From.computer(f: From, s: blud.State) -> Option<blud.Computer> {
     match f {
         .File { thread, .. } | .Tool { thread, .. } => s.computer_of(thread)
         .Kept(id) => .Some(blud.computer(blud.hosts.far_of_file(s, id)))
@@ -380,6 +385,7 @@ priv fn size_in(c: std.json.Cursor) -> (u64, u64) fails { std.json.Bad } {
 }
 
 pub fn answered(mut s: blud.State, j: Job, body: str, far: str) {
+    if j.aim is .Save { id, .. } && !s.figures.saving.any({ t => t.state.id == id }) { return }
     let c = std.json.Cursor.new(body)
     let at = c.str_or("relativeUrl", "") ?? ""
     if j.aim is .Icon { .. } { return blud.icons.addressed(mut s, j.key, at, far) }
@@ -409,9 +415,9 @@ priv fn whole_file(thread: str, path: str) -> blud.commands.Call {
     blud.commands.Call { tag: "assets.createUrl", payload: w.finish() }
 }
 
-pub fn save_file(mut s: blud.State, tile: u64, thread: str, path: str, how: How = .Keep) {
+pub fn share_file(mut s: blud.State, tile: u64, thread: str, path: str) {
     let key = (From.File { thread: thread.clone(), path: path.clone() }).key()
-    blud.pages.ask(mut s, .Figure { to: s.computer_of(thread) ?? return, job: Job { key, aim: .Take { how, name: blud.content.name(path), tile } }, call: whole_file(thread, path) })
+    blud.pages.ask(mut s, .Figure { to: s.computer_of(thread) ?? return, job: Job { key, aim: .Take { how: .Share, name: blud.content.name(path), tile } }, call: whole_file(thread, path) })
 }
 
 pub fn take(mut s: blud.State, tile: u64, key: str, how: How, called: str = "") {
@@ -427,7 +433,6 @@ pub fn take(mut s: blud.State, tile: u64, key: str, how: How, called: str = "") 
         name = o.name.clone()
     } } }
     let j = Job { key: key.clone(), aim: .Take { how, name: name.replace("\n", " "), tile } }
-    if called != "" && (s.hand.on || !(from.computer(s) is .Some(.Here))) { s.tell_at(tile, "${if how is .Share { "fetching" } else { "saving" }} $called") }
     match from {
         .Web(url) => s.out.push(.Figure(Job { at: url.clone(), ..j }))
         .Data(all) => s.out.push(.Figure(Job { at: all.clone(), ..j }))
@@ -452,10 +457,9 @@ priv fn taken(mut s: blud.State, key: str, aim: Aim, move bytes: Vec<u8>) {
     if aim is .Icon { kept } { return blud.icons.got(mut s, key, kept, move bytes) }
     let .Take { how, name, tile } = aim else { return }
     if how is .Share { return }
-    let keep = how is .Keep
-    if keep { s.out.push(.Keep { name: name.clone(), bytes, tile }) } else { s.out.push(.CopyWith { text: name.clone(), kind: 2, side: bytes }) }
+    s.out.push(.CopyWith { text: name.clone(), kind: 2, side: bytes })
     let to = if key.starts_with(PAPER) { "${key[PAPER.len()..]} $SNAPS" } else { "pic\n$key" }
-    s.bars.told = .Some(blud.bars.Told { key: to, run: .None, act: if keep { .Keep } else { .Picture }, words: if keep { "saved" } else { "copied the picture" }, at: s.scene.now })
+    s.bars.told = .Some(blud.bars.Told { key: to, run: .None, act: .Picture, words: "copied the picture", at: s.scene.now })
     s.scene.moved = true
 }
 
@@ -496,7 +500,8 @@ pub fn lose(mut s: blud.State, key: str, aim: Aim, why: str, odd: bool, passing:
         .Icon { kept } => return if !kept { blud.icons.lost(mut s, key, passing) }
         .Release => return blud.newer.miss(mut s)
         .Text(reader) => return blud.reader.failed(mut s, reader, key, why)
-        .Take { how, name, tile } => return s.tell_at(tile, "$name could not be ${match how { .Keep => "saved", .Copy => "copied", .Share => "shared" }}, $why")
+        .Save { id, .. } => return update(mut s, Progress { id, why: why.clone() })
+        .Take { how, name, tile } => return s.tell_at(tile, "$name could not be ${match how { .Copy => "copied", .Share => "shared" }}, $why")
         .Large => {
             if s.figures.gallery.clone() is .Some(g) && g.key == key {
                 if odd {
@@ -565,7 +570,9 @@ pub fn blud.Tile.uses(t: blud.Tile, thread: str) -> bool { t.session == thread |
 pub fn learn(mut s: blud.State, move n: News) {
     match move n {
         .Lost { key, aim, why, odd, passing } => lose(mut s, key, aim, why, odd, passing)
+        .Saving(p) => update(mut s, p)
         .Absent { key, aim } => {
+            if aim is .Save { .. } { return request(mut s, Job { key, aim }) }
             if aim is .Large { return fetch(mut s, origin(key), whole(s), .Large) }
             wait(mut s, key)
             pump(mut s)
@@ -599,7 +606,7 @@ pub fn learn(mut s: blud.State, move n: News) {
                 landed(mut s, had)
                 let from = from_id(p.key)
                 if from is .File { .. } && !had.sure { address(mut s, from, had.fit, .Small) }
-                s.figures.prints.insert(p.key.clone(), Print { stage: .Here, full: p.full, w: p.w, bytes: p.rgba.len(), passing: false, tries: 0, again: 0, sure: true, flies: false, got: 0, all: 0, ..had })
+                s.figures.prints.insert(p.key.clone(), Print { stage: .Here, full: p.full, w: p.w, bytes: p.rgba.len(), passing: false, tries: 0, again: 0, sure: true, flies: false, got: 0, ..had })
                 sized(mut s, p.key, p.full.w, p.full.h)
                 pump(mut s)
             }
@@ -703,6 +710,11 @@ priv fn gather(s: blud.State, t: blud.Tile, mut needs: Vec<Need>, mut late: Vec<
 }
 
 pub fn tend(mut s: blud.State) {
+    let before = s.figures.saving.len()
+    let now = s.now
+    let hold = s.figures.saving.any({ t => t.state.busy() }) || !s.hand.on && (s.bars.near.sort is .Picture || s.pages.warm != "" || s.tip.tip.words != "")
+    s.figures.saving.retain { t => hold || t.until == 0 || t.until > now }
+    if s.figures.saving.len() != before { s.figures.revision += 1; s.scene.moved = true }
     s.figures.turn += 1
     own_pictures(mut s)
     let turn = s.figures.turn
@@ -1005,7 +1017,9 @@ pub fn on(mut s: blud.State, move a: Act, mut cmds: gui.Cmds<blud.Msg>) {
             s.tiles[i].fit(focused)
         }
         .Visit(url) => s.out.push(.Browse(url))
-        .Take { tile, key, keep, name } => take(mut s, tile, key, if keep { .Keep } else { .Copy }, name)
+        .Save(a) => save(mut s, a)
+        .Batch(all) => save_all(mut s, all)
+        .Copy { tile, key } => take(mut s, tile, key, .Copy)
         .Unwatch { tile, url } => {
             let .Some(i) = s.tile_at(tile) else { return }
             let thread = s.tiles[i].session.clone()
@@ -1082,7 +1096,7 @@ priv fn over_it(s: blud.State, mut out: blud.pages.Laid, a: blud.prose.Art, from
     let right = at.x + at.w
     if a.what is .Film | .Sound {
         let does: Vec<(blud.signs.Sign, str, blud.pages.Does)> = [(.Open, "open it", .Visit)]
-        if !(from is .Data(_)) { does.push((.Save, blud.pages.SAVES.clone(), .Say(.Figure(.Take { tile, key: from.key(), keep: true, name: blud.content.name(a.to) })))) }
+        does.push((.Save, blud.pages.SAVES.clone(), .Say(.Figure(.Save(Save { tile, key: from.key(), name: if from is .Data(_) { "" } else { blud.content.name(a.to) } })))))
         if s.hand.on && a.what is .Film && s.pages.none == "" && s.pages.at(leaf) is .Some(_) { does.push((.Full, "full screen", .Big)) }
         right = out.signs(s, leaf, does, right + 6.0, at.y)
         let name = if a.words == "" { blud.content.name(a.to) } else { a.words.clone() }
@@ -1092,7 +1106,7 @@ priv fn over_it(s: blud.State, mut out: blud.pages.Laid, a: blud.prose.Art, from
         return
     }
     let turn: blud.Msg = .Figure(.Turn { tile, block: block.clone(), part: if part == 0 { "" } else { "$part" }, spot: a.spot })
-    let does: Vec<(blud.signs.Sign, str, blud.pages.Does)> = [(.Source, "see the source", .Say(turn))]
+    let does: Vec<(blud.signs.Sign, str, blud.pages.Does)> = [(.Save, blud.pages.SAVES.clone(), .Say(.Figure(.Save(plate(tile, a.to, a.what is .Sum))))), (.Source, "see the source", .Say(turn))]
     if s.pages.none == "" {
         if !s.hand.on && s.pages.at(leaf) is .Some(_) { does.push((.Copy, SNAPS.clone(), .Snap)) }
         does.push((.Full, "full screen", .Big))
@@ -1116,7 +1130,7 @@ pub fn lay(s: blud.State, t: blud.Tile, start: f32, room: f32, mut out: blud.pag
         let p = s.figures.prints.get_cloned_str(key) ?? Print {}
         if a.what is .Picture && !(p.stage is .Odd) {
             if p.stage is .Lost {
-                out.pages.push(blud.pages.Shown { key: leaf.clone(), at: box })
+                out.pages.push(blud.pages.Shown { key: leaf.clone(), at: box, does: .Some(.Figure(.Open { tile: t.id, key: key.clone() })) })
                 let again: blud.pages.Does = .Say(.Figure(.Again(key.clone())))
                 let y = box.y + box.h * 0.5
                 middle(mut out, leaf, if a.words == "" { blud.content.name(a.to) } else { a.words.clone() }, box, y - LINE, .Some(again), s.look.letters)
@@ -1139,6 +1153,7 @@ pub fn lay(s: blud.State, t: blud.Tile, start: f32, room: f32, mut out: blud.pag
             box.y += LINE
         }
         let page = blud.pages.Shown { key: leaf.clone(), at: box }
+        if a.what is .Picture { page.does = .Some(.Figure(.Open { tile: t.id, key: key.clone() })) }
         let known = s.pages.at(leaf)
         let plays = s.hand.on && a.what is .Film | .Sound && !(known is .Some(k) && s.pages.leaves[k].stage is .Lost)
         if known is .Some(k) && s.pages.none == "" && !s.pages.leaves[k].image.is_none() && !(s.pages.leaves[k].stage is .Lost) {
@@ -1183,7 +1198,7 @@ priv fn files_in(s: blud.State, t: blud.Tile, start: f32, room: f32, mut out: bl
             let _ = out.words(leaf, name, from + long, y, .Some(.Say(.Reader(0, .Open { session: t.session.clone(), file: blud.reader.kept(f) }))), s.look.letters)
             let right = from + long + 10.0 + blud.type.wide(size, s.look.letters) * WORD
             if size != "" { let _ = out.words("size ${f.id}", size, right, y, .None, s.look.letters) }
-            out.saves(s, leaf, .Say(.Figure(.Take { tile: t.id, key: From.Kept(f.id.clone()).key(), keep: true })), std.num.max(edge, right + 8.0), y)
+            out.saves(s, leaf, .Say(.Figure(.Save(Save { tile: t.id, key: f.id.clone(), name: f.name.clone(), bytes: f.bytes }))), std.num.max(edge, right + 8.0), y)
             y += LINE
         }
     }
@@ -1260,8 +1275,8 @@ pub fn draw(mut v: gui.View<blud.Msg>, s: blud.State) {
             blud.typeface.size_keys(mut v, s)
             v.key(.Left, gui.Mods {}, .Figure(.Step(-1)))
             v.key(.Right, gui.Mods {}, .Figure(.Step(1)))
-            v.key(.Char { ch: 'c' }, gui.Mods { cmd: true }, .Figure(.Take { tile: g.tile, key: g.key.clone(), keep: false }))
-            v.key(.Char { ch: 's' }, gui.Mods { cmd: true }, .Figure(.Take { tile: g.tile, key: g.key.clone(), keep: true }))
+            v.key(.Char { ch: 'c' }, gui.Mods { cmd: true }, .Figure(.Copy { tile: g.tile, key: g.key.clone() }))
+            v.key(.Char { ch: 's' }, gui.Mods { cmd: true }, .Figure(.Save(Save { tile: g.tile, key: g.key.clone() })))
             v.rect("away", gui.Box { w: .Fixed(f.w), h: .Fixed(f.h) })
             v.on_input() { move e => if e.kind is .Down { button, .. } && button is .Right {
                 .Send(.Menu(.Show { about: .Part { near: blud.bars.Lit { tile: g.tile, key: "pic\n${g.key}", sort: .Picture }, all: [a for a in s.picture_choices(g.tile, "pic\n${g.key}") if !(a is .Open)] }, spot: .Loose, on: blud.hung.here(e) }))
@@ -1293,11 +1308,11 @@ pub fn print(mut v: gui.View<blud.Msg>, key: str, image: gui.ImageId, at: gui.Re
 priv fn bar(mut v: gui.View<blud.Msg>, s: blud.State, g: Gallery, full: blud.attach.Fit, f: gui.Rect, shows: f32) {
     let shot = g.all[g.at]
     let n = g.all.len()
-    let told: Option<bool> = if s.bars.told is .Some(t) && t.key == "pic\n${g.key}" && !t.over(s.scene.now) { .Some(t.act is .Keep) } else { .None }
+    let copied = s.bars.told is .Some(t) && t.key == "pic\n${g.key}" && !t.over(s.scene.now) && t.act is .Picture
     let light = if g.why != "" { blud.parts.Light { mark: .Failed, says: g.why.clone() } } else if g.find(g.key) is .None { blud.parts.Light { mark: .Starting, says: "getting the whole picture" } } else { blud.parts.Light {} }
     let acts: Vec<blud.parts.Button> = []
-    acts.push(blud.parts.Button.sign(if told == .Some(false) { "check" } else { "copy" }, if told == .Some(false) { "copied" } else { "copy the picture" }, "ctrl c", .Figure(.Take { tile: g.tile, key: g.key.clone(), keep: false })))
-    acts.push(blud.parts.Button.sign(if told == .Some(true) { "check" } else { "download" }, if told == .Some(true) { "saved" } else { "save the picture" }, "ctrl s", .Figure(.Take { tile: g.tile, key: g.key.clone(), keep: true })))
+    acts.push(blud.parts.Button.sign(if copied { "check" } else { "copy" }, if copied { "copied" } else { "copy the picture" }, "ctrl c", .Figure(.Copy { tile: g.tile, key: g.key.clone() })))
+    acts.push(blud.parts.Button.sign("download", "save the picture", "ctrl s", .Figure(.Save(Save { tile: g.tile, key: g.key.clone() }))))
     acts.push(blud.parts.Button { live: shot.from is .Web(_) | .File { .. }, ..blud.parts.Button.sign("external-link", if shot.from is .File { .. } { "show in its folder" } else { "open it in the browser" }, "", .Figure(.Original)) })
     acts.push(blud.parts.Button.sign("x", "close", "esc", .Figure(.Shut)))
     let steps: Vec<blud.parts.Button> = if n < 2 { [] } else { [blud.parts.Button.sign("chevron-left", "the one before", "left", .Figure(.Step(-1))), blud.parts.Button.sign("chevron-right", "the next one", "right", .Figure(.Step(1)))] }
@@ -1395,7 +1410,7 @@ priv fn get(places: blud.auth.Places, j: Job) -> Vec<u8>
     needs { std.sys.Fs, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, blud.seal.Native, std.sys.ProcSys } fails { Bad } {
     let accept = "image/png,image/jpeg,image/webp,image/gif,image/*;q=0.5"
     let ours = j.at.starts_with("/")
-    let most = if j.aim is .Take { how: .Keep, .. } { SAVED } else { RAW }
+    let most = RAW
     let (status, body) = if ours {
         let port = try { blud.auth.port(places.of_far(j.far))? } catch { blud.auth.Trouble { why } => fail Bad { why: why.clone() } }
         let options = http.RequestOptions { headers: [("Accept", accept)], max_response_bytes: .Some(most) }
@@ -1413,21 +1428,21 @@ priv fn get(places: blud.auth.Places, j: Job) -> Vec<u8>
 const WORKERS: u64 = 6
 const AT_ONCE: u64 = 2
 
-pub fn serve(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.auth.Places, home: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, blud.seal.Native, std.sys.ProcSys, std.tasks.Tasks, blud.link.UiWake } {
+pub fn serve(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.auth.Places, home: str, folder: str)
+    needs { Disk, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, blud.seal.Native, std.sys.ProcSys, std.tasks.Tasks, blud.link.UiWake } {
     let gate = std.sync.Semaphore.new(AT_ONCE)
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0..WORKERS {
-            let one = fork { work(link, jobs, places, home, gate) }
+            let one = fork { work(link, jobs, places, home, folder, gate) }
             all.push(move one)
         }
         all.drain_with { move one => std.tasks.Task.join_ok(move one) }
     }
 }
 
-priv fn work(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.auth.Places, home: str, gate: std.sync.Semaphore)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, blud.seal.Native, std.sys.ProcSys, std.tasks.Tasks, blud.link.UiWake } {
+priv fn work(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.auth.Places, home: str, folder: str, gate: std.sync.Semaphore)
+    needs { Disk, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, blud.seal.Native, std.sys.ProcSys, std.tasks.Tasks, blud.link.UiWake } {
     provide { http.LiteralLookup, tls.Disabled, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         while (try jobs.recv()).ok() is .Some(j) {
             let (key, aim) = (j.key.clone(), j.aim.clone())
@@ -1442,8 +1457,9 @@ priv fn work(link: blud.link.Link, jobs: std.sync.Channel<Job>, places: blud.aut
                     }
                     continue
                 }
-                .Take { how, .. } => {
-                    let got = try { let b = bytes_of(places, j)?; if how is .Keep { b } else { png_of(b)? } }
+                .Save { id, name } => { download(link, j, id, name, home, places, folder); continue }
+                .Take { .. } => {
+                    let got = try { let b = bytes_of(places, j)?; png_of(b)? }
                     match move got {
                         .Ok(b) => link.tell(.Figure(.Taken { key, aim, bytes: move b }))
                         .Err(e) => link.tell(.Figure(.Lost { key, aim, why: e.why.clone(), odd: false }))

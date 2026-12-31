@@ -41,7 +41,7 @@ import java.util.concurrent.TimeUnit;
 final class Media {
     static final int CAMERA = 1;
     private static final int PHOTOS = 2, FILES = 3, PAGE = 4, EDGE = 2000, PATIENCE = 20_000, REACH = 6_000;
-    private static final long LARGEST = 10_485_760, BIGGEST = 52_428_800, ENOUGH = 1_048_576, RAW = 134_217_728, PARCEL = 104_857_600, SAVED = 1_073_741_824, SEEN = 268_435_456;
+    private static final long LARGEST = 10_485_760, BIGGEST = 52_428_800, ENOUGH = 1_048_576, RAW = 134_217_728, PARCEL = 104_857_600, SEEN = 268_435_456;
     private static final List<String> KEPT = Arrays.asList("image/png", "image/jpeg", "image/webp", "image/gif");
     static final ThreadPoolExecutor hands = pool(3, new LinkedBlockingQueue<>()), ups = pool(3, new LinkedBlockingQueue<>());
     static final ThreadPoolExecutor looks = pool(8, new LinkedBlockingDeque<Runnable>() {
@@ -96,7 +96,7 @@ final class Media {
         } catch (android.content.ActivityNotFoundException none) { Shell.send(Shell.GIVEN, asks[0] + "\nnone"); }
     }
 
-    private static HttpURLConnection reach(String method, String url) throws IOException {
+    static HttpURLConnection reach(String method, String url) throws IOException {
         String[] signed = Core.pass(method, url);
         HttpURLConnection c = (HttpURLConnection)new URL(url).openConnection();
         c.setConnectTimeout(PATIENCE);
@@ -143,37 +143,6 @@ final class Media {
         }
     }
 
-    static void keep(Context on, String asked) {
-        String[] parts = asked.split("\n", 2);
-        if (on == null) return;
-        hands.execute(() -> {
-            String why = parts[0] + " could not be saved";
-            Uri to = null;
-            try {
-                HttpURLConnection c = reach("GET", parts[1]);
-                if (c.getResponseCode() != 200) throw new IOException("that file is no longer there");
-                try (InputStream in = c.getInputStream()) {
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        ContentValues said = new ContentValues();
-                        said.put(MediaStore.Downloads.DISPLAY_NAME, parts[0]);
-                        to = on.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, said);
-                        if (to == null) throw new IOException("that file could not be saved");
-                        try (OutputStream out = on.getContentResolver().openOutputStream(to)) { pour(in, out, SAVED); }
-                    } else {
-                        File room = on.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS);
-                        try (OutputStream out = new FileOutputStream(new File(room, parts[0]))) { pour(in, out, SAVED); }
-                    }
-                }
-                c.disconnect();
-                why = "";
-            } catch (IOException | RuntimeException bad) {
-                why = why(bad, why);
-                if (to != null) on.getContentResolver().delete(to, null, null);
-            }
-            Shell.send(Shell.KEPT, (why.isEmpty() ? parts[0] + " in downloads" : parts[0]) + "\n" + why);
-        });
-    }
-
     static void chosen(Activity on, int code, int how, Intent data) {
         if (how == Activity.RESULT_OK && data != null && data.getClipData() != null) {
             String issue = Shares.issue(data.getClipData().getItemCount(), null);
@@ -211,7 +180,7 @@ final class Media {
 
     static void add(Uri from, String owner) { Shell.send(Shell.CHOSEN, picked.add(from) + "\n" + owner); }
 
-    private static File shot(Context on, long id) { return new File(Attic.room(on), "shot-" + id); }
+    static File shot(Context on, long id) { return new File(Attic.room(on), "shot-" + id); }
 
     static void read(Context on, long id, String fit) {
         String[] parts = fit.split(" ", 3);
