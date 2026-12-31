@@ -4,7 +4,7 @@
 
 blud is an unofficial project. It is not affiliated with, endorsed by or maintained by T3 Tools, Inc. It connects to the T3 Code you already run.
 
-<img src="docs/beside.webp" alt="The list by project, a finished session, and a second one beside it that asks before it runs a command">
+<img src="docs/beside.webp" alt="The list, a finished session, and a second one beside it that asks before it runs a command">
 
 ## What it feels like
 
@@ -14,7 +14,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **You can leave and come back.** Results are listed newest first, with a mark where you left. `Alt D` goes through the unread ones, oldest first.
 - **All your computers are in one list.** Connect another machine that runs T3 Code with a pairing link, or with one press when the two are already linked there. Its sessions stand beside your own and do everything yours do: start, answer, terminal, files, changes, pictures. Put them side by side or on the same canvas. When a machine is off, its panes say so and your messages wait for it.
 - **Work moves between them.** Link two computers and a session can go on on the other one, with its conversation and the code you haven't pushed or committed. Your phone then offers the new computer as well. A page on the other machine's localhost opens in your own browser, and its files open in blud.
-- **You can follow the work.** A light shows what the agent does right now, in words: thinking, running a command, paused, waiting for a limit to end. Its thinking can be read in full, and nothing jumps while you read further up. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
+- **You can follow the work.** A small living picture shows what the agent does right now, with words beside it: a moon while it thinks, a page while it reads, a flask while the tests run. The steps before it stand on the right as small signs, a failed one in red. Its thinking can be read in full, and nothing jumps while you read further up. When it's done, its steps fold into one line and the answer stays, with copy, fork and share under it.
 - **A session keeps everything in its own pane.** Its conversation, terminal, files, changes, agents and pull request are tabs in it, and a picture grows out of its message over the view. Nothing you open moves or covers the session next to it.
 - **A new session is ready before you are.** `Ctrl N` opens it where every session is, with the same reply box: write and press Enter. Above it are your projects. Type to find one, or type a new name and Enter creates it, with its folder and git. A path opens a folder, an address clones it. New projects go into T3 Code's projects folder, or any other you choose there.
 - **You drag things where you want them.** Take a row from the list and drop it left, right or on top of a session: the place lights up and says what will happen. Move a session by its title, or drop it on the list to put it away while it keeps running.
@@ -39,6 +39,8 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 - **It keeps itself current.** When a new version is out, blud says so and tells you what changed. On the phone one press installs it.
 - **It's a real desktop app.** One small program, drawn on your GPU. A browser runs only while a page is on screen, shut off from your files, cookies and home network.
 
+<img src="docs/alive.webp" width="760" alt="An agent at work: it thinks, reads two files, searches, writes, changes two files and runs the tests, each with its own moving picture, and the test that failed turns red">
+
 <img src="docs/agents.webp" alt="A session with its agents beside the conversation, one of them waiting for an approval, the others at work or finished, each with its time, model and result">
 
 <img src="docs/canvas.webp" alt="The free canvas with two sessions of one project, one at work, one waiting for an answer">
@@ -51,7 +53,7 @@ blud is an unofficial project. It is not affiliated with, endorsed by or maintai
 
 `Alt O` shows every project on one page, where you can answer, pin, settle and drag sessions between groups.
 
-<img src="docs/projects.webp" alt="The overview, with what needs you, what is being worked on and what is done, beside the load of three computers, the limits that are left and the next scheduled tasks">
+<img src="docs/projects.webp" alt="The overview, with what needs you, what is being worked on and what is done, beside the computers, the limits that are left and the next scheduled tasks">
 
 T3 Code still runs the agents, so you can close blud whenever you like and nothing stops. A message you send while the connection is down waits above the reply box and goes when it is back, also after a restart.
 
