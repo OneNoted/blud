@@ -2,6 +2,11 @@
 set -euo pipefail
 
 part=$1
+until [[ -s ~/tools.code ]]; do sleep 0.2; done
+if [[ $(< ~/tools.code) != 0 ]]; then
+    cat ~/tools.log
+    exit 1
+fi
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/vendor/wgpu/bin/clang"
 case $part in
     android)

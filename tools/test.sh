@@ -33,8 +33,9 @@ if [ -n "$only" ]; then cat "$work/wanted"; exit; fi
 
 export BLOOD_CC="${BLOOD_CC:-$PWD/vendor/wgpu/bin/clang}"
 code=0
-xargs blood test --timeout=120 < "$work/wanted" > "$work/said" 2>&1 || code=$?
-cat "$work/said"
+xargs blood test --self-profile --timeout=120 < "$work/wanted" > "$work/said" 2>&1 || code=$?
+sed '/^profile: /,/^peak rss: /d' "$work/said"
+echo "seconds:" $(awk '/^stage  /,/^query/' "$work/said" | awk '$2 ~ /^[0-9.]+$/ && $2 >= 500 { printf "%s %.0f, ", $1, $2 / 1000 }')
 [ "$code" = 0 ] || exit "$code"
 count=$(tested < "$work/wanted" | xargs cat | grep -cE '^test "')
 grep -qE "^ok .* passed=$count failed=0 skipped=0 refused=0" "$work/said" || { echo "$count tests were expected" >&2; exit 1; }
