@@ -14,6 +14,6 @@ inputs() { git ls-tree -r HEAD | while IFS=$'\t' read -r blob path; do [[ $path 
 if [[ -z ${GITHUB_OUTPUT:-} ]]; then inputs; exit; fi
 name() { sha256sum | cut -c1-16; }
 {
-    echo "tools=tools-$(git ls-tree HEAD package.lock tools/setup.sh tools/clang .github/tools.sh .github/dependencies.sh .github/blood.sh | name)"
+    echo "tools=tools-$(git ls-tree HEAD package.lock tools/setup.sh tools/clang .github/{tools,unpack,dependencies,blood}.sh | name)"
     echo "state=state-$part-$(inputs | name)"
 } >> "$GITHUB_OUTPUT"
