@@ -6,6 +6,7 @@ export BLOOD_CC="$PWD/vendor/wgpu/bin/clang"
 case "$1" in
     android|types) ;;
     *)
+        mkdir -p "$HOME/.cache/blud-debs"
         sudo .github/dependencies.sh "$TOOLS" "$HOME/.cache/blud-debs" &
         deps=$!
         tools/setup.sh &
