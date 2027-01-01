@@ -172,8 +172,8 @@ priv fn Reader.word(mut r: Reader) -> u32 fails { Odd } {
 priv fn Reader.text(mut r: Reader, wide: bool = true) -> str fails { Odd } {
     let n: u64 = if wide { r.word()?.to_u64() } else { r.byte()?.to_u64() }
     let at = r.take(n)?
-    let _ = r.take(1)?
-    std.text.from_utf8_lossy(r.raw[at..at + n])
+    if r.byte()? != 0 { fail Odd { why: "missing end of a string" } }
+    std.text.from_utf8_slice(r.raw[at..at + n]) ?? fail Odd { why: "not UTF-8" }
 }
 
 priv fn whole(sign: str, from: u64) -> u64 fails { Odd } {
@@ -235,12 +235,14 @@ priv fn Reader.value(mut r: Reader, sign: str, deep: u64 = 0) -> Value fails { O
         'a' => {
             let n = r.word()?.to_u64()
             let inner = sign[1..].clone()
+            if inner.is_empty() { fail Odd { why: "an array without a type" } }
             r.align(width(inner.byte(0)))
             let end = r.at + n
             if n > LONGEST || end > r.raw.len() { fail Odd { why: "a list that ends too early" } }
             if inner == "s" {
                 let all: Vec<str> = []
                 while r.at < end { all.push(r.text()?) }
+                if r.at != end { fail Odd { why: "a string exceeds its array" } }
                 return .Texts(all)
             }
             if inner == "{sv}" {
@@ -250,6 +252,7 @@ priv fn Reader.value(mut r: Reader, sign: str, deep: u64 = 0) -> Value fails { O
                     let key = r.text()?
                     all.push((key, r.value("v", deep + 1)?))
                 }
+                if r.at != end { fail Odd { why: "a field exceeds its dictionary" } }
                 return .Book(all)
             }
             r.at = end
@@ -261,16 +264,19 @@ priv fn Reader.value(mut r: Reader, sign: str, deep: u64 = 0) -> Value fails { O
 
 pub fn read(mut held: std.bytes.Bytes) -> Option<Mail> fails { Odd } {
     if held.len() < 16 { return .None }
-    let big = held.view_of()[0] == 66
+    let invalid = Odd { why: "invalid D-Bus header" }
+    let raw = held.view_of()
+    if !(raw[0] is 66 | 108) || raw[1] < 1 || raw[1] > 4 || raw[3] != 1 { fail invalid }
+    let big = raw[0] == 66
     let head = Reader { raw: held.view_range(0, 16).to_vec(), at: 4, big }
     let body = head.word()?.to_u64()
     let serial = head.word()?
+    if serial == 0 { fail invalid }
     let fields = head.word()?.to_u64()
     if body > LONGEST || fields > LONGEST { fail Odd { why: "a message that is too long" } }
     let from = 16 + (fields + 7) / 8 * 8
     if held.len() < from + body { return .None }
-    let r = Reader { raw: held.view_range(0, from + body).to_vec(), at: 16, big }
-    held.consume(from + body)
+    let r = Reader { raw: held.view_range(0, 16 + fields).to_vec(), at: 16, big }
     let m = Mail { serial, kind: match r.raw[1] {
         1 => .Call
         2 => .Return
@@ -297,14 +303,22 @@ pub fn read(mut held: std.bytes.Bytes) -> Option<Mail> fails { Odd } {
             _ => {}
         }
     }
-    r.at = from
+    match m.kind {
+        .Signal if m.path.is_empty() || m.interface.is_empty() || m.member.is_empty() => fail invalid
+        .Call if m.path.is_empty() || m.member.is_empty() => fail invalid
+        .Return if m.reply == 0 => fail invalid
+        .Error if m.reply == 0 || m.error.is_empty() => fail invalid
+        _ => {}
+    }
+    r = Reader { raw: held.view_range(from, from + body).to_vec(), big }
     let at: u64 = 0
     while at < sign.len() {
         let end = whole(sign, at)?
-        if sign.byte(at) == '(' { break }
         m.body.push(r.value(sign[at..end].clone())?)
         at = end
     }
+    if r.at != body { fail Odd { why: "the signature does not match the body" } }
+    held.consume(from + body)
     .Some(m)
 }
 

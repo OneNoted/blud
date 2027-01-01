@@ -3,13 +3,13 @@ namespace front.fresh
 const LINES: u64 = 8
 
 @derive(Eq, Show)
-pub enum Stage { None, Here, Fetching, Ready, Failed(str) }
+pub enum Stage { None, Here, Fetching, Ready, Failed(str), Unreadable(str) }
 
 @derive(Eq)
 pub enum Act { Open(ui.Rect), Go, Later, Again }
 
 @derive(Eq, Show)
-pub enum Said { Out { version: str, notes: Vec<str>, by_page: bool }, Newest, Ready, Failed(str), Reported(Option<str>) }
+pub enum Said { Out { version: str, notes: Vec<str>, by_page: bool }, Newest, Unreadable(str), Ready, Failed(str), Reported(Option<str>) }
 
 @derive(Eq, Show)
 pub enum Order { Look, Renew, Restart, Rest, Report(str) }
@@ -40,18 +40,25 @@ priv fn digits(p: str) -> bool {
     !p.is_empty() && p.len() < 9
 }
 
-pub fn read(text: str, own: str) -> Said {
-    let c = std.json.Cursor.new(text)
+@derive(std.Json)
+priv struct Download { file: str, sha256: str }
+
+@derive(std.Json)
+priv struct Release { version: str, linux: Download }
+
+pub fn read(text: str, own: str, by_page: bool = false) -> Said {
+    let bad = Said.Unreadable("The release information could not be read")
+    let release = std.json.decode<Release>(text) ?? return bad.clone()
+    let version = release.version
+    let parts = version.split(".")
+    if parts.len() != 3 || parts.any({ p => !digits(p) }) { return bad }
+    if release.linux.file != "blud-$version-linux-x86_64.tar.gz" || release.linux.sha256.len() != 64 || (try std.enc.hex_decode_vec(release.linux.sha256)) is .Err(_) { return bad }
+    if !above(version, own) { return .Newest }
+    let notes: Vec<str> = []
     try {
-        let version = t3.read.text(c, "version")?
-        let parts = version.split(".")
-        if parts.len() != 3 || parts.any({ p => !digits(p) }) { return .Newest }
-        let some = c.opt_field("linux")? is .Some(l) && l.kind()? is .Object
-        if !some || !above(version, own) { return .Newest }
-        let notes: Vec<str> = []
-        t3.read.each(c, "notes") { n => if n.kind()? is .Str && notes.len() < LINES { notes.push(n.as_str()?) } }?
-        .Out { version, notes, by_page: false }
-    } catch { std.json.Bad { .. } => .Newest }
+        t3.read.each(std.json.Cursor.new(text), "notes") { n => if n.kind()? is .Str && notes.len() < LINES { notes.push(n.as_str()?) } }?
+        .Out { version: version.clone(), notes, by_page }
+    } catch { std.json.Bad { .. } => bad }
 }
 
 pub fn Fresh.shows(f: Fresh) -> bool {
@@ -69,6 +76,7 @@ pub fn Fresh.words(f: Fresh) -> str {
         .Fetching => "Fetching blud ${f.version}"
         .Ready => "blud ${f.version} is ready"
         .Failed(_) => "The update did not work"
+        .Unreadable(_) => "Could not check for updates"
     }
 }
 
@@ -79,14 +87,16 @@ const TYPES: i64 = 4_000
 fn State.looks_for_updates(mut s: State, on: bool) {
     if s.fresh.looks == on { return }
     s.fresh.looks = on
+    if !on && s.fresh.stage is .Unreadable(_) { s.fresh.stage = .None }
     s.fresh.out.push(if on { .Look } else { .Rest })
 }
 
 pub fn State.told_fresh(mut s: State, said: front.fresh.Said) {
     match said {
-        .Newest => {}
+        .Newest => if s.fresh.stage is .Unreadable(_) | .Here { s.fresh.stage = .None }
+        .Unreadable(why) => if s.fresh.looks && s.fresh.stage is .None | .Unreadable(_) { s.fresh.stage = .Unreadable(why.clone()) }
         .Reported(code) => s.told_report(code)
-        .Out { version, notes, by_page } => { if s.fresh.stage is .None | .Here | .Failed(_) {
+        .Out { version, notes, by_page } => { if s.fresh.looks && s.fresh.stage is .None | .Here | .Failed(_) | .Unreadable(_) {
             s.fresh.version = version.clone()
             s.fresh.notes = notes.clone()
             s.fresh.by_page = by_page
@@ -111,6 +121,7 @@ pub fn State.on_fresh(mut s: State, act: front.fresh.Act) needs { front.ink.Lett
         .Open(from) => { if s.using is .Fresh && s.menu is .Some(_) { s.shut_menu() } else { s.open_fresh(from) } }
         .Go => {
             s.shut_menu()
+            if s.fresh.stage is .Unreadable(_) { return s.fresh.out.push(.Look) }
             if s.fresh.by_page { return s.errands.push(.Browse("https://github.com/OneNoted/blud/releases/latest")) }
             s.fresh.asked = true
             s.fresh.stage = .Fetching
@@ -118,7 +129,7 @@ pub fn State.on_fresh(mut s: State, act: front.fresh.Act) needs { front.ink.Lett
         }
         .Later => {
             s.shut_menu()
-            s.fresh.shut = s.fresh.version.clone()
+            if s.fresh.stage is .Unreadable(_) { s.fresh.stage = .None } else { s.fresh.shut = s.fresh.version.clone() }
         }
         .Again => {
             s.shut_menu()
@@ -133,7 +144,7 @@ fn State.open_fresh(mut s: State, from: ui.Rect) needs { front.ink.Letters } {
     let y: f32 = 2.0
     let _ = head.line(s.fresh.words(), 4.0, y, front.sheet.READ, .Medium, .Strong)
     y += 28.0
-    let said: Vec<str> = if s.fresh.stage is .Failed(why) { [why.clone()] } else { s.fresh.notes.clone() }
+    let said: Vec<str> = if s.fresh.stage is .Failed(why) | .Unreadable(why) { [why.clone()] } else { s.fresh.notes.clone() }
     for n in said {
         let p = front.ink.plain(n, .Text, .Body)
         let l = front.ink.lay(p, 13.0, wide - 16.0)
@@ -148,6 +159,7 @@ fn State.open_fresh(mut s: State, from: ui.Rect) needs { front.ink.Letters } {
             front.menu.Item { id: "go", text: if s.fresh.by_page { "Open its page" } else { "Update and start again" }, hint: if s.fresh.by_page { "" } else { "Everything stays where it is" }, mark: .Sign(if s.fresh.by_page { .ExternalLink } else { .ArrowDown }) }
             front.menu.Item { id: "later", text: "Not this one", mark: .Sign(.X) }
         ]
+        .Unreadable(_) => [front.menu.Item { id: "go", text: "Check again", mark: .Sign(.RotateCw) }, front.menu.Item { id: "later", text: "Dismiss", mark: .Sign(.X) }]
         .Failed(_) => [front.menu.Item { id: "go", text: "Try again", mark: .Sign(.RotateCw) }, front.menu.Item { id: "later", text: "Not this one", mark: .Sign(.X) }]
         .Ready => [front.menu.Item { id: "again", text: "Start again now", hint: "Everything stays where it is", mark: .Sign(.RotateCw) }]
         _ => []
@@ -179,10 +191,10 @@ fn draw_fresh(s: State, mut v: ui.View<Msg>) needs { front.look.Skin } {
             let tone: front.look.Tone = match s.fresh.stage {
                 .Fetching => .Work
                 .Ready => .Done
-                .Failed(_) => .Fail
+                .Failed(_) | .Unreadable(_) => .Fail
                 _ => .Quiet
             }
-            if !(s.fresh.stage is .Fetching) { sheet.sign(if s.fresh.stage is .Ready { .RotateCw } else if s.fresh.stage is .Failed(_) { .X } else { .ArrowDown }, 11.0, 7.0, tone, 16.0) }
+            if !(s.fresh.stage is .Fetching) { sheet.sign(if s.fresh.stage is .Ready { .RotateCw } else if s.fresh.stage is .Failed(_) | .Unreadable(_) { .X } else { .ArrowDown }, 11.0, 7.0, tone, 16.0) }
             paint(mut v, sheet, 0.0, 0.0)
             let button: Option<(str, f32, front.fresh.Act)> = match s.fresh.stage {
                 .Here => .Some((if s.fresh.by_page { "Open" } else { "Update" }, 64.0, .Go))

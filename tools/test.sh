@@ -14,7 +14,7 @@ list() {
         long-4) long carry_rough_4 vim_rough vim ;;
         front) printf '%s\n' front/*_tests.blood ;;
         phone) echo phone ;;
-        rest) printf '%s\n' t3 wire line next works; find pkg -name '*_tests.blood' | cut -d/ -f1,2 | sort -u ;;
+        rest) printf '%s\n' t3 wire line next works tools/look/explore; find pkg -name '*_tests.blood' | cut -d/ -f1,2 | sort -u ;;
         *) usage ;;
     esac
 }

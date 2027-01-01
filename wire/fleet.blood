@@ -1,7 +1,6 @@
 namespace wire.fleet
 
 const LOOKS: u64 = 2_000_000_000
-const LEAVE: u64 = 1
 
 pub shareable service Ear { fn hear(move said: line.fleet.Said) }
 
@@ -81,7 +80,7 @@ priv fn far(p: Places, post: wire.Post, computer: line.Computer, device: wire.ke
         .Note(note) => {
             if note is .Status(s) { post.live.store(if s is .Live | .Unsure { 1 } else { 0 }, .SeqCst) }
             if note is .Session { id: session, items, .. } { talks.keep(session, items) }
-            if post.leaving.load(.SeqCst) == 0 { Ear.hear(.Note { computer: id.clone(), note }) } else if note is .Fetched { ticket, .. } | .Unanswered(ticket) && ticket == LEAVE { post.end() }
+            if post.leaving.load(.SeqCst) == 0 { Ear.hear(.Note { computer: id.clone(), note }) } else if note is .Fetched { ticket, .. } | .Unanswered(ticket) && ticket is .Revoke { post.end() }
             true
         }
         .Keep(c) => {
@@ -137,7 +136,7 @@ pub enum Turn {
     Want(line.fleet.Want)
     Made { serial: u64, made: Result<line.Computer, line.Trouble> }
     Paired(str)
-    Nearby(line.fleet.Said)
+    Said(line.fleet.Said)
     Reached { serial: u64, ssh: str, invite: Option<line.pairing.Invite>, why: str }
 }
 
@@ -198,7 +197,7 @@ fn forget(p: Places, mut peers: std.Vec<Peer>, device: Option<wire.keep.Device>,
     if find(peers, id) is .Some(i) {
         peers[i].post.with { x => x.leaving.store(1, .SeqCst) }
         peers[i].id = "~"
-        if device is .Some(d) { peers[i].ask(.Order(.Fetch(line.revoke(d.key, LEAVE)))) }
+        if device is .Some(d) { peers[i].ask(.Order(.Fetch(line.revoke(d.key)))) }
     }
     let _ = p.drawer.forget(id)
     let _ = try std.sys.Fs.remove_tree(std.path.join(p.cache, "far/$id"))
@@ -229,7 +228,7 @@ priv fn wanted(p: Places, mut peers: std.Vec<Peer>, device: Option<wire.keep.Dev
             forget(p, mut peers, device, id)
             Ear.hear(.Gone(id))
         }
-        .Pair | .Look | .Reach { .. } => {}
+        .Pair | .Look | .Reach { .. } | .Access | .Lan(_) => {}
     }
 }
 
@@ -271,7 +270,7 @@ pub fn serve(p: Places, turns: std.sync.Channel<Turn>)
                     workers.push_linear(move task)
                 }
                 .Want(.Look) => {
-                    let task = fork { let _ = turns.try_send(.Nearby(wire.near.find(std.path.parent(std.path.parent(std.path.parent(p.home.runtime) ?? "/") ?? "/") ?? "/", p.home.called()))) }
+                    let task = fork { let _ = turns.try_send(.Said(wire.near.find(std.path.parent(std.path.parent(std.path.parent(p.home.runtime) ?? "/") ?? "/") ?? "/", p.home.called()))) }
                     workers.push_linear(move task)
                 }
                 .Want(.Reach { serial, near }) => {
@@ -280,7 +279,15 @@ pub fn serve(p: Places, turns: std.sync.Channel<Turn>)
                     let task = fork { work(p, jobs, device, turns) }
                     workers.push_linear(move task)
                 }
-                .Nearby(said) => Ear.hear(move said)
+                .Want(.Access) => {
+                    let task = fork { let _ = turns.try_send(.Said(access(p))) }
+                    workers.push_linear(move task)
+                }
+                .Want(.Lan(on)) => {
+                    let task = fork { let _ = turns.try_send(.Said(turned(p, on))) }
+                    workers.push_linear(move task)
+                }
+                .Said(said) => Ear.hear(move said)
                 .Want(.Stop(serial)) => { if !reaches.remove(serial) { wanted(p, mut peers, device, mut begin, .Stop(serial)) } }
                 .Reached { serial, ssh, invite, why } => { if !reaches.remove(serial) {} else if invite is .Some(i) { begin.push(Start { serial, invite: .Some(i), ssh }) } else { Ear.hear(.NoSsh { serial, why }) } }
                 .Paired(why) => {
@@ -307,6 +314,19 @@ priv fn reached(p: Places, serial: u64, near: line.near.Near) -> Turn needs { Ea
         .Ok((invite, _)) => .Reached { serial, ssh: near.name(), invite: .Some(invite.clone()), why: "" }
         .Err(e) => .Reached { serial, ssh: "", invite: .None, why: e.why.clone() }
     }
+}
+
+priv fn access(p: Places) -> line.fleet.Said needs { std.sys.Process } {
+    match try p.home.access() {
+        .Ok(a) => .Access(a)
+        .Err(e) => .NoAccess(e.why.clone())
+    }
+}
+
+priv fn turned(p: Places, on: bool) -> line.fleet.Said needs { std.sys.Process } {
+    if p.only_read { return .Turned { access: .None, why: "This window only reads" } }
+    let why = if (try p.home.opens(on)) is .Err(e) { e.why.clone() } else { "" }
+    .Turned { access: (try p.home.access()).ok(), why }
 }
 
 priv fn try_pair(p: Places) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {

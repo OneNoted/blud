@@ -1,0 +1,266 @@
+namespace look.explore
+
+enum Action {
+    Press { x: f32, y: f32, button: u32, hold: bool }
+    Hover { x: f32, y: f32 }
+    Scroll { x: f32, y: f32, by: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Type(str)
+    Back
+    Wait(u64)
+    Resize { w: u64, h: u64 }
+    Drag { from: (f32, f32), to: (f32, f32), ms: u64, finger: bool }
+    World(look.Change)
+    Restart
+    Refuse(str)
+}
+
+priv fn point(c: std.json.Cursor, state: State) -> Option<(f32, f32)> {
+    let id = c.str_or("id", "") ?? return .None
+    if !id.is_empty() {
+        for n in state.nodes { if n.id == id && n.layer + 1 == state.layers.len() {
+            let r = n.seen
+            return .Some((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5))
+        } }
+        return .None
+    }
+    let x = (c.opt_f64("x") ?? .None)?
+    let y = (c.opt_f64("y") ?? .None)?
+    if x.abs() > 100_000.0 || y.abs() > 100_000.0 { return .None }
+    .Some((x.to_f32(), y.to_f32()))
+}
+
+priv fn coords(c: std.json.Cursor, key: str) -> Option<(f32, f32)> {
+    let v = c.field(key) ?? return .None
+    let pair = v.decode<Vec<f64>>() ?? return .None
+    if pair.len() != 2 || pair[0].abs() > 100_000.0 || pair[1].abs() > 100_000.0 { return .None }
+    .Some((pair[0].to_f32(), pair[1].to_f32()))
+}
+
+priv fn read_action(c: std.json.Cursor, state: State) -> Action {
+    let a = c
+    let .Some(f) = a.next_field() ?? .None else { return .Refuse("expected an action") }
+    let name = f.key_str() ?? ""
+    let args = f.value
+    match name {
+        "Press" | "Hold" | "Hover" | "Scroll" => {
+            let .Some((x, y)) = point(args, state) else { return .Refuse("target is not visible") }
+            if name == "Hover" { return .Hover { x, y } }
+            if name == "Scroll" {
+                let by = args.f64_or("dy", 0.0) ?? return .Refuse("invalid scroll distance")
+                if by.abs() > 100_000.0 { return .Refuse("invalid scroll distance") }
+                return .Scroll { x, y, by: by.to_f32() }
+            }
+            let button: u32 = match (args.str_or("button", "left") ?? "") {
+                "left" | "primary" => 0
+                "right" | "secondary" => 1 << 16
+                "middle" => 2 << 16
+                _ => return .Refuse("unknown button")
+            }
+            .Press { x, y, button, hold: name == "Hold" }
+        }
+        "Type" => .Type(args.str_or("text", "") ?? return .Refuse("expected text"))
+        "Key" => {
+            let keys = args.str_or("keys", "") ?? ""
+            let .Some((key, mods)) = eye.chord(keys) else { return .Refuse("unknown chord") }
+            .Key { key, mods }
+        }
+        "Wait" => .Wait(std.num.min(args.u64_or("ms", 0) ?? 0, 3_600_000))
+        "Back" => .Back
+        "Restart" => .Restart
+        "Drag" | "Swipe" => {
+            let from = coords(args, "from") ?? return .Refuse("expected from coordinates")
+            let to = coords(args, "to") ?? return .Refuse("expected to coordinates")
+            let ms = args.u64_or("ms", 240) ?? return .Refuse("expected a duration")
+            if ms > 60_000 { return .Refuse("gesture too long") }
+            .Drag { from, to, ms, finger: name == "Swipe" }
+        }
+        "World" => .World(look.Change { what: args.str_or("what", "") ?? "", computer: args.opt_str("computer") ?? .None, session: args.str_or("session", "") ?? "", ms: args.u64_or("ms", 30000) ?? 30000 })
+        "Resize" => {
+            let w = args.u64_or("w", 0) ?? 0
+            let h = args.u64_or("h", 0) ?? 0
+            if !size_ok(w, h) { return .Refuse("invalid size") }
+            .Resize { w, h }
+        }
+        _ => .Refuse("unknown action")
+    }
+}
+
+priv fn touch(mut d: Driver, kind: u32, x: f32, y: f32, mods: u32 = 0) needs { front.ink.Letters, front.look.Skin, phone.Java } {
+    let ev = ui.engine.HostEvent { kind, a: (x * 16.0).round().to_i32(), b: (y * 16.0).round().to_i32(), mods, t_ns: d.e.now }
+    if d.page.s.fingers {
+        if kind == ui.engine.EV_DOWN {
+            d.page.chain = .None
+            d.page.shifted = 0.0
+            d.page.s.finger.down = true
+            d.page.pressed = ui.Rect { x: x - d.page.edges.left - 22.0, y: y - d.page.edges.top - 22.0, w: 44.0, h: 44.0 }
+        }
+        if kind == ui.engine.EV_BLUR || kind == ui.engine.EV_UP || kind == ui.engine.EV_SCROLL && ui.engine.wheel_phase(mods) is .Ended { d.page.s.finger.down = false }
+        if kind == ui.engine.EV_DOWN || kind == ui.engine.EV_SCROLL || kind == ui.engine.EV_UP { d.page.s.finger.at = d.e.now }
+        if kind == ui.engine.EV_SCROLL { d.page.s.finger.rolled = d.e.now }
+        if kind == ui.engine.EV_DOWN || kind == ui.engine.EV_SCROLL || kind == ui.engine.EV_BLUR {
+            d.page.holding = .None
+            d.page.touched = .None
+            d.page.table = .None
+        }
+        let before = d.e.session.scene.focused()
+        let keep = before == d.page.field() || before == search_id() || before == d.page.command_id()
+        if kind == ui.engine.EV_DOWN && d.page.split() && x >= d.page.s.wide + d.page.edges.left { d.page.reading = true }
+        ui.android.route(mut d.e.session.scene, mut d.page, ev)
+        let after = d.e.session.scene.focused()
+        if keep && after != before && (kind == ui.engine.EV_DOWN || kind == ui.engine.EV_SCROLL || kind == ui.engine.EV_UP) && !d.page.prompt() && !d.page.s.pocket_movie() {
+            if after != d.page.field() && after != search_id() && after != phone.filter_id() && after != d.page.command_id() && d.page.s.pocket_field(after) is .None {
+                d.e.session.scene.input(mut d.page, .Focus { id: before })
+            }
+        }
+    } else {
+        if kind == ui.engine.EV_MOVE { d.pointer = if x < 0.0 || y < 0.0 || x >= d.e.w || y >= d.e.h { .None } else { .Some([x, y]) } }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut d.e.session.scene, mut d.page, { p, mut v => provide { front.look.Skin.Of(p.s.palette) } { front.draw(p.s, mut v) } }, { mut p, move m, move cmds => p.pending.push(move m); move cmds })
+    }
+    look.drain(mut d.page, mut d.e.session.scene)
+}
+
+priv fn edit(editor: ui.android.Editor, id: ui.Id, input: ui.Input, now: u64) -> (ui.engine.HostEvent, std.bytes.Bytes) needs { front.ink.Letters } {
+    let pen = front.pen.Pen {}
+    pen.set(editor.value)
+    pen.rests(editor.selection.caret, editor.selection.anchor)
+    match input {
+        .Commit { text } => pen.put(text)
+        .Key { key, mods } => { let _ = pen.key(key, mods, editor.keyboard is .Message) }
+        _ => {}
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(id.bits)
+    data.push_u64_le(editor.revision)
+    data.push_str(pen.view_of())
+    (ui.engine.HostEvent { kind: ui.android.EV_EDIT, a: pen.from.to_i32(), b: pen.at.to_i32(), mods: 0, t_ns: now }, data)
+}
+
+priv fn keyboard(mut d: Driver, move input: ui.Input) -> str needs { front.ink.Letters, front.look.Skin, phone.Java } {
+    if !d.page.s.fingers {
+        d.e.session.scene.input_with(mut d.page, input, { p, mut v => provide { front.look.Skin.Of(p.s.palette) } { front.draw(p.s, mut v) } }, { mut p, move m, move cmds => p.pending.push(move m); move cmds })
+        look.drain(mut d.page, mut d.e.session.scene)
+        return ""
+    }
+    let id = d.e.session.scene.focused()
+    if input is .Key { key: .Escape, .. } { d.page.back() }
+    else if d.page.prompt() && id == d.page.prompt_id(1) {
+        if input is .Key { key: .Enter, .. } { d.page.answer("yes") }
+        else {
+            let (ev, data) = edit(d.page.options.first, id, input, d.e.now)
+            let _ = d.page.options.first.receive(id, ev, data)
+        }
+    } else if id == d.page.command_id() {
+        if input is .Key { key: .Enter, .. } { d.page.key("Enter") }
+        else {
+            let (ev, data) = edit(d.page.command, id, input, d.e.now)
+            let _ = d.page.command.receive(id, ev, data)
+        }
+    } else if id == search_id() {
+        let (ev, data) = edit(d.page.search, id, input, d.e.now)
+        if d.page.search.receive(id, ev, data) { d.page.s.pocket_search(if d.page.nav.share.is_empty() { d.page.nav.scope.clone() } else { "list" }, d.page.search.value) }
+    } else if id == phone.filter_id() {
+        if input is .Key { key: .Enter, .. } { d.page.s.pocket_enter() }
+        else {
+            let (ev, data) = edit(d.page.filter, id, input, d.e.now)
+            if d.page.filter.receive(id, ev, data) { d.page.s.pocket_type(d.page.filter.value) }
+        }
+    } else if id == d.page.field() {
+        let (ev, data) = edit(d.page.draft, id, input, d.e.now)
+        if d.page.draft.receive(id, ev, data) { d.page.pen(); d.page.s.pocket_typed(d.page.writing) }
+    } else if !id.is_none() && d.page.writes.id() == id {
+        let (ev, data) = edit(d.page.writes.editor, id, input, d.e.now)
+        if input is .Key { key: .Enter, .. } { d.page.submit_input(mut d.e.session.scene, data) } else { let _ = d.page.input_event(ev, data) }
+    } else { return "no editor has focus" }
+    d.e.session.scene.invalidate()
+    ""
+}
+
+priv fn drag(mut d: Driver, from: (f32, f32), to: (f32, f32), ms: u64, finger: bool) needs { ui.WindowHost, front.ink.Letters, front.look.Skin, phone.Java, std.sys.Fs, std.sys.Clock } {
+    let (x, y) = from
+    let (dx, dy) = (to.0 - x, to.1 - y)
+    let count = std.num.clamp((ms + 23) / 24, 1, 24)
+    let across = d.page.s.fingers && finger && dx.abs() > dy.abs()
+    touch(mut d, ui.engine.EV_MOVE, x, y)
+    if d.page.s.fingers || !finger { touch(mut d, ui.engine.EV_DOWN, x, y) }
+    if d.page.s.fingers && !finger {
+        let _ = run_frame(mut d, 550)
+        if d.page.long_press() { d.e.session.scene.invalidate() }
+    }
+    for k in 0..count {
+        let _ = run_frame(mut d, ms * (k + 1) / count - ms * k / count)
+        let f = (k + 1).to_f32() / count.to_f32()
+        if finger {
+            if across {
+                if k == 0 { touch(mut d, ui.engine.EV_BLUR, 0.0, 0.0) }
+                d.page.drag(dx * f / d.e.w, .Moves)
+                d.e.session.scene.invalidate()
+            } else {
+                let mods = ui.engine.pack_wheel_mods(ui.Mods {}, if k == 0 { .Began } else { .Changed }, .None, true)
+                touch(mut d, ui.engine.EV_SCROLL, dx / count.to_f32(), dy / count.to_f32(), mods)
+            }
+        } else if d.page.ride is .Some(_) {
+            d.page.rides(0, dx * f, dy * f)
+            d.e.session.scene.invalidate()
+        } else { touch(mut d, ui.engine.EV_MOVE, x + dx * f, y + dy * f) }
+    }
+    if across {
+        d.page.drag(dx / d.e.w, .Ends)
+        d.e.session.scene.invalidate()
+    } else if finger {
+        touch(mut d, ui.engine.EV_SCROLL, 0.0, 0.0, ui.engine.pack_wheel_mods(ui.Mods {}, .Ended, .None, true))
+    } else {
+        touch(mut d, ui.engine.EV_UP, to.0, to.1)
+        if d.page.ride is .Some(_) { d.page.rides(1, dx, dy) }
+    }
+}
+
+priv fn apply(mut d: Driver, move action: Action) -> str needs { ui.WindowHost, front.ink.Letters, front.look.Skin, phone.Java, std.sys.Fs, std.sys.Clock } {
+    match move action {
+        .Refuse(reason) => return reason.clone()
+        .World(change) => return update(mut d, change)
+        .Restart => {
+            std.mem.swap(mut d.show.s, mut d.page.s)
+            d.show.restarts()
+            std.mem.swap(mut d.show.s, mut d.page.s)
+            if d.page.s.fingers { d.page.writing = ""; d.page.sync(); d.page.fit() }
+            d.e.session.scene.invalidate()
+        }
+        .Drag { from, to, ms, finger } => drag(mut d, from, to, ms, finger)
+        .Press { x, y, button, hold } => {
+            if !d.page.s.fingers { touch(mut d, ui.engine.EV_MOVE, x, y) }
+            touch(mut d, ui.engine.EV_DOWN, x, y, button)
+            let _ = run_frame(mut d, 32)
+            if hold {
+                let _ = run_frame(mut d, 550)
+                if d.page.s.fingers && d.page.long_press() { d.e.session.scene.invalidate() }
+            }
+            touch(mut d, ui.engine.EV_UP, x, y, button)
+            if d.page.ride is .Some(_) { d.page.rides(1, 0.0, 0.0) }
+        }
+        .Hover { x, y } => touch(mut d, ui.engine.EV_MOVE, x, y)
+        .Scroll { x, y, by } => {
+            touch(mut d, ui.engine.EV_MOVE, x, y)
+            touch(mut d, ui.engine.EV_SCROLL, 0.0, -by, if d.page.s.fingers { ui.engine.pack_wheel_mods(ui.Mods {}, .Began, .None, true) } else { 0 })
+            if d.page.s.fingers { touch(mut d, ui.engine.EV_SCROLL, 0.0, 0.0, ui.engine.pack_wheel_mods(ui.Mods {}, .Ended, .None, true)) }
+        }
+        .Type(text) => return keyboard(mut d, .Commit { text })
+        .Key { key, mods } => return keyboard(mut d, .Key { key, mods })
+        .Back => {
+            if !d.page.s.fingers { return keyboard(mut d, .Key { key: .Escape }) }
+            d.page.back()
+            d.page.fit()
+            d.e.session.scene.invalidate()
+        }
+        .Wait(ms) => { if ms > 0 { let _ = run_frame(mut d, ms) } }
+        .Resize { w, h } => {
+            d.e.w = w.to_f32()
+            d.e.h = h.to_f32()
+            d.e.sh.set_logical_size(w.to_u32(), h.to_u32())
+            d.page.width = d.e.w
+            d.page.height = d.e.h
+            touch(mut d, ui.engine.EV_RESIZE, d.e.w, d.e.h)
+        }
+    }
+    ""
+}

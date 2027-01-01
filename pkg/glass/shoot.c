@@ -9,30 +9,19 @@
 
 void blud_back_modes(const WGPUSurfaceCapabilities *caps);
 
-static WGPUSurface surface;
-static WGPUSurfaceConfiguration last;
-static WGPUTextureFormat views[4];
+static WGPUDevice device;
+static bool swaps, premultiplied;
 static WGPUTexture now;
+static WGPUTextureView view;
 static bool able, wants, mapped, failed;
 static uint8_t *pixels;
 static uint32_t wide, high;
 
-static void configure(WGPUTextureUsage extra) {
-    static void (*real)(WGPUSurface, const WGPUSurfaceConfiguration *);
-    if (!real) *(void **)&real = dlsym(RTLD_NEXT, "wgpuSurfaceConfigure");
-    WGPUSurfaceConfiguration own = last;
-    own.usage |= extra;
-    real(surface, &own);
-}
-
-void blud_shoot_configured(WGPUSurface s, const WGPUSurfaceConfiguration *config) {
-    surface = s;
-    last = *config;
-    last.nextInChain = NULL;
-    if (last.viewFormatCount > 4) last.viewFormatCount = 4;
-    for (size_t i = 0; i < last.viewFormatCount; i++) views[i] = config->viewFormats[i];
-    last.viewFormats = last.viewFormatCount ? views : NULL;
-    if (wants && able) configure(WGPUTextureUsage_CopySrc);
+void blud_shoot_configure(WGPUSurfaceConfiguration *config) {
+    if (able) config->usage |= WGPUTextureUsage_CopySrc;
+    device = config->device;
+    swaps = config->format == WGPUTextureFormat_BGRA8Unorm || config->format == WGPUTextureFormat_BGRA8UnormSrgb;
+    premultiplied = config->alphaMode == WGPUCompositeAlphaMode_Premultiplied;
 }
 
 WGPUStatus wgpuSurfaceGetCapabilities(WGPUSurface s, WGPUAdapter adapter, WGPUSurfaceCapabilities *caps) {
@@ -49,6 +38,19 @@ void wgpuSurfaceGetCurrentTexture(WGPUSurface s, WGPUSurfaceTexture *out) {
     if (!real) *(void **)&real = dlsym(RTLD_NEXT, "wgpuSurfaceGetCurrentTexture");
     real(s, out);
     now = out->texture;
+    view = NULL;
+}
+
+WGPUTextureView wgpuTextureCreateView(WGPUTexture texture, const WGPUTextureViewDescriptor *desc) {
+    static WGPUTextureView (*real)(WGPUTexture, const WGPUTextureViewDescriptor *);
+    if (!real) *(void **)&real = dlsym(RTLD_NEXT, "wgpuTextureCreateView");
+    WGPUTextureView made = real(texture, desc);
+    if (texture == now) view = made;
+    return made;
+}
+
+bool blud_surface_view(WGPUTextureView target) {
+    return view && view == target;
 }
 
 static void on_map(WGPUMapAsyncStatus status, WGPUStringView words, void *one, void *two) {
@@ -64,9 +66,13 @@ static void keep(WGPUTexture texture) {
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
     bd.size = whole;
-    WGPUBuffer buffer = wgpuDeviceCreateBuffer(last.device, &bd);
-    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(last.device, NULL);
-    if (!buffer || !encoder) return;
+    WGPUBuffer buffer = wgpuDeviceCreateBuffer(device, &bd);
+    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
+    if (!buffer || !encoder) {
+        if (buffer) wgpuBufferRelease(buffer);
+        if (encoder) wgpuCommandEncoderRelease(encoder);
+        return;
+    }
     WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     from.texture = texture;
     WGPUTexelCopyBufferInfo to = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
@@ -77,30 +83,35 @@ static void keep(WGPUTexture texture) {
     wgpuCommandEncoderCopyTextureToBuffer(encoder, &from, &to, &size);
     WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
     wgpuCommandEncoderRelease(encoder);
-    WGPUQueue queue = wgpuDeviceGetQueue(last.device);
-    if (commands) wgpuQueueSubmit(queue, 1, &commands);
-    if (commands) wgpuCommandBufferRelease(commands);
+    WGPUQueue queue = wgpuDeviceGetQueue(device);
+    if (!commands || !queue) {
+        if (commands) wgpuCommandBufferRelease(commands);
+        if (queue) wgpuQueueRelease(queue);
+        wgpuBufferRelease(buffer);
+        return;
+    }
+    wgpuQueueSubmit(queue, 1, &commands);
+    wgpuCommandBufferRelease(commands);
     wgpuQueueRelease(queue);
     mapped = failed = false;
     WGPUBufferMapCallbackInfo call = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     call.mode = WGPUCallbackMode_AllowSpontaneous;
     call.callback = on_map;
     wgpuBufferMapAsync(buffer, WGPUMapMode_Read, 0, whole, call);
-    for (int i = 0; i < 64 && !mapped; i++) wgpuDevicePoll(last.device, true, NULL);
+    wgpuDevicePoll(device, true, NULL);
     const uint8_t *raw = mapped && !failed ? wgpuBufferGetConstMappedRange(buffer, 0, whole) : NULL;
     free(pixels);
     pixels = raw ? malloc((size_t)w * h * 4u) : NULL;
     if (pixels) {
-        bool swaps = last.format == WGPUTextureFormat_BGRA8Unorm || last.format == WGPUTextureFormat_BGRA8UnormSrgb;
         for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) {
             const uint8_t *in = raw + (size_t)y * row + x * 4u;
             uint8_t *out = pixels + ((size_t)y * w + x) * 4u;
-            uint32_t under = 26u * (255u - in[3]) / 255u;
+            uint32_t alpha = premultiplied ? in[3] : 255u;
             for (int c = 0; c < 3; c++) {
-                uint32_t v = in[swaps ? 2 - c : c] + under;
+                uint32_t v = alpha ? (in[swaps ? 2 - c : c] * 255u + alpha / 2) / alpha : 0;
                 out[c] = v > 255u ? 255u : (uint8_t)v;
             }
-            out[3] = 255u;
+            out[3] = (uint8_t)alpha;
         }
         wide = w;
         high = h;
@@ -112,22 +123,32 @@ static void keep(WGPUTexture texture) {
 WGPUStatus wgpuSurfacePresent(WGPUSurface s) {
     static WGPUStatus (*real)(WGPUSurface);
     if (!real) *(void **)&real = dlsym(RTLD_NEXT, "wgpuSurfacePresent");
-    bool takes = wants && now && (wgpuTextureGetUsage(now) & WGPUTextureUsage_CopySrc);
-    if (takes) keep(now);
+    if (wants && now && (wgpuTextureGetUsage(now) & WGPUTextureUsage_CopySrc)) keep(now);
     now = NULL;
-    if (takes) wants = false;
-    return real(s);
+    view = NULL;
+    WGPUStatus status = real(s);
+    if (wants) {
+        wants = false;
+        if (status != WGPUStatus_Success) {
+            free(pixels);
+            pixels = NULL;
+        }
+    }
+    return status;
 }
 
 uint64_t blud_shoot_ask(uint64_t on) {
-    if (!surface || !able) return 0;
-    bool was = wants;
+    free(pixels);
+    pixels = NULL;
+    if (!device || !able) return 0;
     wants = on != 0;
-    if (was != wants) configure(wants ? WGPUTextureUsage_CopySrc : WGPUTextureUsage_None);
     return 1;
 }
 
-uint64_t blud_shoot_size(void) { return pixels ? (uint64_t)wide << 32 | high : 0; }
+uint64_t blud_shoot_size(void) {
+    if (wants) return 0;
+    return pixels ? (uint64_t)wide << 32 | high : UINT64_MAX;
+}
 
 uint64_t blud_shoot_take(uint8_t *to, uint64_t len) {
     uint64_t whole = (uint64_t)wide * high * 4u;
@@ -135,6 +156,5 @@ uint64_t blud_shoot_take(uint8_t *to, uint64_t len) {
     memcpy(to, pixels, whole);
     free(pixels);
     pixels = NULL;
-    configure(WGPUTextureUsage_None);
     return whole;
 }

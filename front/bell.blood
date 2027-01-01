@@ -7,21 +7,10 @@ const HELD: u64 = 6
 const LONGEST: u64 = 220
 const ONE_LINE: u64 = 120
 
-@derive(Copy, Eq, Show)
-pub enum Kind { Needs, Failed, Finished }
-
-pub fn Kind.word(k: Kind) -> str {
-    match k {
-        .Needs => "needs"
-        .Failed => "failed"
-        .Finished => "finished"
-    }
-}
-
 @derive(Eq, Show)
 pub struct Note {
     pub session: str
-    pub kind: Kind
+    pub kind: t3.rings.Kind
     pub title: str
     pub body: str
     pub stamp: str
@@ -38,6 +27,8 @@ pub enum Job { Ring(Note), Drop(str), Count(u64), Play(str) }
 @derive(Eq, Show)
 pub enum Act { Open, Press(str), Wrote(str) }
 
+pub enum Desktop { Connected, Disconnected, Closed { session: str, stamp: str }, Answer { session: str, stamp: str, act: Act } }
+
 pub struct Sets {
     pub on: bool = true
     pub needs: bool = true
@@ -46,7 +37,7 @@ pub struct Sets {
     pub tones: [str; 3] = ["chime", "wood", "bloom"]
 }
 
-pub fn Sets.wants(s: Sets, k: Kind) -> bool {
+pub fn Sets.wants(s: Sets, k: t3.rings.Kind) -> bool {
     s.on && match k {
         .Needs => s.needs
         .Failed => s.failed
@@ -54,7 +45,7 @@ pub fn Sets.wants(s: Sets, k: Kind) -> bool {
     }
 }
 
-pub fn Sets.tone(s: Sets, k: Kind) -> str {
+pub fn Sets.tone(s: Sets, k: t3.rings.Kind) -> str {
     match k {
         .Needs => s.tones[0].clone()
         .Failed => s.tones[1].clone()
@@ -63,6 +54,7 @@ pub fn Sets.tone(s: Sets, k: Kind) -> str {
 }
 
 pub struct Bell {
+    pub connected: bool = false
     pub sets: Sets = Sets {}
     pub met: Set<str> = Set.new()
     pub known: Map<str, Vec<str>> = Map.new()
@@ -74,21 +66,9 @@ pub struct Bell {
     pub raise: bool = false
 }
 
-pub fn kind(s: t3.list.Session) -> Option<Kind> {
-    if s.calls() { return .Some(.Needs) }
-    match s.state {
-        .Waiting => .Some(.Needs)
-        .Broken => .Some(.Failed)
-        .Quiet => if s.ended > 0 { .Some(.Finished) } else { .None }
-        .Working => .None
-    }
-}
+pub fn stamp(r: t3.rings.Ring) -> str { "${r.kind.word()} ${r.stamp}" }
 
-pub fn stamp(s: t3.list.Session) -> str {
-    let k = kind(s) ?? return ""
-    if s.calls() && !(s.state is .Waiting) { return "needs ${s.guests} ${std.text.join([j.id.clone() for j in s.jobs if j.user], " ")}" }
-    if k is .Needs { "needs ${if s.asks.is_empty() { s.needs } else { s.asks }}" } else { "${k.word()} ${s.ended}" }
-}
+pub fn calling(s: t3.list.Session) -> str { if s.guests > 0 { "A guest wants to say something" } else { front.waits.title(s.jobs) } }
 
 pub fn Bell.learn(mut b: Bell, id: str, stamp: str) -> bool {
     let was = b.known.remove(id) ?? []
@@ -178,18 +158,13 @@ fn State.watch_bell(mut s: State) {
     s.bell.news = false
     let now = s.time.ns
     let count: u64 = 0
-    let ids = [id.clone() for id in s.sessions.keys_view()]
-    let helped: Set<str> = Set.new()
-    for one in s.sessions.values_view() { if !one.parent.is_empty() && one.goes_on() { let _ = helped.insert(one.parent.clone()) } }
-    for id in ids {
+    let helped = t3.rings.helped(s.sessions)
+    for id in [id.clone() for id in s.sessions.keys_view()] {
         let .Some(one) = s.sessions.get_cloned(id) else { continue }
-        if one.settled || front.bell.kind(one) is .Some(.Finished) && (one.goes_on() || helped.contains(id)) { continue }
-        if one.state is .Waiting { count += 1 }
-        let mark = front.bell.stamp(one)
-        if mark.is_empty() || !one.parent.is_empty() && !(one.state is .Waiting) { continue }
-        if !s.bell.learn(id, mark) || !s.bell.met.contains(s.host(id)) { continue }
-        let .Some(kind) = front.bell.kind(one) else { continue }
-        if !s.bell.sets.wants(kind) || s.reads(id) || s.bell.due.any({ d => d.0 == id }) { continue }
+        if one.state is .Waiting && !one.settled { count += 1 }
+        let ring = t3.rings.of(one, helped.contains(id)) ?? continue
+        if !s.bell.learn(id, front.bell.stamp(ring)) || !s.bell.met.contains(s.host(id)) { continue }
+        if !s.bell.sets.wants(ring.kind) || s.reads(id) || s.bell.due.any({ d => d.0 == id }) { continue }
         s.bell.due.push((id.clone(), now))
         s.wake(id)
     }
@@ -234,19 +209,20 @@ pub fn State.tend_bell(mut s: State) {
             continue
         }
         let .Some(one) = s.sessions.get_cloned(d.0) else { continue }
-        if front.bell.kind(one) is .None || s.reads(d.0) { continue }
+        let .Some(ring) = s.rings(d.0) else { continue }
+        if s.reads(d.0) { continue }
         let held = if one.state is .Waiting { s.open_ask(d.0) } else { Option<front.ask.Held>.None }
         if one.state is .Waiting && held is .None && now < d.1 + front.bell.PATIENCE {
             s.bell.due.push(move d)
             continue
         }
-        let note = s.note_of(one, held)
+        let note = s.note_of(one, ring, held)
         s.bell.shown.insert(d.0.clone(), note.clone())
         s.bell.out.push(.Ring(note))
     }
     if s.bell.shown.is_empty() { return }
     let over: Vec<str> = []
-    s.bell.shown.for_each { id, n => if !(s.sessions.get_view(id) is .Some(one) && !one.settled && front.bell.stamp(one) == n.stamp) || s.reads(id) { over.push(id.clone()) } }
+    for (id, stamp) in [(id.clone(), n.stamp.clone()) for (id, n) in s.bell.shown.entries()] { if !s.still_rings(id, stamp) || s.reads(id) { over.push(id.clone()) } }
     for id in over {
         let _ = s.bell.shown.remove(id)
         s.bell.out.push(.Drop(id.clone()))
@@ -263,16 +239,20 @@ fn State.open_ask(mut s: State, id: str) -> Option<front.ask.Held> {
     .Some(one)
 }
 
-priv fn State.note_of(s: State, one: t3.list.Session, held: Option<front.ask.Held>) -> front.bell.Note {
-    let kind = front.bell.kind(one) ?? .Finished
+priv fn State.rings(s: State, id: str) -> Option<t3.rings.Ring> { t3.rings.of(s.sessions.get_view(id)?, t3.rings.helped(s.sessions).contains(id)) }
+
+priv fn State.still_rings(s: State, id: str, stamp: str) -> bool { s.rings(id) is .Some(r) && front.bell.stamp(r) == stamp }
+
+priv fn State.note_of(s: State, one: t3.list.Session, ring: t3.rings.Ring, held: Option<front.ask.Held>) -> front.bell.Note {
+    let kind = ring.kind
     let root = s.root_of(one.id)
     let title = if s.sessions.get_view(root) is .Some(r) { r.title.clone() } else { one.title.clone() }
     let place = s.title(.Talk(root.clone())).1
     let host = s.host(one.id)
     let where_ = "${if place.is_empty() { "" } else { " in $place" }}${if host.is_empty() { "" } else { ", on ${s.far.called(host)}" }}"
     let gist = s.gists.get_cloned(one.id) ?? ""
-    let n = front.bell.Note { session: one.id.clone(), kind, title: if title.is_empty() { "Session" } else { title }, body: "", stamp: front.bell.stamp(one), sound: s.sound_of(one.id, kind) }
-    let words = if one.calls() && !(one.state is .Waiting) { if one.guests > 0 { "A guest wants to say something" } else { front.waits.title(one.jobs) } } else { gist.clone() }
+    let n = front.bell.Note { session: one.id.clone(), kind, title: if title.is_empty() { "Session" } else { title }, body: "", stamp: front.bell.stamp(ring), sound: s.sound_of(one.id, kind) }
+    let words = if kind is .Needs && !(one.state is .Waiting) { front.bell.calling(one) } else { gist.clone() }
     let head = match kind {
         .Needs => "Needs you$where_"
         .Failed => "Failed$where_"
@@ -299,9 +279,22 @@ priv fn State.note_of(s: State, one: t3.list.Session, held: Option<front.ask.Hel
     n
 }
 
+pub fn State.desktop_bell(mut s: State, move event: front.bell.Desktop) needs { front.ink.Letters } {
+    match move event {
+        .Disconnected => s.bell.connected = false
+        .Connected => {
+            if s.bell.connected { return }
+            s.bell.connected = true
+            for n in s.bell.shown.values_view() { s.bell.out.push(.Ring(front.bell.Note { sound: "", ..n.clone() })) }
+        }
+        .Closed { session, stamp } => if s.bell.shown.get_view(session) is .Some(n) && n.stamp == stamp { let _ = s.bell.shown.remove(session) }
+        .Answer { session, stamp, act } => if s.bell.shown.get_view(session) is .Some(n) && n.stamp == stamp { s.rung(session, stamp, act) }
+    }
+}
+
 pub fn State.rung(mut s: State, session: str, stamp: str, act: front.bell.Act) needs { front.ink.Letters } {
     let note = s.bell.shown.remove(session)
-    let same = note is .Some(n) && n.stamp == stamp && s.sessions.get_view(session) is .Some(one) && front.bell.stamp(one) == stamp
+    let same = note is .Some(n) && n.stamp == stamp && s.still_rings(session, stamp)
     let held: Option<front.ask.Held> = if same && !(act is .Open) { s.open_ask(session) } else { .None }
     let .Some(h) = held else {
         s.bell.raise = true
