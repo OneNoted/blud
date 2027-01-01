@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 export LC_ALL=C
-parts="long-1 long-2 long-3 long-4 long-5 long-6 front-1 front-2 phone rest"
+parts="long-1 long-2 long-3 long-4 long-5 long-6 front-1 front-2 phone explore rest"
 usage() { echo "usage: tools/test.sh [list] [PART...]   parts: $parts" >&2; exit 2; }
 
 long() { printf 'front/long/%s_tests.blood\n' "$@"; }
@@ -16,7 +16,8 @@ list() {
         long-6) long vim_rough ;;
         front-1) printf '%s\n' front/[a-m]*_tests.blood ;;
         front-2) printf '%s\n' front/[n-z]*_tests.blood ;;
-        phone) printf '%s\n' phone tools/look/explore ;;
+        phone) echo phone ;;
+        explore) echo tools/look/explore ;;
         rest) printf '%s\n' t3 wire line next works; find pkg -name '*_tests.blood' | cut -d/ -f1,2 | sort -u ;;
         *) usage ;;
     esac

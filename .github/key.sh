@@ -7,7 +7,7 @@ aside+='|^tools/(release|package|nfpm|reports|tree|program)\.sh$|^tools/(reports
 case $part in
     program) ;;
     long-* | front-*) aside+='|^(next|works|wire)/|^tools/.*\.blood$|^phone/.*\.(java|blood)$|^phone/res/' ;;
-    phone) aside+='|^phone/.*\.java$|^phone/res/' ;;
+    phone | explore) aside+='|^phone/.*\.java$|^phone/res/' ;;
     *) aside+='|^phone/.*\.(java|blood)$|^phone/res/' ;;
 esac
 inputs() { git ls-tree -r HEAD | while IFS=$'\t' read -r blob path; do [[ $path =~ $aside ]] || echo "$blob $path"; done; }

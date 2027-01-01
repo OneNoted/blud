@@ -91,7 +91,7 @@ What would be sent is printed as `did: sends`, every request as `did: asks`. `LO
 
 ## Checks on GitHub
 
-- Eleven parts run side by side. `tools/test.sh list PART` names the tests of a part, and a test file that is in none or in two stops every part.
+- Twelve parts run side by side. `tools/test.sh list PART` names the tests of a part, and a test file that is in none or in two stops every part.
 - A part is skipped when none of its files changed since it last passed. `.github/key.sh PART` prints these files. A file that no test reads belongs into its `aside`.
 - Main keeps what the compiler remembers, and pull requests start from it. They never write it. Main renews it once a part needs more than 90 seconds, and removes the old one.
 - A test that runs for seconds goes into `front/long`. Its parts share one program and one state, up to 128 tests in the folder.
