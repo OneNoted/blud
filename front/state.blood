@@ -450,17 +450,22 @@ fn State.cancel_reads(mut s: State, id: str, news: Vec<t3.session.News>) {
     }
 }
 
-priv fn State.ticket(mut s: State, id: str, ask: Ask) -> u64 {
+fn State.next_ticket(mut s: State) -> u64 {
     s.tickets += 1
-    s.asked.insert(s.tickets, (id.clone(), ask.clone()))
     s.tickets
+}
+
+priv fn State.ticket(mut s: State, id: str, ask: Ask) -> u64 {
+    let ticket = s.next_ticket()
+    s.asked.insert(ticket, (id.clone(), ask.clone()))
+    ticket
 }
 
 fn State.load(mut s: State, id: str, cursor: str, ask: Ask) {
     if s.asked.values_view().any({ a => a.0 == id && a.1 == ask }) { return }
     let path = if ask is .Through(entry) { t3.say.history_to(id, cursor, entry) } else { t3.say.history_path(id, cursor, if ask is .Within(item) { item.clone() } else { "" }) }
     let ticket = s.ticket(id, ask)
-    s.order(.Fetch(line.Errand { ticket, path }))
+    s.order(.Fetch(line.Errand { ticket: .Timeline(ticket), path }))
 }
 
 pub fn State.act(mut s: State, id: str, act: front.flow.Act) {
@@ -485,7 +490,7 @@ fn State.ask_item(mut s: State, id: str, item: str) {
     let ask = Ask.Item(item.clone())
     if s.asked.values_view().any({ a => a.0 == id && a.1 == ask }) { return }
     let ticket = s.ticket(id, ask)
-    s.order(.Ask { ticket, tag: t3.say.ITEM, payload: t3.say.ask_item(id, item), repeat: true })
+    s.order(.Ask { ticket: .Timeline(ticket), tag: t3.say.ITEM, payload: t3.say.ask_item(id, item), repeat: true })
 }
 
 priv fn State.lay_crews(mut s: State) {
@@ -553,9 +558,9 @@ pub enum Word {
     Pasted { chat: str, what: Pasted }
     Copied(bool)
     Lent { ticket: u64, value: Option<str>, why: str }
-    Hub { ticket: u64, said: Hubbed }
-    Stream { id: u64, items: str }
-    StreamOver(u64)
+    Hub { q: line.Quiz, ticket: u64, said: Hubbed }
+    Stream { topic: line.Topic, id: u64, items: str }
+    StreamOver(line.Ticket)
     Term(front.term.Heard)
     Mirror(front.mirror.Heard)
     Git(front.git.Heard)
@@ -565,10 +570,6 @@ pub enum Word {
 }
 
 priv fn told(ticket: u64, value: str) -> Word {
-    if ticket >= front.show.TEXT {
-        let .Some(t) = t3.show.read_text(value) else { return .Missed { ticket, sure: true } }
-        return .Bytes { ticket, bytes: std.bytes.of_str(t.body), cut: t.cut, size: t.bytes }
-    }
     if t3.show.read_address(value) is .Some(address) { .Address { ticket, address } } else { .Missed { ticket, sure: true } }
 }
 
@@ -589,20 +590,58 @@ priv fn why(state: line.outbox.State) -> str {
     }
 }
 
+priv fn reply(to: line.Ticket, note: line.Note) -> Option<Word> {
+    match to {
+        .Gate(_) | .Console(_) | .Revoke | .Bell(_) => .None
+        .App(ticket) => .Some(.App(app_word(ticket, note)?))
+        .Ports(ticket) => served(ticket, note)
+        .Connect(ticket) => .Some(.Connect(front.connect.read(ticket, note)?))
+        .Machines(ticket) => fetched_around(ticket, note)
+        .Far(ticket) => afar(ticket, note)
+        .Git(ticket) => gitted(ticket, note)
+        .Board(ticket) => boarded(ticket, note)
+        .Term(ticket) => termed(ticket, note)
+        .TermNews => match note {
+            .Held { items, .. } => .Some(.Term(.News(t3.term.news(items))))
+            .Over { .. } => .Some(.Term(.NewsOver))
+            _ => .None
+        }
+        .Mirror(ticket) => mirrored(ticket, note)
+        .Hub(q, ticket) => hubbed(q, ticket, note)
+        .Stream(topic, id) => match note {
+            .Held { items, .. } => .Some(.Stream { topic, id, items: items.clone() })
+            .Over { .. } => .Some(.StreamOver(to))
+            _ => .None
+        }
+        .Ask(ticket) => .Some(.Heard(heard(ticket, note)?))
+        .Files(q, ticket) => filed(q, ticket, note)
+        .Box(ticket) => match note {
+            .Answer { value, .. } => .Some(.Told { ticket, value: .Some(value.clone()) })
+            .Refusal { exit, .. } => .Some(.Told { ticket, value: .None, why: t3.say.read_fault(exit) })
+            .Unanswered(_) => .Some(.Told { ticket, value: .None })
+            .Fetched { status, .. } => .Some(.Told { ticket, value: if status >= 200 && status < 300 { .Some("") } else { .None } })
+            _ => .None
+        }
+        .Show(ticket) => match note {
+            .Answer { value, .. } => .Some(told(ticket, value))
+            .Refusal { .. } => .Some(.Missed { ticket, sure: true })
+            .Unanswered(_) => .Some(.Missed { ticket, sure: false })
+            .Fetched { status, body, whole, .. } => .Some(if status == 200 || status == 206 { .Bytes { ticket, bytes: body.clone(), cut: false, size: if whole > 0 { whole } else { body.len() } } } else { .Missed { ticket, sure: status == 404 } })
+            _ => .None
+        }
+        .Timeline(ticket) => match note {
+            .Answer { value, .. } => .Some(.Answer { ticket, item: t3.say.read_item(value) })
+            .Refusal { .. } | .Unanswered(_) => .Some(.Answer { ticket, item: .None })
+            .Fetched { status, body, .. } => .Some(.Page { ticket, page: if status == 200 { (try t3.session.page(std.text.from_utf8_lossy(body))).ok() } else { .None } })
+            _ => .None
+        }
+    }
+}
+
 pub fn read(note: line.Note) -> Option<Word> {
-    if app_word(note) is .Some(word) { return .Some(.App(move word)) }
-    if served(note) is .Some(word) { return .Some(word) }
-    if front.connect.read(note) is .Some(said) { return .Some(.Connect(move said)) }
-    if fetched_around(note) is .Some(word) { return .Some(word) }
-    if afar(note) is .Some(word) { return .Some(word) }
-    if gitted(note) is .Some(word) { return .Some(word) }
-    if boarded(note) is .Some(word) { return .Some(word) }
-    if termed(note) is .Some(word) { return .Some(word) }
-    if mirrored(note) is .Some(word) { return .Some(word) }
-    if hubbed(note) is .Some(word) { return .Some(word) }
-    if heard(note) is .Some(word) { return .Some(.Heard(word)) }
-    if filed(note) is .Some(word) { return .Some(word) }
     match note {
+        .Answer { ticket, .. } | .Refusal { ticket, .. } | .Unanswered(ticket) | .Unsafe(ticket) | .Fetched { ticket, .. } => reply(ticket, note)
+        .Held { id, .. } | .Over { id, .. } | .Sight { id, .. } | .Dark { id, .. } | .Spoke { id, .. } | .Drained(id) => reply(id, note)
         .Status(s) => .Some(.Status(s))
         .Rows { reset, rows } => {
             let sessions: Vec<t3.list.Session> = []
@@ -623,17 +662,6 @@ pub fn read(note: line.Note) -> Option<Word> {
         .SessionLost { id, .. } => .Some(.Lost(id.clone()))
         .Config(json) => if (try t3.offer.read(json)) is .Ok(all) { .Some(.Offer(.Whole(all))) } else { .None }
         .ConfigEvent(json) => if t3.offer.news(json) is .Some(some) { .Some(.Offer(some)) } else { .None }
-        .Answer { ticket, value } if ticket >= front.box.TICKET => .Some(.Told { ticket, value: .Some(value.clone()) })
-        .Refusal { ticket, exit } if ticket >= front.box.TICKET => .Some(.Told { ticket, value: .None, why: t3.say.read_fault(exit) })
-        .Unanswered(ticket) if ticket >= front.box.TICKET => .Some(.Told { ticket, value: .None })
-        .Fetched { ticket, status, .. } if ticket >= front.box.TICKET => .Some(.Told { ticket, value: if status >= 200 && status < 300 { .Some("") } else { .None } })
-        .Answer { ticket, value } if ticket >= front.show.ADDRESS => .Some(told(ticket, value))
-        .Refusal { ticket, .. } if ticket >= front.show.ADDRESS => .Some(.Missed { ticket, sure: true })
-        .Unanswered(ticket) if ticket >= front.show.ADDRESS => .Some(.Missed { ticket, sure: false })
-        .Fetched { ticket, status, body, whole, .. } if ticket >= front.show.ADDRESS => .Some(if status == 200 || status == 206 { .Bytes { ticket, bytes: body.clone(), cut: false, size: if whole > 0 { whole } else { body.len() } } } else { .Missed { ticket, sure: status == 404 } })
-        .Answer { ticket, value } => .Some(.Answer { ticket, item: t3.say.read_item(value) })
-        .Refusal { ticket, .. } | .Unanswered(ticket) => .Some(.Answer { ticket, item: .None })
-        .Fetched { ticket, status, body, .. } => .Some(.Page { ticket, page: if status == 200 { (try t3.session.page(std.text.from_utf8_lossy(body))).ok() } else { .None } })
         .Item { id, state: .Done, .. } => .Some(.Landed(id.clone()))
         .Unsaved(id) => .Some(.Unsaved(id.clone()))
         .Dropped(id) => .Some(.Dropped(id.clone()))
@@ -752,8 +780,8 @@ pub fn State.hear(mut s: State, move word: Word) needs { front.look.Skin, front.
         .Copied(done) => s.copied_picture(done)
         .Lent { ticket, value, why } => s.told_far(ticket, value, why)
         .Heard(word) => s.told_ask(move word)
-        .Hub { ticket, said } => s.told_hub(ticket, move said)
-        .Stream { id, items } => s.hear_stream(id, items)
+        .Hub { q, ticket, said } => s.told_hub(q, ticket, move said)
+        .Stream { topic, id, items } => s.hear_stream(topic, id, items)
         .StreamOver(id) => s.stream_ends(id)
         .Fetched { ticket, fine, body } => s.told_fetch(ticket, fine, body)
         .Term(said) => s.hear_term(move said)
