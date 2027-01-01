@@ -1,0 +1,813 @@
+namespace front
+
+const MOUSE_CALM: u64 = 350_000_000
+const SLOW_ANSWER: u64 = 1_000_000_000
+const ROOM: u64 = 4096
+const HANDS_OFF: i64 = 400
+
+pub struct Veiled { priv bytes: Vec<u8> = Vec.with_capacity(ROOM) }
+
+fn Veiled.put(mut c: Veiled, text: str) {
+    if c.bytes.len() + text.len() > c.bytes.cap() {
+        let more: Vec<u8> = Vec.with_capacity((c.bytes.len() + text.len()) * 2)
+        more.push_bytes(c.bytes)
+        c.bytes.zeroize()
+        c.bytes = move more
+    }
+    c.bytes.push_bytes(text)
+}
+
+fn Veiled.rub(mut c: Veiled) {
+    while !c.bytes.is_empty() {
+        let last = c.bytes[c.bytes.len() - 1]
+        let n = c.bytes.len() - 1
+        c.bytes[n] = 0
+        c.bytes.truncate(n)
+        if last & 0xc0 != 0x80 { return }
+    }
+}
+
+fn Veiled.wipe(mut c: Veiled) {
+    c.bytes.zeroize()
+    c.bytes.clear()
+}
+
+fn Veiled.letters(c: Veiled) -> u64 {
+    let n: u64 = 0
+    for b in c.bytes { if b & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+fn Veiled.shown(c: Veiled) -> str { std.text.from_utf8_lossy(c.bytes) }
+
+pub struct Asks {
+    pub drafts: Map<str, front.ask.Draft> = Map.new()
+    pub cells: Map<str, Vec<Veiled>> = Map.new()
+    pub chips: Map<str, Vec<front.box.Chip>> = Map.new()
+    pub owed: Map<str, front.ask.Sent> = Map.new()
+    pub waits: Map<u64, str> = Map.new()
+    pub notes: Map<str, str> = Map.new()
+    pub guests: Vec<(str, str, str)> = []
+    pub seeds: Set<str> = Set.new()
+    pub due: bool = true
+    pub eager: bool = false
+}
+
+pub enum Heard { Took(u64, str), Refused(u64, str), Lost(u64), Open(u64) }
+
+fn heard(note: line.Note) -> Option<Heard> {
+    match note {
+        .Answer { ticket, value } if ticket >= front.ask.TICKET => .Some(.Took(ticket, value.clone()))
+        .Refusal { ticket, exit } if ticket >= front.ask.TICKET => .Some(.Refused(ticket, t3.say.read_fault(exit)))
+        .Unanswered(ticket) if ticket >= front.ask.TICKET => .Some(.Lost(ticket))
+        .Unsafe(ticket) if ticket >= front.ask.TICKET => .Some(.Open(ticket))
+        _ => .None
+    }
+}
+
+fn State.edit_ask(mut s: State, item: str, change: (mut front.ask.Draft) -> ()) {
+    let .Some(d) = s.asks.drafts.remove(item) else { return }
+    change(mut d)
+    s.asks.drafts.insert(item.clone(), move d)
+    s.asks.due = true
+    s.lane.news = true
+}
+
+priv fn State.above(s: State, child: str, parent: str) -> bool {
+    let at = child.clone()
+    for _ in 0..12u64 {
+        let .Some(one) = s.sessions.get_view(at) else { return false }
+        if one.parent.is_empty() { return false }
+        if one.parent == parent { return true }
+        at = one.parent.clone()
+    }
+    false
+}
+
+priv fn followed(t: t3.talk.Talk, at: u64) -> bool {
+    for i in at + 1..t.items.len() { if !(t.items[i].kind is .Hidden) && t.items[i].replies.is_empty() { return true } }
+    false
+}
+
+priv fn change_for(t: t3.talk.Talk, at: u64) -> Option<t3.session.Item> {
+    let .Needs(a) = t.items[at].kind else { return .None }
+    let .Allow(g) = a.what else { return .None }
+    if !(g.sort is .Changes) { return .None }
+    let i = t.items.len()
+    while i > 0 {
+        i -= 1
+        let one = t.items[i]
+        if one.run != t.items[at].run || one.kind is .Asked { .. } { return .None }
+        let .Did(.Changed { files, .. }) = one.kind else { continue }
+        if one.stage is .Done | .Failed | .Stopped { continue }
+        if files.any({ f => !f.path.is_empty() && g.prompt.contains(front.word.file(f.path)) }) { return .Some(one.clone()) }
+    }
+    .None
+}
+
+priv fn State.hold(mut s: State, c: u64, at: u64, who: str) -> Option<front.ask.Held> {
+    let item = s.chats[c].talk.items[at].clone()
+    let a = front.ask.ask_of(item)?
+    let request = s.chats[c].talk.request(a.request)
+    let phase = front.ask.phase(item, request)
+    let id = item.id.clone()
+    s.give_answer(c, id)
+    let was = s.asks.drafts.get_cloned(id)
+    if phase is .Done {
+        if was is .Some(d) {
+            if !(d.sent is .Gone { .. }) && !(request is .Some(r) && r.state is .Cancelled && d.sent is .Stuck(_)) {
+                let by = if a.by.is_empty() { "" } else if s.sessions.get_view(a.by) is .Some(one) { one.title.clone() } else { "another agent" }
+                let closed = if a.what is .Questions(_) | .Allow(_) { !(request is .Some(r) && r.state is .Done) } else { a.end is .Gone }
+                s.asks.notes.insert(id.clone(), if closed { "The agent was stopped" } else if by.is_empty() { "Answered elsewhere" } else { "Answered by $by" })
+            }
+            if who.is_empty() && followed(s.chats[c].talk, at) { let _ = s.chats[c].folds.apart.insert(id.clone()) }
+            s.forget_ask(id)
+        }
+        let note = s.asks.notes.get_cloned(id) ?? ""
+        if note.is_empty() && who.is_empty() { return .None }
+        return .Some(front.ask.Held { item, request, session: s.chats[c].id.clone(), who: who.clone(), phase: .Done, note })
+    }
+    let held = front.ask.Held { item, request, session: s.chats[c].id.clone(), who: who.clone(), phase, change: change_for(s.chats[c].talk, at) }
+    let draft = was ?? front.ask.Draft { born: s.time.ns }
+    draft.session = s.chats[c].id.clone()
+    if a.what is .Questions(all) {
+        if draft.step < draft.ids.len() && !all.any({ q => q.id == draft.ids[draft.step] && q.own }) {
+            for chat in mut s.chats { if chat.answers == id { chat.answers = "" } }
+        }
+        draft.questions(all)
+    }
+    if a.what is .Allow(_) && draft.lines.is_empty() { draft.lines = [t3.ask.Draft {}] }
+    held.draft = move draft
+    if held.wants_places() && !held.draft.asked && !s.asks.waits.values_view().any({ w => w == id }) {
+        let link = a.what is .Link(_)
+        let _ = s.ask_out(id, if link { t3.say.LINKS } else { t3.say.PLACES }, if link { "{}" } else { t3.say.ask_places(held.session) }, true)
+    }
+    let fields: Vec<t3.ask.Field> = if held.draft.sent is .Gone { .. } | .Stuck(_) { [] } else { held.fields() }
+    if held.draft.field is .Some(n) && n >= fields.len() { held.draft.field = .None }
+    let cells: Vec<Veiled> = s.asks.cells.remove(id) ?? []
+    while cells.len() < fields.len() { cells.push(Veiled {}) }
+    held.draft.cells = [front.ask.Cell { letters: cells[i].letters(), text: if i < fields.len() && !fields[i].hidden { cells[i].shown() } else { "" } } for i in 0..cells.len()]
+    if !cells.is_empty() { s.asks.cells.insert(id.clone(), move cells) }
+    match held.draft.sent {
+        .Gone { at, .. } => {
+            held.phase = .Going
+            if s.time.ns.saturating_sub(at) > SLOW_ANSWER { held.note = "Sending" }
+        }
+        .Stuck(_) => {
+            held.phase = .Going
+            held.note = "Not sent yet"
+        }
+        _ => {}
+    }
+    s.asks.drafts.insert(id, held.draft.clone())
+    .Some(held)
+}
+
+fn State.forget_ask(mut s: State, item: str) {
+    let _ = s.asks.drafts.remove(item)
+    if s.asks.cells.remove(item) is .Some(cells) { for c in mut cells { c.wipe() } }
+    for key in s.asks.chips.keys() { if key.starts_with(front.ask.parked(item, "")) { let _ = s.asks.chips.remove(key) } }
+    for c in mut s.chats { if c.answers == item { c.answers = "" } }
+}
+
+priv fn State.may_wait(s: State, t: t3.talk.Talk) -> Vec<u64> {
+    let open = [r.id.clone() for r in t.requests if r.state is .Open]
+    let out: Vec<u64> = []
+    for i in 0..t.items.len() {
+        let one = t.items[i]
+        let .Needs(a) = one.kind else { continue }
+        if one.stage is .Waiting | .Going || a.end is .Open && a.request.is_empty() || open.contains(a.request) || s.asks.drafts.contains(one.id) || s.asks.notes.contains(one.id) { out.push(i) }
+    }
+    out
+}
+
+fn State.find_asks(mut s: State, i: u64) -> Vec<front.ask.Held> {
+    let out: Vec<front.ask.Held> = []
+    let id = s.chats[i].id.clone()
+    let working = s.chats[i].working()
+    let plan = s.hold_plan(i)
+    for k in s.may_wait(s.chats[i].talk) { if s.hold(i, k, "") is .Some(h) { out.push(h) } }
+    let kids = [one.id.clone() for one in s.sessions.values_view() if one.state is .Waiting]
+    for kid in kids {
+        if !s.above(kid, id) { continue }
+        s.wake(kid)
+        let .Some(c) = s.chat(kid) else { continue }
+        for k in s.may_wait(s.chats[c].talk) { if s.chats[c].talk.items[k].kind is .Needs(a) && !(front.ask.phase(s.chats[c].talk.items[k], s.chats[c].talk.request(a.request)) is .Done) {
+            let guest = (id.clone(), kid.clone(), s.chats[c].talk.items[k].id.clone())
+            if !s.asks.guests.contains(guest) { s.asks.guests.push(guest) }
+        } }
+    }
+    let gone: Vec<str> = []
+    for g in s.asks.guests.clone() {
+        if g.0 != id { continue }
+        let title = if s.sessions.get_view(g.1) is .Some(one) { one.title.clone() } else { "Agent" }
+        let at = if s.chat(g.1) is .Some(c) { if s.chats[c].talk.find(g.2) is .Some(k) { Option<(u64, u64)>.Some((c, k)) } else { Option<(u64, u64)>.None } } else { Option<(u64, u64)>.None }
+        let held = if at is .Some((c, k)) { s.hold(c, k, title) } else { Option<front.ask.Held>.None }
+        if held is .Some(h) && (working || !(h.phase is .Done)) { out.push(h) } else { gone.push(g.2.clone()) }
+    }
+    s.asks.guests.retain { g => g.0 != id || !gone.contains(g.2) }
+    out.append_move(s.app_held(id))
+    if plan is .Some(h) { out.push(h) }
+    if s.fingers { for ask in mut out { ask.fingers = true } }
+    out
+}
+
+fn State.save_answer(mut s: State, i: u64) {
+    let item = s.chats[i].answers.clone()
+    if item.is_empty() { return }
+    let .Some(d) = s.asks.drafts.get_view(item) else { return }
+    let step = d.step
+    if step >= d.lines.len() || !(d.sent is .No | .Failed(_)) { return }
+    let files = s.chats[i].box.chips.len()
+    if d.lines[step].words == s.chats[i].pen.view_of() && d.lines[step].files == files { return }
+    let words = s.chats[i].pen.text()
+    s.edit_ask(item) { mut draft =>
+        draft.lines[step].words = words.clone()
+        draft.lines[step].files = files
+        draft.waits = ""
+    }
+}
+
+priv fn State.bind_answer(mut s: State, i: u64, h: front.ask.Held) {
+    let item = h.item.id.clone()
+    if s.chats[i].answers == item { return }
+    if !s.chats[i].pen.is_empty() || !s.chats[i].box.chips.is_empty() { return }
+    if s.chats.find_index({ c => c.answers == item }) is .Some(other) {
+        if s.chats[i].id != s.here() || !s.chats[other].box.chips.is_empty() { return }
+        s.chats[other].answers = ""
+        let pen = std.mem.replace(mut s.chats[other].pen, front.pen.Pen { links: true })
+        s.chats[i].pen = move pen
+    } else {
+        let words = h.line().words
+        if !words.is_empty() { s.chats[i].pen.set(words) }
+        s.unparks(i, item, h.draft, h.draft.step)
+    }
+    s.chats[i].answers = item
+}
+
+fn State.lay_asks(mut s: State) {
+    if !s.asks.due { return }
+    s.asks.due = false
+    s.asks.eager = false
+    let open = [id for p in s.panes if p.leaf.tab() is .Talk(id)]
+    for id in s.hub.asks { if !open.contains(id) { open.push(id.clone()) } }
+    for id in open {
+        let .Some(first) = s.chat(id) else { continue }
+        if !s.chats[first].talk.loaded { continue }
+        let all = s.find_asks(first)
+        let .Some(i) = s.chat(id) else { continue }
+        let front_one = all.find_index({ h => h.phase is .Open && h.draft.sent is .No | .Failed(_) | .Unsure })
+        if front_one is .Some(k) { all[k].active = true }
+        let empty = s.chats[i].pen.is_empty() && s.chats[i].box.chips.is_empty()
+        let takes = if front_one is .Some(k) && all[k].takes_words() { all[k].item.id.clone() } else { "" }
+        if s.chats[i].answers != takes { s.chats[i].answers = "" }
+        if front_one is .Some(k) {
+            let item = all[k].item.id.clone()
+            if !takes.is_empty() { s.bind_answer(i, all[k]) }
+            if !s.fingers && all[k].draft.field is .None && !all[k].fields().is_empty() && empty && !s.asks.seeds.contains("$item/field") {
+                if s.time.now - s.typed_at > HANDS_OFF {
+                    let _ = s.asks.seeds.insert("$item/field")
+                    all[k].draft.field = .Some(0)
+                    s.asks.drafts.insert(item, all[k].draft.clone())
+                } else { s.asks.eager = true }
+            }
+        }
+        if all != s.chats[i].asks {
+            for h in s.chats[i].asks { if h.who.is_empty() && !h.folds() && all.any({ n => n.item.id == h.item.id && n.folds() }) && s.chats[i].talk.find(h.item.id) is .Some(at) && followed(s.chats[i].talk, at) { let _ = s.chats[i].folds.apart.insert(h.item.id.clone()) } }
+            s.chats[i].asks = move all
+            s.list_due = true
+            s.chats[i].due = true
+        }
+    }
+    s.wipe_unseen(open)
+}
+
+priv fn State.wipe_unseen(mut s: State, open: Vec<str>) {
+    if s.asks.cells.is_empty() { return }
+    let seen: Set<str> = Set.new()
+    for id in open { if s.chat(id) is .Some(i) { for h in s.chats[i].asks { let _ = seen.insert(h.item.id.clone()) } } }
+    for item in s.asks.cells.keys() { if !seen.contains(item) { s.wipe_cells(item) } }
+}
+
+fn front.chat.Chat.asked(c: front.chat.Chat) -> Option<front.ask.Held> {
+    let i = c.asks.find_index({ h => h.active })?
+    .Some(c.asks[i].clone())
+}
+
+fn front.chat.Chat.veils(c: front.chat.Chat) -> bool { c.asks.any({ h => h.active && h.draft.field is .Some(_) }) }
+
+fn front.chat.Chat.invites(c: front.chat.Chat) -> str {
+    let i = c.asks.find_index({ h => h.active }) ?? return ""
+    if c.asks[i].takes_words() { c.asks[i].asks_for() } else { "" }
+}
+
+fn State.ask_card(s: State, i: u64, h: front.ask.Held) -> Option<front.ask.Card> {
+    let c = s.chats[i]
+    let k = c.flow.find(front.flow.need_key(h.item.id))?
+    let r = c.flow.rows[k]
+    if r.leaves() { return .None }
+    let top = r.y + front.flow.HEAD - c.scroll - c.shift
+    if top > c.view() - c.box_height() - 24.0 || top + r.h < 24.0 { return .None }
+    r.card.clone()
+}
+
+fn State.ask_out(mut s: State, item: str, tag: str, payload: str, repeat: bool) -> u64 {
+    s.tickets += 1
+    let ticket = front.ask.TICKET + s.tickets
+    s.asks.waits.insert(ticket, item.clone())
+    s.order(.Ask { ticket, tag: tag.clone(), payload: payload.clone(), repeat })
+    ticket
+}
+
+priv fn State.ask_went(mut s: State, item: str, id: str, told: Vec<(str, str)>) {
+    let at = s.time.ns
+    s.edit_ask(item) { mut d =>
+        d.sent = .Gone { id: id.clone(), at }
+        d.told = told.clone()
+        d.lit = .None
+        d.over = .None
+        d.field = .None
+    }
+}
+
+priv fn State.ask_writes(mut s: State, h: front.ask.Held, id: str, payload: str, told: Vec<(str, str)>) {
+    if s.bars(h.session) { return }
+    s.saves_words = true
+    if s.put(t3.say.DISPATCH, payload) { s.ask_went(h.item.id, id, told) } else { s.edit_ask(h.item.id) { mut d => d.sent = .Failed("This answer cannot be sent") } }
+}
+
+priv fn State.parks(mut s: State, item: str, d: front.ask.Draft) {
+    let .Some(i) = s.chats.find_index({ c => c.answers == item }) else { return }
+    s.chats[i].answers = ""
+    let _ = s.chats[i].pen.take()
+    let chips = std.mem.take(mut s.chats[i].box.chips)
+    let key = front.ask.parked(item, d.slot(d.step))
+    if chips.is_empty() { let _ = s.asks.chips.remove(key) } else { s.asks.chips.insert(key, move chips) }
+}
+
+priv fn State.unparks(mut s: State, i: u64, item: str, d: front.ask.Draft, k: u64) { if s.asks.chips.remove(front.ask.parked(item, d.slot(k))) is .Some(chips) { s.chats[i].box.chips = move chips } }
+
+fn State.asks_packing(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    s.asks.drafts.for_each { item, d => if !d.waits.is_empty() { out.push(item.clone()) } }
+    out
+}
+
+fn State.asks_ready(mut s: State) -> bool {
+    let out = false
+    for item in s.asks_packing() {
+        let .Some(d) = s.asks.drafts.get_cloned(item) else { continue }
+        let held = if s.chat(d.waits) is .Some(i) && s.chats[i].asks.find_index({ h => h.item.id == item }) is .Some(k) { Option<(u64, u64)>.Some((i, k)) } else { Option<(u64, u64)>.None }
+        if held is .Some((i, k)) && s.chats[i].asks[k].phase is .Open && d.sent is .No | .Failed(_) { s.ask_answers(i, s.chats[i].asks[k].clone()) } else { s.edit_ask(item) { mut d => d.waits = "" } }
+        let after = if s.asks.drafts.get_view(item) is .Some(n) { n.waits.clone() } else { "" }
+        out = out || after != d.waits
+    }
+    out
+}
+
+fn State.answer_files(s: State, item: str, d: front.ask.Draft, k: u64) -> Vec<front.box.Chip> {
+    if k == d.step && s.chats.find({ c => c.answers == item }) is .Some(c) { return c.box.chips.clone() }
+    s.asks.chips.get_cloned(front.ask.parked(item, d.slot(k))) ?? []
+}
+
+priv fn State.ask_step(mut s: State, i: u64, h: front.ask.Held, to: u64) {
+    let item = h.item.id.clone()
+    let from = h.draft.step
+    if from == to || to > h.draft.lines.len() { return }
+    let mine = s.chats[i].answers == item
+    let free = mine || s.chats[i].pen.is_empty() && s.chats[i].box.chips.is_empty() && !s.chats.any({ c => c.answers == item })
+    if mine { s.parks(item, h.draft) }
+    if free && to < h.draft.lines.len() {
+        s.chats[i].answers = item.clone()
+        if !h.draft.lines[to].words.is_empty() { s.chats[i].pen.set(h.draft.lines[to].words) }
+        s.unparks(i, item, h.draft, to)
+    }
+    s.edit_ask(item) { mut d =>
+        d.step = to
+        d.lit = .None
+        d.over = .None
+    }
+}
+
+priv fn State.ask_answers(mut s: State, i: u64, h: front.ask.Held) {
+    let all = h.questions()
+    if h.missing() is .Some(k) { return s.ask_step(i, h, k) }
+    let item = h.item.id.clone()
+    let waits = ""
+    for k in 0..all.len() {
+        let chips = s.answer_files(item, h.draft, k)
+        if chips.any({ c => c.stage is .Lost(_) }) {
+            s.edit_ask(item) { mut d => d.waits = "" }
+            return s.ask_step(i, h, k)
+        }
+        if chips.any({ c => !(c.stage is .Ready) }) { waits = s.chats[i].id.clone() }
+    }
+    if h.draft.waits != waits { s.edit_ask(item) { mut d => d.waits = waits.clone() } }
+    if !waits.is_empty() { return }
+    let told: Vec<t3.say.Told> = []
+    for k in 0..all.len() {
+        let chips = s.answer_files(item, h.draft, k)
+        let said = all[k].said(h.draft.lines[k])
+        let own = !h.draft.lines[k].words.trim().is_empty() || h.draft.lines[k].picks.is_empty()
+        let kept: Vec<t3.say.Kept> = if own { [c.kept.clone() for c in chips if c.stage is .Ready] } else { [] }
+        told.push(t3.say.Told { id: all[k].id.clone(), said: with_marks(said, kept), kept })
+    }
+    let name = s.name()
+    let words = front.ask.told(all, h.draft.lines)
+    s.ask_writes(h, name, t3.say.answers(name, h.session, h.ask().request, told), words)
+    s.parks(item, h.draft)
+}
+
+priv fn State.ask_decides(mut s: State, i: u64, h: front.ask.Held, to: t3.ask.Decision, why: str) {
+    if h.item.id.starts_with("app:") && s.app_decides(h.item.id, to is .Accept) { return }
+    let name = s.name()
+    let hears = h.hears()
+    let what = front.ask.ending(h.item, .None)
+    let told: Vec<(str, str)> = [(if what.is_empty() { "" } else { what[0].0.clone() }, front.ask.decided(to, why))]
+    s.ask_writes(h, name, t3.say.decide(name, h.session, h.ask().request, to, if hears { why.clone() } else { "" }), told)
+    let chips = if s.chats[i].answers == h.item.id && to is .Decline { std.mem.take(mut s.chats[i].box.chips) } else { [] }
+    let text = if hears { "" } else { why.trim() }
+    if !text.is_empty() || !chips.is_empty() { s.post(front.parcel.Parcel { id: s.name(), command: s.name(), chat: h.session.clone(), text, chips: move chips, steers: true }) }
+}
+
+priv fn State.ask_refuses(mut s: State, h: front.ask.Held) {
+    let item = h.item.id.clone()
+    let a = h.ask()
+    let what = front.ask.ending(h.item, h.request)
+    let name = if what.is_empty() { "" } else { what[0].0.clone() }
+    let (tag, payload, said): (str, str, str) = match a.what {
+        .Questions(_) => {
+            let id = s.name()
+            return s.ask_writes(h, id, t3.say.dismiss(id, h.session, a.request), [(name, "Not answered")])
+        }
+        .Allow(_) => return
+        .Secret(_) => (t3.say.SECRET, t3.say.refuse(h.session, item), "Refused")
+        .Link(_) => (t3.say.LINK, t3.say.refuse(h.session, item), "Refused")
+        .Move(_) => (t3.say.STAY, t3.say.stay(h.session, item), "Stays here")
+        .Plan(_) => return
+        .Report(_) => (t3.say.REPORT, t3.say.report(h.session, item, false, false), "Not sent")
+    }
+    s.wipe_cells(item)
+    let ticket = s.ask_out(item, tag, payload, false)
+    s.ask_went(item, "$ticket", [(name, said)])
+}
+
+priv fn State.wipe_cells(mut s: State, item: str) {
+    if s.asks.cells.remove(item) is .Some(cells) { for c in mut cells { c.wipe() } }
+    s.asks.due = true
+}
+
+priv fn State.can_answer(s: State, h: front.ask.Held) -> bool {
+    s.asks.drafts.get_view(h.item.id) is .Some(d) && d.step == h.draft.step && !(d.sent is .Gone { .. } | .Stuck(_))
+}
+
+priv fn State.ask_goes(mut s: State, i: u64, h: front.ask.Held) {
+    if !s.can_answer(h) { return }
+    let item = h.item.id.clone()
+    let a = h.ask()
+    match a.what {
+        .Questions(all) => {
+            let step = h.draft.step
+            if s.chats[i].answers == item && s.chats[i].box.lost() { return }
+            if step < all.len() && all[step].said(h.line()) is .Missing { return }
+            if all.len() == 1 || step >= all.len() { return s.ask_answers(i, h) }
+            s.ask_step(i, h, step + 1)
+        }
+        .Allow(_) => {
+            let why = h.line().words
+            if s.chats[i].answers == item && s.chats[i].box.lost() || why.trim().is_empty() && !(s.chats[i].answers == item && !s.chats[i].box.chips.is_empty()) { return }
+            s.ask_decides(i, h, .Decline, why)
+            s.parks(item, h.draft)
+        }
+        .Secret(c) => {
+            if !h.filled() { return }
+            let cells = s.asks.cells.remove(item) ?? return
+            let values: Vec<(str, line.secret.Secret)> = []
+            for k in 0..std.num.min(cells.len(), c.fields.len()) {
+                values.push((c.fields[k].name.clone(), line.secret.Secret.new(cells[k].shown().trim())))
+                cells[k].wipe()
+            }
+            s.tickets += 1
+            let ticket = front.ask.TICKET + s.tickets
+            s.asks.waits.insert(ticket, item.clone())
+            s.order(.Tell { ticket, session: h.session.clone(), item: item.clone(), values: move values })
+            s.ask_went(item, "$ticket", [(c.label.clone(), "Saved, hidden here")])
+        }
+        .Link(l) => {
+            if h.linked() is .Some(p) {
+                let ticket = s.ask_out(item, t3.say.LINK, t3.say.use_link(h.session, item, p.id), false)
+                return s.ask_went(item, "$ticket", [(front.word.first_line(a.words()), "Linked to ${p.label}")])
+            }
+            if !h.filled() { return }
+            let cells = s.asks.cells.remove(item) ?? return
+            let own = l.url.is_empty()
+            let url = if own { cells[0].shown().trim() } else { l.url.clone() }
+            let last = cells.len() - 1
+            let payload = t3.say.make_link(h.session, item, l.machine, url, if h.draft.access.is_empty() { l.access.clone() } else { h.draft.access.clone() }, cells[last].shown().trim())
+            for c in mut cells { c.wipe() }
+            let ticket = s.ask_out(item, t3.say.LINK, payload, false)
+            std.text.zeroize(mut payload)
+            s.ask_went(item, "$ticket", [(front.word.first_line(a.words()), "Linking")])
+        }
+        .Move(_) => {
+            let .Some(k) = h.draft.place else { return }
+            if k >= h.draft.places.len() { return }
+            let p = h.draft.places[k].clone()
+            if !p.why.is_empty() || !p.projects.is_empty() && h.draft.access.is_empty() { return }
+            let ticket = s.ask_out(item, t3.say.MOVE, t3.say.move_to(h.session, item, p.id, h.draft.access), false)
+            s.ask_went(item, "$ticket", [(a.words(), "Moves to ${p.label}")])
+        }
+        .Plan(id) => s.accepts_plan(h, id)
+        .Report(_) => {
+            let ticket = s.ask_out(item, t3.say.REPORT, t3.say.report(h.session, item, true, h.draft.talk), false)
+            s.ask_went(item, "$ticket", [(front.word.first_line(a.words()), "Sent to T3 Code")])
+        }
+    }
+}
+
+fn State.ask_wrote(mut s: State, i: u64, h: front.ask.Held, text: str) {
+    if !s.may_answer(h) { return }
+    let said = text.trim()
+    if !s.can_answer(h) || said.is_empty() || !h.questions().is_empty() && h.draft.step >= h.draft.lines.len() { return }
+    if h.questions().is_empty() { return s.ask_decides(i, h, .Decline, said) }
+    let next = h.clone()
+    next.draft.lines[next.draft.step].words = said.clone()
+    s.edit_ask(h.item.id) { mut d => d.lines[d.step].words = said.clone() }
+    s.ask_goes(i, next)
+}
+
+priv fn State.ask_picks(mut s: State, i: u64, h: front.ask.Held, k: u64) {
+    let item = h.item.id.clone()
+    if h.wants_places() {
+        return s.edit_ask(item) { mut d =>
+            d.place = .Some(k)
+            d.field = .None
+            d.access = ""
+        }
+    }
+    let all = h.questions()
+    let step = h.draft.step
+    if step >= all.len() || k >= all[step].choices.len() { return }
+    if s.chats[i].answers == item { s.chats[i].answers = "" }
+    let next = h.clone()
+    all[step].toggles(mut next.draft.lines[step], all[step].choices[k].value)
+    next.draft.lines[step].files = 0
+    let line = next.draft.lines[step].clone()
+    s.edit_ask(item) { mut d => d.lines[step] = line.clone() }
+    if !all[step].many { s.ask_goes(i, next) }
+}
+
+fn State.on_ask(mut s: State, chat: str, item: str, press: front.ask.Press, by_mouse: bool = true) {
+    let .Some(i) = s.chat(chat) else { return }
+    let .Some(k) = s.chats[i].asks.find_index({ h => h.item.id == item }) else { return }
+    let h = s.chats[i].asks[k].clone()
+    if press is .Session(id) { return s.enter(id) }
+    if press is .Own | .Field(_) && !s.holds(chat) { return s.enter(chat) }
+    if h.folds() || !s.can_answer(h) || by_mouse && s.time.ns < h.draft.born + MOUSE_CALM && !(press is .Over(_)) { return }
+    if !(press is .Over(_) | .More | .Visit(_) | .Stop) && !s.may_answer(h) { return }
+    if s.asks.drafts.get_cloned(item) is .Some(d) { h.draft = move d }
+    if press is .Own && front.plan.asks(h) { return s.to_write() }
+    match press {
+        .Session(_) => {}
+        .Again => s.ask_again(item)
+        .Over(at) => { if h.draft.over != at { s.edit_ask(item) { mut d => d.over = at } } }
+        .Choose(n) => s.ask_picks(i, h, n)
+        .Own => {
+            if !s.chats[i].pen.is_empty() && s.chats[i].answers == item { return s.ask_goes(i, h) }
+            if h.active && !s.chats[i].pen.is_empty() { s.chats[i].answers = item.clone() }
+            s.edit_ask(item) { mut d => d.lit = .None }
+        }
+        .Step(n) => s.ask_step(i, h, n)
+        .Go => s.ask_goes(i, h)
+        .Grant(d) => s.ask_decides(i, h, d, "")
+        .Refuse => s.ask_refuses(h)
+        .Field(n) => s.edit_ask(item) { mut d => d.field = .Some(n) }
+        .Visit(url) => s.errands.push(.Browse(url.clone()))
+        .More => s.edit_ask(item) { mut d => d.more = !d.more }
+        .Talk => s.edit_ask(item) { mut d => d.talk = !d.talk }
+        .Access(to) => s.edit_ask(item) { mut d => d.access = to.clone() }
+        .Stop => {
+            let name = s.name()
+            let _ = s.put(t3.say.DISPATCH, t3.say.stop(name, h.session))
+        }
+    }
+    s.asks.due = true
+}
+
+fn State.ask_again(mut s: State, item: str) {
+    let .Some(d) = s.asks.drafts.get_cloned(item) else { return }
+    let .Stuck(id) = d.sent else { return }
+    let at = s.time.ns
+    s.order(.Confirm(id.clone()))
+    s.edit_ask(item) { mut d => d.sent = .Gone { id: id.clone(), at } }
+}
+
+fn State.ask_send(mut s: State, chat: str) -> bool {
+    let .Some(i) = s.chat(chat) else { return false }
+    let .Some(h) = s.chats[i].asked() else { return false }
+    if s.chats[i].answers != h.item.id || s.chats[i].pen.text().trim().is_empty() && s.chats[i].box.chips.is_empty() { return false }
+    if !s.may_answer(h) { return true }
+    s.save_answer(i)
+    if s.asks.drafts.get_cloned(h.item.id) is .Some(d) { h.draft = move d }
+    s.ask_goes(i, h)
+    s.asks.due = true
+    true
+}
+
+priv fn State.field_key(mut s: State, i: u64, h: front.ask.Held, n: u64, key: ui.KeyIn, m: ui.Mods) -> bool {
+    if !s.may_answer(h) { return true }
+    let item = h.item.id.clone()
+    let count = h.fields().len()
+    if n >= count { return false }
+    let last = count - 1
+    let to: Option<u64> = .Some(n)
+    match key {
+        .Char { ch } if m.cmd => {
+            if ch == 'v' { s.errands.push(.Paste("$IN_FIELD$n $item")) }
+            return ch == 'v' || ch == 'a' || ch == 'c' || ch == 'x' || ch == 'z'
+        }
+        .Backspace => {
+            let cells = s.asks.cells.remove(item) ?? []
+            if n < cells.len() { if m.cmd { cells[n].wipe() } else { cells[n].rub() } }
+            s.asks.cells.insert(item, move cells)
+            s.asks.due = true
+            return true
+        }
+        .Space => return s.ask_veils(i, " ")
+        .Enter => {
+            if h.filled() { s.ask_goes(i, h) } else if n < last { to = .Some(n + 1) }
+        }
+        .Tab | .Down => to = .Some(if n < last { n + 1 } else { 0 })
+        .Up => to = .Some(if n > 0 { n - 1 } else { last })
+        .Escape => to = .None
+        _ => return !m.cmd && !m.opt
+    }
+    s.edit_ask(item) { mut d => d.field = if d.sent is .Gone { .. } { .None } else { to } }
+    true
+}
+
+priv fn State.ask_veils(mut s: State, i: u64, text: str) -> bool {
+    let .Some(h) = s.chats[i].asked() else { return false }
+    let .Some(n) = h.draft.field else { return false }
+    if !s.may_answer(h) { return true }
+    let cells = s.asks.cells.remove(h.item.id) ?? return false
+    if n < cells.len() { cells[n].put(text) }
+    s.asks.cells.insert(h.item.id.clone(), move cells)
+    s.asks.due = true
+    true
+}
+
+const IN_FIELD: str = "field:"
+
+priv fn State.pasted_cell(mut s: State, place: str, text: str) {
+    let cut = place.find(" ") ?? return
+    let item = place[cut + 1..].clone()
+    let n = std.num.parse_u64(place[..cut]) ?? return
+    if !(s.asks.drafts.get_view(item) is .Some(d) && d.field == .Some(n)) { return }
+    let cells = s.asks.cells.remove(item) ?? return
+    if n < cells.len() { cells[n].put(text.trim()) }
+    s.asks.cells.insert(item, move cells)
+    s.asks.due = true
+}
+
+fn State.ask_key(mut s: State, chat: str, key: ui.KeyIn, m: ui.Mods) -> bool {
+    let .Some(i) = s.chat(chat) else { return false }
+    let .Some(h) = s.chats[i].asked() else { return false }
+    if h.draft.field is .Some(n) && s.field_key(i, h, n, key, m) { return true }
+    if m.cmd || m.opt || m.shift { return false }
+    if !s.chats[i].pen.is_empty() || !s.chats[i].box.chips.is_empty() { return false }
+    let card = s.ask_card(i, h)
+    let item = h.item.id.clone()
+    let step = h.draft.step
+    let steps = h.questions().len() > 1
+    match key {
+        .Enter => {
+            let .Some(c) = card else {
+                s.chats[i].follow = true
+                return true
+            }
+            if s.time.ns < h.draft.born + front.ask.CALM { return true }
+            if c.enters() is .Some(p) { s.on_ask(chat, item, p, false) }
+        }
+        .Up | .Down | .Tab => {
+            let .Some(c) = card else {
+                s.chats[i].follow = true
+                return true
+            }
+            let to = c.walks(h.draft.lit, key is .Up)
+            s.edit_ask(item) { mut d => d.lit = to.clone() }
+        }
+        .Left if steps && step > 0 => s.ask_step(i, h, step - 1)
+        .Backspace if steps && step > 0 => s.ask_step(i, h, step - 1)
+        .Right if steps => { if step < h.draft.lines.len() && !(h.questions()[step].said(h.line()) is .Missing) { s.ask_step(i, h, step + 1) } }
+        .Left | .Right => { if card is .Some(c) {
+            let to = c.walks(h.draft.lit, key is .Left)
+            s.edit_ask(item) { mut d => d.lit = to.clone() }
+        } }
+        .Space => {
+            let .Some(p) = h.draft.lit else { return false }
+            if !(p is .Choose(_)) { return false }
+            s.on_ask(chat, item, p, false)
+        }
+        .Escape => {
+            if h.draft.lit is .None { return false }
+            s.edit_ask(item) { mut d => d.lit = .None }
+        }
+        _ => return false
+    }
+    true
+}
+
+fn State.ask_text(mut s: State, chat: str, text: str) -> bool {
+    let .Some(i) = s.chat(chat) else { return false }
+    let .Some(h) = s.chats[i].asked() else { return false }
+    if h.draft.field is .Some(_) { return s.ask_veils(i, text) }
+    if text.len() != 1 || text.byte(0) < '1' || text.byte(0) > '9' || !s.chats[i].pen.is_empty() || !s.chats[i].box.chips.is_empty() { return false }
+    let .Some(c) = s.ask_card(i, h) else { return false }
+    let .Some(p) = c.counted((text.byte(0) - '0').to_u64()) else { return false }
+    if s.time.ns < h.draft.born + front.ask.CALM { return true }
+    if p is .Grant(_) { s.edit_ask(h.item.id) { mut d => d.lit = .Some(p.clone()) } } else { s.on_ask(chat, h.item.id, p, false) }
+    true
+}
+
+pub fn State.pasted(mut s: State, chat: str, text: str) needs { front.ink.Letters, front.look.Skin } {
+    if chat == WORDS {
+        let _ = s.pen_types(text)
+        return
+    }
+    if chat == "vim" {
+        if text != s.vim.clip { s.vim.foreign = text.clone() }
+        return s.vim_clip(text)
+    }
+    if chat.starts_with("app:") { return s.app_pasted(chat[4..].clone(), text) }
+    if chat.starts_with(IN_FIELD) { return s.pasted_cell(chat[IN_FIELD.len()..].clone(), text) }
+    if chat == "pick" { return s.pick_types(text) }
+    if chat == "colon" {
+        if s.colon is .Some(_) { s.colon_key(front.modes.Tap { text: one_line(text) }) }
+        return
+    }
+    if chat == "menu" {
+        if s.joins_here() && !s.may("blud.join") { return }
+        let .Some(m) = std.mem.take(mut s.menu) else { return }
+        let did = m.type_in(text.replace("\n", " ").trim())
+        s.menu = .Some(move m)
+        return s.did_menu(did)
+    }
+    if chat == "git:" { return s.pasted_slip(text) }
+    if chat.starts_with("web:") { return s.pasted_mirror(chat[4..].clone(), text) }
+    if chat.starts_with("term:") { return s.pasted_term(chat[5..].clone(), text) }
+    if chat == "hunt" { return s.hunt_pasted(text) }
+    if chat.starts_with("hub:") { return s.pasted_line(chat[4..].clone(), text) }
+    let .Some(i) = s.chat(chat) else { return }
+    if !s.pastes_long(i, text) { s.chats[i].pen.put(text.replace("\r\n", "\n")) }
+    s.save_answer(i)
+    s.asks.due = true
+}
+
+fn State.ask_blurs(mut s: State, chat: str) {
+    let .Some(i) = s.chat(chat) else { return }
+    if s.chats[i].asked() is .Some(h) && h.draft.field is .Some(_) { s.edit_ask(h.item.id) { mut d => d.field = .None } }
+}
+
+fn State.told_ask(mut s: State, move word: Heard) {
+    let (ticket, value, fault): (u64, str, front.ask.Sent) = match word {
+        .Took(t, v) => (t, v.clone(), .No)
+        .Refused(t, why) => (t, "", .Failed(why.clone()))
+        .Lost(t) => (t, "", .Unsure)
+        .Open(t) => (t, "", .Failed("This connection is not private, so nothing was sent"))
+    }
+    let .Some(item) = s.asks.waits.remove(ticket) else { return }
+    let took = word is .Took(_, _)
+    s.edit_ask(item) { mut d =>
+        if d.sent is .Gone { id, .. } && id == "$ticket" {
+            if !took { d.sent = fault.clone() }
+            return
+        }
+        d.asked = true
+        if !took { return }
+        d.places = if value.contains("\"links\"") { t3.say.read_links(value) } else { t3.say.read_places(value) }
+    }
+    if took { s.ask_suggests(item) }
+}
+
+priv fn State.ask_suggests(mut s: State, item: str) {
+    let machine = ""
+    for c in s.chats { if c.talk.find(item) is .Some(k) && c.talk.items[k].kind is .Needs(a) { if a.what is .Move(m) { machine = m.machine.clone() } } }
+    if machine.is_empty() { return }
+    s.edit_ask(item) { mut d => if d.place is .None { d.place = d.places.find_index({ p => p.id == machine && p.why.is_empty() }) } }
+}
+
+fn State.ask_carried(mut s: State, id: str, why: str, held: bool) {
+    let at = s.time.ns
+    if s.asks.owed.get_cloned(id) is .Some(was) { s.asks.owed.insert(id.clone(), was.after(id, why, held, at)) }
+    let mine: Option<str> = .None
+    s.asks.drafts.for_each { item, d => if d.sent is .Gone { id: x, .. } && x == id || d.sent is .Stuck(y) && y == id { mine = .Some(item.clone()) } }
+    let .Some(item) = mine else { return }
+    s.edit_ask(item) { mut d => d.sent = d.sent.after(id, why, held, at) }
+}
+
+fn State.asks_wait(s: State) -> bool {
+    let some = false
+    s.asks.drafts.for_each { _, d => if d.sent is .Gone { .. } { some = true } }
+    some
+}

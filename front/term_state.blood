@@ -1,0 +1,709 @@
+namespace front
+
+const WARM_SCREENS: u64 = 6
+const SETTLES_IN: u64 = 80_000_000
+const RINGS: u64 = 220_000_000
+
+@derive(Copy, Eq)
+enum Listing { Asked, Told }
+
+pub struct Terms {
+    pub all: Map<str, t3.term.Term> = Map.new()
+    pub screens: Vec<front.term.Screen> = []
+    pub asked: Map<u64, front.term.Errand> = Map.new()
+    lists: Map<str, Listing> = Map.new()
+    pub holds: u64 = front.term.FIRST
+    pub cell: Option<(f32, front.term.Cell)> = .None
+    pub theme: Option<ui.terminal.Theme> = .None
+}
+
+fn term_id(leaf: u64) -> ui.Id { pane_id(leaf).child("body").child("term").child("hold") }
+
+fn term_seek_id(leaf: u64) -> ui.Id { term_id(leaf).child("seek").child("box").child("field") }
+
+priv fn term_key(session: str, id: str) -> str { "$session $id" }
+
+fn termed(note: line.Note) -> Option<Word> {
+    match note {
+        .Held { id, items, .. } if id == front.term.NEWS => .Some(.Term(.News(t3.term.news(items))))
+        .Held { id, fresh, items } if id >= front.term.FIRST && id < front.git.HOLD => .Some(.Term(.Said { hold: id, fresh, said: t3.term.said(items) }))
+        .Over { id, exit } if id == front.term.NEWS || id >= front.term.FIRST && id < front.git.HOLD => .Some(.Term(.Over { hold: id, why: term_why(exit), gone: term_gone(exit) }))
+        .Answer { ticket, .. } if ticket >= front.term.TICKET && ticket < front.term.LAST => .Some(.Term(.Told { ticket, why: .None, sure: true }))
+        .Refusal { ticket, exit } if ticket >= front.term.TICKET && ticket < front.term.LAST => .Some(.Term(.Told { ticket, why: .Some(term_why(exit)), sure: true }))
+        .Unanswered(ticket) if ticket >= front.term.TICKET && ticket < front.term.LAST => .Some(.Term(.Told { ticket, why: .Some("T3 Code did not answer"), sure: false }))
+        _ => .None
+    }
+}
+
+priv fn term_gone(exit: str) -> bool { line.talk.read_fault(std.json.Cursor.new(exit)).tag is "TerminalSessionLookupError" | "TerminalNotRunningError" }
+
+priv fn term_why(exit: str) -> str {
+    let f = line.talk.read_fault(std.json.Cursor.new(exit))
+    match f.tag {
+        "TerminalSessionLookupError" | "TerminalNotRunningError" => "It is not running any more"
+        "TerminalCwdNotFoundError" => "Its folder is not there any more"
+        "EnvironmentAuthorizationError" => "This device may not use terminals"
+        _ => if f.why.is_empty() { "T3 Code refused" } else { f.why }
+    }
+}
+
+fn State.screen_at(s: State, session: str, id: str) -> Option<u64> { s.terms.screens.find_index({ x => x.session == session && x.id == id }) }
+
+fn State.screen_on(s: State, leaf: u64) -> Option<u64> {
+    let .Some(n) = s.room else { return .None }
+    let .Some(l) = front.room.find(n, leaf) else { return .None }
+    if l.tab() is .Term { session, id } { s.screen_at(session, id) } else { .None }
+}
+
+fn State.terms_in(s: State, session: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    s.terms.all.for_each { _, t => if t.session == session { ids.push(t.id.clone()) } }
+    if s.room is .Some(n) { for l in front.room.leaves(n) { for t in l.tabs { if t is .Term { session: of, id } && of == session && !ids.contains(id) { ids.push(id.clone()) } } } }
+    ids.sort_by_key({ id => (t3.term.number(id) ?? 100_000, id.clone()) })
+    ids
+}
+
+fn State.term_name(s: State, session: str, id: str) -> str {
+    if s.terms.all.get_view(term_key(session, id)) is .Some(t) && t.busy && !t.label.is_empty() { return t.label.clone() }
+    if t3.term.script(id) is .Some((_, script)) {
+        if s.sessions.get_view(session) is .Some(one) && s.projects.get_view(one.project) is .Some(p) { for c in p.scripts { if c.id == script { return c.name.clone() } } }
+        return script
+    }
+    if t3.term.number(id) is .Some(n) { "Terminal $n" } else { id.clone() }
+}
+
+fn State.term_busy(s: State, session: str, id: str) -> bool { s.terms.all.get_view(term_key(session, id)) is .Some(t) && t.busy }
+
+fn State.terms_busy(s: State, session: str) -> u64 {
+    let n: u64 = 0
+    s.terms.all.for_each { _, t => if t.session == session && t.busy { n += 1 } }
+    n
+}
+
+priv fn State.term_place(s: State, session: str) -> Option<t3.term.Place> {
+    let one = s.sessions.get_view(session)?
+    let root = if s.projects.get_view(one.project) is .Some(p) { p.folder.clone() } else { one.folder.clone() }
+    if root.is_empty() { .None } else { .Some(t3.term.Place { folder: root.clone(), apart: one.folder.clone(), root }) }
+}
+
+priv fn State.term_asks(mut s: State, e: front.term.Errand, tag: str, payload: str) {
+    let ticket = s.show_ticket(front.term.TICKET)
+    s.terms.asked.insert(ticket, e.clone())
+    s.order(.Ask { ticket, tag: tag.clone(), payload: payload.clone(), repeat: false })
+}
+
+fn State.open_term(mut s: State, session: str, id: str) { if s.may(t3.term.OPEN) { s.aside(.Term { session: session.clone(), id: id.clone() }) } }
+
+fn State.new_term(mut s: State, session: str, command: str = "", stops: bool = false, waits: bool = false) needs { front.look.Skin } {
+    if s.term_place(session) is .None || !s.may(t3.term.OPEN) { return }
+    let name = s.name()
+    let id = t3.term.fresh(s.terms_in(session)[..], std.hash.fnv1a(name), std.hash.fnv1a("term $name"))
+    let x = front.term.Screen.of(session, id, front.term.Cell { pt: 13.0, w: 8.0, h: 18.0 }, t3.term.Grid { cols: 80, rows: 24 }, s.scale)
+    x.born = true
+    x.stops = stops
+    x.waits = waits
+    if !command.is_empty() { x.types.push(t3.term.runs(command)) }
+    s.terms.screens.push(move x)
+    s.open_term(session, id)
+}
+
+fn State.run_command(mut s: State, session: str, command: str) needs { front.look.Skin } {
+    for id in s.terms_in(session) {
+        if t3.term.number(id) is .None || s.term_busy(session, id) { continue }
+        if s.screen_at(session, id) is .Some(i) && s.terms.screens[i].stage is .Live && !s.terms.screens[i].pane.term.is_alt_screen() {
+            s.open_term(session, id)
+            return s.term_writes(i, t3.term.runs(command), .Typed)
+        }
+    }
+    s.new_term(session, command)
+}
+
+fn State.run_script(mut s: State, session: str, script: str) needs { front.look.Skin } {
+    let .Some(one) = s.sessions.get_view(session) else { return }
+    let command = ""
+    let stops = false
+    if s.projects.get_view(one.project) is .Some(p) { for c in p.scripts { if c.id == script {
+        command = c.command.clone()
+        stops = c.stops == .Some(true)
+    } } }
+    if command.is_empty() { return }
+    if stops { s.new_term(session, command, true) } else { s.run_command(session, command) }
+}
+
+fn State.term_items(s: State, session: str) -> Vec<front.menu.Item> {
+    let out: Vec<front.menu.Item> = []
+    for id in s.terms_in(session) {
+        let busy = s.term_busy(session, id)
+        out.push(front.menu.Item { id: "at $id", text: s.term_name(session, id), hint: if busy { "Running" } else { "" }, mark: .Sign(.Terminal) })
+    }
+    out.push(front.menu.Item { id: "new ", text: "New terminal", mark: .Sign(.Plus), rule: !out.is_empty() })
+    if s.sessions.get_view(session) is .Some(one) && s.projects.get_view(one.project) is .Some(p) { for c in p.scripts { out.push(front.menu.Item { id: "run ${c.id}", text: c.name.clone(), hint: if c.command.len() > 30 { "${c.command[..c.command.floor_char_boundary(28)].trim()}…" } else { c.command.clone() }, part: "Commands", mark: .Sign(.ChevronRight) }) } }
+    out.append_move(s.server_items(session))
+    out
+}
+
+fn State.turn_term_of(mut s: State, session: str) needs { front.look.Skin } {
+    if s.here() != session { s.leave_term(session) }
+    s.turn_term()
+}
+
+fn State.turn_term(mut s: State) needs { front.look.Skin } {
+    if s.screen_on(s.focus) is .Some(i) { return s.leave_term(s.terms.screens[i].session.clone()) }
+    let session = s.here()
+    if session.is_empty() || !s.sessions.contains(session) { return }
+    let all = s.terms_in(session)
+    if s.room is .Some(n) {
+        let best: Option<(u64, front.room.Tab)> = .None
+        for l in front.room.leaves(n) { for t in l.tabs { if t is .Term { session: of, id } && of == session {
+            let used = if s.screen_at(session, id) is .Some(i) { s.terms.screens[i].used + 1 } else { 1 }
+            if best is .None || best is .Some(b) && used > b.0 { best = .Some((used, t.clone())) }
+        } } }
+        if best is .Some(b) { return s.aside(b.1) }
+    }
+    for id in all { if t3.term.number(id) is .Some(_) { return s.open_term(session, id) } }
+    if !all.is_empty() { return s.open_term(session, all[0]) }
+    let host = s.host_of(session)
+    s.new_term(session, "", false, s.status_at(host) is .Live && !(s.terms.lists.get_cloned(host) is .Some(.Told)))
+}
+
+priv fn State.grant_terms(mut s: State, host: str) {
+    for (session, id) in [(x.session.clone(), x.id.clone()) for x in s.terms.screens if x.waits && s.host_of(x.session) == host] {
+        let .Some(i) = s.screen_at(session, id) else { continue }
+        s.terms.screens[i].waits = false
+        let there = [t.clone() for t in s.terms_in(session) if t != id]
+        if there.is_empty() { continue }
+        let own = front.room.Tab.Term { session: session.clone(), id: id.clone() }
+        if s.room is .Some(n) && front.room.holding(n, own) is .Some(l) { s.set_room(.Some(front.room.edit(n, l.id) { mut l => for k in 0..l.tabs.len() { if l.tabs[k] == own { l.tabs[k] = .Term { session: session.clone(), id: there[0].clone() } } } }), s.focus) }
+        s.shut_term(session, id)
+    }
+}
+
+priv fn State.terms_at(s: State, host: str) -> Vec<str> { [k.clone() for k in s.terms.all.keys() if s.terms.all.get_view(k) is .Some(t) && front.far.host(t.folder) == host] }
+
+fn State.part_terms(mut s: State, host: str) {
+    for k in s.terms_at(host) { let _ = s.terms.all.remove(k) }
+    let _ = s.terms.lists.remove(host)
+}
+
+fn State.leave_term(mut s: State, session: str) {
+    s.keys = .Room
+    if s.room is .Some(n) && front.room.holding(n, .Talk(session.clone())) is .Some(l) { return s.show(l.id, .Talk(session.clone())) }
+    if s.sessions.contains(session) { s.open(session) }
+}
+
+fn State.term_gives(mut s: State, i: u64, move all: Vec<front.term.Gives>) {
+    for g in move all { match move g {
+        .Write { text, way } => s.term_writes(i, text, way)
+        .Copy(text) => { if !text.is_empty() { s.errands.push(.Copy(text)) } }
+        .Paste => s.errands.push(.Paste("term:${s.terms.screens[i].hold}"))
+        .Open(to) => s.term_link(i, to)
+    } }
+}
+
+priv fn State.term_writes(mut s: State, i: u64, text: str, way: t3.term.Way) {
+    let (session, id) = (s.terms.screens[i].session.clone(), s.terms.screens[i].id.clone())
+    if !s.may(t3.term.WRITE) { return }
+    let e: front.term.Errand = if way is .Answer { .Rest } else { .Typed { session: session.clone(), id: id.clone() } }
+    for payload in t3.term.write(session, id, text, way) { s.term_asks(e, t3.term.WRITE, payload) }
+}
+
+priv fn State.term_link(mut s: State, i: u64, to: ui.terminal.LinkTarget) {
+    match to {
+        .Url(url) => if url.starts_with("file://") { let _ = s.follow_thing(s.terms.screens[i].session.clone(), url) } else { s.errands.push(.Browse(url.clone())) }
+        .File { path, line, .. } => {
+            let session = s.terms.screens[i].session.clone()
+            let at = s.terms.screens[i].pane.published_cwd()
+            let folder = if at.starts_with("/") { at } else { s.folder(session) }
+            s.open_thing(session, .Path(t3.show.whole(folder, path)), line ?? 0)
+        }
+    }
+}
+
+fn State.hear_term(mut s: State, move word: front.term.Heard) needs { front.look.Skin } {
+    let now = s.time.ns
+    match move word {
+        .News(all) => {
+            let host = s.far.from.clone()
+            for one in all { match one {
+                .All(terms) => {
+                    s.terms.lists.insert(host.clone(), .Told)
+                    for k in s.terms_at(host) { let _ = s.terms.all.remove(k) }
+                    for t in terms { s.keeps_term(host, t) }
+                }
+                .One(t) => s.keeps_term(host, t)
+                .Gone { session, id } => { let _ = s.terms.all.remove(term_key(session, id)) }
+            } }
+            s.grant_terms(host)
+            s.list_due = true
+            s.room_due = true
+        }
+        .Said { hold, fresh, said } => {
+            s.order(.Pulled(hold))
+            let .Some(i) = s.terms.screens.find_index({ x => x.hold == hold }) else { return }
+            let ran = s.terms.screens[i].stage is .Live
+            let short = said.any({ one => one is .Shot(x) && !x.more && x.history.len() + 8192 >= (if s.terms.screens[i].deep { t3.term.WHOLE } else { t3.term.KEEPS }) })
+            let (gives, fits) = s.terms.screens[i].hear(said, fresh, s.term_cell_now(), s.scale, now)
+            s.term_gives(i, move gives)
+            if !fits { return s.term_attach(i) }
+            if short && !s.terms.screens[i].deep {
+                s.order_near(s.terms.screens[i].session.clone(), .Release(s.terms.screens[i].hold))
+                s.terms.screens[i].deep = true
+                s.terms.screens[i].hold = 0
+                s.terms.screens[i].round = ""
+                return s.term_attach(i)
+            }
+            if short && s.terms.screens[i].stage is .Live && s.terms.screens[i].fits.rows > 4 {
+                let near = t3.term.Grid { cols: s.terms.screens[i].fits.cols, rows: s.terms.screens[i].fits.rows - 1 }
+                s.terms.screens[i].told = near
+                s.terms.screens[i].sized = now
+                s.term_asks(.Rest, t3.term.RESIZE, t3.term.resize(s.terms.screens[i].session, s.terms.screens[i].id, near))
+            }
+            if ran && s.terms.screens[i].stage is .Ended(_) { return s.term_ended(i) }
+            if !ran && s.terms.screens[i].stage is .Live { s.term_begins(i) }
+        }
+        .Over { hold, why, gone } => {
+            if hold == front.term.NEWS {
+                let host = s.far.from.clone()
+                s.terms.lists.insert(host.clone(), .Told)
+                s.stream_ends(hold)
+                return s.grant_terms(host)
+            }
+            let .Some(i) = s.terms.screens.find_index({ x => x.hold == hold }) else { return }
+            s.terms.screens[i].hold = 0
+            if s.terms.screens[i].stage is .Live | .Opens { s.terms.screens[i].stage = if gone { .Failed(why) } else { .Lost(why) } }
+        }
+        .Told { ticket, why, sure } => {
+            let .Some(e) = s.terms.asked.remove(ticket) else { return }
+            match e {
+                .Open { session, id } => {
+                    let .Some(i) = s.screen_at(session, id) else { return }
+                    s.terms.screens[i].born = false
+                    if why is .Some(words) { s.terms.screens[i].stage = if sure { .Failed(words) } else { .Lost(words) } } else if s.terms.screens[i].leaf == 0 { s.term_begins(i) } else { s.term_attach(i) }
+                }
+                .Typed { session, id } => {
+                    let (.Some(words), .Some(i)) = (why, s.screen_at(session, id)) else { return }
+                    if s.terms.screens[i].stage is .Live | .Opens { s.terms.screens[i].stage = .Lost("What you typed last may not have arrived. $words") }
+                }
+                .Close(t) => {
+                    let .Some(words) = why else { return }
+                    s.terms.all.insert(term_key(t.session, t.id), t.clone())
+                    s.list_due = true
+                    s.told_no("${s.term_name(t.session, t.id)} was not ended. $words")
+                }
+                .Rest => {}
+            }
+        }
+    }
+}
+
+priv fn State.keeps_term(mut s: State, host: str, t: t3.term.Term) { s.terms.all.insert(term_key(t.session, t.id), t3.term.Term { folder: front.far.mark(host, t.folder), ..t.clone() }) }
+
+priv fn State.term_begins(mut s: State, i: u64) { for t in move std.mem.take(mut s.terms.screens[i].types) { s.term_writes(i, t, .Typed) } }
+
+priv fn State.term_ended(mut s: State, i: u64) {
+    let (session, id) = (s.terms.screens[i].session.clone(), s.terms.screens[i].id.clone())
+    if t3.term.script(id) is .Some(_) { return }
+    let here = s.screen_on(s.focus) == .Some(i)
+    s.term_asks(.Rest, t3.term.CLOSE, t3.term.close(session, id))
+    s.shut_term(session, id)
+    if here { s.leave_term(session) }
+}
+
+fn State.shut_term(mut s: State, session: str, id: str) {
+    let tab = front.room.Tab.Term { session: session.clone(), id: id.clone() }
+    if s.room is .Some(n) && front.room.holding(n, tab) is .Some(_) {
+        let focus = s.focus
+        s.set_room(front.room.without(n, tab), focus)
+    }
+    if s.screen_at(session, id) is .Some(i) {
+        if s.terms.screens[i].hold > 0 { s.order_near(s.terms.screens[i].session.clone(), .Release(s.terms.screens[i].hold)) }
+        let _ = (try s.terms.screens.remove(i)).ok() ?? return
+    }
+    let _ = s.terms.all.remove(term_key(session, id))
+    s.list_due = true
+}
+
+fn State.end_term(mut s: State, i: u64) {
+    let (session, id) = (s.terms.screens[i].session.clone(), s.terms.screens[i].id.clone())
+    let here = s.screen_on(s.focus) == .Some(i)
+    s.term_asks(.Close(s.terms.all.get_cloned(term_key(session, id)) ?? t3.term.Term { session: session.clone(), id: id.clone() }), t3.term.CLOSE, t3.term.close(session, id))
+    s.shut_term(session, id)
+    if here { s.leave_term(session) }
+}
+
+priv fn State.term_attach(mut s: State, i: u64) {
+    if s.terms.screens[i].hold == 0 {
+        s.terms.holds += 1
+        s.terms.screens[i].hold = s.terms.holds
+    }
+    let x = s.terms.screens[i]
+    let after = if x.round.is_empty() { Option<u64>.None } else { x.at }
+    let (hold, payload) = (x.hold, t3.term.attach(x.session, x.id, x.fits, after, x.round, if x.deep { t3.term.WHOLE } else { t3.term.KEEPS }))
+    s.terms.screens[i].asked = after
+    s.terms.screens[i].told = s.terms.screens[i].fits
+    s.order(.Hold { id: hold, tag: t3.term.ATTACH, payload })
+}
+
+priv fn State.term_opens(mut s: State, i: u64) {
+    let (session, id, fits) = (s.terms.screens[i].session.clone(), s.terms.screens[i].id.clone(), s.terms.screens[i].fits)
+    let .Some(place) = s.term_place(session) else {
+        s.terms.screens[i].stage = .Failed("The session has no folder")
+        return
+    }
+    s.terms.screens[i].stage = .Opens
+    s.terms.screens[i].born = true
+    s.terms.screens[i].asked = .Some(0)
+    let payload = t3.term.open(session, id, place, fits, s.terms.screens[i].stops)
+    s.term_asks(.Open { session, id }, t3.term.OPEN, payload)
+}
+
+priv fn State.term_cell_now(s: State) -> front.term.Cell { if s.terms.cell is .Some((_, c)) { c } else { front.term.Cell { pt: 13.0, w: 8.0, h: 18.0 } } }
+
+fn State.settle_terms(mut s: State) needs { front.ink.Letters, front.look.Skin } {
+    for host in s.hosts() {
+        if s.terms.lists.contains(host) || !(s.status_at(host) is .Live) { continue }
+        s.terms.lists.insert(host.clone(), .Asked)
+        s.order_to(host, .Hold { id: front.term.NEWS, tag: t3.term.ALL, payload: "{}" })
+    }
+    let shown: Vec<(u64, u64)> = []
+    for k in 0..s.panes.len() {
+        let .Term { session, id } = s.panes[k].leaf.tab() else { continue }
+        if s.terms.cell is .None || s.terms.cell is .Some((scale, _)) && scale != s.scale { s.terms.cell = .Some((s.scale, front.term.cell(s.scale))) }
+        let cell = s.term_cell_now()
+        let (w, h) = (s.panes[k].at.w, std.num.max(s.panes[k].at.h - front.chat.STRIP - BAR - (if s.fingers { POCKET_KEYS } else { 0.0 }), 40.0))
+        let i = s.screen_at(session, id) ?? {
+            s.terms.screens.push(front.term.Screen.of(session, id, cell, front.term.fits(w, h, cell), s.scale))
+            s.terms.screens.len() - 1
+        }
+        shown.push((i, s.panes[k].leaf.id))
+        s.show_term(i, s.panes[k].leaf.id, w, h, cell)
+    }
+    for i in 0..s.terms.screens.len() { if !shown.any({ x => x.0 == i }) && s.terms.screens[i].leaf != 0 { s.hide_term(i) } }
+    while s.terms.screens.len() > WARM_SCREENS + shown.len() {
+        let oldest: Option<u64> = .None
+        for i in 0..s.terms.screens.len() { if s.terms.screens[i].leaf == 0 && !s.terms.screens[i].born && (oldest is .None || oldest is .Some(o) && s.terms.screens[i].used < s.terms.screens[o].used) { oldest = .Some(i) } }
+        let .Some(o) = oldest else { break }
+        let _ = (try s.terms.screens.remove(o)).ok() ?? break
+    }
+}
+
+priv fn State.hide_term(mut s: State, i: u64) {
+    let hold = s.terms.screens[i].hold
+    s.terms.screens[i].leaf = 0
+    s.terms.screens[i].pulls = .None
+    s.terms.screens[i].pane.focused = false
+    if hold > 0 {
+        s.order_near(s.terms.screens[i].session.clone(), .Release(hold))
+        s.terms.screens[i].hold = 0
+    }
+    let _ = s.terms.screens[i].pane.compress_now(10_000)
+}
+
+priv fn State.show_term(mut s: State, i: u64, leaf: u64, w: f32, h: f32, cell: front.term.Cell) needs { front.ink.Letters } {
+    let now = s.time.ns
+    let fits = front.term.fits(w, h, cell)
+    let first = s.terms.screens[i].leaf == 0
+    s.terms.screens[i].leaf = leaf
+    s.terms.screens[i].w = w
+    s.terms.screens[i].h = h
+    if s.terms.screens[i].fits != fits { s.terms.screens[i].fits = fits }
+    let lives = s.terms.screens[i].stage is .Live | .Opens
+    if first { s.terms.screens[i].since = now }
+    if s.terms.screens[i].born && !s.terms.screens[i].waits && s.terms.screens[i].asked is .None { s.term_opens(i) } else if s.terms.screens[i].hold == 0 && !s.terms.screens[i].born && lives { s.term_attach(i) }
+    if s.terms.screens[i].hold > 0 && s.terms.screens[i].stage is .Live && s.terms.screens[i].told != fits && now >= s.terms.screens[i].sized + SETTLES_IN {
+        s.terms.screens[i].sized = now
+        s.terms.screens[i].told = fits
+        s.term_asks(.Rest, t3.term.RESIZE, t3.term.resize(s.terms.screens[i].session, s.terms.screens[i].id, fits))
+    }
+    let here = s.focused && s.focus == leaf && s.menu is .None && s.viewer is .None && !(s.keys is .Find | .List)
+    let typing = here && !(s.terms.screens[i].seek is .Some(k) && k.typed) && s.terms.screens[i].stage is .Live
+    if here { s.terms.screens[i].used = now }
+    let gives = s.terms.screens[i].focus(typing, now)
+    s.term_gives(i, move gives)
+    let more = s.terms.screens[i].settles(s.caret_on, now)
+    s.term_gives(i, move more)
+    s.terms.screens[i].picks = s.terms.screens[i].pane.selection is .Some(_)
+    s.lay_term(i)
+}
+
+priv fn State.lay_term(mut s: State, i: u64) needs { front.ink.Letters } {
+    let (session, id, w, leaf) = (s.terms.screens[i].session.clone(), s.terms.screens[i].id.clone(), s.terms.screens[i].w, s.terms.screens[i].leaf)
+    let tools: f32 = if s.terms.screens[i].picks { 160.0 } else { 108.0 }
+    let room = std.num.max(w - tools, 60.0)
+    let at = s.terms.screens[i].pane.published_cwd()
+    let folder = s.near_home(if at.starts_with("/") { at } else if s.terms.all.get_view(term_key(session, id)) is .Some(t) { t.folder.clone() } else { s.folder(session) })
+    let path = front.sheet.Sheet {}
+    let x = path.line(front.ink.clip(folder, .Text, 12.0, std.num.max(room - 70.0, 40.0)), front.term.SIDE, 3.0, front.sheet.TINY, .Text, .Quiet) + 12.0
+    s.terms.screens[i].path = path
+    let tabs: Vec<front.room.Tab> = if s.room is .Some(n) && front.room.find(n, leaf) is .Some(l) { l.tabs.clone() } else { [] }
+    let chips: Vec<front.term.Chip> = []
+    for one in s.terms_in(session) {
+        if tabs.contains(.Term { session: session.clone(), id: one.clone() }) { continue }
+        let sheet = front.sheet.Sheet {}
+        sheet.sign(.Terminal, 7.0, 5.0, if s.term_busy(session, one) { .Runs } else { .Quiet }, 14.0)
+        let wide = std.f32.ceil(sheet.line(front.ink.clip(s.term_name(session, one), .Text, 12.0, 120.0), 26.0, 3.0, front.sheet.TINY, .Text, .Quiet) + 9.0)
+        if x + wide > room { break }
+        chips.push(front.term.Chip { id: one.clone(), x, w: wide, sheet })
+        x += wide + 2.0
+    }
+    s.terms.screens[i].chips = move chips
+    let (title, words) = match s.terms.screens[i].stage {
+        .Ended(code) => (s.term_name(session, id), if code is .Some(n) && n != 0 { "It ended with code $n" } else { "It ended" })
+        .Failed(why) | .Lost(why) => (s.term_name(session, id), why.clone())
+        _ => ("", "")
+    }
+    s.terms.screens[i].note = if words.is_empty() { front.sheet.Sheet {} } else { noted_as(.Terminal, title, words) }
+    let count = front.sheet.Sheet {}
+    if std.mem.take(mut s.terms.screens[i].seek) is .Some(k) {
+        k.pen.settle(4000.0)
+        let (a, b) = k.pen.range()
+        k.places = Map.new()
+        for at in [a, b] { k.places.insert(at, k.pen.spot(at).0) }
+        let many = k.hits.len()
+        let said = if k.said.is_empty() { "" } else if many == 0 { "None" } else { "${k.nth + 1} of $many" }
+        if !said.is_empty() { let _ = count.line_end(said, 72.0, 4.0, front.sheet.TINY, .Text, if many == 0 { .Fail } else { .Quiet }) }
+        s.terms.screens[i].seek = .Some(move k)
+    }
+    s.terms.screens[i].count = count
+}
+
+fn State.terms_move(s: State) -> bool { s.terms.screens.any({ x => x.leaf != 0 && (x.stage is .Opens && s.time.ns <= x.since + PATIENCE || x.moves() || x.told != x.fits && x.stage is .Live) }) }
+
+fn State.on_term(mut s: State, leaf: u64, move act: front.term.Act) needs { front.ink.Letters, front.look.Skin } {
+    let .Some(i) = s.screen_on(leaf) else { return }
+    let now = s.time.ns
+    match move act {
+        .Ear(ev) => s.term_ear(i, leaf, ev)
+        .Bar(ev) => {
+            s.terms.screens[i].bar.hear(ev)
+            if ev.kind is .Up { .. } { s.keys = .Room }
+        }
+        .Find(ev) => s.term_seeks(i, ev)
+        .Does(deed) => {
+            s.focus_leaf(leaf)
+            s.term_does(i, deed)
+        }
+        .Go(id) => {
+            let session = s.terms.screens[i].session.clone()
+            let next = front.room.Tab.Term { session, id }
+            s.keys = .Room
+            let .Some(n) = s.room else { return }
+            if front.room.holding(n, next) is .Some(l) { return s.show(l.id, next) }
+            s.remember()
+            s.set_room(.Some(front.room.edit(n, leaf) { mut l =>
+                l.tabs.push(next.clone())
+                l.on = l.tabs.len() - 1
+            }), leaf)
+        }
+    }
+    let _ = now
+}
+
+fn State.term_does(mut s: State, i: u64, deed: front.term.Deed) needs { front.look.Skin } {
+    let now = s.time.ns
+    let session = s.terms.screens[i].session.clone()
+    match deed {
+        .New => s.new_term(session)
+        .End => if s.term_busy(session, s.terms.screens[i].id) && !s.terms.screens[i].ends { s.terms.screens[i].ends = true } else { s.end_term(i) }
+        .Clear => {
+            s.term_asks(.Rest, t3.term.CLEAR, t3.term.clear(session, s.terms.screens[i].id))
+            s.term_writes(i, "\u{c}", .Typed)
+        }
+        .Find => {
+            s.show_caret()
+            let said = s.terms.screens[i].picked()
+            let pen = front.pen.Pen {}
+            if s.terms.screens[i].seek is .Some(k) { pen = k.pen.clone() } else if !said.is_empty() && !said.contains("\n") && said.len() < 200 { pen.set(said) }
+            pen.all()
+            s.terms.screens[i].seek = .Some(front.term.Seek { pen })
+        }
+        .Copy => {
+            let text = s.terms.screens[i].picked()
+            if !text.is_empty() { s.errands.push(.Copy(text)) }
+        }
+        .Paste => s.errands.push(.Paste("term:${s.terms.screens[i].hold}"))
+        .Quote => s.quote_term(i)
+        .Next => s.terms.screens[i].goes_on(1, now)
+        .Before => s.terms.screens[i].goes_on(-1, now)
+        .Shut => s.terms.screens[i].seek = .None
+        .Out => s.leave_term(session)
+        .Again => {
+            if s.terms.screens[i].stage is .Opens | .Live { return }
+            let over = s.terms.screens[i].stage is .Ended(_) | .Failed(_) && !(s.terms.all.get_view(term_key(session, s.terms.screens[i].id)) is .Some(t) && t.state is .Starts | .Runs)
+            s.terms.screens[i].since = now
+            s.terms.screens[i].asked = .None
+            s.terms.screens[i].round = ""
+            s.terms.screens[i].at = .None
+            if over { return s.term_opens(i) }
+            s.terms.screens[i].stage = .Opens
+            s.term_attach(i)
+        }
+        .Sure => {
+            if s.terms.screens[i].ends { return s.end_term(i) }
+            let text = s.terms.screens[i].pastes.clone()
+            let gives = s.terms.screens[i].pasted(text, true, now)
+            s.term_gives(i, move gives)
+        }
+        .Not => {
+            s.terms.screens[i].pastes = ""
+            s.terms.screens[i].ends = false
+        }
+    }
+}
+
+priv fn State.quote_term(mut s: State, i: u64) {
+    let (session, text, now) = (s.terms.screens[i].session.clone(), s.terms.screens[i].lines(), s.time.ns)
+    if text.is_empty() { return }
+    let name = s.term_name(session, s.terms.screens[i].id)
+    s.wake(session)
+    let .Some(c) = s.chat(session) else { return }
+    let fence = if text.contains("```") { "````" } else { "```" }
+    let gap = if s.chats[c].pen.is_empty() || s.chats[c].pen.text().ends_with("\n") { "" } else { "\n" }
+    s.chats[c].pen.put("${gap}From $name:\n$fence\n$text\n$fence\n")
+    s.terms.screens[i].unpick(now)
+    s.leave_term(session)
+    s.show_caret()
+}
+
+fn State.pasted_term(mut s: State, hold: str, text: str) {
+    let n = (try std.num.parse_u64(hold)).ok() ?? return
+    let .Some(i) = s.terms.screens.find_index({ x => x.hold == n }) else { return }
+    let now = s.time.ns
+    let gives = s.terms.screens[i].pasted(text, false, now)
+    s.term_gives(i, move gives)
+}
+
+priv fn State.term_ours(mut s: State, i: u64, key: ui.KeyIn, m: ui.Mods) -> bool needs { front.ink.Letters, front.look.Skin } {
+    let now = s.time.ns
+    if s.terms.screens[i].ends || !s.terms.screens[i].pastes.is_empty() {
+        s.term_does(i, if key is .Enter { .Sure } else { .Not })
+        return true
+    }
+    if front.keys.chord(key, m) is .Some(c) && s.key_is(.Terminal, c) {
+        s.term_does(i, .Out)
+        return true
+    }
+    if !(s.terms.screens[i].stage is .Live) {
+        if key is .Enter { s.term_does(i, .Again) } else if key is .Escape { if s.room is .Some(n) && front.room.find(n, s.terms.screens[i].leaf) is .Some(l) { s.shut(l.tab()) } } else { return s.room_key(key, m) }
+        return true
+    }
+    let rows = s.terms.screens[i].grid().rows.to_i64()
+    if m.shift && !m.cmd && !m.opt && !s.terms.screens[i].pane.term.is_alt_screen() {
+        match key {
+            .PageUp => s.terms.screens[i].shifts(.Delta(rows - 2), now)
+            .PageDown => s.terms.screens[i].shifts(.Delta(2 - rows), now)
+            .Home => s.terms.screens[i].shifts(.Top, now)
+            .End => s.terms.screens[i].shifts(.Bottom, now)
+            .Insert => s.term_does(i, .Paste)
+            _ => return false
+        }
+        return true
+    }
+    if !m.cmd || !m.shift || m.opt { return false }
+    let deed: front.term.Deed = match key {
+        .Char { ch } => match ch {
+            'c' | 'C' => .Copy
+            'v' | 'V' => .Paste
+            'f' | 'F' => .Find
+            't' | 'T' => .New
+            'w' | 'W' => .End
+            'r' | 'R' => .Quote
+            _ => return false
+        }
+        _ => return false
+    }
+    s.term_does(i, deed)
+    true
+}
+
+priv fn State.term_ear(mut s: State, i: u64, leaf: u64, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
+    let now = s.time.ns
+    match ev.kind {
+        .Key { key, repeat } => {
+            s.show_caret()
+            if s.term_ours(i, key, ev.mods) { return }
+            let gives = s.terms.screens[i].types_key(key, ev.mods, repeat, now)
+            s.term_gives(i, move gives)
+        }
+        .Text { text } => {
+            s.show_caret()
+            if s.terms.screens[i].ends || !s.terms.screens[i].pastes.is_empty() { return s.term_does(i, .Not) }
+            let one = if ev.mods.opt && !ev.mods.cmd && text.len() == 1 { s.terms.screens[i].types_key(.Char { ch: text.byte(0).to_u32() }, ev.mods, false, now) } else { s.terms.screens[i].types_text(text, false, now) }
+            s.term_gives(i, move one)
+        }
+        .Composing { text, caret } => s.terms.screens[i].composes(text, caret, now)
+        .Wheel { dy, .. } => {
+            let gives = s.terms.screens[i].wheel(dy, ev.x, ev.y, ev.mods, now)
+            s.term_gives(i, move gives)
+        }
+        .Down { button, .. } => {
+            s.keys = .Room
+            s.focus_leaf(leaf)
+            s.show_caret()
+            if s.terms.screens[i].seek is .Some(_) { s.term_types(i, false) }
+            s.pressing = true
+            if button is .Middle && s.terms.screens[i].pane.term.modes().mouse_tracking is .None { return s.term_does(i, .Paste) }
+            let gives = s.terms.screens[i].points(ev, now)
+            s.term_gives(i, move gives)
+        }
+        .Up { button } => {
+            s.pressing = false
+            let still = s.terms.screens[i].pane.drag is .LocalSelecting { moved: false, .. }
+            let link: Option<ui.terminal.LinkTarget> = if still && button is .Left && s.terms.screens[i].pane.hover is .Some(h) { .Some(h.target.clone()) } else { .None }
+            let gives = s.terms.screens[i].points(ev, now)
+            s.term_gives(i, move gives)
+            if link is .Some(to) { s.term_link(i, to) }
+        }
+        .Move => {
+            let gives = s.terms.screens[i].points(ev, now)
+            s.term_gives(i, move gives)
+            s.cursor = if s.terms.screens[i].pane.hover is .Some(_) { .Pointer } else if s.terms.screens[i].pane.term.modes().mouse_tracking is .None { .Text } else { .Default }
+        }
+        .Leave | .Cancel => {
+            s.pressing = s.pressing && ev.kind is .Leave
+            let _ = s.terms.screens[i].points(ev, now)
+            s.cursor = .Default
+        }
+        _ => {}
+    }
+}
+
+priv fn State.term_types(mut s: State, i: u64, typed: bool) {
+    let .Some(k) = std.mem.take(mut s.terms.screens[i].seek) else { return }
+    k.typed = typed
+    s.terms.screens[i].seek = .Some(move k)
+}
+
+priv fn State.term_seeks(mut s: State, i: u64, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
+    s.show_caret()
+    if ev.kind is .Key { key, .. } {
+        if key is .Escape { return s.term_does(i, .Shut) }
+        if key is .Enter | .Up { return s.term_does(i, if ev.mods.shift { .Next } else { .Before }) }
+        if key is .Down { return s.term_does(i, .Next) }
+        if front.keys.chord(key, ev.mods) is .Some(c) && s.key_is(.Terminal, c) { return s.term_does(i, .Out) }
+    }
+    let .Some(k) = std.mem.take(mut s.terms.screens[i].seek) else { return }
+    let word = ev.mods.cmd
+    match ev.kind {
+        .Text { text } => k.pen.put(text)
+        .Down { .. } => {
+            k.typed = true
+            let at = k.pen.hit(ev.x - 30.0, 0)
+            k.pen.at = at
+            k.pen.from = at
+        }
+        .Key { key, .. } => match key {
+            .Space => k.pen.put(" ")
+            .Backspace => k.pen.rub(if word { .WordLeft } else { .Left })
+            .Delete => k.pen.rub(if word { .WordRight } else { .Right })
+            .Left => k.pen.go(if word { .WordLeft } else { .Left }, ev.mods.shift)
+            .Right => k.pen.go(if word { .WordRight } else { .Right }, ev.mods.shift)
+            .Home => k.pen.go(.Home, ev.mods.shift)
+            .End => k.pen.go(.End, ev.mods.shift)
+            .Char { ch } if word && ch == 'a' => k.pen.all()
+            _ => {}
+        }
+        _ => {}
+    }
+    s.terms.screens[i].seek = .Some(move k)
+}

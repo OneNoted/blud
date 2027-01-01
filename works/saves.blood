@@ -1,0 +1,173 @@
+namespace works
+
+const HALF: str = ".blud-part"
+const PIECE: u64 = 8_388_608
+const OLD: i64 = 86_400_000_000_000
+
+pub struct Porter {
+    pub folder: str
+    open: Map<u64, (str, str, u64)> = Map.new()
+    made: Vec<(u64, str)> = []
+    swept: bool = false
+}
+
+pub fn downloads(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let given = std.sys.Env.var("XDG_DOWNLOAD_DIR") ?? ""
+    if given.starts_with("/") { return given }
+    let places = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    said_folder(std.sys.Fs.read_text(std.path.join(places, "user-dirs.dirs")) ?? "", home)
+}
+
+priv fn said_folder(text: str, home: str) -> str {
+    let out = std.path.join(home, "Downloads")
+    for l in text.lines() {
+        let line = l.trim()
+        if !line.starts_with("XDG_DOWNLOAD_DIR=") { continue }
+        let said = line[17..].trim().replace("\"", "")
+        if said.starts_with("$$HOME/") { out = std.path.join(home, said[6..].clone()) } else if said.starts_with("/") { out = said }
+    }
+    if out.len() > 1 && out.ends_with("/") { out[..out.len() - 1].clone() } else { out }
+}
+
+priv fn why(e: std.sys.IoError) -> front.save.Why {
+    match e.kind {
+        .NotFound => .Missing
+        .Denied | .NotPermitted => .Denied
+        .Other { code } if code == 28 || code == 122 => .Room
+        .Other { code } if code == 30 => .Denied
+        _ => .Broken
+    }
+}
+
+priv fn Porter.sweep(mut p: Porter) needs { std.sys.Fs, std.sys.Clock } {
+    if p.swept { return }
+    p.swept = true
+    let now = std.sys.Clock.wall()
+    for e in std.sys.Fs.list(p.folder) ?? [] {
+        if !e.name.starts_with(".") || !e.name.ends_with(HALF) { continue }
+        let path = std.path.join(p.folder, e.name)
+        let st = std.sys.Fs.stat(path) ?? continue
+        if st.kind is .File && now.ns - st.modified.ns > OLD { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+priv fn Porter.starts(mut p: Porter, id: u64, name: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    p.drop(id)
+    std.sys.Fs.make_dir_all(p.folder)?
+    p.sweep()
+    let seed = std.sys.Fs.temp_seed(name)
+    let half = std.path.join(p.folder, ".${name[..name.floor_char_boundary(std.num.min(name.len(), 150))]}-$id-${seed.0}-${seed.1}$HALF")
+    let fd = std.sys.Fs.open(half, .Truncate)?
+    std.sys.Fs.close(move fd)?
+    p.open.insert(id, (half.clone(), name.clone(), 0))
+    half
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let done = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    done?
+}
+
+priv fn Porter.ends(mut p: Porter, id: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some((half, name, _)) = p.open.get_cloned(id) else { fail std.sys.IoError { kind: .NotFound, path: "" } }
+    let n: u64 = 1
+    loop {
+        let path = std.path.join(p.folder, front.save.numbered(name, n))
+        match move try std.sys.Fs.open(path, .CreateNew) {
+            .Ok(fd) => {
+                std.sys.Fs.close(move fd)?
+                if move (try std.sys.Fs.rename(half, path)) is .Err(e) {
+                    let _ = try std.sys.Fs.remove(path)
+                    fail e
+                }
+                let _ = p.open.remove(id)
+                if p.made.len() >= 8 { let _ = try p.made.remove(0) }
+                p.made.push((id, path.clone()))
+                return path
+            }
+            .Err(e) => {
+                if !(e.kind is .Exists | .IsDir) || n > 9999 { fail e }
+                n += 1
+            }
+        }
+    }
+}
+
+pub fn Porter.drop(mut p: Porter, id: u64) needs { std.sys.Fs } { if p.open.remove(id) is .Some((half, _, _)) { let _ = try std.sys.Fs.remove(half) } }
+
+pub fn Porter.quits(mut p: Porter) needs { std.sys.Fs } { for id in p.open.keys() { p.drop(id) } }
+
+priv fn Porter.copies(mut p: Porter, id: u64, name: str, from: str, stops: () -> bool, tell: (move front.save.Made) -> ()) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(from)?
+    if !(st.kind is .File) { fail std.sys.IoError { kind: .NotFound, path: from.clone() } }
+    let half = p.starts(id, name) catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind: if kind is .NotFound { .Denied } else { kind }, path } }
+    let fd = std.sys.Fs.open(from, .Read)?
+    let at: u64 = 0
+    let piece = std.bytes.Bytes.with_capacity(std.num.min(st.len, PIECE) + 1)
+    let end: Result<(), std.sys.IoError> = .Err(std.sys.IoError { kind: .BrokenPipe, path: from.clone() })
+    while !stops() {
+        piece.clear()
+        let one: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, at, PIECE, mut piece)
+        let n = match one {
+            .Ok(n) => n
+            .Err(e) => {
+                end = .Err(e.clone())
+                break
+            }
+        }
+        if n == 0 {
+            end = .Ok(())
+            break
+        }
+        if (try append(half, piece.view_of())) is .Err(e) {
+            end = .Err(e.clone())
+            break
+        }
+        at += n
+        if st.len > PIECE { tell(.Going { id, done: at, of: std.num.max(st.len, at) }) }
+    }
+    std.sys.Fs.close(move fd)?
+    end?
+    p.ends(id)?
+}
+
+pub fn Porter.does(mut p: Porter, move job: front.save.Job, stops: () -> bool, tell: (move front.save.Made) -> ()) needs { std.sys.Fs, std.sys.Clock } {
+    let id = match job { .Copy { id, .. } | .Open { id, .. } | .Part { id, .. } | .Close(id) | .Drop(id) => id }
+    let done: Result<Option<str>, std.sys.IoError> = try {
+        match move job {
+            .Copy { name, from, .. } => .Some(p.copies(id, name, from, stops, tell)?)
+            .Open { name, .. } => {
+                let _ = p.starts(id, name) catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind: if kind is .NotFound { .Denied } else { kind }, path } }
+                .None
+            }
+            .Part { bytes, .. } => {
+                if p.open.get_cloned(id) is .Some((half, name, had)) {
+                    append(half, bytes)?
+                    let now = had + bytes.len()
+                    p.open.insert(id, (half, name, now))
+                    tell(.Going { id, done: now, of: 0 })
+                }
+                .None
+            }
+            .Close(_) => if p.open.contains(id) { .Some(p.ends(id)?) } else { .None }
+            .Drop(_) => {
+                p.drop(id)
+                if p.made.find_index({ m => m.0 == id }) is .Some(i) {
+                    let _ = try std.sys.Fs.remove(p.made[i].1)
+                    let _ = try p.made.remove(i)
+                }
+                .None
+            }
+        }
+    }
+    match done {
+        .Ok(.Some(path)) => tell(.Kept { id, path: path.clone() })
+        .Ok(.None) => {}
+        .Err(e) => {
+            p.drop(id)
+            tell(.Lost { id, why: why(e) })
+        }
+    }
+}

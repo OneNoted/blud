@@ -1,0 +1,141 @@
+namespace leaf
+
+const MANY: u64 = 40_000
+
+@derive(Eq, Show)
+pub enum To { Page(Spot), Name(str), Url(str) }
+
+@derive(Eq, Show)
+pub struct Link {
+    pub page: u32
+    pub box: Box
+    pub to: To
+}
+
+@derive(Copy)
+struct Ground { x0: f64, y0: f64, x1: f64, y1: f64, turn: i64 }
+
+fn Ground.point(g: Ground, x: f64, y: f64) -> (f64, f64) {
+    let (u, v) = (x - g.x0, g.y1 - y)
+    match g.turn {
+        90 => (g.y1 - g.y0 - v, u)
+        180 => (g.x1 - g.x0 - u, g.y1 - g.y0 - v)
+        270 => (v, g.x1 - g.x0 - u)
+        _ => (u, v)
+    }
+}
+
+fn Ground.box(g: Ground, r: Vec<f64>) -> Box {
+    let (a, b) = (g.point(r[0], r[1]), g.point(r[2], r[3]))
+    Box { x: std.num.min(a.0, b.0).to_f32(), y: std.num.min(a.1, b.1).to_f32(), w: (a.0 - b.0).abs().to_f32(), h: (a.1 - b.1).abs().to_f32() }
+}
+
+priv fn entry(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> {
+    let id = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, key)?
+    try pdf.resolve_obj(data, mut doc, id)
+}
+
+priv fn items(doc: pdf.Doc, id: pdf.ObjId) -> Vec<pdf.ObjId> {
+    let .Array { start, len } = pdf.arena_get(doc.arena, id) else { return [] }
+    doc.arena.items()[start.to_u64()..start.to_u64() + len.to_u64()].to_vec()
+}
+
+priv fn number_of(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<f64> {
+    let real: Option<pdf.ObjId> = try pdf.resolve_obj(data, mut doc, id)
+    match pdf.arena_get(doc.arena, real?) {
+        .Int(i) => .Some(i.to_f64())
+        .Real(s) => try std.num.parse_f64(pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), s))
+        _ => .None
+    }
+}
+
+priv fn numbers(data: [u8], mut doc: pdf.Doc, id: Option<pdf.ObjId>) -> Vec<f64> {
+    let .Some(one) = id else { return [] }
+    let real: Option<pdf.ObjId> = try pdf.resolve_obj(data, mut doc, one)
+    let .Some(list) = real else { return [] }
+    [number_of(data, mut doc, i) ?? 0.0 for i in items(doc, list)]
+}
+
+priv fn said(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> Option<str> {
+    match pdf.arena_get(doc.arena, id) {
+        .Str(s) | .Name(s) => .Some(pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), s))
+        _ => .None
+    }
+}
+
+priv fn ground_of(data: [u8], mut doc: pdf.Doc, p: pdf.PageInfo) -> Ground {
+    let media = numbers(data, mut doc, p.inh_mediabox)
+    let crop = numbers(data, mut doc, p.inh_cropbox)
+    let g = Ground { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0, turn: std.i64.rem_floor(p.inh_rotate ?? 0, 360) }
+    if media.len() == 4 { g = Ground { x0: std.num.min(media[0], media[2]), y0: std.num.min(media[1], media[3]), x1: std.num.max(media[0], media[2]), y1: std.num.max(media[1], media[3]), ..g } }
+    if crop.len() == 4 { g = Ground { x0: std.num.max(std.num.min(crop[0], crop[2]), g.x0), y0: std.num.max(std.num.min(crop[1], crop[3]), g.y0), x1: std.num.min(std.num.max(crop[0], crop[2]), g.x1), y1: std.num.min(std.num.max(crop[1], crop[3]), g.y1), ..g } }
+    g
+}
+
+priv fn goal(data: [u8], mut doc: pdf.Doc, dest: pdf.ObjId, pages: Map<u32, u32>, grounds: Vec<Ground>) -> Option<To> {
+    if said(data, doc, dest) is .Some(name) { return .Some(.Name(name)) }
+    let all = items(doc, dest)
+    if all.is_empty() { return .None }
+    let page = match pdf.arena_get(doc.arena, all[0]) {
+        .Ref { num, .. } => pages.get_cloned(num)?
+        .Int(i) => if i >= 0 && i.to_u64() < grounds.len() { i.to_u64().to_u32() } else { return .None }
+        _ => return .None
+    }
+    let way = if all.len() > 1 { said(data, doc, all[1]) ?? "" } else { "" }
+    let nth: u64 = if way == "XYZ" { 3 } else if way == "FitH" || way == "FitBH" { 2 } else { 99 }
+    let top = if nth < all.len() { number_of(data, mut doc, all[nth]) } else { Option<f64>.None }
+    let y = if top is .Some(t) && t > 0.0 { std.num.max(grounds[page.to_u64()].point(0.0, t).1, 0.0).to_f32() } else { 0.0 }
+    .Some(.Page(Spot { page, y }))
+}
+
+priv fn leads(data: [u8], mut doc: pdf.Doc, note: pdf.ObjId, pages: Map<u32, u32>, grounds: Vec<Ground>) -> Option<To> {
+    if entry(data, mut doc, note, b"Dest") is .Some(d) { return goal(data, mut doc, d, pages, grounds) }
+    let act = entry(data, mut doc, note, b"A")?
+    if entry(data, mut doc, act, b"URI") is .Some(u) { return .Some(.Url(said(data, doc, u)?)) }
+    let d = entry(data, mut doc, act, b"D")?
+    goal(data, mut doc, d, pages, grounds)
+}
+
+pub fn read_links(data: [u8]) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let _ = try {
+        let doc = pdf.parse_doc(data)?
+        let pages = pdf.collect_pages(data, mut doc)?
+        let known: Map<u32, u32> = Map.new()
+        let grounds: Vec<Ground> = []
+        for i in 0..pages.len() {
+            known.insert(pages[i].obj_num, i.to_u32())
+            grounds.push(ground_of(data, mut doc, pages[i]))
+        }
+        for i in 0..pages.len() {
+            let page = pdf.get_obj(data, mut doc, pages[i].obj_num)?
+            let .Some(notes) = entry(data, mut doc, page, b"Annots") else { continue }
+            for one in items(doc, notes) {
+                let note = pdf.resolve_obj(data, mut doc, one)?
+                let kind = entry(data, mut doc, note, b"Subtype") ?? continue
+                if said(data, doc, kind) != .Some("Link") { continue }
+                let place = entry(data, mut doc, note, b"Rect")
+                let r = numbers(data, mut doc, place)
+                if r.len() != 4 { continue }
+                let .Some(to) = leads(data, mut doc, note, known, grounds) else { continue }
+                out.push(Link { page: i.to_u32(), box: grounds[i].box(r), to })
+                if out.len() >= MANY { return out }
+            }
+        }
+    } catch { _ => () }
+    out
+}
+
+pub fn settled(all: Vec<Link>, names: Map<str, Spot>, sizes: Vec<(f32, f32)>) -> Vec<Link> {
+    let out: Vec<Link> = []
+    for l in all {
+        let .Name(name) = l.to else {
+            out.push(l.clone())
+            continue
+        }
+        let .Some(s) = names.get_cloned(name) else { continue }
+        if s.page.to_u64() >= sizes.len() { continue }
+        out.push(Link { to: .Page(Spot { page: s.page, y: if s.y > 0.0 { std.num.max(sizes[s.page.to_u64()].1 - s.y, 0.0) } else { 0.0 } }), ..l.clone() })
+    }
+    out
+}

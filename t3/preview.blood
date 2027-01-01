@@ -1,0 +1,436 @@
+namespace t3.preview
+
+pub const LIST: str = "preview.list"
+pub const OPEN: str = "preview.open"
+pub const CLOSE: str = "preview.close"
+pub const ADJUST: str = "preview.adjust"
+pub const LEVELS: [u64; 17] = [25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500]
+pub const WATCH: str = "subscribePreviewEvents"
+pub const ACK: str = "{\"type\":\"ack\"}"
+const WIDEST: u64 = 3840
+const TALLEST: u64 = 2160
+
+@derive(Eq, Show)
+pub enum Stage { Blank, Loads, Done, Failed(str) }
+
+@derive(Eq, Show)
+pub struct Tab {
+    pub session: str
+    pub id: str
+    pub url: str = ""
+    pub title: str = ""
+    pub stage: Stage = .Blank
+    pub back: bool = false
+    pub onward: bool = false
+    pub streams: bool = false
+    pub opener: str = ""
+    pub zoom: u64 = 100
+    pub scheme: str = ""
+}
+
+@derive(Eq, Show)
+pub enum News {
+    One(Tab)
+    Failed { session: str, id: str, url: str, why: str, back: Option<bool>, onward: Option<bool> }
+    Gone { session: str, id: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Who { You, Agent, Another, Nobody }
+
+@derive(Eq, Show)
+pub struct Asks {
+    pub id: str = ""
+    pub kind: str
+    pub words: str = ""
+    pub had: str = ""
+    pub door: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Picks {
+    pub id: str
+    pub all: Vec<(str, bool)>
+    pub on: i64
+    pub x: f32
+    pub y: f32
+    pub h: f32
+}
+
+@derive(Eq, Show)
+pub struct Want {
+    pub id: str
+    pub many: bool = false
+    pub accept: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Get {
+    pub id: str
+    pub name: str
+    pub size: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum Said {
+    Size { w: f32, h: f32 }
+    Control { may: bool, who: Who, asks: Option<Asks> }
+    Points { x: f32, y: f32, click: bool }
+    Clip(str)
+    Popup(str)
+    Picks(Picks)
+    NoPicks
+    WantsFile(Want)
+    NoFile(str)
+    Saved(Get)
+    Setup(str)
+    Broken(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Button { None, Left, Middle, Right }
+
+@derive(Copy, Eq, Show)
+pub struct Held {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+}
+
+priv fn yes_or(c: std.json.Cursor, key: str) -> Option<bool> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return .None }
+    if v.kind()? is .Bool { .Some(v.as_bool()?) } else { .None }
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> f32 fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return 0.0 }
+    if v.kind()? is .Number { v.as_f64()?.to_f32() } else { 0.0 }
+}
+
+pub fn tab(c: std.json.Cursor) -> Tab fails { std.json.Bad } {
+    let t = Tab { session: c.field("threadId")?.as_str()?, id: c.field("tabId")?.as_str()?, back: t3.read.yes(c, "canGoBack")?, onward: t3.read.yes(c, "canGoForward")?, streams: t3.read.text(c, "runtime")? == "server", opener: t3.read.text(c, "openerTabId")?, scheme: t3.read.text(c, "colorScheme")? }
+    let zoom = number(c, "zoomFactor")?
+    if zoom > 0.0 { t.zoom = std.f32.round(zoom * 100.0).to_u64() }
+    let .Some(at) = c.opt_field("navStatus")? else { return t }
+    t.url = t3.read.text(at, "url")?
+    t.title = t3.read.text(at, "title")?
+    t.stage = match t3.read.text(at, "_tag")? {
+        "Loading" => .Loads
+        "Success" => .Done
+        "LoadFailed" => .Failed(t3.read.text(at, "description")?)
+        _ => .Blank
+    }
+    t
+}
+
+pub fn list(value: str) -> Option<Vec<Tab>> {
+    let out: Vec<Tab> = []
+    let done: Option<()> = try { t3.read.each(std.json.Cursor.new(value), "sessions") { one => out.push(tab(one)?) }? }
+    if done is .Some(_) { .Some(out) } else { .None }
+}
+
+pub fn opened(value: str) -> Option<Tab> { (try tab(std.json.Cursor.new(value))).ok() }
+
+priv fn one(e: std.json.Cursor) -> Option<News> fails { std.json.Bad } {
+    let (session, id) = (t3.read.text(e, "threadId")?, t3.read.text(e, "tabId")?)
+    match t3.read.text(e, "type")? {
+        "opened" | "navigated" | "resized" => .Some(.One(tab(e.field("snapshot")?)?))
+        "failed" => .Some(.Failed { session, id, url: t3.read.text(e, "url")?, why: t3.read.text(e, "description")?, back: yes_or(e, "canGoBack")?, onward: yes_or(e, "canGoForward")? })
+        "closed" => .Some(.Gone { session, id })
+        _ => .None
+    }
+}
+
+pub fn news(items: str) -> Vec<News> {
+    let out: Vec<News> = []
+    let _ = try {
+        let all = std.json.Cursor.new(items)
+        while all.next_elem()? is .Some(e) { if (try one(e)) is .Ok(.Some(n)) { out.push(n) } }
+    }
+    out
+}
+
+pub fn of(session: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w => w.field_str("threadId", session) }
+    w.finish()
+}
+
+pub fn open(session: str, url: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        if !url.is_empty() { w.field_str("url", url) }
+        w.field_str("runtime", "server")
+    }
+    w.finish()
+}
+
+pub fn close(session: str, id: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        w.field_str("tabId", id)
+    }
+    w.finish()
+}
+
+pub fn stream(session: str, id: str, w: u64, h: u64) -> str {
+    let out = "/api/preview-stream/ws?threadId="
+    std.url.encode_component(mut out, session)
+    out.push("&tabId=")
+    std.url.encode_component(mut out, id)
+    out.push("&maxWidth=${std.num.clamp(w, 1, WIDEST)}&maxHeight=${std.num.clamp(h, 1, TALLEST)}")
+    out
+}
+
+priv fn who(word: str) -> Who {
+    match word {
+        "you" => .You
+        "agent" => .Agent
+        "another-viewer" => .Another
+        _ => .Nobody
+    }
+}
+
+priv fn asks(c: std.json.Cursor) -> Asks fails { std.json.Bad } { Asks { id: t3.read.text(c, "dialogId")?, kind: t3.read.text(c, "type")?, words: t3.read.text(c, "message")?, had: t3.read.text(c, "defaultValue")?, door: t3.read.text(c, "authChallengeId")? } }
+
+priv fn said(c: std.json.Cursor) -> Option<Said> fails { std.json.Bad } {
+    match t3.read.text(c, "type")? {
+        "viewport" => .Some(.Size { w: number(c, "width")?, h: number(c, "height")? })
+        "control" => {
+            let held: Option<Asks> = if c.opt_field("dialog")? is .Some(d) && d.kind()? is .Object { .Some(asks(d)?) } else { .None }
+            .Some(.Control { may: t3.read.yes(c, "canOperate")?, who: who(t3.read.text(c, "controller")?), asks: held })
+        }
+        "pointer" => .Some(.Points { x: number(c, "x")?, y: number(c, "y")?, click: t3.read.text(c, "phase")? == "click" })
+        "clipboard" => .Some(.Clip(t3.read.text(c, "text")?))
+        "popup" => .Some(.Popup(t3.read.text(c, "tabId")?))
+        "selectMenu" => {
+            let all: Vec<(str, bool)> = []
+            t3.read.each(c, "options") { o => all.push((t3.read.text(o, "label")?, t3.read.yes(o, "disabled")?)) }?
+            let on = if c.opt_field("selectedIndex")? is .Some(v) && v.kind()? is .Number { v.as_i64()? } else { -1i64 }
+            .Some(.Picks(Picks { id: t3.read.text(c, "id")?, all, on, x: number(c, "x")?, y: number(c, "y")?, h: number(c, "height")? }))
+        }
+        "selectMenuClosed" => .Some(.NoPicks)
+        "fileChooser" => .Some(.WantsFile(Want { id: t3.read.text(c, "id")?, many: t3.read.yes(c, "multiple")?, accept: t3.read.text(c, "accept")? }))
+        "fileChooserClosed" => .Some(.NoFile(t3.read.text(c, "id")?))
+        "download" => .Some(.Saved(Get { id: t3.read.text(c, "id")?, name: t3.read.text(c, "fileName")?, size: t3.read.count(c, "sizeBytes")? }))
+        "hostSetup" => .Some(.Setup(t3.read.text(c, "command")?))
+        "unavailable" => .Some(.Broken(t3.read.text(c, "message")?))
+        _ => .None
+    }
+}
+
+pub fn hear(text: str) -> Option<Said> { (try said(std.json.Cursor.new(text))).ok() ?? .None }
+
+priv fn says(kind: str, more: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.object { mut w =>
+        w.field_str("type", kind)
+        more(mut w)
+    }
+    w.finish()
+}
+
+pub fn takes(yes: bool) -> str { says(if yes { "takeControl" } else { "releaseControl" }) { _ => {} } }
+
+priv fn mods(h: Held) -> u64 { (if h.alt { 1u64 } else { 0u64 }) + (if h.ctrl { 2 } else { 0 }) + (if h.shift { 8 } else { 0 }) }
+
+priv fn px(v: f32) -> i64 { std.f32.round(v).to_i64() }
+
+priv fn Button.word(b: Button) -> str {
+    match b {
+        .None => "none"
+        .Left => "left"
+        .Middle => "middle"
+        .Right => "right"
+    }
+}
+
+priv fn Button.bit(b: Button) -> u64 {
+    match b {
+        .None => 0
+        .Left => 1
+        .Right => 2
+        .Middle => 4
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Press { Move, Down, Up }
+
+pub fn mouse(what: Press, x: f32, y: f32, button: Button, clicks: u32, h: Held) -> str {
+    says("mouse") { mut w =>
+        w.field_str("action", match what { .Move => "move", .Down => "down", .Up => "up" })
+        w.field_i64("x", px(x))
+        w.field_i64("y", px(y))
+        w.field_str("button", button.word())
+        w.field_u64("buttons", if what is .Up { 0 } else { button.bit() })
+        w.field_u64("clickCount", if what is .Move { 0 } else { std.num.max(clicks, 1).to_u64() })
+        w.field_u64("modifiers", mods(h))
+    }
+}
+
+pub fn wheel(x: f32, y: f32, dx: f32, dy: f32, h: Held) -> str {
+    says("wheel") { mut w =>
+        w.field_i64("x", px(x))
+        w.field_i64("y", px(y))
+        w.field_i64("deltaX", px(dx))
+        w.field_i64("deltaY", px(dy))
+        w.field_u64("modifiers", mods(h))
+    }
+}
+
+pub fn key(down: bool, name: str, code: str, number: u64, h: Held, text: str = "") -> str {
+    says("key") { mut w =>
+        w.field_str("action", if down { "down" } else { "up" })
+        w.field_str("key", name)
+        w.field_str("code", code)
+        w.field_u64("keyCode", number)
+        if !text.is_empty() && down { w.field_str("text", text) }
+        w.field_u64("modifiers", mods(h))
+    }
+}
+
+pub fn words(text: str) -> str { says("text") { mut w => w.field_str("text", text) } }
+
+pub fn go(url: str) -> str { says("navigate") { mut w => w.field_str("url", url) } }
+
+pub fn step(back: bool) -> str { says("history") { mut w => w.field_i64("delta", if back { -1i64 } else { 1i64 }) } }
+
+pub fn reload() -> str { says("reload") { _ => {} } }
+
+pub fn stop() -> str { says("stopLoading") { _ => {} } }
+
+pub fn fits(w: u64, h: u64) -> str {
+    says("resize") { mut j =>
+        j.field_u64("width", std.num.min(w, WIDEST))
+        j.field_u64("height", std.num.min(h, TALLEST))
+    }
+}
+
+pub fn watches(text: str) -> bool { ["ack", "pause", "resume", "frameCap"].any({ k => text.starts_with("{\"type\":\"$k\"") }) }
+
+pub fn rests(yes: bool) -> str { says(if yes { "pause" } else { "resume" }) { _ => {} } }
+
+pub fn cap(w: u64, h: u64) -> str {
+    says("frameCap") { mut j =>
+        j.field_u64("maxWidth", std.num.clamp(w, 1, WIDEST))
+        j.field_u64("maxHeight", std.num.clamp(h, 1, TALLEST))
+    }
+}
+
+pub fn answer(a: Asks, yes: bool, text: str) -> str {
+    says("dialog") { mut w =>
+        if !a.id.is_empty() { w.field_str("dialogId", a.id) }
+        w.field_bool("accept", yes)
+        if yes && a.kind == "prompt" { w.field_str("promptText", text) }
+        if !a.door.is_empty() { w.field_str("authChallengeId", a.door) }
+    }
+}
+
+pub fn pick(id: str, index: u64) -> str {
+    says("selectMenu") { mut w =>
+        w.field_str("id", id)
+        w.field_u64("index", index)
+    }
+}
+
+pub fn enter(a: Asks, name: str, word: str) -> str {
+    says("dialog") { mut w =>
+        if !a.id.is_empty() { w.field_str("dialogId", a.id) }
+        w.field_bool("accept", true)
+        w.field_str("authChallengeId", a.door)
+        w.field_str("username", name)
+        w.field_str("password", word)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Turn { Zoom(u64), Afresh, Light, Dark, System, Cookies, Cache }
+
+priv fn factor(percent: u64) -> str { "${percent / 100}.${if percent % 100 < 10 { "0" } else { "" }}${percent % 100}" }
+
+pub fn adjust(session: str, id: str, turn: Turn) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        w.field_str("tabId", id)
+        match turn {
+            .Zoom(n) => { let _ = try w.field_raw("zoomFactor", factor(n)) }
+            .Afresh => w.field_bool("hardReload", true)
+            .Light => w.field_str("colorScheme", "light")
+            .Dark => w.field_str("colorScheme", "dark")
+            .System => w.field_str("colorScheme", "system")
+            .Cookies => w.field_str("clear", "cookies")
+            .Cache => w.field_str("clear", "cache")
+        }
+    }
+    w.finish()
+}
+
+pub fn next_level(now: u64, up: bool) -> u64 {
+    if up {
+        for n in LEVELS { if n > now { return n } }
+        return now
+    }
+    let out = now
+    for n in LEVELS { if n < now { out = n } }
+    out
+}
+
+priv fn route(what: str, session: str, id: str, more: str, key: str) -> str {
+    let out = "/api/preview-stream/$what?threadId="
+    std.url.encode_component(mut out, session)
+    out.push("&tabId=")
+    std.url.encode_component(mut out, id)
+    out.push("&$more=")
+    std.url.encode_component(mut out, key)
+    out
+}
+
+pub fn download(session: str, id: str, get: str) -> str { route("download", session, id, "id", get) }
+
+pub fn upload(session: str, id: str, want: str) -> str { route("upload", session, id, "chooser", want) }
+
+pub struct File {
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+priv fn holds(all: [u8], part: [u8]) -> bool {
+    if part.len() > all.len() { return false }
+    for i in 0..=all.len() - part.len() { if all[i] == part[0] && all[i..i + part.len()] == part { return true } }
+    false
+}
+
+pub fn form(files: Vec<File>, seed: u64) -> (str, Vec<u8>) {
+    let edge = "blud-$seed"
+    let n: u64 = 0
+    while files.any({ f => holds(f.bytes[..], std.bytes.of_str(edge)[..]) }) {
+        n += 1
+        edge = "blud-$seed-$n"
+    }
+    let out: Vec<u8> = []
+    for f in files {
+        let name = f.name.replace("\"", "%22").replace("\r", " ").replace("\n", " ")
+        out.push_bytes(std.bytes.of_str("--$edge\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$name\"\r\nContent-Type: ${t3.say.kind_of(f.name)}\r\n\r\n")[..])
+        out.push_bytes(f.bytes[..])
+        out.push_bytes(std.bytes.of_str("\r\n")[..])
+    }
+    out.push_bytes(std.bytes.of_str("--$edge--\r\n")[..])
+    ("multipart/form-data; boundary=$edge", out)
+}
+
+pub fn Want.takes(w: Want, name: str) -> bool {
+    if w.accept.trim().is_empty() { return true }
+    let kind = t3.say.kind_of(name)
+    for part in w.accept.split(",") {
+        let one = std.text.lower(part.trim())
+        if one.is_empty() { continue }
+        if one == "*/*" || one.starts_with(".") && std.text.lower(name).ends_with(one) || one == kind || one.ends_with("/*") && kind.starts_with(one[..one.len() - 1]) { return true }
+    }
+    false
+}
+
+pub fn changes(tag: str) -> bool { tag == OPEN || tag == CLOSE || tag == ADJUST }

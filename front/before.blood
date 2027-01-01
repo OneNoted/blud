@@ -1,0 +1,168 @@
+namespace front
+
+const UNNAMED: str = "new-before"
+
+priv fn State.left_over(mut s: State, home: str, text: str) {
+    if home.is_empty() || text.trim().is_empty() { return }
+    let id = if home == "new" { UNNAMED.clone() } else { home.clone() }
+    let left = s.desk.drafts.get_cloned(id) ?? front.drafts.Left { id: id.clone() }
+    left.text = if left.text.is_empty() { text.clone() } else { "${left.text}\n\n$text" }
+    s.desk.drafts.insert(id, move left)
+}
+
+priv fn task_words(saved: str) -> str {
+    try {
+        let form = std.json.Cursor.new(saved).field("values")?
+        "${t3.read.text(form, "title")?}\n${t3.read.text(form, "prompt")?}".trim()
+    } catch { std.json.Bad { .. } => "" }
+}
+
+const OLD_LINK: str = "](t3-context://v1/"
+const UPLOAD_STAYS: i64 = 82_800_000
+
+priv fn quoted_words(label: str, body: str) -> str {
+    try {
+        let c = std.json.Cursor.new(body)
+        let said = if c.opt_field("citation")? is .Some(one) && one.kind()? is .Object { t3.read.text(one, "text")? } else { "" }
+        if said.is_empty() { label.clone() } else { "> ${said.replace("\n", "\n> ")}\n" }
+    } catch { std.json.Bad { .. } => label.clone() }
+}
+
+priv fn in_words(text: str, known: Map<str, str>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while (try text.find_from(OLD_LINK, at)) is .Ok(mid) {
+        let end = text.find_from(")", mid) ?? break
+        let open = text[at..mid].rfind("[") ?? break
+        let parts = text[mid + OLD_LINK.len()..end].split_once("/") ?? break
+        out.push(text[at..at + open])
+        out.push(known.get_cloned(parts.after) ?? (if parts.before is "file" | "image" { "" } else { text[at + open + 1..mid].clone() }))
+        at = end + 1
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn State.file_over(mut s: State, home: str, one: std.json.Cursor, mut known: Map<str, str>) fails { std.json.Bad } {
+    let (paste, chip, file) = (t3.read.text(one, "paste")?, t3.read.text(one, "chip")?, t3.read.text(one, "file")?)
+    if !paste.is_empty() {
+        if chip.is_empty() { s.left_over(home, paste) } else { known.insert(chip, paste) }
+        return
+    }
+    let stays = one.bool_or("kept", false)? || s.time.now < (one.i64_or("since", 0)?) + UPLOAD_STAYS
+    if home.is_empty() || file.is_empty() || !stays { return }
+    let id = if home == "new" { UNNAMED.clone() } else { home.clone() }
+    let left = s.desk.drafts.get_cloned(id) ?? front.drafts.Left { id: id.clone() }
+    left.files.push(front.drafts.File { key: s.name(), id: file, name: t3.read.text(one, "name")?, kind: t3.read.text(one, "mime")?, bytes: one.u64_or("bytes", 0)? })
+    s.desk.drafts.insert(id, move left)
+}
+
+priv fn put_by(mut all: Vec<front.drafts.Put>, text: str, files: Vec<front.drafts.File> = []) {
+    if !text.trim().is_empty() || !files.is_empty() { all.push(front.drafts.Put { id: "before-aside-${all.len() + 1}", text: text.clone(), files: files.clone() }) }
+}
+
+priv fn State.aside_over(mut s: State, aside: Vec<front.drafts.Put>) {
+    if aside.is_empty() { return }
+    let left = s.desk.drafts.get_cloned(UNNAMED) ?? front.drafts.Left { id: UNNAMED }
+    left.aside = aside.clone()
+    s.desk.drafts.insert(UNNAMED.clone(), move left)
+}
+
+priv fn already_waiting(one: std.json.Cursor, waiting: Vec<line.fleet.Waits>) -> bool {
+    if waiting.is_empty() { return false }
+    let id = one.str_or("id", "") ?? ""
+    let payload = one.str_or("payload", "") ?? ""
+    let command = std.json.Cursor.new(payload).str_or("commandId", "") ?? ""
+    waiting.any({ w => (!payload.is_empty() && w.payload == payload) || (!command.is_empty() && w.id == command) || (!id.is_empty() && (w.id == id || t3.sent.read(w.payload) is .Some(m) && (m.message == id || m.first is .Some(_) && m.session == id))) })
+}
+
+pub fn State.took_over(mut s: State, desk: str, config: str, waiting: Vec<line.fleet.Waits> = []) {
+    s.config.greets = true
+    let _ = try {
+        let c = std.json.Cursor.new(desk)
+        let known: Map<str, str> = Map.new()
+        t3.read.each(c, "notes") { one => known.insert(t3.read.text(one, "id")?, quoted_words(t3.read.text(one, "label")?, t3.read.text(one, "body")?)) }?
+        t3.read.each(c, "sent") { one =>
+            let (home, text) = (t3.read.text(one, "home")?, t3.read.text(one, "text")?)
+            if !home.contains(" ") && !already_waiting(one, waiting) { s.left_over(home, text) }
+        }?
+        t3.read.each(c, "flights") { one =>
+            let (home, text) = (t3.read.text(one, "thread")?, t3.read.text(one, "text")?)
+            if already_waiting(one, waiting) { return }
+            let into = if t3.read.text(one, "tag")? == t3.say.LAUNCH { "new" } else { home }
+            s.left_over(into, text)
+            t3.read.each(one, "files") { f => s.file_over(into, f, mut known)? }?
+        }?
+        let aside: Vec<front.drafts.Put> = []
+        t3.read.each(c, "held") { one => s.file_over(t3.read.text(one, "home")?, one, mut known)? }?
+        if c.opt_field("drafts")? is .Some(d) && d.kind()? is .Object {
+            let all = d
+            while all.next_field()? is .Some(f) { if f.key_str()?.starts_with("task ") { put_by(mut aside, task_words(f.value.as_str()?)) } else { s.left_over(f.key_str()?, f.value.as_str()?) } }
+        }
+        if c.opt_field("pulls")? is .Some(pulls) && pulls.kind()? is .Object && pulls.opt_field("drafts")? is .Some(d) && d.kind()? is .Object {
+            let all = d
+            while all.next_field()? is .Some(f) { if f.value.kind()? is .Str && !f.key_str()?.ends_with("\"labels\"]") && !f.key_str()?.ends_with("\"assignees\"]") { put_by(mut aside, f.value.as_str()?) } }
+        }
+        if c.opt_field("kept")? is .Some(kept) && kept.kind()? is .Object && kept.opt_field("aside")? is .Some(all) && all.kind()? is .Array {
+            let some = all
+            while some.next_elem()? is .Some(one) { put_by(mut aside, in_words(one.as_str()?, known)) }
+        }
+        for id in s.desk.drafts.keys() {
+            let left = s.desk.drafts.get_cloned(id) ?? continue
+            left.text = in_words(left.text, known)
+            if id.contains(" ") {
+                put_by(mut aside, left.text, left.files)
+                let _ = s.desk.drafts.remove(id)
+            } else { s.desk.drafts.insert(id.clone(), move left) }
+        }
+        s.aside_over(aside)
+        let skin = t3.read.text(c, "skin")?
+        let size = if c.opt_field("size")? is .Some(v) && v.kind()? is .Number { v.as_f64()? } else { 1.0 }
+        let look: [(str, str); 7] = [
+            ("theme", if skin.is_empty() { t3.read.text(c, "theme")? } else { skin }), ("font", front.faces.formerly(t3.read.text(c, "font")?)), ("code-font", front.faces.formerly(t3.read.text(c, "code_font")?)), ("text-size", if size == 1.0 { "" } else { "${(size * 100.0).round().to_u64()}" })
+            ("retro", if t3.read.yes(c, "retro")? { "on" } else { "" }), ("notifications", if c.bool_or("notify", true)? { "" } else { "off" }), ("steering", if c.bool_or("steers", true)? { "" } else { "off" })
+        ]
+        for (name, value) in look {
+            if value.is_empty() || name == "theme" && value == "dark" || config.lines().any({ l => front.config.read(l) is .Set { name: n, .. } && n == name }) { continue }
+            let _ = s.puts_config(name, value)
+        }
+    }
+}
+
+test "the first start after the published version keeps what was written there and how it looked, but never over the settings file" {
+    let desk = "{\"version\":1,\"theme\":\"dark\",\"skin\":\"tokyo-night\",\"font\":\"geist-sans\",\"code_font\":\"jetbrains\",\"size\":1.25,\"retro\":true,\"notify\":false,\"drafts\":{\"one\":\"half a thought\",\"two\":\" \"},\"sent\":[{\"home\":\"one\",\"text\":\"went off\"},{\"home\":\"three\",\"text\":\"alone\"}]}"
+    let s = State {}
+    s.took_over(desk, "retro = off\n# theme = light\n")
+    s.wake("one")
+    s.wake("three")
+    assert s.chats[0].pen.text() == "went off\n\nhalf a thought" && s.chats[1].pen.text() == "alone"
+    let lines = s.settles_config() ?? ""
+    assert lines.contains("theme = tokyo-night") && lines.contains("font = Geist\n") && !lines.contains("code-font") && lines.contains("text-size = 125") && lines.contains("notifications = off") && !lines.contains("retro")
+    let u = State {}
+    u.took_over("{\"version\":1,\"drafts\":{\"new\":\"start the garden\",\"one answer ask-1 q1\":\"half an answer\",\"one edit r1\":\"half a change\",\"task t1\":\"{\\\"values\\\":{\\\"title\\\":\\\"Tides\\\",\\\"prompt\\\":\\\"every morning\\\"}}\"},\"kept\":{\"aside\":[\"put by\"]},\"pulls\":{\"drafts\":{\"[\\\"issue\\\",\\\"1\\\",\\\"comment\\\"]\":\"[WIP] half a remark\",\"[\\\"issue\\\",\\\"1\\\",\\\"labels\\\"]\":\"[]\"}},\"flights\":[{\"thread\":\"one\",\"text\":\"went offline\",\"tag\":\"orchestration.dispatchCommand\"},{\"thread\":\"never-made\",\"text\":\"a first message\",\"tag\":\"${t3.say.LAUNCH}\"}]}", "")
+    u.wake("one")
+    u.give_blanks()
+    assert u.chats[0].pen.text() == "went offline" && u.chats[1].pen.text() == "a first message\n\nstart the garden" && [p.text.clone() for p in u.chats[1].box.aside] == ["Tides\nevery morning", "[WIP] half a remark", "put by", "half an answer", "half a change"]
+    let t = State {}
+    t.took_over("broken", "")
+    t.took_over("{\"version\":1,\"theme\":\"dark\"}", "")
+    assert t.config.wants.is_empty() && t.desk.drafts.is_empty()
+}
+
+test "files, pasted texts and quotes of unsent replies come along from the published version" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let s = State { time: front.chat.Time { now: 1_000_000_000_000 } }
+        s.took_over(r#"{"version":1,"drafts":{"new":"start here","lake answer ask-1 q1":"half an answer","lake":"Is this the bay? [Pasted text](t3-context://v1/file/c2) and [Note](t3-context://v1/response/q1)","ö":"[gone.png](t3-context://v1/image/c9) è"},"pulls":{"drafts":{"remark":"see [a.png](t3-context://v1/image/c1)"}},"held":[{"home":"lake answer ask-1 q1","file":"up-3","name":"tide.png","mime":"image/png","since":999999999000},{"home":"lake","file":"up-1","name":"bay.png","mime":"image/png","bytes":42,"chip":"","since":999999999000},{"home":"lake","file":"","name":"Pasted text.txt","mime":"text/plain","chip":"c2","since":5,"paste":"the whole log"},{"home":"lake","file":"up-old","name":"old.png","mime":"image/png","chip":"","since":5}],"notes":[{"kind":"response","id":"q1","label":"Note","body":"{\"citation\":{\"text\":\"two\\nlines\"}}"}],"flights":[{"thread":"hill","text":"sent offline","files":[{"home":"hill","file":"up-2","name":"map.png","mime":"image/png","since":999999999000}]}]}"#, "")
+        s.wake("lake")
+        assert s.chats[0].pen.text() == "Is this the bay? the whole log and > two\n> lines\n"
+        assert [c.kept.id.clone() for c in s.chats[0].box.chips] == ["up-1"] && s.chats[0].box.chips[0].stage is .Ready
+        s.wake("hill")
+        assert s.chats[1].pen.text() == "sent offline" && s.chats[1].box.chips[0].kept.id == "up-2"
+        s.wake("ö")
+        assert s.chats[2].pen.text() == " è"
+        s.give_blanks()
+        let box = s.chats[3].box
+        assert s.chats[3].pen.text() == "start here" && box.chips.is_empty()
+        assert [p.text.clone() for p in box.aside] == ["see [a.png](t3-context://v1/image/c1)", "half an answer"] && [c.kept.id.clone() for c in box.aside[1].chips] == ["up-3"]
+    }
+}

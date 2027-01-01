@@ -1,0 +1,63 @@
+namespace film
+
+priv fn units(raw: [u8]) -> Vec<Vec<u8>> {
+    let marks: Vec<u64> = []
+    for i in 0..std.num.max(raw.len(), 5) - 5 { if raw[i] == 0 && raw[i + 1] == 0 && raw[i + 2] == 0 && raw[i + 3] == 1 && raw[i + 4] & 0x1f == 9 { marks.push(i) } }
+    marks.push(raw.len())
+    [raw[marks[k]..marks[k + 1]].to_vec() for k in 0..marks.len() - 1]
+}
+
+test "a picture is shown when it comes, not when the one after it does, and a new stream follows the old one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let k = Kit.find()
+        if !k.works() { return }
+        let dir = std.r#test.TempDir.with_prefix("live")?
+        let path = std.path.join(dir.path(), "a.h264")
+        let cmd = std.sys.command(k.ffmpeg)
+        for a in ["-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x640:r=10:d=0.4", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-tune", "zerolatency", "-g", "2", "-bsf:v", "h264_metadata=aud=insert", "-f", "h264", path.clone()] { std.sys.arg(mut cmd, a) }
+        let _ = try std.sys.Process.run_status(cmd)
+        let all = units(std.sys.Fs.read(path) ?? [])
+        let slow = std.path.join(dir.path(), "slow")
+        let _ = try std.sys.Fs.write(slow, std.bytes.of_str("#!/bin/sh\nsleep 1\nexec ${k.ffmpeg} \"$$@\"\n"))
+        let may = std.sys.command("chmod")
+        for a in ["700", slow.clone()] { std.sys.arg(mut may, a) }
+        let _ = try std.sys.Process.run_status(may)
+        defer std.r#test.TempDir.close_quiet(move dir)
+        if all.is_empty() { return }
+        assert all.len() == 4
+        let late = std.sync.Channel.unbounded<Feed>()
+        let came = std.sync.Channel.unbounded<Frame>()
+        scope {
+            let work = fork { Kit { ffmpeg: slow.clone() }.live(late) { move f => let _ = came.try_send(move f) } }
+            let _ = late.try_send(.Bytes { id: 1, key: true, bytes: all[0].clone(), w: 160 })
+            assert came.recv_timeout(8_000_000_000) is .Ok(f) && f.w == 160
+            late.close()
+            let _ = work.join()
+        }
+        std.sync.Channel.release(move late)
+        std.sync.Channel.release(move came)
+        let feeds = std.sync.Channel.unbounded<Feed>()
+        let seen = std.sync.Channel.unbounded<Frame>()
+        scope {
+            let work = fork { k.live(feeds) { move f => let _ = seen.try_send(move f) } }
+            for i in 0..3u64 {
+                let _ = feeds.try_send(.Bytes { id: 1, key: i % 2 == 0, bytes: all[i].clone(), w: 160 })
+                let one = seen.recv_timeout(8_000_000_000)
+                assert one is .Ok(f) && f.w == 160 && f.h == 320 && f.pixels.len() == 160 * 320 * 4 && f.id == 1
+            }
+            let _ = feeds.try_send(.Bytes { id: 2, key: true, bytes: all[0].clone(), w: 320 })
+            let two = seen.recv_timeout(8_000_000_000)
+            assert two is .Ok(f) && f.id == 2 && f.w == 320
+            for i in 0..2u64 {
+                for id in [3u64, 4] { let _ = feeds.try_send(.Bytes { id, key: i == 0, bytes: all[i].clone(), w: 160 }) }
+                let got: Vec<u64> = []
+                for _ in 0..2u64 { if seen.recv_timeout(8_000_000_000) is .Ok(f) { got.push(f.id) } }
+                assert got.contains(3) && got.contains(4)
+            }
+            feeds.close()
+            let _ = work.join()
+        }
+        std.sync.Channel.release(move feeds)
+        std.sync.Channel.release(move seen)
+    }
+}

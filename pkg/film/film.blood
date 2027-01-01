@@ -1,0 +1,148 @@
+namespace film
+
+const INSIDE: str = "/tmp/in"
+const READERS: str = "mov,matroska,webm,ogg,avi,mp3,wav,w64,flac,aac,aiff,asf,mpegts,gif"
+const RATE: u64 = 30
+const HEARD: u64 = 8000
+const WHOLE: u64 = 1_500_000_000
+const LOOKS: u64 = 12_000_000_000
+
+pub struct Kit {
+    pub ffmpeg: str = ""
+    pub ffprobe: str = ""
+    pub guard: cell.Guard = cell.Guard {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct Facts {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub ms: u64 = 0
+    pub film: bool = false
+    pub sound: bool = false
+}
+
+pub fn Kit.find() -> Kit needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let k = Kit { ffmpeg: std.sys.which("ffmpeg", .BinaryOnly) ?? "", ffprobe: std.sys.which("ffprobe", .BinaryOnly) ?? "", guard: cell.Guard.find() }
+    if k.ffprobe.is_empty() { Kit {} } else { k }
+}
+
+pub fn Kit.works(k: Kit) -> bool { !k.ffmpeg.is_empty() }
+
+priv fn Kit.reads(k: Kit, tool: str, path: str, before: Vec<str>, after: Vec<str>) -> std.sys.Command {
+    let room = cell.Room { shows: [(path.clone(), INSIDE)], env: [("HOME", "/tmp"), ("LANG", "C.UTF-8")] }
+    let argv: Vec<str> = [tool.clone(), "-v", "error", "-format_whitelist", READERS, "-protocol_whitelist", "file,pipe"]
+    argv.append_cloned(before)
+    argv.push("-i")
+    argv.push("file:${room.inside(k.guard, path)}")
+    argv.append_cloned(after)
+    room.hold(k.guard, argv)
+}
+
+priv fn number(text: str) -> u64 { (std.num.parse_f64(text) ?? 0.0).to_u64() }
+
+pub fn read_facts(said: str) -> Facts {
+    let out = Facts {}
+    let turned = false
+    for line in said.lines() {
+        let at = line.find("=") ?? continue
+        let value = line[at + 1..].clone()
+        match line[..at] {
+            "codec_type" => if value == "video" { out.film = true } else if value == "audio" { out.sound = true }
+            "width" => out.w = std.num.max(out.w.to_u64(), number(value)).to_u32()
+            "height" => out.h = std.num.max(out.h.to_u64(), number(value)).to_u32()
+            "rotation" => turned = value == "90" || value == "-90" || value == "270" || value == "-270"
+            "duration" => out.ms = ((std.num.parse_f64(value) ?? 0.0) * 1000.0).to_u64()
+            _ => {}
+        }
+    }
+    if turned { std.mem.swap(mut out.w, mut out.h) }
+    if out.w == 0 || out.h == 0 { out.film = false }
+    out
+}
+
+pub fn Kit.look(k: Kit, path: str) -> Option<Facts> needs { std.sys.Process } {
+    let cmd = k.reads(k.ffprobe, path, [], ["-show_entries", "stream=codec_type,width,height:stream_side_data=rotation:format=duration", "-of", "default=nw=1"])
+    std.sys.timeout(mut cmd, LOOKS)
+    let out = std.sys.Process.run(cmd) ?? return .None
+    let facts = read_facts(out.stdout)
+    if facts.film || facts.sound { .Some(facts) } else { .None }
+}
+
+priv fn even(x: f64) -> u32 { std.num.max(std.f64.round(x / 2.0).to_u32() * 2, 2) }
+
+pub fn fit(w: u32, h: u32, most_w: u32, most_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 { return (2, 2) }
+    let k = std.num.min(std.num.min(most_w.to_f64() / w.to_f64(), most_h.to_f64() / h.to_f64()), 1.0)
+    (even(w.to_f64() * k), even(h.to_f64() * k))
+}
+
+priv fn grab(cmd: std.sys.Command, most: u64) -> Vec<u8> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) ?? return []
+    let out = std.bytes.Bytes.new()
+    while out.len() < most {
+        let n = child.read_stdout_within(mut out, LOOKS) ?? 0
+        if n == 0 { break }
+    }
+    std.sys.IoChild.abort(move child)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Kit.still(k: Kit, path: str, w: u32, h: u32, from: u64 = 0) -> Vec<u8> needs { std.sys.Process } {
+    grab(k.reads(k.ffmpeg, path, if from == 0 { ["-an"] } else { ["-an", "-ss", seconds(from)] }, ["-frames:v", "1", "-vf", "scale=$w:$h", "-f", "image2pipe", "-c:v", "png", "pipe:1"]), 64_000_000)
+}
+
+pub fn loudness(raw: [u8], parts: u64) -> Vec<u8> {
+    let n = raw.len() / 2
+    let out: Vec<u8> = Vec.filled(parts, 0)
+    if n == 0 || parts == 0 { return out }
+    let peaks: Vec<u32> = Vec.filled(parts, 0)
+    let top: u32 = 1
+    for i in 0..n {
+        let x = raw[i * 2].to_u32() | (raw[i * 2 + 1].to_u32() << 8)
+        let loud = if x >= 32768 { 65536 - x } else { x }
+        let k = i * parts / n
+        if loud > peaks[k] { peaks[k] = loud }
+        if loud > top { top = loud }
+    }
+    for k in 0..parts { out[k] = (peaks[k] * 255 / top).to_u8() }
+    out
+}
+
+pub fn Kit.wave(k: Kit, path: str, parts: u64) -> Vec<u8> needs { std.sys.Process } {
+    loudness(grab(k.reads(k.ffmpeg, path, ["-vn"], ["-ac", "1", "-ar", "$HEARD", "-t", "3600", "-f", "s16le", "pipe:1"]), 60_000_000), parts)
+}
+
+priv fn seconds(ms: u64) -> str { "${ms / 1000}.${ms % 1000 / 100}${ms % 100 / 10}${ms % 10}" }
+
+pub fn Kit.frames(k: Kit, path: str, from: u64, w: u32, h: u32) -> std.sys.Command { k.reads(k.ffmpeg, path, ["-an", "-ss", seconds(from)], ["-vf", "fps=$RATE,scale=$w:$h", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]) }
+
+pub fn quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+priv fn line(cmd: std.sys.Command) -> str {
+    let all: Vec<str> = ["env", "-i"]
+    if cmd.env is .Some(env) { for e in env { all.push(e.clone()) } }
+    all.push(cmd.program.clone())
+    all.append_cloned(cmd.args)
+    std.text.join([quoted(a) for a in all], " ")
+}
+
+pub fn Kit.sounds(k: Kit, path: str, from: u64, quiet: bool) -> std.sys.Command {
+    let first = k.reads(k.ffmpeg, path, ["-vn", "-ss", seconds(from)], ["-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"])
+    let raw: Vec<str> = [k.ffmpeg.clone(), "-v", "error", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]
+    if quiet { for p in ["-af", "volume=0"] { raw.push(p.clone()) } }
+    let out: Vec<str> = if k.guard.runtime.is_empty() { ["-f", "alsa", "default"] } else { ["-f", "pulse", "-name", "blud", "-buffer_duration", "80", "blud"] }
+    raw.append_move(move out)
+    let second = std.sys.command("")
+    second.program = raw[0].clone()
+    second.args = raw.slice(1, raw.len())
+    second.env = .Some(["XDG_RUNTIME_DIR=${k.guard.runtime}", "PATH=/usr/bin:/bin"])
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "${line(first)} | ${line(second)}")
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    cmd
+}

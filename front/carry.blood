@@ -1,0 +1,587 @@
+namespace front
+
+const DWELL: u64 = 70_000_000
+const HASTE: u64 = 150_000_000
+const HURRIED: f32 = 0.9
+const FLICK: f32 = 1.1
+const AWAY: f32 = 5.0
+const GLINT: u64 = 740_000_000
+const CLOSED: u64 = 40
+const HOLDS: f32 = 10.0
+
+@derive(Eq, Show)
+pub enum Grip {
+    Row(str)
+    Tab { leaf: u64, tab: front.room.Tab }
+    Pane(u64)
+    Kept(front.room.Tab)
+    Thing { chat: str, thing: t3.show.Thing, line: u64 = 0, from: ui.Id = ui.NO_KEY }
+    Session { chat: str, id: str }
+    Twig { leaf: u64, session: str, path: str, folder: bool }
+}
+
+@derive(Eq)
+pub enum Aim {
+    Home
+    Room(front.room.Spot)
+    Box { chat: str, at: ui.Rect }
+    Row(str)
+    Slot(front.groups.Slot)
+    Land(front.lands.Land)
+    Web { look: u64, at: ui.Rect }
+}
+
+pub struct Press {
+    pub grip: Grip
+    pub x: f32
+    pub y: f32
+    pub from: ui.Rect
+}
+
+pub struct Carry {
+    pub grip: Grip
+    pub tabs: Vec<front.room.Tab>
+    pub on: u64 = 0
+    pub tile: front.tile.Tile
+    pub from: ui.Rect
+    pub x: f32
+    pub y: f32
+    pub slot: u64
+    pub home: Option<ui.Rect> = .None
+    pub whole: Option<front.room.Node>
+    pub base: Option<front.room.Node>
+    pub rests: Option<front.room.Node>
+    pub aiming: front.room.Aiming = front.room.Aiming { places: [], mids: [] }
+    pub boxes: Vec<(str, ui.Rect)> = []
+    pub lands: Vec<front.lands.Land> = []
+    pub to: Option<Aim> = .None
+    pub next: Option<Aim> = .None
+    pub since: u64 = 0
+    pub track: Vec<(u64, f32, f32)> = []
+}
+
+pub fn Carry.leaf(c: Carry) -> front.room.Leaf { front.room.Leaf { id: c.slot, tabs: c.tabs.clone(), on: c.on } }
+
+pub fn Carry.spot(c: Carry) -> Option<front.room.Spot> { if c.to is .Some(.Room(spot)) { .Some(spot) } else { .None } }
+
+pub fn Carry.in_room(c: Carry) -> bool { c.to is .Some(.Home) | .Some(.Room(_)) }
+
+pub fn Carry.plan(c: Carry) -> Option<front.room.Node> {
+    if c.to is .Some(.Home) { return c.whole.clone() }
+    let .Some(spot) = c.spot() else { return c.rests.clone() }
+    .Some(front.room.set(if spot is .Swap(_) { c.whole.clone() } else { c.base.clone() }, c.leaf(), spot))
+}
+
+pub fn Carry.speed(c: Carry, now: u64) -> (f32, f32) {
+    if c.track.len() < 2 { return (0.0, 0.0) }
+    let (a, b) = (c.track[0], c.track[c.track.len() - 1])
+    let ms = (b.0 - a.0).to_f32() / 1.0e6
+    if ms <= 12.0 || now.saturating_sub(b.0) >= 80_000_000 { return (0.0, 0.0) }
+    ((b.1 - a.1) / ms, (b.2 - a.2) / ms)
+}
+
+priv fn long(v: (f32, f32)) -> f32 { (v.0 * v.0 + v.1 * v.1).sqrt() }
+
+pub struct Shot {
+    pub room: Option<front.room.Node>
+    pub focus: u64
+    pub side: u64
+    pub desks: Vec<front.desks.Desk>
+    pub kept: Vec<front.room.Tab>
+}
+
+priv fn State.shot(s: State) -> Shot { Shot { room: s.room.clone(), focus: s.focus, side: s.side, desks: s.desks.clone(), kept: s.kept.clone() } }
+
+pub fn State.remember(mut s: State) {
+    let now = s.shot()
+    s.past.push(move now)
+    if s.past.len() > 60 { let _ = try s.past.remove(0) }
+    s.next.clear()
+}
+
+pub fn State.travel(mut s: State, back: bool) {
+    let to = if back { try s.past.pop() } else { try s.next.pop() }
+    let .Ok(n) = to else { return }
+    let now = s.shot()
+    if back { s.next.push(move now) } else { s.past.push(move now) }
+    s.side = n.side
+    s.desks = n.desks.clone()
+    s.kept = n.kept.clone()
+    s.set_room(n.room, n.focus)
+}
+
+pub fn State.visit(mut s: State, id: str) {
+    let tab = front.room.Tab.Talk(id.clone())
+    s.remember()
+    if s.room is .Some(n) { front.desks.keep(mut s.desks, front.desks.Desk { room: n.clone(), focus: s.focus, side: s.side }) }
+    let found = front.desks.take(mut s.desks, tab)
+    if found is .Some(d) && front.desks.sift(d.room, { t => s.known(t) }) is .Some(n) && front.room.holding(n, tab) is .Some(l) {
+        s.side = d.side
+        let room = front.room.edit(n, l.id) { mut x => x.on = x.tabs.find_index({ t => t == tab }) ?? x.on }
+        return s.set_room(.Some(room), l.id)
+    }
+    let leaf = if s.room is .Some(.Leaf(l)) { l.id } else { s.fresh_leaf() }
+    s.side = 0
+    s.set_room(.Some(.Leaf(front.room.Leaf { id: leaf, tabs: [tab] })), leaf)
+}
+
+fn State.known(s: State, tab: front.room.Tab) -> bool {
+    match tab {
+        .Talk(id) => s.sessions.contains(id)
+        .View { thing: .Path(path), .. } if path.starts_with(front.chart.LARGE) => s.diagrams.contains(path)
+        .View { session, .. } => session.is_empty() || s.sessions.contains(session)
+        .Of { session, .. } | .Term { session, .. } | .Mirror { session, .. } => s.sessions.contains(session)
+        .Blank(_) | .Page(_) => true
+    }
+}
+
+pub fn State.saved(mut s: State, saved: front.desks.Saved) {
+    s.kept = saved.kept.clone()
+    s.files.places = Map.new()
+    for p in saved.places { s.files.places.insert(p.0.clone(), p.1) }
+    s.hues = Map.new()
+    for h in saved.hues { s.hues.insert(h.0.clone(), h.1.clone()) }
+    for f in saved.folded { s.rich.insert(f.clone(), false) }
+    s.stances_back(saved.stances)
+    for m in saved.made { s.helm.made.insert(m.0.clone(), m.1.clone()) }
+    s.desks = []
+    for d in saved.desks { s.desks.push(front.desks.renamed(d, { => s.fresh_leaf() })) }
+    s.waiting = if saved.now is .Some(d) { .Some(front.desks.renamed(d, { => s.fresh_leaf() })) } else { .None }
+    s.list_due = true
+}
+
+pub fn State.restore(mut s: State) -> bool {
+    let .Some(d) = std.mem.take(mut s.waiting) else { return false }
+    let .Some(n) = front.desks.sift(d.room, { t => s.known(t) }) else { return false }
+    s.side = d.side
+    s.set_room(.Some(n), d.focus)
+    true
+}
+
+pub fn State.desks_unsaved(mut s: State) { s.saves_at = .Some(s.time.ns) }
+
+pub fn State.saves(mut s: State, now: bool = false) -> Option<str> {
+    let .Some(at) = s.saves_at else { return .None }
+    if s.waiting is .Some(_) || !now && s.time.ns < at + 700_000_000 { return .None }
+    s.saves_at = .None
+    let here: Option<front.desks.Desk> = if s.room is .Some(n) { .Some(front.desks.Desk { room: n.clone(), focus: s.focus, side: s.side }) } else { .None }
+    .Some(front.desks.write(front.desks.Saved { now: here, desks: s.desks.clone(), kept: s.kept.clone(), places: [(k.clone(), s.files.places.get_cloned(k) ?? front.show.Place {}) for k in s.files.places.keys_view()], hues: [(k.clone(), s.hues.get_cloned(k) ?? "") for k in s.hues.keys_view()], folded: [k.clone() for k in s.rich.keys_view() if !front.groups.of_key(k).is_empty() && s.rich.get_cloned(k) == .Some(false)], stances: s.stances_kept(), made: [(k.clone(), s.helm.made.get_cloned(k) ?? "") for k in s.helm.made.keys_view()] }))
+}
+
+pub fn State.open_beside(mut s: State, id: str) {
+    let .Some(n) = s.room else { return s.open(id) }
+    let leaf = s.fresh_leaf()
+    s.remember()
+    s.set_room(.Some(front.room.put(.Some(n.clone()), .Talk(id.clone()), .Edge(.Right), leaf)), leaf)
+}
+
+pub fn State.reopen(mut s: State) {
+    let .Ok(gone) = try s.closed.pop() else { return }
+    if s.room is .Some(n) && front.room.holding(n, gone.tab) is .Some(l) { return s.show(l.id, gone.tab) }
+    if !s.known(gone.tab) { return s.reopen() }
+    s.remember()
+    let id = s.fresh_leaf()
+    let spot: front.room.Spot = if s.room is .Some(n) && front.room.find(n, gone.leaf) is .Some(_) { .Join { leaf: gone.leaf, at: .Some(gone.at) } } else { .Edge(.Right) }
+    let next = front.room.put(s.room, gone.tab, spot, id)
+    s.set_room(.Some(next), if spot is .Join { leaf, .. } { leaf } else { id })
+}
+
+pub struct Gone {
+    pub tab: front.room.Tab
+    pub leaf: u64
+    pub at: u64
+}
+
+pub fn State.closes(mut s: State, tab: front.room.Tab) {
+    let .Some(n) = s.room else { return }
+    let .Some(l) = front.room.holding(n, tab) else { return }
+    if tab is .Blank(_) { return }
+    s.closed.push(Gone { tab: tab.clone(), leaf: l.id, at: l.tabs.find_index({ t => t == tab }) ?? 0 })
+    if s.closed.len() > CLOSED { let _ = try s.closed.remove(0) }
+}
+
+pub fn State.grip_of(s: State, chat: str, link: str) -> Option<Grip> {
+    if front.extras.inner(link) { return .None }
+    if link.starts_with(THREAD) {
+        let id = front.word.file(link)
+        return if s.sessions.contains(id) { .Some(.Session { chat: chat.clone(), id }) } else { .None }
+    }
+    let (thing, line) = front.show.thing_of(link)?
+    .Some(.Thing { chat: chat.clone(), line, thing: if thing is .Path(path) { .Path(t3.show.whole(s.folder(chat), path)) } else { thing } })
+}
+
+pub fn State.lifts(s: State, chat: str, thing: t3.show.Thing) -> bool {
+    let held: Option<Grip> = if s.carry is .Some(c) { .Some(c.grip.clone()) } else if s.flight is .Some(f) && f.back { .Some(s.flown.clone()) } else { .None }
+    held is .Some(.Thing { chat: c, thing: t, .. }) && c == chat && t == thing
+}
+
+pub fn State.held_row(s: State) -> str {
+    if s.carry is .Some(c) && c.grip is .Row(id) { return id.clone() }
+    if s.flight is .Some(f) && f.back && s.flown is .Row(id) { return id.clone() }
+    ""
+}
+
+priv fn State.face_of(s: State, tab: front.room.Tab) -> front.tile.Face {
+    match tab {
+        .Talk(id) => .Mark(s.tile(id))
+        .Blank(_) => if s.blank_tile(tab) is .Some(t) { .Mark(t) } else { .Sign(.Plus) }
+        _ => .Sign(tab.sign())
+    }
+}
+
+priv fn State.tabs_of(s: State, grip: Grip) -> (Vec<front.room.Tab>, u64) {
+    match grip {
+        .Row(id) | .Session { id, .. } => ([.Talk(id.clone())], 0)
+        .Tab { tab, .. } | .Kept(tab) => ([tab.clone()], 0)
+        .Thing { chat, thing, .. } => ([.View { session: chat.clone(), thing: thing.clone() }], 0)
+        .Twig { session, path, folder, .. } => (if folder { [] } else { [.View { session: session.clone(), thing: .Path(t3.show.whole(s.folder(session), path)) }] }, 0)
+        .Pane(leaf) => if s.room is .Some(n) && front.room.find(n, leaf) is .Some(l) { (l.tabs.clone(), l.on) } else { ([], 0) }
+    }
+}
+
+pub fn State.lift(mut s: State) needs { front.ink.Letters } {
+    let .Some(p) = std.mem.take(mut s.press) else { return }
+    let (tabs, on) = s.tabs_of(p.grip)
+    if tabs.is_empty() { return }
+    let first = tabs[on].clone()
+    let name = front.ink.clip(s.title(first).0, .Medium, 13.0, 206.0)
+    let wide = std.f32.ceil(front.ink.Letters.width(name, .Medium, 13.0))
+    let face = if p.grip is .Thing { chat, thing, .. } && thing.form() is .Picture { front.tile.Face.Picture { session: chat.clone(), thing: thing.clone() } } else { s.face_of(first) }
+    let home: Option<u64> = match p.grip {
+        .Tab { leaf, .. } | .Pane(leaf) => .Some(leaf)
+        _ => .None
+    }
+    let held: Option<u64> = if home is .Some(_) { home } else if s.room is .Some(n) && front.room.holding(n, first) is .Some(l) { .Some(l.id) } else { .None }
+    let base = if s.room is .Some(n) { front.room.bare(n, tabs) } else { Option<front.room.Node>.None }
+    let alone = held is .Some(leaf) && (base is .None || base is .Some(b) && front.room.find(b, leaf) is .None)
+    let slot = if alone { held ?? 0 } else { s.fresh_leaf() }
+    let starts = alone && home is .Some(_)
+    let near = starts || p.grip is .Thing { .. } | .Session { .. } | .Twig { .. }
+    let rests = if home is .Some(_) { base.clone() } else { s.room.clone() }
+    let pinned = tabs.all({ t => t is .Talk(id) && s.sessions.get_view(id) is .Some(one) && one.pinned > 0 })
+    s.carry = .Some(Carry {
+        grip: p.grip.clone(), on, from: p.from, x: p.x, y: p.y, slot, whole: s.room.clone(), base, rests
+        home: if p.grip is .Thing { .. } | .Session { .. } | .Twig { .. } { .Some(p.from) } else if starts && s.panes.find({ q => q.leaf.id == slot }) is .Some(q) { .Some(q.at) } else { .None }
+        to: if near { .Some(.Home) } else { .None }, next: if near { .Some(.Home) } else { .None }
+        lands: front.lands.offered(tabs, pinned, home is .Some(_), p.grip is .Kept(_), if p.grip is .Row(id) { s.group_land(id) } else { .None })
+        tile: front.tile.Tile.of(face, name, wide, tabs.len(), p.from, p.x, p.y, s.time.ns)
+        tabs
+    })
+    for c in mut s.chats { if c.on != 0 { c.rests() } }
+    if first is .Talk(id) { s.wake(id) }
+    if first is .View { session, thing } { s.sight_for(session, thing) }
+    s.full = false
+    s.flight = .None
+    s.pressing = false
+    s.rigid = false
+    s.shut_peek()
+    s.survey(p.grip is .Pane(_))
+    s.room_due = true
+}
+
+priv fn State.survey(mut s: State, swaps: bool) needs { front.ink.Letters } {
+    let .Some(c) = std.mem.take(mut s.carry) else { return }
+    let hall = s.hall()
+    let places: Vec<front.room.Place> = if c.base is .Some(n) { front.room.places(n, hall) } else { [] }
+    let mids: Vec<(u64, Vec<f32>)> = []
+    for p in places {
+        let .Some(n) = c.base else { break }
+        let .Some(l) = front.room.find(n, p.leaf) else { continue }
+        let x = s.lead(p.at)
+        let row: Vec<f32> = []
+        for w in s.tab_widths(l, p.at.w - x) {
+            row.push(x + w / 2.0)
+            x += w + 2.0
+        }
+        mids.push((p.leaf, row))
+        let .Talk(id) = l.tab() else { continue }
+        let .Some(i) = s.chat(id) else { continue }
+        let w = std.num.max(std.num.min(front.chat.BOX - front.flow.WIDEST + s.ways_wide(), p.at.w - 24.0), 120.0)
+        let h = s.chats[i].box_height()
+        c.boxes.push((id, ui.Rect { x: p.at.x + std.f32.round((p.at.w - w) / 2.0), y: p.at.y + p.at.h - h, w, h: h - front.box.UNDER }))
+    }
+    c.aiming = front.room.Aiming { places, mids, swaps }
+    s.carry = .Some(move c)
+}
+
+pub fn State.haul(mut s: State, x: f32, y: f32) {
+    let now = s.time.ns
+    let aim = s.aim_at(x, y)
+    let .Some(c) = std.mem.take(mut s.carry) else { return }
+    c.x = x
+    c.y = y
+    c.tile.still = false
+    c.track.push((now, x, y))
+    c.track.retain { t => now - t.0 < 90_000_000 }
+    if c.next != aim {
+        c.next = move aim
+        c.since = now
+    }
+    s.carry = .Some(move c)
+    s.aims()
+}
+
+pub fn State.aims(mut s: State) {
+    let now = s.time.ns
+    let .Some(c) = std.mem.take(mut s.carry) else { return }
+    let waits = if long(c.speed(now)) > HURRIED { HASTE } else { DWELL }
+    let moves = c.next is .Some(.Room(_)) || c.next is .None
+    let was = c.spot()
+    if c.next is .Some(.Home) || c.to is .Some(.Home) && c.next != c.to {
+        c.home = if c.next is .Some(.Home) { c.home } else { .None }
+        if c.to != c.next { s.room_due = true }
+        c.to = c.next.clone()
+    }
+    if c.to != c.next && !(moves && c.to is .Some(_) && now < c.since + waits) {
+        c.to = c.next.clone()
+        c.tile.shrinks(c.to is .Some(a) && !(a is .Room(_)), now, c.to is .Some(.Land(_)))
+        if c.spot() != was { s.room_due = true }
+    }
+    let (x, y) = if c.to is .Some(.Land(l)) && !c.tile.face.is_picture() {
+        let r = front.lands.place(c.lands.find_index({ k => k == l }) ?? 0, c.lands.len(), s.wide, s.h)
+        let mid = r.x + r.w / 2.0
+        (mid + (c.x - mid) * 0.18 - front.tile.TALL / 2.0 + c.tile.ax, r.y - front.tile.TALL - 12.0 + (c.y - r.y - r.h / 2.0) * 0.12 + c.tile.ay)
+    } else { (c.x, c.y) }
+    c.tile.follows(x, y, s.w, now)
+    s.carry = .Some(move c)
+}
+
+priv fn State.over_list(s: State, c: Carry, x: f32, y: f32) -> Option<Aim> {
+    for i in 0..c.lands.len() { if front.lands.over(front.lands.place(i, c.lands.len(), s.wide, s.h), x, y) { return .Some(.Land(c.lands[i])) } }
+    if c.grip is .Row(id) && y >= LIST && y < s.h - front.lands.TRAY { return if s.slot_at(id, y - LIST + s.list_up) is .Some(x) { .Some(.Slot(x)) } else { .None } }
+    if !c.tabs.all({ t => t is .View { thing: .Path(_), .. } }) || y < LIST || y > s.h - front.lands.TRAY { return .None }
+    let at = LIST + 4.0 - s.list_up
+    for r in s.rows {
+        if y >= at && y < at + r.seen { return if r.id.is_empty() { .None } else { .Some(.Row(r.id.clone())) } }
+        at += r.seen
+    }
+    .None
+}
+
+const LIST: f32 = 46.0
+
+priv fn State.aim_at(s: State, x: f32, y: f32) -> Option<Aim> {
+    let .Some(c) = s.carry else { return .None }
+    let hall = s.hall()
+    if c.home is .Some(r) && front.lands.over(ui.Rect { x: r.x - HOLDS, y: r.y - HOLDS, w: r.w + HOLDS * 2.0, h: r.h + HOLDS * 2.0 }, x, y) && (s.folded || x >= s.wide - 4.0) { return .Some(.Home) }
+    if !s.folded && x < s.wide - 4.0 { return s.over_list(c, x, y) }
+    if c.tabs.all({ t => t is .View { thing: .Path(_), .. } }) { for b in c.boxes {
+        let out: f32 = if c.next is .Some(.Box { chat, .. }) && chat == b.0 { 10.0 } else { 0.0 }
+        if x > b.1.x - 12.0 - out && x < b.1.x + b.1.w + 12.0 + out && y > b.1.y - 14.0 - out && y < b.1.y + b.1.h + front.box.UNDER { return .Some(.Box { chat: b.0.clone(), at: b.1 }) }
+    } }
+    let was: Option<front.room.Spot> = if c.next is .Some(.Room(spot)) { .Some(spot) } else { .None }
+    if c.base is .None { return if x > hall.x - (if was is .Some(_) { 8.0 } else { 0.0 }) { .Some(.Room(.Edge(.Right))) } else { .None } }
+    if front.room.aim(c.aiming, hall, x, y, was) is .Some(spot) { .Some(.Room(spot)) } else { .None }
+}
+
+pub fn State.drop(mut s: State) needs { front.ink.Letters } {
+    let now = s.time.ns
+    let hall = s.hall()
+    let .Some(c) = s.carry else { return }
+    let to = c.next.clone()
+    let v = c.speed(now)
+    if long(v) > FLICK && c.x > hall.x && !(to is .Some(.Box { .. })) {
+        let x = std.num.min(std.num.max(c.x + v.0 * 150.0, hall.x + 24.0), hall.x + hall.w - 24.0)
+        let y = std.num.min(std.num.max(c.y + v.1 * 150.0, hall.y + 64.0), hall.y + hall.h - 24.0)
+        if s.aim_at(x, y) is .Some(thrown) && thrown is .Room(_) { to = .Some(thrown.clone()) }
+    }
+    let .Some(aim) = to else { return s.put_back() }
+    if aim is .Home { return s.put_back() }
+    let .Some(done) = std.mem.take(mut s.carry) else { return }
+    if !(aim is .Slot(_)) { s.remember() }
+    let grows = false
+    let into: Option<front.lands.Land> = .None
+    let target = done.from
+    match aim {
+        .Home | .Web { .. } => {}
+        .Room(spot) => {
+            done.to = .Some(.Room(spot))
+            let focus = if spot is .Join { leaf, .. } { leaf } else { done.slot }
+            if done.grip is .Kept(tab) { s.kept.retain { k => k != tab } }
+            let next = done.plan()
+            s.set_room(next, focus)
+            s.lay_room()
+            s.room_due = false
+            grows = !(spot is .Join { .. })
+            if s.panes.find({ p => p.leaf.id == s.focus }) is .Some(p) {
+                target = if grows { p.at } else { tab_at(p, done.tabs[done.on]) ?? p.at }
+            }
+            if grows { s.glints.push((s.focus, now)) }
+        }
+        .Box { chat, at } => {
+            let had = s.chip_end(chat)
+            s.attach_all(chat, done.tabs)
+            s.room_due = true
+            s.focus_chat(chat)
+            let tall: f32 = if done.tile.face.is_picture() { 44.0 } else { 30.0 }
+            target = ui.Rect { x: at.x + had + 8.0, y: at.y + (if had > 0.0 { 6.0 } else { -tall - 2.0 }), w: if done.tile.face.is_picture() { 66.0 } else { 110.0 }, h: tall }
+        }
+        .Row(id) => {
+            s.wake(id)
+            s.attach_all(id, done.tabs)
+            s.room_due = true
+            target = s.row_at(id) ?? done.from
+        }
+        .Slot(x) => {
+            if done.grip is .Row(id) { s.places(id, x.part, x.before) }
+            target = ui.Rect { x: 8.0, y: LIST - s.list_up + x.y, w: s.wide - 16.0, h: 30.0 }
+        }
+        .Land(land) => {
+            let r = front.lands.place(done.lands.find_index({ l => l == land }) ?? 0, done.lands.len(), s.wide, s.h)
+            let tall = if done.tile.face.is_picture() { done.tile.h.sample(now).x } else { front.tile.TALL }
+            let wide = if done.tile.face.is_picture() { done.tile.w.sample(now).x } else { front.tile.TALL }
+            target = ui.Rect { x: r.x + (r.w - wide) / 2.0, y: r.y + 19.0 - tall / 2.0, w: wide, h: tall }
+            into = .Some(land)
+            s.lands_on(land, done)
+            if land is .Shelf {
+                s.settle_foot()
+                if s.kept_laid.find({ k => k.tab == done.tabs[done.on] }) is .Some(k) { target = ui.Rect { x: k.at.x, y: s.h - s.foot.target() + k.at.y, w: k.at.w, h: k.at.h } }
+            }
+        }
+    }
+    s.list_due = true
+    s.flown = done.grip.clone()
+    s.flight = .Some(front.tile.Flight { grows, into, lands: done.lands.clone(), ..front.tile.Flight.of(done.tile, target, (v.0 * 1000.0, v.1 * 1000.0), now) })
+}
+
+priv fn State.chip_end(s: State, chat: str) -> f32 {
+    let .Some(i) = s.chat(chat) else { return 0.0 }
+    let all = s.chats[i].box.chips
+    if all.is_empty() { 0.0 } else { all[all.len() - 1].x + all[all.len() - 1].w }
+}
+
+fn tab_at(p: Pane, tab: front.room.Tab) -> Option<ui.Rect> {
+    for t in p.tabs { if t.tab == tab { return .Some(ui.Rect { x: p.at.x + t.x, y: p.at.y + 6.0, w: t.w, h: 28.0 }) } }
+    .None
+}
+
+fn State.row_at(s: State, id: str) -> Option<ui.Rect> {
+    let at = LIST + 4.0 - s.list_up
+    for r in s.rows {
+        if r.id == id { return .Some(ui.Rect { x: 8.0, y: at, w: s.wide - 16.0, h: r.h }) }
+        at += r.seen
+    }
+    .None
+}
+
+priv fn State.attach_all(mut s: State, chat: str, tabs: Vec<front.room.Tab>) { for t in tabs { if t is .View { session, thing: .Path(path) } { s.attach(chat, s.path_of(session, path)) } } }
+
+priv fn State.lands_on(mut s: State, land: front.lands.Land, c: Carry) {
+    let ids: Vec<str> = []
+    for t in c.tabs { if t is .Talk(id) { ids.push(id.clone()) } }
+    let focus = s.focus
+    match land {
+        .Pin | .Unpin => {
+            for id in ids { if s.sessions.get_view(id) is .Some(one) && (one.pinned > 0) == (land is .Unpin) { s.pin(id) } }
+            s.room_due = true
+        }
+        .Group => { if ids.len() > 0 { s.wants_group = ids[0].clone() } }
+        .Out => for id in ids { s.joins(id, .None) }
+        .Shelf => {
+            for t in c.tabs { if !s.kept.contains(t) { s.kept.push(t.clone()) } }
+            s.set_room(c.rests, focus)
+        }
+        .Settle => {
+            for id in ids { s.put_away(id) }
+            s.leave_desks(c.tabs)
+        }
+        .New => {
+            s.kept.retain { k => !c.tabs.contains(k) }
+            if s.room is .None { s.set_room(.Some(.Leaf(front.room.Leaf { id: s.fresh_leaf(), tabs: [.Blank(s.fresh_leaf())] })), 0) } else { s.plus(focus) }
+            if s.room is .Some(n) && front.room.find(n, s.focus) is .Some(l) && l.tab() is .Blank(k) {
+                s.begin(k)
+                s.attach_all(blank_id(k), c.tabs)
+            }
+        }
+        .Close => {
+            if c.grip is .Kept(tab) { s.kept.retain { k => k != tab } } else {
+                for t in c.tabs { s.closes(t) }
+                s.set_room(c.rests, focus)
+            }
+        }
+    }
+    s.saves_at = .Some(s.time.ns)
+}
+
+pub fn State.leave_desks(mut s: State, tabs: Vec<front.room.Tab>) {
+    let rest: Vec<front.desks.Desk> = []
+    for d in s.desks { if front.room.bare(d.room, tabs) is .Some(n) && front.desks.worth(n) { rest.push(front.desks.Desk { room: n, ..d.clone() }) } }
+    s.desks = move rest
+    if s.room is .Some(n) {
+        let focus = s.focus
+        s.set_room(front.room.bare(n, tabs), focus)
+    }
+}
+
+pub fn State.put_back(mut s: State) needs { front.ink.Letters } {
+    let .Some(done) = std.mem.take(mut s.carry) else { return }
+    s.lay_room()
+    s.room_due = false
+    s.list_due = true
+    let target = done.from
+    let grows = false
+    match done.grip {
+        .Tab { leaf, tab } => { if s.panes.find({ p => p.leaf.id == leaf }) is .Some(p) { target = tab_at(p, tab) ?? target } }
+        .Pane(leaf) => { if s.panes.find({ p => p.leaf.id == leaf }) is .Some(p) {
+            target = p.at
+            grows = true
+        } }
+        .Row(id) => target = s.row_at(id) ?? target
+        _ => {}
+    }
+    s.flown = done.grip.clone()
+    s.flight = .Some(front.tile.Flight { grows, back: true, lands: done.lands.clone(), ..front.tile.Flight.of(done.tile, target, (0.0, 0.0), s.time.ns) })
+}
+
+pub fn State.land(mut s: State) {
+    let now = s.time.ns
+    if s.flight is .Some(f) && f.over(now) { s.flight = .None }
+    s.glints.retain { g => now < g.1 + GLINT }
+}
+
+pub fn State.settle_foot(mut s: State) needs { front.ink.Letters } {
+    let now = s.time.ns
+    let all: Vec<(front.room.Tab, str, front.sign.Sign, Option<front.list.Tile>)> = []
+    for t in s.kept { all.push((t.clone(), s.title(t).0, t.sign(), if t is .Talk(id) { .Some(s.tile(id)) } else { .None })) }
+    let (laid, tall) = front.lands.lay(all, s.wide)
+    s.kept_laid = move laid
+    let to = tall + (if s.carry is .Some(c) && !c.lands.is_empty() { front.lands.TRAY } else { front.lands.FOOT })
+    if s.foot.target() != to { front.slide.line(mut s.foot, to, now) }
+}
+
+pub fn State.carries(s: State) -> bool {
+    let now = s.time.ns
+    if s.flight is .Some(_) || !s.glints.is_empty() || s.foot.is_active(now) || s.halo is .Some(h) && (h.moves(now) || now < s.halo_at + 200_000_000) { return true }
+    s.carry is .Some(c) && (c.to != c.next || c.tile.moves(now))
+}
+
+pub fn State.even(mut s: State, cut: front.room.Cut) {
+    let .Some(n) = s.room else { return }
+    s.remember()
+    let focus = s.focus
+    s.set_room(.Some(front.room.even(n, cut)), focus)
+}
+
+pub fn State.drags(mut s: State, x: f32, y: f32, ev: ui.InputKind) -> bool needs { front.ink.Letters } {
+    match ev {
+        .Move => {
+            if s.press is .Some(p) && ((x - p.x) * (x - p.x) + (y - p.y) * (y - p.y)).sqrt() > AWAY { s.lift() }
+            if s.carry is .None { return false }
+            s.haul(x, y)
+            true
+        }
+        .Up { .. } => {
+            s.press = .None
+            if s.carry is .None { return false }
+            s.drop()
+            true
+        }
+        .Cancel => {
+            s.press = .None
+            if s.carry is .None { return false }
+            s.put_back()
+            true
+        }
+        _ => false
+    }
+}

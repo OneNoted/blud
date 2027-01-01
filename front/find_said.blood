@@ -1,0 +1,252 @@
+namespace front
+
+const EACH_SAID: u64 = 3
+const HINT: f32 = 26.0
+
+fn State.traits(s: State, one: t3.list.Session, crews: bool = false) -> front.query.Facts {
+    let offer = s.offer_at(s.host(one.id))
+    let by = one.model.clone()
+    if offer.maker(one.maker) is .Some(m) { by = "$by ${offer.makers[m].name} ${offer.makers[m].kind}" }
+    let f = front.query.Facts {
+        id: one.id.clone(), title: std.text.lower(one.title), project: if s.projects.get_view(one.project) is .Some(p) { std.text.lower(p.name) } else { "" }
+        branch: std.text.lower(one.branch), by: std.text.lower(by), on: std.text.lower(s.far.called(s.host(one.id))), group: if one.group is .Some(g) { std.text.lower(g.name) } else { "" }
+        at: front.list.latest(one)
+    }
+    if one.archived { f.states.push("archived") } else if one.settled { f.states.push("settled") } else {
+        match one.state {
+            .Working => f.states.push("working")
+            .Waiting => f.states.push("waiting")
+            .Broken => f.states.push(if one.limit is .Some(_) { "limited" } else { "failed" })
+            .Quiet => if one.ended > 0 { f.states.push("done") }
+        }
+        if one.unread() { f.states.push("new") }
+        if one.asleep(s.time.now) { f.states.push("snoozed") }
+    }
+    if one.pinned > 0 { f.states.push("pinned") }
+    if one.pull is .Some(_) { f.has.push("pr") }
+    if crews && s.sessions.values_view().any({ x => x.parent == one.id }) { f.has.push("agents") }
+    if s.has_draft(one.id) { f.has.push("draft") }
+    if !one.folder.is_empty() { f.has.push("worktree") }
+    f
+}
+
+fn State.has_draft(s: State, id: str) -> bool {
+    if s.chat(id) is .Some(i) { return !s.chats[i].pen.view_of().trim().is_empty() || !s.chats[i].box.chips.is_empty() || !s.chats[i].box.aside.is_empty() }
+    s.desk.drafts.get_view(id) is .Some(d) && (!d.text.trim().is_empty() || !d.files.is_empty() || !d.aside.is_empty())
+}
+
+fn State.known_words(s: State) -> front.query.Known {
+    let k = front.query.Known {}
+    let last: Map<str, i64> = Map.new()
+    s.sessions.for_each { _, one =>
+        if (last.get_cloned(one.project) ?? 0) < one.at { last.insert(one.project.clone(), one.at) }
+        if one.group is .Some(g) && !k.groups.contains(g.name) { k.groups.push(g.name.clone()) }
+    }
+    let all = s.projects.values()
+    all.sort_by_key({ p => -(last.get_cloned(p.id) ?? 0) })
+    for p in all { if !p.away && !k.projects.contains(p.name) { k.projects.push(p.name.clone()) } }
+    for host in s.hosts() {
+        k.computers.push(s.far.called(host))
+        for m in s.offer_at(host).makers { if m.ready && !k.makers.contains(m.name) { k.makers.push(m.name.clone()) } }
+    }
+    k
+}
+
+fn State.fitting(s: State, text: str) -> Option<Set<str>> {
+    let terms = front.query.read(text)
+    if !front.query.filters(terms) { return .None }
+    let clock = s.clock()
+    let crews = terms.any({ t => t.key is .Has })
+    let put = front.query.asks_for(terms, "settled") || front.query.asks_for(terms, "archived")
+    let out: Set<str> = Set.new()
+    s.sessions.for_each { id, one => if one.root() && (put || !one.settled) && front.query.fits(terms, s.traits(one, crews), clock, false) { let _ = out.insert(id.clone()) } }
+    if put { s.olds.all.for_each { id, k => if !s.sessions.contains(id) && front.query.fits(terms, s.traits(k.one), clock, false) { let _ = out.insert(id.clone()) } } }
+    .Some(out)
+}
+
+fn State.only_for(s: State, kind: front.pick.Kind, text: str) -> Option<Set<str>> {
+    if !kind.filters() { return .None }
+    if !(kind is .Everywhere) { return s.fitting(text) }
+    let terms = front.query.read(text)
+    if !front.query.filters(terms) { return .None }
+    let clock = s.clock()
+    let crews = terms.any({ t => t.key is .Has })
+    let out: Set<str> = Set.new()
+    s.sessions.for_each { id, one => if front.query.fits(terms, s.traits(one, crews), clock, false) { let _ = out.insert(id.clone()) } }
+    s.olds.all.for_each { id, k => if !s.sessions.contains(id) && front.query.fits(terms, s.traits(k.one), clock, false) { let _ = out.insert(id.clone()) } }
+    .Some(out)
+}
+
+fn State.hints_find(mut s: State) {
+    s.find_hint = .None
+    let text = s.find.text()
+    if text.is_empty() || text.ends_with(" ") || s.find.at != text.len() { return }
+    for h in front.query.hints(text, s.known_words()) { if !h.next && front.query.rest(text, h) is .Some(more) {
+        s.find_hint = .Some((h.clone(), more))
+        return
+    } }
+}
+
+fn State.takes_hint(mut s: State, k: u64) needs { front.ink.Letters } {
+    let .Some(p) = s.pick else { return }
+    if k >= p.hints.len() { return }
+    let next = front.query.take(p.pen.text(), p.hints[k])
+    s.pick_edits { mut x => x.set(next) }
+}
+
+priv struct Line {
+    session: str
+    item: str
+    text: str
+    at: i64
+    whole: bool
+    many: u64
+}
+
+fn State.found_picks(s: State, text: str) -> Vec<front.pick.Item> {
+    let out: Vec<front.pick.Item> = []
+    let words = front.query.plain(text)
+    if !t3.past.worth_asking(words) { return out }
+    let only = s.only_for(.Everywhere, text)
+    let all: Vec<Line> = []
+    let low = std.text.lower(words)
+    for c in s.chats {
+        if !s.sessions.contains(c.id) || only is .Some(set) && !set.contains(c.id) { continue }
+        let mine: Vec<Line> = []
+        let many: u64 = 0
+        for it in c.talk.items {
+            if !(it.kind is .Asked { .. } | .Said | .Thought) || !front.past.holds(it.text, words) { continue }
+            for l in it.text.lines() { if front.past.holds(l, words) {
+                many += 1
+                mine.push(Line { session: c.id.clone(), item: if it.word.is_empty() { it.id.clone() } else { it.word.clone() }, text: l.clone(), at: std.num.max(it.began, it.ended), whole: std.text.lower(l).contains(low), many: 0 })
+                break
+            } }
+        }
+        mine.sort_by_key({ l => (!l.whole, -l.at) })
+        mine.truncate(std.num.min(mine.len(), EACH_SAID))
+        if !mine.is_empty() && many > mine.len() { mine[0].many = many }
+        all.append_move(move mine)
+    }
+    for h in s.olds.hunt.hits {
+        if only is .Some(set) && !set.contains(h.session) || all.any({ l => l.session == h.session && (l.item == h.message || h.message.is_empty()) }) { continue }
+        all.push(Line { session: h.session.clone(), item: h.message.clone(), text: h.text.clone(), at: h.at, whole: std.text.lower(h.text).contains(low), many: if h.many > 1 { h.many } else { 0 } })
+    }
+    all.sort_by_key({ l => (!l.whole, -l.at) })
+    let clock = s.clock()
+    for l in all {
+        if out.len() >= HITS { break }
+        let .Some(one) = s.known_one(l.session) else { continue }
+        let when = if l.at > 0 { front.word.when(l.at, clock.now, clock.zone) } else { "" }
+        out.push(front.pick.Item {
+            text: front.past.sentence(t3.find.spoken(l.text), words), also: one.title.clone(), hint: when, part: if l.many > 1 { "${l.many} times" } else { "" }
+            mark: .Tile(s.tile_for(one)), goal: .Said { session: l.session.clone(), item: l.item.clone(), words: words.clone(), at: l.at }
+        })
+    }
+    out
+}
+
+fn State.tile_for(s: State, one: t3.list.Session) -> front.list.Tile { front.list.tile(s.projects.get_cloned(one.project) ?? t3.list.Project { id: "" }, s.icons) }
+
+fn State.refills_pick(mut s: State) needs { front.ink.Letters } {
+    let .Some(p) = s.pick else { return }
+    if !p.kind.filters() { return }
+    let (kind, text, was) = (p.kind, p.pen.text(), p.now())
+    let only = s.only_for(kind, text)
+    let more: Vec<front.pick.Item> = if kind is .Everywhere { s.found_picks(text) } else {
+        let had: Set<str> = Set.new()
+        for i in p.items { if i.goal is .Session(id) { let _ = had.insert(id.clone()) } }
+        let fresh: Vec<front.pick.Item> = []
+        s.olds.all.for_each { id, k => if !had.contains(id) && !k.one.title.is_empty() { fresh.push(front.pick.Item { text: k.one.title.clone(), hint: if k.one.archived { "Archived" } else { "Settled" }, also: s.traits(k.one).project, mark: .Tile(s.tile_for(k.one)), goal: .Session(id.clone()), rests: false, back: 30 }) } }
+        fresh
+    }
+    s.changes_pick { mut x =>
+        let (at, top) = (x.at, x.top)
+        if kind is .Everywhere { x.items = more.clone() } else { for i in more { x.items.push(i.clone()) } }
+        x.only = if only is .Some(set) { .Some(set.clone()) } else { .None }
+        x.sift()
+        if at > 0 && was is .Some(one) && x.shown.find_index({ i => x.items[i].goal == one.goal }) is .Some(k) {
+            x.at = k
+            x.top = std.num.min(top, k)
+        }
+    }
+}
+
+fn State.pick_note(s: State, p: front.pick.Pick) -> str {
+    if !(p.kind is .Everywhere) || !t3.past.worth_asking(p.words()) { return "" }
+    let h = s.olds.hunt
+    if !h.waits.is_empty() || h.due > 0 { return "Searching every session" }
+    if h.silent.is_empty() { return "" }
+    if !s.several() { return if s.status is .Live | .Unsure { "T3 Code gave no answer. Only what is loaded here was searched" } else { "Not connected. Only what is loaded here was searched" } }
+    let names = std.text.join([s.far.called(x) for x in h.silent], " and ")
+    if h.silent.len() > s.far.all.len() { "No computer answered. Only what is loaded here was searched" } else { "$names gave no answer. Only what is loaded from there was searched" }
+}
+
+fn State.lay_chips(s: State, mut p: front.pick.Pick) needs { front.ink.Letters } {
+    p.chips.clear()
+    if !p.kind.filters() { return }
+    p.hints = front.query.hints(p.pen.text(), s.known_words())
+    let x: f32 = 14.0
+    for h in p.hints {
+        let sheet = front.sheet.Sheet {}
+        let end = sheet.line(h.fill, 10.0, 2.0, front.sheet.TINY, .Text, .Quiet)
+        let w = std.f32.ceil(end) + 10.0
+        if x + w > p.list_w - 12.0 { break }
+        p.chips.push(front.pick.Chip { x, w, sheet: move sheet })
+        x += w + 5.0
+    }
+    p.hints.truncate(p.chips.len())
+}
+
+priv fn lights(mut sheet: front.sheet.Sheet, text: str, words: str, x: f32, y: f32, room: f32, size: front.sheet.Size) needs { front.ink.Letters } {
+    for m in front.past.marks(text, words) {
+        let before: view str = text[..m.0]
+        let upto: view str = text[..m.1]
+        let from = front.ink.Letters.width(before, .Text, size.pt)
+        let to = front.ink.Letters.width(upto, .Text, size.pt)
+        if to > room { return }
+        sheet.slabs.push(front.sheet.Slab { x: x + from - 1.5, y: y + 1.0, w: to - from + 3.0, h: size.pitch - 2.0, fill: .Mark, round: 3.0 })
+    }
+}
+
+fn State.lay_found(s: State, mut p: front.pick.Pick) needs { front.ink.Letters } {
+    let words = p.words()
+    for k in p.top..std.num.min(p.top + p.fits, p.shown.len()) {
+        let it = p.items[p.shown[k]]
+        let sheet = front.sheet.Sheet {}
+        let left: f32 = 36.0
+        let right = p.list_w - 22.0
+        let end = if it.hint.is_empty() { right } else { sheet.line_end(it.hint, right, 5.0, front.sheet.TINY, .Text, .Faint) - 12.0 }
+        sheet.fade(it.also, left, 4.0, front.sheet.SMALL, .Medium, .Strong, end - left)
+        let low = if it.part.is_empty() { right } else { sheet.line_end(it.part, right, 25.0, front.sheet.TINY, .Text, .Faint) - 12.0 }
+        lights(mut sheet, it.text, words, left, 24.0, low - left, front.sheet.TINY)
+        sheet.fade(it.text, left, 24.0, front.sheet.TINY, .Text, .Quiet, low - left)
+        p.rows.push(front.pick.Row { at: k, sheet: move sheet, tile: if it.mark is .Tile(t) { .Some(t.clone()) } else { .None } })
+    }
+    count_picks(mut p)
+}
+
+fn State.hit_sheet(mut s: State, it: front.pick.Item, session: str, message: str, words: str, at: i64, w: f32) -> front.sheet.Sheet needs { front.ink.Letters } {
+    if s.chat(session) is .Some(i) && s.chats[i].talk.items.find({ x => x.id == message || !message.is_empty() && x.word == message }) is .Some(x) {
+        let item = x.id.clone()
+        return s.talk_sheet(session, item, w)
+    }
+    let out = front.sheet.Sheet {}
+    let clock = s.clock()
+    let one = s.known_one(session) ?? t3.list.Session { id: session.clone() }
+    out.fade(it.also, 0.0, 0.0, front.sheet.READ, .Medium, .Strong, w)
+    let when = if at > 0 { "${front.word.day_name(front.word.day(at, clock.zone), front.word.day(clock.now, clock.zone))} ${front.word.clock(at, clock.zone)}" } else { "" }
+    out.fade(std.text.join([x.clone() for x in [if s.projects.get_view(one.project) is .Some(p) { p.name.clone() } else { "" }, when] if !x.is_empty()], "   "), 0.0, 24.0, front.sheet.TINY, .Text, .Faint, w)
+    let text = ""
+    for h in s.olds.hunt.hits { if h.session == session && h.message == message { text = t3.find.spoken(h.text) } }
+    let line = std.text.join([x.trim() for x in text.replace("\n", " ").split(" ") if !x.trim().is_empty()], " ")
+    let l = front.ink.lay(front.ink.plain(line, .Text, .Body), front.sheet.READ.pt, w)
+    let marks = front.past.marks(line, words)
+    for r in l.runs { for m in marks { if m.0 < r.end && m.1 > r.at {
+        let before: view str = line[r.at..std.num.max(m.0, r.at)]
+        let upto: view str = line[r.at..std.num.min(m.1, r.end)]
+        let from = front.ink.Letters.width(before, .Text, front.sheet.READ.pt)
+        out.slabs.push(front.sheet.Slab { x: r.x + from - 1.5, y: 56.0 + r.line.to_f32() * front.sheet.READ.pitch + 2.0, w: front.ink.Letters.width(upto, .Text, front.sheet.READ.pt) - from + 3.0, h: front.sheet.READ.pitch - 4.0, fill: .Mark, round: 3.0 })
+    } } }
+    out.write(front.ink.plain(line, .Text, .Body), l, 0.0, 56.0, front.sheet.READ)
+    out
+}

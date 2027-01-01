@@ -1,0 +1,243 @@
+namespace front.ledger
+
+const TITLE: str = "blud ledger 1"
+const KEEP: i64 = 92
+const DAY: i64 = 86_400_000
+
+@derive(Eq, Show)
+pub enum Due { Older { before: i64, after: str }, Gone, Family(str), Turns(str) }
+
+@derive(Eq, Show)
+pub struct Page {
+    pub head: t3.ledger.Head
+    pub host: str = ""
+    pub lines: Vec<t3.ledger.Line> = []
+}
+
+pub struct Run {
+    pub host: str
+    pub since: i64
+    pub todo: Vec<Due> = []
+    pub turns: Vec<str> = []
+    pub heads: Map<str, t3.ledger.Head> = Map.new()
+    pub roots: Set<str> = Set.new()
+    pub flying: u64 = 0
+    pub found: u64 = 0
+    pub read: u64 = 0
+    pub missed: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cover {
+    pub since: i64 = 0
+    pub at: i64 = 0
+}
+
+pub struct Book {
+    pub on: bool = false
+    pub pages: Map<str, Page> = Map.new()
+    pub tops: Map<str, i64> = Map.new()
+    pub covers: Map<str, Cover> = Map.new()
+    pub runs: Vec<Run> = []
+    pub asked: Map<u64, (str, Due)> = Map.new()
+    pub mark: u64 = 1
+}
+
+pub fn Book.progress(b: Book) -> (u64, u64, bool) {
+    let (read, found, seeks) = (0u64, 0u64, false)
+    for r in b.runs {
+        read += r.read
+        found += r.found
+        seeks = seeks || !r.todo.is_empty()
+    }
+    (read, found, seeks)
+}
+
+pub fn Run.wants(mut r: Run, h: t3.ledger.Head, had: Option<i64>) {
+    if h.stamp < r.since || had == .Some(h.stamp) || r.heads.contains(h.id) { return }
+    r.heads.insert(h.id.clone(), h.clone())
+    r.turns.push(h.id.clone())
+    r.found += 1
+}
+
+pub fn Run.family(mut r: Run, root: str) { if r.roots.insert(root.clone()) { r.todo.push(.Family(root.clone())) } }
+
+priv fn plain(t: str) -> str { t.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+pub fn Book.save(b: Book) -> str {
+    let out = "$TITLE\n"
+    for (host, c) in b.covers.entries() { out.push("c\t$host\t${c.since}\t${c.at}\n") }
+    for (id, at) in b.tops.entries() { out.push("t\t$id\t$at\n") }
+    for p in b.pages.values_view() {
+        let h = p.head
+        out.push("p\t${h.id}\t${p.host}\t${h.root}\t${h.project}\t${plain(h.maker)}\t${if h.helper { "1" } else { "0" }}\t${h.stamp}\t${plain(h.title)}\n")
+        for l in p.lines { out.push("l\t${l.hour}\t${plain(l.model)}\t${l.count.fresh}\t${l.count.cached}\t${l.count.kept}\t${l.count.out}\t${l.more_in}\t${l.more_out}\n") }
+    }
+    out
+}
+
+priv fn whole(t: str) -> i64 { std.num.parse_i64(t) ?? 0 }
+
+priv fn many(t: str) -> u64 { std.num.parse_u64(t) ?? 0 }
+
+pub fn Book.load(mut b: Book, text: str) {
+    let rows = text.lines()
+    if rows.is_empty() || rows[0] != TITLE { return }
+    b.on = true
+    let last = ""
+    for row in rows[1..] {
+        let w = row.split("\t")
+        if w[0] == "l" && w.len() == 9 {
+            let .Some(p) = b.pages.remove(last) else { continue }
+            p.lines.push(t3.ledger.Line { hour: whole(w[1]), model: w[2].clone(), count: t3.usage.Count { fresh: many(w[3]), cached: many(w[4]), kept: many(w[5]), out: many(w[6]) }, more_in: many(w[7]), more_out: many(w[8]) })
+            b.pages.insert(last.clone(), p)
+        } else if w[0] == "p" && w.len() == 9 {
+            last = w[1].clone()
+            b.pages.insert(last.clone(), Page { host: w[2].clone(), head: t3.ledger.Head { id: w[1].clone(), root: w[3].clone(), project: w[4].clone(), maker: w[5].clone(), helper: w[6] == "1", stamp: whole(w[7]), title: w[8].clone() } })
+        } else if w[0] == "c" && w.len() == 4 { b.covers.insert(w[1].clone(), Cover { since: whole(w[2]), at: whole(w[3]) }) } else if w[0] == "t" && w.len() == 3 { b.tops.insert(w[1].clone(), whole(w[2])) }
+    }
+}
+
+pub fn Book.tidy(mut b: Book, now: i64) {
+    let old = now - KEEP * DAY
+    let gone = [p.head.id.clone() for p in b.pages.values_view() if p.head.stamp < old]
+    for id in gone {
+        let _ = b.pages.remove(id)
+        let _ = b.tops.remove(id)
+    }
+}
+
+namespace front
+
+const LEDGER_ASKS: u64 = 4
+const LEDGER_RESTS: i64 = 600_000
+
+fn State.add_up(mut s: State, again: bool = false) {
+    s.hub.ledger.on = true
+    let since = (front.word.day(s.time.now, s.time.zone) - s.hub.usage.days.to_i64()) * 86_400_000 - s.time.zone * 1000
+    for host in s.usage_hosts() {
+        if !(s.status_at(host) is .Live) || s.hub.ledger.runs.any({ r => r.host == host }) { continue }
+        let had = s.hub.ledger.covers.get_cloned(host)
+        if had is .Some(c) && c.since <= since && s.time.now < c.at + LEDGER_RESTS && !again { continue }
+        s.begin_ledger(host, since)
+    }
+    s.pump_ledger()
+}
+
+priv fn State.begin_ledger(mut s: State, host: str, since: i64) {
+    let r = front.ledger.Run { host: host.clone(), since, todo: [.Older { before: s.time.now, after: "" }, .Gone] }
+    for one in s.sessions.values() {
+        if s.host(one.id) != host || !one.parent.is_empty() || one.moved < since { continue }
+        if !(one.state is .Working | .Waiting) && s.hub.ledger.tops.get_cloned(one.id) == .Some(one.moved) { continue }
+        r.family(one.id)
+    }
+    s.hub.ledger.runs.push(move r)
+}
+
+fn State.pump_ledger(mut s: State) {
+    for i in 0..s.hub.ledger.runs.len() {
+        while s.hub.ledger.runs[i].flying < LEDGER_ASKS {
+            let next: front.ledger.Due = if !s.hub.ledger.runs[i].todo.is_empty() { (try s.hub.ledger.runs[i].todo.remove(0)).ok() ?? break } else if s.hub.ledger.runs[i].turns.is_empty() { break } else { .Turns((try s.hub.ledger.runs[i].turns.remove(0)).ok() ?? break) }
+            let host = s.hub.ledger.runs[i].host.clone()
+            let ticket = match next {
+                .Older { before, after } => s.quiz_on(host, .Older, t3.ledger.OLDER, t3.ledger.ask_older(before, after))
+                .Gone => s.quiz_on(host, .Gone, t3.ledger.GONE, "{}")
+                .Family(id) => s.quiz_on(host, .Heads, t3.cost.FAMILY, t3.cost.ask_family(id))
+                .Turns(id) => s.quiz_on(host, .Lines, t3.cost.TURNS, t3.ledger.ask(id))
+            }
+            s.hub.ledger.asked.insert(ticket, (host, next))
+            s.hub.ledger.runs[i].flying += 1
+        }
+    }
+    let done = [r.host.clone() for r in s.hub.ledger.runs if r.flying == 0 && r.todo.is_empty() && r.turns.is_empty()]
+    if done.is_empty() { return }
+    for host in done {
+        let k = s.hub.ledger.runs.find_index({ r => r.host == host }) ?? continue
+        let .Ok(r) = try s.hub.ledger.runs.remove(k) else { continue }
+        let had = s.hub.ledger.covers.get_cloned(host) ?? front.ledger.Cover { since: r.since }
+        s.hub.ledger.covers.insert(host.clone(), front.ledger.Cover { since: std.num.min(had.since, r.since), at: if r.missed > 0 { 0 } else { s.time.now } })
+    }
+    let now = s.time.now
+    s.hub.ledger.tidy(now)
+    s.hub.ledger.mark += 1
+    s.hub.usage.stale = true
+    s.stock.push(("ledger", s.hub.ledger.save()))
+    s.hub_due()
+}
+
+fn State.told_ledger(mut s: State, ticket: u64, move said: Hubbed) {
+    let .Some((host, due)) = s.hub.ledger.asked.remove(ticket) else { return }
+    let .Some(i) = s.hub.ledger.runs.find_index({ r => r.host == host }) else { return }
+    s.hub.ledger.runs[i].flying -= std.num.min(s.hub.ledger.runs[i].flying, 1)
+    match move said {
+        .Heads(all) => {
+            for h in all {
+                let had: Option<i64> = if s.hub.ledger.pages.get_view(h.id) is .Some(p) { .Some(p.head.stamp) } else { .None }
+                let top = h.root == h.id
+                match due {
+                    .Older { .. } => { if h.stamp >= s.hub.ledger.runs[i].since && s.hub.ledger.tops.get_cloned(h.id) != .Some(h.stamp) { s.hub.ledger.runs[i].family(h.root) } }
+                    .Gone => {
+                        s.hub.ledger.runs[i].wants(h, had)
+                        if top && h.stamp >= s.hub.ledger.runs[i].since && s.hub.ledger.tops.get_cloned(h.id) != .Some(h.stamp) { s.hub.ledger.runs[i].family(h.id) }
+                    }
+                    _ => {
+                        if top { s.hub.ledger.tops.insert(h.id.clone(), h.stamp) }
+                        s.hub.ledger.runs[i].wants(h, had)
+                    }
+                }
+            }
+            if due is .Older { .. } && all.len() >= t3.ledger.PAGE {
+                let last = all[all.len() - 1]
+                if last.settled >= s.hub.ledger.runs[i].since { s.hub.ledger.runs[i].todo.push(.Older { before: last.settled, after: last.id.clone() }) }
+            }
+        }
+        .Lines(all) => {
+            s.hub.ledger.runs[i].read += 1
+            if due is .Turns(id) && s.hub.ledger.runs[i].heads.get_cloned(id) is .Some(h) { s.hub.ledger.pages.insert(id.clone(), front.ledger.Page { head: h, host: host.clone(), lines: move all }) }
+        }
+        _ => {
+            if due is .Turns(id) {
+                s.hub.ledger.runs[i].read += 1
+                if s.hub.ledger.runs[i].heads.get_cloned(id) is .Some(h) { let _ = s.hub.ledger.tops.remove(h.root) }
+            }
+            if due is .Turns(_) | .Family(_) { s.hub.ledger.runs[i].missed += 1 }
+        }
+    }
+    s.pump_ledger()
+}
+
+fn State.spent_project(s: State, host: str, id: str) -> (str, str) {
+    let .Some(p) = s.projects.get_view(id) else { return ("p $id", "") }
+    (if p.repository.is_empty() { "p $id" } else { "r ${std.text.lower(p.host)}/${std.text.lower(p.repository)}" }, p.name.clone())
+}
+
+priv fn State.usage_maker(s: State, host: str, id: str) -> str {
+    for m in s.offer_at(host).makers { if m.id == id { return usage_kind(m.kind) } }
+    usage_kind(id)
+}
+
+fn usage_kind(kind: str) -> str { if kind == "claudeAgent" { "claude" } else { kind.clone() } }
+
+fn State.ledger_grains(s: State, span: u64) -> Vec<front.spent.Grain> {
+    let out: Vec<front.spent.Grain> = []
+    let keys: Map<str, str> = Map.new()
+    let prices: Map<str, t3.cost.Price> = Map.new()
+    for p in s.hub.ledger.pages.values_view() {
+        let key = keys.get_cloned(p.head.project) ?? {
+            let k = s.spent_project(p.host, p.head.project).0
+            keys.insert(p.head.project.clone(), k.clone())
+            k
+        }
+        let maker = s.usage_maker(p.host, p.head.maker)
+        for l in p.lines {
+            let ms = l.hour * front.spent.HOUR
+            let price = prices.get_cloned(l.model) ?? {
+                let found = t3.cost.price_of(s.hub.spend.prices, l.model)
+                if found is .Some(x) { prices.insert(l.model.clone(), x) }
+                found ?? t3.cost.Price {}
+            }
+            out.push(front.spent.Grain { host: p.host.clone(), at: if span == 1 { ms } else { front.word.day(ms, s.time.zone) }, maker: maker.clone(), model: l.model.clone(), project: key.clone(), session: p.head.root.clone(), count: l.priced(if prices.contains(l.model) { .Some(price) } else { .None }) })
+        }
+    }
+    out
+}

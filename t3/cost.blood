@@ -1,0 +1,234 @@
+namespace t3.cost
+
+pub const TURNS: str = "orchestration.getThreadProjection"
+pub const FAMILY: str = "orchestration.getThreadFamily"
+
+@derive(Eq, Show)
+pub struct Turn {
+    pub id: str
+    pub attempt: str = ""
+    pub run: str = ""
+    pub model: str = ""
+    pub fresh: u64 = 0
+    pub cached: u64 = 0
+    pub kept: u64 = 0
+    pub out: u64 = 0
+    pub more_in: u64 = 0
+    pub more_out: u64 = 0
+    pub whole: bool = true
+    pub muses: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Price {
+    pub fresh: f64 = 0.0
+    pub cached: f64 = 0.0
+    pub kept: f64 = 0.0
+    pub out: f64 = 0.0
+    pub taken: f64 = 0.0
+}
+
+pub fn read(c: std.json.Cursor) -> Option<Turn> fails { std.json.Bad } {
+    let .Some(u) = c.opt_field("turnTokenUsage")? else { return .None }
+    if !(u.kind()? is .Object) || t3.read.yes(u, "localCommand")? { return .None }
+    let taken = t3.read.count(u, "inputTokens")?
+    let t = Turn {
+        id: t3.read.text(c, "id")?
+        attempt: t3.read.text(c, "runAttemptId")?
+        model: t3.read.text(c, "model")?
+        cached: std.num.min(t3.read.count(u, "cachedInputTokens")?, taken)
+        out: t3.read.count(u, "outputTokens")?
+        whole: t3.read.text(u, "usageStatus")? == "complete"
+        muses: t3.read.count(u, "reasoningTokens")?
+    }
+    t.kept = std.num.min(t3.read.count(u, "cacheCreationTokens")?, taken - t.cached)
+    t.fresh = taken - t.cached - t.kept
+    if t.model.is_empty() { t3.read.each(u, "models") { m => if t.model.is_empty() && m.kind()? is .Str { t.model = m.as_str()? } }? }
+    if u.opt_field("otherUsage")? is .Some(o) && o.kind()? is .Object {
+        t.more_in = t3.read.count(o, "inputTokens")?
+        t.more_out = t3.read.count(o, "outputTokens")?
+    }
+    if t.tokens() == 0 { .None } else { .Some(t) }
+}
+
+pub fn Turn.tokens(t: Turn) -> u64 { t.fresh + t.cached + t.kept + t.out + t.more_in + t.more_out }
+
+pub fn attempts(c: std.json.Cursor) -> Map<str, str> fails { std.json.Bad } {
+    let out: Map<str, str> = Map.new()
+    t3.read.each(c, "attempts") { a => out.insert(t3.read.text(a, "id")?, t3.read.text(a, "runId")?) }?
+    out
+}
+
+pub fn turns(p: std.json.Cursor) -> Vec<Turn> fails { std.json.Bad } {
+    let runs = attempts(p)?
+    let gone: Set<str> = Set.new()
+    t3.read.each(p, "runs") { r => if t3.read.text(r, "status")? == "rolled_back" { let _ = gone.insert(t3.read.text(r, "id")?) } }?
+    let out: Vec<Turn> = []
+    t3.read.each(p, "providerTurns") { c => if read(c)? is .Some(t) {
+        t.run = runs.get_cloned(t.attempt) ?? ""
+        out.push(t)
+    } }?
+    out
+}
+
+pub fn answer(json: str) -> Option<Vec<Turn>> {
+    try { .Some(turns(std.json.Cursor.new(json))?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn ask(session: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        w.field_array("fields") { mut w => for f in ["runs", "attempts", "providerTurns"] { w.str(f) } }
+    }
+    w.finish()
+}
+
+pub fn ask_family(session: str) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.object { mut w => w.field_str("threadId", session) }
+    w.finish()
+}
+
+@derive(Eq, Show)
+pub struct Kin {
+    pub id: str
+    pub parent: str
+    pub helps: bool
+}
+
+pub fn family(json: str) -> Option<Vec<Kin>> {
+    try {
+        let c = std.json.Cursor.new(json)
+        let _ = c.field("threads")?
+        let all: Vec<Kin> = []
+        t3.read.each(c, "threads") { t =>
+            let k = Kin { id: t3.read.text(t, "id")?, parent: "", helps: false }
+            if t.opt_field("lineage")? is .Some(l) && l.kind()? is .Object {
+                k.parent = t3.read.text(l, "parentThreadId")?
+                k.helps = t3.read.text(l, "relationshipToParent")? == "subagent" || t3.read.yes(l, "workflowStep")?
+            }
+            all.push(k)
+        }?
+        .Some(all)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn below(all: Vec<Kin>, of: str) -> Vec<str> {
+    let near: Vec<str> = [of.clone()]
+    let i: u64 = 0
+    while i < near.len() {
+        for k in all { if k.helps && k.parent == near[i] && !near.contains(k.id) { near.push(k.id.clone()) } }
+        i += 1
+    }
+    let _ = try near.remove(0)
+    near
+}
+
+pub fn fold(all: Vec<Turn>) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    for t in all {
+        let i = out.find_index({ o => o.model == t.model }) ?? {
+            out.push(Turn { id: "", model: t.model.clone() })
+            out.len() - 1
+        }
+        out[i].fresh += t.fresh
+        out[i].cached += t.cached
+        out[i].kept += t.kept
+        out[i].out += t.out
+        out[i].more_in += t.more_in
+        out[i].more_out += t.more_out
+        out[i].whole = out[i].whole && t.whole
+    }
+    out
+}
+
+priv fn solve(mut m: Vec<Vec<f64>>, n: u64) -> Option<Vec<f64>> {
+    for k in 0..n {
+        let best = k
+        for r in k..n { if m[r][k].abs() > m[best][k].abs() { best = r } }
+        if m[best][k].abs() < 1.0e-9 { return .None }
+        if best != k { m.swap(best, k) }
+        for r in 0..n { if r != k {
+            let by = m[r][k] / m[k][k]
+            for c in k..n + 1 {
+                let was = m[k][c]
+                m[r][c] = m[r][c] - by * was
+            }
+        } }
+    }
+    .Some([m[k][n] / m[k][k] for k in 0..n])
+}
+
+priv fn parts_of(c: t3.usage.Count) -> [f64; 4] { [c.fresh.to_f64(), c.cached.to_f64(), c.kept.to_f64(), c.out.to_f64()] }
+
+priv fn fit(all: Vec<t3.usage.Count>) -> Option<[f64; 4]> {
+    let top: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for c in all {
+        let p = parts_of(c)
+        for k in 0..4u64 { top[k] = std.num.max(top[k], p[k]) }
+    }
+    let used = [k for k in 0..4u64 if top[k] > 0.0]
+    let n = used.len()
+    if n == 0 || all.len() < n + 1 { return .None }
+    let m: Vec<Vec<f64>> = [Vec.filled(n + 1, 0.0) for _ in 0..n]
+    for c in all {
+        let p = parts_of(c)
+        if c.cost <= 0.0 { continue }
+        for a in 0..n {
+            for b in 0..n { m[a][b] += p[used[a]] / top[used[a]] * p[used[b]] / top[used[b]] / (c.cost * c.cost) }
+            m[a][n] += p[used[a]] / top[used[a]] / c.cost
+        }
+    }
+    let x = solve(mut m, n)?
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for a in 0..n { out[used[a]] = x[a] / top[used[a]] }
+    for k in 0..4u64 { if out[k] < 0.0 { return .None } }
+    for c in all {
+        let p = parts_of(c)
+        let said = p[0] * out[0] + p[1] * out[1] + p[2] * out[2] + p[3] * out[3]
+        if (said - c.cost).abs() > c.cost * 0.03 + 0.005 { return .None }
+    }
+    .Some(out)
+}
+
+pub fn prices(parts: Vec<t3.usage.Part>) -> Map<str, Price> {
+    let days: Map<str, Vec<t3.usage.Count>> = Map.new()
+    for p in parts { if p.count.cost > 0.0 && p.count.unpriced == 0 && p.count.tokens() > 0 { days.push_entry(p.model.clone(), p.count) } }
+    let out: Map<str, Price> = Map.new()
+    for model in days.keys() {
+        let all = days.get_cloned(model) ?? []
+        let sum = t3.usage.Count {}
+        for c in all { sum.add(c) }
+        let even = sum.cost / sum.tokens().to_f64()
+        let p = if fit(all) is .Some(k) { Price { fresh: k[0], cached: k[1], kept: k[2], out: k[3] } } else { Price { fresh: even, cached: even, kept: even, out: even } }
+        let taken = sum.fresh + sum.cached + sum.kept
+        p.taken = if taken == 0 { p.fresh } else { (p.fresh * sum.fresh.to_f64() + p.cached * sum.cached.to_f64() + p.kept * sum.kept.to_f64()) / taken.to_f64() }
+        out.insert(model.clone(), p)
+    }
+    out
+}
+
+pub fn price_of(all: Map<str, Price>, model: str) -> Option<Price> {
+    if all.get_cloned(model) is .Some(p) { return .Some(p) }
+    let best: Option<Price> = .None
+    let long: u64 = 0
+    all.for_each { name, p => if name.len() > long && (model.starts_with(name) || name.starts_with(model) && !model.is_empty()) {
+        best = .Some(p)
+        long = name.len()
+    } }
+    best
+}
+
+pub fn Turn.count(t: Turn, price: Option<Price>) -> t3.usage.Count {
+    let c = t3.usage.Count { fresh: t.fresh, cached: t.cached, kept: t.kept, out: t.out + t.more_out }
+    c.cached += t.more_in
+    if price is .Some(p) { c.cost = t.fresh.to_f64() * p.fresh + t.cached.to_f64() * p.cached + t.kept.to_f64() * p.kept + (t.out + t.more_out).to_f64() * p.out + t.more_in.to_f64() * p.taken } else { c.unpriced = t.tokens() }
+    c
+}
+
+pub fn sum(all: Vec<Turn>, prices: Map<str, Price>) -> t3.usage.Count {
+    let out = t3.usage.Count {}
+    for t in all { out.add(t.count(price_of(prices, t.model))) }
+    out
+}

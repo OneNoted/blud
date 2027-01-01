@@ -1,0 +1,142 @@
+namespace t3.diff
+
+pub const COMMITS: str = "review.getBranchCommits"
+pub const CONTENTS: str = "review.getDiffFileContents"
+
+@derive(Eq, Show)
+pub enum Against { Loose, Branch(str), Commit(str) }
+
+@derive(Eq, Show)
+pub struct Ground {
+    pub base: str = ""
+    pub merge: str = ""
+    pub head: str = ""
+    pub subject: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Commit {
+    pub sha: str
+    pub subject: str = ""
+    pub at: i64 = 0
+}
+
+pub fn Against.word(a: Against) -> str {
+    match a {
+        .Loose => "working-tree"
+        .Branch(_) => "branch-range"
+        .Commit(_) => "commit"
+    }
+}
+
+pub fn File.change(f: File) -> str {
+    match f.touch {
+        .Made => "new"
+        .Removed => "deleted"
+        .Moved => if f.added + f.gone == 0 { "rename-pure" } else { "rename-changed" }
+        .Edited => "change"
+    }
+}
+
+priv fn touch(word: str) -> t3.session.Touch {
+    match word {
+        "new" => .Made
+        "deleted" => .Removed
+        "rename-pure" | "rename-changed" => .Moved
+        _ => .Edited
+    }
+}
+
+pub fn ask_review(folder: str, a: Against, hides: bool, file: Option<File> = .None, g: Ground = Ground {}) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    let one = file is .Some(_)
+    w.object { mut w =>
+        w.field_str("cwd", folder)
+        match a {
+            .Loose => w.field_str("sourceKind", "working-tree")
+            .Commit(sha) => w.field_str("commitSha", sha)
+            .Branch(base) => {
+                w.field_str("sourceKind", "branch-range")
+                let from = if one && !g.base.is_empty() { g.base.clone() } else { base.clone() }
+                if !from.is_empty() { w.field_str("baseRef", from) }
+                if one && !g.merge.is_empty() { w.field_str("mergeBase", g.merge) }
+            }
+        }
+        w.field_bool("ignoreWhitespace", hides)
+        if file is .Some(f) { w.field_object("file") { mut w =>
+            w.field_str("path", f.path)
+            if f.was.is_empty() || f.was == f.path { w.field_null("previousPath") } else { w.field_str("previousPath", f.was) }
+            w.field_str("sourceKind", a.word())
+            w.field_str("changeType", f.change())
+        } }
+    }
+    w.finish()
+}
+
+pub fn ask_contents(folder: str, sha: str, g: Ground, f: File) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("cwd", folder)
+        w.field_str("sourceKind", "commit")
+        w.field_str("changeType", f.change())
+        if g.base.is_empty() { w.field_null("baseRef") } else { w.field_str("baseRef", g.base) }
+        w.field_str("headRef", sha)
+        w.field_str("oldPath", if f.was.is_empty() { f.path.clone() } else { f.was.clone() })
+        w.field_str("newPath", f.path)
+    }
+    w.finish()
+}
+
+pub fn ask_commits(folder: str, base: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w =>
+        w.field_str("cwd", folder)
+        if !base.is_empty() { w.field_str("baseRef", base) }
+    }
+    w.finish()
+}
+
+pub fn read_commits(answer: str) -> Option<(Vec<Commit>, bool)> {
+    let c = std.json.Cursor.new(answer)
+    try {
+        let out: Vec<Commit> = []
+        let _ = c.field("commits")?
+        t3.read.each(c, "commits") { one => out.push(Commit { sha: one.field("sha")?.as_str()?, subject: t3.read.text(one, "subject")?, at: t3.read.when(one, "committedAt")? }) }?
+        .Some((out, t3.read.yes(c, "truncated")?))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn Change.hold(mut c: Change, one: std.json.Cursor, whole: bool) fails { std.json.Bad } {
+    let names: Map<str, u64> = Map.new()
+    for i in 0..c.files.len() { names.insert(c.files[i].path.clone(), i) }
+    t3.read.each(one, "files") { f =>
+        let path = f.field("path")?.as_str()?
+        let (added, gone) = (t3.read.count(f, "additions")?, t3.read.count(f, "deletions")?)
+        let to = touch(t3.read.text(f, "changeType")?)
+        if names.get_cloned(path) is .Some(i) {
+            if whole || c.files[i].added == added && c.files[i].gone == gone { return }
+            c.files[i].hunks = []
+            c.files[i].added = added
+            c.files[i].gone = gone
+            c.files[i].bare = .Withheld
+        } else { c.files.push(File { path, was: t3.read.text(f, "previousPath")?, touch: to, added, gone, bare: .Withheld }) }
+    }?
+}
+
+pub fn read_review(answer: str, kind: str) -> Option<(Change, Ground)> {
+    let c = std.json.Cursor.new(answer)
+    let out = Change {}
+    let g = Ground {}
+    let good: Option<()> = try {
+        let _ = c.field("sources")?
+        t3.read.each(c, "sources") { one => if t3.read.text(one, "kind")? == kind {
+        out.add(t3.read.text(one, "diff")?, "")
+        let whole = !t3.read.yes(one, "truncated")? && !t3.read.yes(one, "patchesDeferred")?
+        let told = one.opt_field("files")? is .Some(all) && all.kind()? is .Array
+        if told { out.hold(one, whole)? }
+        out.cut = !whole && !told
+        g = Ground { base: t3.read.text(one, "baseRef")?, merge: t3.read.text(one, "mergeBase")?, head: t3.read.text(one, "headRef")?, subject: t3.read.text(one, "commitSubject")? }
+        } }?
+    }
+    if good is .None { .None } else { .Some((out, g)) }
+}

@@ -1,0 +1,376 @@
+namespace eye
+
+@derive(Copy)
+pub struct Moment {
+    pub now: u64
+    pub host: u64
+    pub w: f32
+    pub h: f32
+}
+
+pub struct Word {
+    pub text: str
+    pub at: ui.Rect
+    pub size: f32
+    pub face: u8
+    pub light: f32
+}
+
+priv struct Shot {
+    at: u64
+    picture: image.Image
+}
+
+pub struct Eye<Msg: std.Storable> {
+    session: ui.Session<Msg>
+    sh: ui.Window
+    fonts: Vec<(u8, str)>
+    wall: Option<image.Image> = .None
+    now: u64 = 1_000_000_000
+    started: u64 = 1_000_000_000
+    w: f32
+    h: f32
+    x: f32 = 0.0
+    y: f32 = 0.0
+    crop: ui.Rect
+    zoom: f32 = 1.0
+    reel: Option<Reel> = .None
+    pace: u64 = FRAME
+    hand_x: f32 = 0.0
+    hand_y: f32 = 0.0
+    pressed: bool = false
+    let_go: u64 = 0
+    film: u64 = 0
+    film_at: u64 = 0
+    shots: Vec<Shot> = []
+    costs: Vec<u64> = []
+    track: str = ""
+    path: Vec<(u64, f32, f32)> = []
+    said: str = ""
+    twins: Set<u64> = Set.new()
+    pub twice: Vec<str> = []
+    todo: std.VecDeque<Task> = std.VecDeque.new()
+    began: u64 = 0
+    stage: Stage = .Rest
+    stepping: bool = false
+    drew: bool = false
+    passes: u8 = 0
+    text: ui.engine.HostText = ui.engine.HostText.headless()
+    drv: ui.engine.InputDriver = ui.engine.InputDriver {}
+    pump: ui.engine.Pump<Msg> = .Done
+}
+
+pub enum Task { Input(ui.Input), Right(ui.Input), Frame, Step(Vec<str>) }
+
+@derive(Copy, Eq)
+pub enum Done { Did, Unknown }
+
+pub const FRAME: u64 = 5_714_286
+const MS: u64 = 1_000_000
+
+pub fn Eye.font<Msg: std.Storable>(mut e: Eye<Msg>, slot: u8, path: str, weight: u8 = 0) -> bool needs { ui.WindowHost } { e.sh.font(slot, path, weight) }
+
+pub fn Eye.moves<Msg: std.Storable>(mut e: Eye<Msg>, pref: ui.MotionPref) { e.session.set_motion(pref) }
+
+priv fn surface(w: f32, h: f32, fonts: Vec<(u8, str)>) -> ui.Window needs { ui.WindowHost } {
+    let sh = ui.Window.open(w, h, "eye", ui.tokens.Theme.Dark, .Headless { scale: .Scale1x })
+    for f in fonts { let _ = sh.font(f.0, f.1, 0) }
+    sh
+}
+
+pub fn open<Msg: std.Storable>(w: f32, h: f32, fonts: Vec<(u8, str)>) -> Eye<Msg> needs { ui.WindowHost } {
+    let session = ui.Session.open<Msg>(1024, w, h)
+    session.sync_clock(1_000_000_000)
+    Eye<Msg> { session: move session, sh: surface(w, h, fonts), fonts: fonts.clone(), w, h, crop: ui.Rect { x: 0.0, y: 0.0, w, h } }
+}
+
+pub fn Eye.close<Msg: std.Storable>(mut e: Eye<Msg>) needs { ui.WindowHost } { e.sh.close() }
+
+pub fn Eye.moment<Msg: std.Storable>(e: Eye<Msg>) -> Moment { Moment { now: e.now, host: e.sh.host_handle(), w: e.w, h: e.h } }
+
+pub fn Eye.back<Msg: std.Storable>(mut e: Eye<Msg>, move wall: image.Image) { e.wall = .Some(move wall) }
+
+pub enum Ask<Msg> { Done, Draw, On(Msg), Beat, Verb(Vec<str>) }
+
+enum Stage { Rest, Routing, Drawing(ui.StepCtx), Beating }
+
+pub fn Eye.play<Msg: std.Storable>(mut e: Eye<Msg>, script: str) { for s in steps(script) { e.todo.push_back(.Step(s.clone())) } }
+
+pub fn Eye.next<Msg: std.Clone + std.Storable>(mut e: Eye<Msg>) -> Ask<Msg> needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    loop {
+        match e.stage {
+            .Routing => {
+                if !e.drew { e.pump = e.drv.after_on(mut e.session.scene) } else { e.pump = e.drv.after_draw(mut e.session.scene) }
+                if e.routed() is .Some(ask) { return move ask }
+            }
+            .Drawing(ctx) => {
+                if ui.finish_or_retry_measure_window(mut e.session.scene.draft, e.passes) {
+                    e.passes += 1
+                    return .Draw
+                }
+                ui.swap_draw_target(mut e.session.scene)
+                ui.step_end_draw(mut e.session.scene, ctx.kind)
+                e.finish(ctx)
+                e.stage = .Beating
+                return .Beat
+            }
+            .Beating => {
+                e.costs.push(std.sys.Clock.now() - e.began)
+                e.seen()
+                e.pairs()
+                e.stage = .Rest
+            }
+            .Rest => {
+                let .Some(task) = e.todo.pop_front() else { return .Done }
+                match move task {
+                    .Step(words) => { if e.step(words) is .Unknown {
+                        e.session.invalidate()
+                        return .Verb(move words)
+                    } }
+                    .Input(ev) => {
+                        e.felt(ev)
+                        if e.route(ev) is .Some(ask) { return move ask }
+                    }
+                    .Right(ev) => {
+                        e.felt(ev)
+                        if e.route(ev, .Right) is .Some(ask) { return move ask }
+                    }
+                    .Frame => {
+                        e.began = std.sys.Clock.now()
+                        e.now += e.pace
+                        e.stepping = true
+                        if e.route(.Tick { now_ns: e.now }) is .Some(ask) { return move ask }
+                    }
+                }
+            }
+        }
+        if e.stage is .Rest && e.stepping {
+            e.stepping = false
+            if e.start() { return .Draw }
+            e.stage = .Beating
+            return .Beat
+        }
+    }
+}
+
+priv fn Eye.route<Msg: std.Clone + std.Storable>(mut e: Eye<Msg>, ev: ui.Input, button: ui.Button = .Left) -> Option<Ask<Msg>> {
+    let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut e.session.scene, ev, 0, ui.engine.InputMeta { button })
+    e.drv = move drv
+    e.pump = move pump
+    e.routed()
+}
+
+priv fn Eye.routed<Msg: std.Clone + std.Storable>(mut e: Eye<Msg>) -> Option<Ask<Msg>> {
+    match move std.mem.replace(mut e.pump, .Done) {
+        .Done => {
+            e.stage = .Rest
+            .None
+        }
+        .Draw => {
+            e.stage = .Routing
+            e.drew = true
+            .Some(.Draw)
+        }
+        .On { msg } => {
+            e.stage = .Routing
+            e.drew = false
+            .Some(.On(move msg))
+        }
+    }
+}
+
+pub fn Eye.focus<Msg: std.Clone + std.Storable>(mut e: Eye<Msg>, id: ui.Id) {
+    let cmds = e.session.take_cmds()
+    cmds.focus(id)
+    e.session.queue_cmds(move cmds)
+    while e.session.next_send(0) is .Some(_) {}
+}
+
+pub fn Eye.cmds<Msg: std.Storable>(mut e: Eye<Msg>) -> ui.Cmds<Msg> { e.session.take_cmds() }
+
+pub fn Eye.took<Msg: std.Storable>(mut e: Eye<Msg>, move cmds: ui.Cmds<Msg>) { e.session.queue_cmds(move cmds) }
+
+pub fn Eye.missed<Msg: std.Storable>(mut e: Eye<Msg>, words: Vec<str>) { e.said.push("could not: ${std.text.join(words.clone(), " ")}\n") }
+
+priv fn Eye.start<Msg: std.Storable>(mut e: Eye<Msg>) -> bool needs { ui.WindowHost } {
+    e.text = e.session.scene.slab.laid.begin_host(e.sh)
+    ui.prepare_host_measure_window(mut e.session.scene, e.text)
+    let ctx = ui.step_begin(mut e.session.scene, mut e.sh)
+    if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) == 0 {
+        e.finish(ctx)
+        return false
+    }
+    ui.swap_draw_target(mut e.session.scene)
+    e.passes = 0
+    e.stage = .Drawing(ctx)
+    true
+}
+
+priv fn Eye.finish<Msg: std.Storable>(mut e: Eye<Msg>, ctx: ui.StepCtx) needs { ui.WindowHost } {
+    let _ = ui.engine.step_finish_host(mut e.session.scene, mut e.sh, e.text, ctx)
+    e.session.scene.slab.laid.end_host()
+    e.session.dirty = false
+}
+
+priv fn Eye.felt<Msg: std.Storable>(mut e: Eye<Msg>, ev: ui.Input) {
+    match ev {
+        .Move { x, y } => {
+            e.hand_x = x
+            e.hand_y = y
+        }
+        .Down { .. } => e.pressed = true
+        .Up { .. } => {
+            e.pressed = false
+            e.let_go = e.now
+        }
+        _ => {}
+    }
+}
+
+priv fn Eye.seen<Msg: std.Storable>(mut e: Eye<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    e.reels()
+    if !e.track.is_empty() && e.find(e.track) is .Some(w) { e.path.push((e.now, w.at.x, w.at.y)) }
+    if e.film > 0 && e.now >= e.film_at {
+        e.film_at = e.now + e.film
+        e.shoot()
+    }
+}
+
+priv fn Eye.pairs<Msg: std.Storable>(mut e: Eye<Msg>) {
+    let d = e.session.scene.slab.v.decl
+    let shown = e.session.scene.slab.shown
+    let seen: Map<u64, u64> = Map.new()
+    for i in 0..d.id.len() {
+        let key = d.id[i].bits
+        if key == 0 { continue }
+        if seen.get_cloned(key) is .Some(first) {
+            if e.twins.insert(key) && i < shown.presented.len() {
+                let (a, b) = (shown.presented[first], shown.presented[i])
+                e.twice.push("${a.x.to_i64()},${a.y.to_i64()} ${a.w.to_i64()}x${a.h.to_i64()} and ${b.x.to_i64()},${b.y.to_i64()} ${b.w.to_i64()}x${b.h.to_i64()} after ${(e.now - e.started) / MS} ms")
+            }
+        } else { let _ = seen.insert(key, i) }
+    }
+}
+
+pub fn Eye.words<Msg: std.Storable>(e: Eye<Msg>) -> Vec<Word> {
+    let d = e.session.scene.slab.v.decl
+    let shown = e.session.scene.slab.shown
+    let out: Vec<Word> = []
+    let was: (u64, f32, bool) = (0, 0.0, false)
+    for t in d.paint_texts {
+        let n = t.node.to_u64()
+        let single = t.byte_len <= 4
+        let joins = single && was.2 && was.0 == n && was.1 == t.y && !out.is_empty() && out[out.len() - 1].size == t.size_pt && t.face == out[out.len() - 1].face
+        was = (n, t.y, single)
+        if n >= shown.presented.len() || n >= shown.alpha.len() { continue }
+        let box = shown.presented[n]
+        let light = shown.alpha[n] * t.color_a
+        let at = ui.Rect { x: box.x + t.x + t.shift_x, y: box.y + t.y + t.shift_y, w: t.w, h: t.h }
+        if light < 0.02 || !shows(at, shown.clip[n], e.w, e.h) { continue }
+        if shown.style[n].clip_children && at.y + at.h / 2.0 > box.y + box.h { continue }
+        let bytes: [u8] = d.bytes[t.byte_off.to_u64()..(t.byte_off + t.byte_len).to_u64()]
+        if joins {
+            let k = out.len() - 1
+            out[k].text.push(std.text.from_utf8_lossy(bytes))
+            out[k].at.w = at.x + at.w - out[k].at.x
+            continue
+        }
+        out.push(Word { text: std.text.from_utf8_lossy(bytes), at, size: t.size_pt, face: t.face, light })
+    }
+    for n in 0..std.num.min(d.text_len.len(), shown.presented.len()) {
+        if d.text_len[n] == 0 || shown.alpha[n] < 0.02 || !shows(shown.presented[n], shown.clip[n], e.w, e.h) { continue }
+        let bytes: [u8] = d.bytes[d.text_at[n].to_u64()..(d.text_at[n] + d.text_len[n]).to_u64()]
+        out.push(Word { text: std.text.from_utf8_lossy(bytes), at: shown.presented[n], size: d.font[n].size_pt, face: d.font[n].face, light: shown.alpha[n] })
+    }
+    out
+}
+
+priv fn shows(r: ui.Rect, clip: ui.Rect, w: f32, h: f32) -> bool {
+    let (x, y) = (r.x + 2.0, r.y + r.h / 2.0)
+    if x < 0.0 || y < 0.0 || x > w || y > h || clip.w < 0.0 || clip.h < 0.0 { return false }
+    (clip.w == 0.0 && clip.h == 0.0) || (y >= clip.y && y <= clip.y + clip.h && x >= clip.x - 2.0 && x <= clip.x + clip.w)
+}
+
+pub fn Eye.find<Msg: std.Storable>(e: Eye<Msg>, name: str) -> Option<Word> {
+    let (want, nth) = split_nth(name)
+    let n = nth
+    for w in e.words() {
+        if !w.text.contains(want) { continue }
+        n -= 1
+        if n == 0 { return .Some(w.clone()) }
+    }
+    .None
+}
+
+priv fn split_nth(name: str) -> (str, u64) {
+    let .Ok(i) = (try name.rfind("#")) else { return (name.clone(), 1) }
+    let .Some(n) = (try std.num.parse_u64(name[i + 1..])).ok() else { return (name.clone(), 1) }
+    (name[..i].clone(), std.num.max(n, 1))
+}
+
+pub fn Eye.place<Msg: std.Storable>(e: Eye<Msg>, name: str) -> Option<(f32, f32)> needs { ui.WindowHost } {
+    if (try name.split_once(",")) is .Ok(p) && (try std.num.parse_f32(p.before)).ok() is .Some(x) && (try std.num.parse_f32(p.after)).ok() is .Some(y) { return .Some((x, y)) }
+    let w = e.find(name)?
+    let (want, _) = split_nth(name)
+    let from = w.text.find(want) ?? 0
+    let before = e.sh.measure_text(w.text[..from], w.size, w.face, "")
+    let wide = e.sh.measure_text(want, w.size, w.face, "")
+    .Some((w.at.x + before + wide / 2.0, w.at.y + w.at.h / 2.0))
+}
+
+pub fn Eye.shoot<Msg: std.Storable>(mut e: Eye<Msg>) needs { ui.WindowHost } {
+    let _ = e.sh.flush_offscreen(e.session.scene.slab.v.decl.bytes.view_of(), .Rebuild { cause: .Msg }, false)
+    let size = e.sh.pixel_size()
+    let (w, h) = (size.w.to_u64(), size.h.to_u64())
+    if w == 0 || h == 0 { return }
+    let raw: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let _ = e.sh.read_pixels(mut raw[..])
+    let x0 = std.num.min(std.num.max(e.crop.x, 0.0).to_u64(), w - 1)
+    let y0 = std.num.min(std.num.max(e.crop.y, 0.0).to_u64(), h - 1)
+    let cw = std.num.max(std.num.min(e.crop.w.to_u64(), w - x0), 1)
+    let ch = std.num.max(std.num.min(e.crop.h.to_u64(), h - y0), 1)
+    let out: Vec<u8> = Vec.filled(cw * ch * 4, 255)
+    let whole = e.wall is .Some(b) && b.w.to_u64() == w && b.h.to_u64() == h
+    for y in 0..ch {
+        for x in 0..cw {
+            let i = ((y0 + y) * w + x0 + x) * 4
+            let o = (y * cw + x) * 4
+            let left = 255 - raw[i + 3].to_u32()
+            for c in 0..3u64 {
+                let under: u32 = if whole && e.wall is .Some(b) { b.pixels[i + c].to_u32() } else { 26 }
+                out[o + c] = std.num.min(raw[i + 2 - c].to_u32() + under * left / 255, 255).to_u8()
+            }
+        }
+    }
+    let picture = image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move out }
+    if e.zoom != 1.0 {
+        let small = try image.resize(picture, std.num.max((cw.to_f32() * e.zoom).to_u32(), 1), std.num.max((ch.to_f32() * e.zoom).to_u32(), 1))
+        if move small is .Ok(p) { picture = move p }
+    }
+    e.shots.push(Shot { at: e.now, picture: move picture })
+}
+
+pub fn Eye.sheet<Msg: std.Storable>(mut e: Eye<Msg>) -> Option<(image.Image, u64, Vec<u64>)> {
+    let shots = move std.mem.take(mut e.shots)
+    if shots.is_empty() { return .None }
+    let wide = shots[0].picture.w.to_u64()
+    let high: u64 = 0
+    for s in shots { high = std.num.max(high, s.picture.h.to_u64()) }
+    let across: u64 = 1
+    while across * across * wide * 10 < shots.len() * high * 16 && across < shots.len() { across += 1 }
+    let down = (shots.len() + across - 1) / across
+    let gap: u64 = if shots.len() > 1 { 6 } else { 0 }
+    let (w, h) = (across * (wide + gap) - gap, down * (high + gap) - gap)
+    let all: Vec<u8> = Vec.filled(w * h * 4, 60)
+    let times: Vec<u64> = []
+    for k in 0..shots.len() {
+        let s = shots[k]
+        times.push((s.at - e.started) / MS)
+        let (sw, shh) = (s.picture.w.to_u64(), s.picture.h.to_u64())
+        for y in 0..shh {
+            let to = ((k / across * (high + gap) + y) * w + k % across * (wide + gap)) * 4
+            for x in 0..std.num.min(sw, wide) * 4 { all[to + x] = s.picture.pixels[y * sw * 4 + x] }
+        }
+    }
+    .Some((image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move all }, across, times))
+}

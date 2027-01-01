@@ -1,0 +1,237 @@
+namespace page.engine
+
+const REST: u64 = 20_000_000_000
+const HOLD: u64 = 25_000_000
+const QUICK: u64 = 3_000_000
+const LARGEST: u64 = 200_000_000
+const INSIDE: str = "/tmp/engine"
+const ENDINGS: [str; 5] = ["chrome-headless-shell", "chromium", "chromium-browser", "google-chrome-stable", "google-chrome"]
+
+pub struct Way {
+    pub engine: str = ""
+    pub others: Vec<str> = []
+    pub guard: cell.Guard = cell.Guard {}
+    pub fonts: str = ""
+    pub scratch: str = ""
+}
+
+pub fn Way.works(w: Way) -> bool { !w.engine.is_empty() }
+
+priv fn newest(folder: str) -> str needs { std.sys.Fs } {
+    let best = ""
+    let top: Vec<u64> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let path = std.path.join(std.path.join(folder, e.name), "chrome-headless-shell")
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let parts = [std.num.parse_u64(p) ?? 0 for p in e.name.split(".")]
+        if best.is_empty() || later(parts, top) {
+            best = path
+            top = parts
+        }
+    }
+    best
+}
+
+priv fn later(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] > b[i] } }
+    a.len() > b.len()
+}
+
+fn Way.other(w: Way) -> Way { Way { engine: w.others[0].clone(), others: w.others.slice(1, w.others.len()), guard: w.guard.clone(), fonts: w.fonts.clone(), scratch: w.scratch.clone() } }
+
+pub fn Way.find(folders: [str], fonts: str) -> Way needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let guard = cell.Guard.find()
+    let scratch = if guard.runtime.is_empty() { std.path.join(std.sys.Env.var("XDG_CACHE_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.cache", "blud/page") } else { "${guard.runtime}/blud-page" }
+    for e in std.sys.Fs.list(scratch) ?? [] {
+        let whose = e.name.split_once("-") ?? continue
+        if !(std.sys.Fs.exists("/proc/${whose.before}") ?? true) { let _ = try std.sys.Fs.remove_tree(std.path.join(scratch, e.name)) }
+    }
+    let all: Vec<str> = []
+    for f in folders { all.push(newest(f)) }
+    for name in ENDINGS { all.push(std.sys.which(name, .AllowScripts) ?? "") }
+    all.retain { a => !a.is_empty() }
+    if all.is_empty() { return Way { guard, fonts: fonts.clone(), scratch } }
+    Way { engine: all[0].clone(), others: all.slice(1, all.len()), guard, fonts: fonts.clone(), scratch }
+}
+
+const FLAGS: [str; 22] = [
+    "--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--hide-scrollbars", "--mute-audio"
+    "--block-new-web-contents", "--proxy-server=socks5://127.0.0.1:1", "--proxy-bypass-list=<-loopback>", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+    "--disable-features=WebAssemblyTrapHandler,Translate,OptimizationHints,MediaRouter", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-breakpad"
+    "--disable-extensions", "--disable-dev-shm-usage", "--no-pings", "--renderer-process-limit=2", "--js-flags=--max-old-space-size=384", "--force-color-profile=srgb",
+]
+
+const PLUGS: str = "exec \"$@\" 3<&0 4>&1 0</dev/null 1>/dev/null 2>/dev/null"
+
+pub fn Way.command(w: Way, own_home: str) -> std.sys.Command {
+    let folder = std.path.parent(w.engine) ?? "/"
+    let shows: Vec<(str, str)> = []
+    let own = !folder.starts_with("/usr") && !folder.starts_with("/opt") && !folder.starts_with("/nix/store")
+    if own { shows.push((folder, INSIDE)) }
+    if !w.fonts.is_empty() { shows.push((w.fonts.clone(), "/tmp/home/.local/share/fonts")) }
+    let home = if w.guard.shut() { "/tmp/home" } else { own_home.clone() }
+    let room = cell.Room { shows, env: [("HOME", home.clone()), ("LANG", "C.UTF-8")] }
+    let argv: Vec<str> = ["/bin/sh", "-c", PLUGS, "sh", room.inside(w.guard, w.engine)]
+    for f in FLAGS { argv.push(f.clone()) }
+    argv.push("--user-data-dir=$home/profile")
+    argv.push("about:blank")
+    room.hold(w.guard, argv)
+}
+
+pub linear struct Engine {
+    priv child: std.sys.IoChild
+    priv inbox: std.bytes.Bytes
+    priv seen: u64
+    priv m: page.Machine
+    priv heard: bool
+    priv home: str
+    pub used: u64
+    pub dead: bool
+}
+
+pub fn Way.start(w: Way, move m: page.Machine) -> Engine needs { std.sys.Process, std.sys.Clock } fails { page.Trouble } {
+    if !w.works() { fail .Missing }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let home = if w.guard.shut() { "" } else { std.path.join(w.scratch, "${std.sys.Process.pid()}-${std.sys.Clock.now()}") }
+    let child = std.sys.spawn_io(w.command(home), options) catch { std.sys.IoError { .. } => fail .Broken }
+    Engine { child: move child, inbox: std.bytes.Bytes.new(), seen: 0, m: move m, heard: false, home, used: std.sys.Clock.now(), dead: false }
+}
+
+priv fn leaves(move child: std.sys.IoChild, home: str) needs { std.sys.Process, std.sys.Fs } {
+    std.sys.IoChild.abort(move child)
+    if !home.is_empty() { let _ = try std.sys.Fs.remove_tree(home) }
+}
+
+pub fn Engine.end(move e: Engine) needs { std.sys.Process, std.sys.Fs } {
+    let Engine { child, home, .. } = move e
+    leaves(move child, home)
+}
+
+pub fn Engine.busy(e: Engine) -> bool { e.m.busy() }
+
+pub fn Engine.lives(e: Engine) -> bool { e.m.lives() }
+
+pub fn Engine.order(mut e: Engine, move o: page.Order) needs { std.sys.Clock } {
+    e.used = std.sys.Clock.now()
+    e.m.order(move o, e.used)
+}
+
+priv fn Engine.say(mut e: Engine) {
+    for b in move std.mem.take(mut e.m.out) { if (try e.child.write_all(b)) is .Err(_) { e.dead = true } }
+}
+
+priv fn Engine.listen(mut e: Engine, now: u64) {
+    let from: u64 = 0
+    let all = e.inbox.view_of()
+    let at = e.seen
+    while at < all.len() {
+        if all[at] == 0 {
+            e.m.hear(all[from..at], now)
+            e.heard = true
+            from = at + 1
+        }
+        at += 1
+    }
+    if from > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(all[from..])
+        e.inbox = move rest
+    }
+    e.seen = e.inbox.len()
+    if e.seen > LARGEST { e.dead = true }
+}
+
+pub fn Engine.turn(mut e: Engine, ns: u64) -> Vec<page.News> needs { std.sys.Clock } {
+    e.say()
+    match try e.child.read_stdout_within(mut e.inbox, ns) {
+        .Ok(n) => if n > 0 { e.listen(std.sys.Clock.now()) } else if !((try e.child.try_wait()) is .Ok(.None)) { e.dead = true }
+        .Err(x) => { if !(x.kind is .TimedOut | .WouldBlock) && !x.kind.is_interrupted() { e.dead = true } }
+    }
+    let now = std.sys.Clock.now()
+    e.m.rests(now)
+    e.say()
+    if e.busy() { e.used = now }
+    std.mem.take(mut e.m.news)
+}
+
+priv fn Engine.again(move e: Engine, w: Way, without: Option<u64>) -> Engine needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { page.Trouble } {
+    let Engine { child, m, home, .. } = move e
+    leaves(move child, home)
+    w.start(page.Machine.leave(move m, without, std.sys.Clock.now()))?
+}
+
+priv fn Engine.silent(e: Engine, w: Way) -> bool { e.dead && !e.heard && !w.others.is_empty() }
+
+pub fn once(w: Way, move o: page.Order) -> page.News needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let id = o.id()
+    let way = w.clone()
+    let e = way.start(page.Machine.new()) catch { why => return .Lost { id, why } }
+    e.order(move o)
+    let out = page.News.Lost { id, why: .Broken }
+    while !e.dead || e.silent(way) {
+        if e.dead {
+            way = way.other()
+            e = e.again(way, .None) catch { why => return .Lost { id, why } }
+        }
+        let news = e.turn(HOLD)
+        if !news.is_empty() {
+            out = news.remove(0) ?? page.News.Lost { id, why: .Broken }
+            break
+        }
+        if e.m.stuck(std.sys.Clock.now()) is .Some(_) {
+            out = .Lost { id, why: .Slow }
+            break
+        }
+    }
+    e.end()
+    out
+}
+
+pub fn serve(w: Way, orders: std.sync.Channel<page.Order>, tell: (move page.News) -> ()) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let way = w.clone()
+    while (try orders.recv()) is .Ok(first) { if first.starts() { if !run(mut way, move first, orders, tell) { return } } }
+}
+
+priv fn run(mut w: Way, move first: page.Order, orders: std.sync.Channel<page.Order>, tell: (move page.News) -> ()) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let id = first.id()
+    let e = w.start(page.Machine.new()) catch { why => {
+        tell(.Lost { id, why })
+        return true
+    } }
+    e.order(move first)
+    let falls: u64 = 0
+    loop {
+        let shut = false
+        loop {
+            let next = orders.try_recv()
+            shut = next is .Err(.Closed)
+            if move next is .Ok(o) { e.order(move o) } else { break }
+        }
+        if shut {
+            e.end()
+            return false
+        }
+        if !e.busy() {
+            match move orders.recv_timeout(REST) {
+                .Ok(o) => e.order(move o)
+                .Err(why) => {
+                    e.end()
+                    return why is .Timeout
+                }
+            }
+        }
+        let quick = e.lives() && std.sys.Clock.now().saturating_sub(e.used) < 1_000_000_000
+        for n in move e.turn(if quick { QUICK } else { HOLD }) { tell(move n) }
+        let late = e.m.stuck(std.sys.Clock.now())
+        if !e.dead && late is .None { continue }
+        if e.silent(w) {
+            w = w.other()
+            e = e.again(w, .None) catch { _ => return true }
+            continue
+        }
+        falls += 1
+        let blamed = if late is .Some(_) { late } else if falls > 2 { e.m.first() } else { Option<u64>.None }
+        e = e.again(w, blamed) catch { _ => return true }
+    }
+}

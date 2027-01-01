@@ -1,0 +1,103 @@
+namespace t3.talk
+
+priv fn row(id: str, run: str, order: u64, rest: str) -> str {
+    "{\"position\":$order,\"visibility\":\"local\",\"item\":{\"id\":\"$id\",\"runId\":\"$run\",\"ordinal\":$order,\"status\":\"completed\",\"startedAt\":\"2026-12-31T10:00:00.000Z\",\"completedAt\":\"2026-12-31T10:00:0$order.000Z\",$rest}}"
+}
+
+priv fn sample() -> str {
+    let rows: Vec<str> = [
+        row("a", "r1", 1, "\"type\":\"user_message\",\"createdBy\":\"user\",\"text\":\"Hello\",\"attachments\":[]"),
+        row("b", "r1", 2, "\"type\":\"reasoning\",\"text\":\"Let me look\",\"streaming\":false"),
+        row("c", "r1", 3, "\"type\":\"command_execution\",\"input\":\"ls\",\"exitCode\":0"),
+        row("d", "r1", 4, "\"type\":\"file_change\",\"fileName\":\"a.blood\",\"additions\":12,\"deletions\":3"),
+        row("e", "r1", 5, "\"type\":\"checkpoint\",\"files\":[]"),
+        row("f", "r1", 6, "\"type\":\"dynamic_tool\",\"toolName\":\"mcp__t3-code__t3_thread_read\",\"input\":{\"threadId\":\"x\"}"),
+        row("g", "r1", 7, "\"type\":\"assistant_message\",\"text\":\"Done\",\"streaming\":false"),
+    ]
+    "{\"kind\":\"snapshot\",\"snapshotSequence\":9,\"hasMoreHistory\":true,\"historyCursor\":\"more\",\"projection\":{\"runs\":[{\"id\":\"r1\",\"status\":\"completed\",\"requestedAt\":\"2026-12-31T10:00:00.000Z\"}],\"visibleTurnItems\":[${std.text.join(rows, ",")}]}}"
+}
+
+test "steps between two messages become one stretch, and what is hidden does not split it" {
+    let t = Talk {}
+    assert t.hear(t3.session.news(sample())?)
+    let turns = t.turns()
+    assert turns.len() == 1 && turns[0].blocks == [.Ask(0), .Think(1), .Work { from: 2, to: 6 }, .Say(6)]
+    assert turns[0].steps == 3 && turns[0].failed == 0 && turns[0].added == 12 && turns[0].gone == 3
+    assert turns[0].answer() == .Some(3) && turns[0].stage is .Done && t.before == "more"
+    assert t.items[5].kind == .Did(.Called { server: "t3-code", tool: "t3_thread_read", about: "x", says: "" })
+}
+
+test "text that streams in grows where it stands, and a piece from the wrong place is refused" {
+    let t = Talk {}
+    assert t.hear(t3.session.news(sample())?)
+    assert t.hear(.Piece { item: "g", at: 4, text: ", and more", done: false }) && t.items[6].text == "Done, and more"
+    assert !t.hear(.Piece { item: "g", at: 90, text: "lost", done: false }) && t.items[6].text == "Done, and more"
+    assert t.hear(.Piece { item: "g", at: 4, text: ".", done: true }) && t.items[6].text == "Done."
+    assert !t.hear(.Piece { item: "nobody", at: 0, text: "x", done: false })
+}
+
+test "an update replaces its item, a late one goes to its place, and a running session has a running last turn" {
+    let t = Talk {}
+    assert t.hear(t3.session.news(sample())?)
+    let late = t3.session.Item { id: "z", run: "r2", order: 12, stage: .Going, kind: .Thought }
+    assert t.hear(.Item(late.clone()))
+    let early = t3.session.Item { id: "y", run: "r2", order: 11, kind: .Asked { by: .You, pictures: 0 }, text: "Again" }
+    assert t.hear(.Item(early)) && t.items[7].id == "y" && t.items[8].id == "z"
+    assert t.hear(.Item(t3.session.Item { text: "Now", ..late })) && t.items.len() == 9
+    assert t.hear(.Run(t3.session.Run { id: "r2", stage: .Going }))
+    let turns = t.turns()
+    assert turns.len() == 2 && turns[1].stage is .Going && turns[1].blocks == [.Ask(7), .Think(8)] && turns[0].stage is .Done
+}
+
+test "words nobody knows are passed over, not fatal" {
+    assert t3.session.news("{\"kind\":\"event\",\"sequence\":3,\"event\":{\"type\":\"moon.landed\",\"payload\":{}}}")? is .Other
+    let odd = t3.session.item(std.json.Cursor.new("{\"id\":\"q\",\"type\":\"hologram\",\"status\":\"glowing\"}"))?
+    assert odd.kind is .Hidden && odd.began == 0
+}
+
+priv fn opened(rest: str) -> t3.session.Item fails { std.json.Bad } { t3.session.item(std.json.Cursor.new("{\"id\":\"o\",\"status\":\"completed\",$rest}"))? }
+
+test "an edit that comes without its text is asked for, and old and new text become the lines that changed" {
+    let bare = opened("\"type\":\"file_change\",\"fileName\":\"a.ts\"")?
+    assert bare.cut
+    let full = opened("\"type\":\"file_change\",\"fileName\":\"a.ts\",\"oldStr\":\"one\\ntwo\\nthree\",\"newStr\":\"one\\n2\\n2b\\nthree\"")?
+    assert !full.cut && full.kind == .Did(.Changed { files: [t3.session.File { path: "a.ts" }], added: 2, gone: 1, diff: " one\n-two\n+2\n+2b\n three\n" })
+}
+
+test "a file read from any agent comes as its lines and the number of the first one" {
+    let want: t3.session.Kind = .Did(.Read { path: "a.ts", text: "let a\n  let b", from: 7 })
+    assert opened("\"type\":\"dynamic_tool\",\"toolName\":\"Read\",\"input\":{\"file_path\":\"a.ts\"},\"output\":\"     7→let a\\n     8→  let b\"")?.kind == want
+    assert opened("\"type\":\"dynamic_tool\",\"toolName\":\"Read\",\"input\":{\"file_path\":\"a.ts\"},\"output\":{\"type\":\"text\",\"file\":{\"content\":\"let a\\n  let b\",\"startLine\":7}}")?.kind == want
+    assert t3.result.unnumbered("7 apples\n8 pears") == ("7 apples\n8 pears", 1)
+}
+
+test "a command that says it went wrong counts as failed even when the step is over" {
+    assert opened("\"type\":\"command_execution\",\"input\":\"x\",\"outputIndicatesFailure\":true")?.stage is .Failed
+    assert opened("\"type\":\"command_execution\",\"input\":\"x\",\"exitCode\":2")?.stage is .Failed
+    assert opened("\"type\":\"command_execution\",\"input\":\"x\",\"exitCode\":0")?.stage is .Done
+}
+
+test "output that was fetched is not lost when the step is told again without it" {
+    let t = t3.talk.Talk {}
+    let _ = t.hear(.Item(opened("\"type\":\"command_execution\",\"input\":\"x\",\"output\":\"all of it\"")?))
+    let _ = t.hear(.Item(opened("\"type\":\"command_execution\",\"input\":\"x\",\"outputOmitted\":true")?))
+    assert !t.items[0].cut && t.items[0].kind is .Did(.Ran { output, .. }) && output == "all of it"
+}
+
+test "a comparison keeps what both sides share and never loses a line" {
+    for pair in [("", "a\nb"), ("a\nb", ""), ("a\nb\nc\nd", "b\nx\nd\ne"), ("same", "same")] {
+        let d = t3.edit.between(pair.0, pair.1)
+        let (left, right): (Vec<str>, Vec<str>) = ([], [])
+        for l in d.lines() {
+            if !l.starts_with("+") { left.push(l[1..].clone()) }
+            if !l.starts_with("-") { right.push(l[1..].clone()) }
+        }
+        if d.is_empty() { continue }
+        assert std.text.join(left, "\n") == pair.0 && std.text.join(right, "\n") == pair.1
+    }
+}
+
+test "making the folder ready is a step while it goes on or fails, and no part of the answer once it is done" {
+    let shows = ["running", "failed", "completed"].to_vec().filter { s => !(t3.session.item(std.json.Cursor.new("{\"id\":\"a\",\"type\":\"command_execution\",\"status\":\"$s\",\"input\":\"Preparing workspace\"}"))?.kind is .Hidden) }
+    assert shows == ["running", "failed"]
+}

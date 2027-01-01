@@ -1,0 +1,582 @@
+namespace front.colon
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Command, Seek, Back }
+
+@derive(Eq, Show)
+pub struct Word {
+    pub text: str
+    pub name: str = ""
+    pub hint: str = ""
+    pub sign: front.sign.Sign = .Terminal
+}
+
+pub struct Colon {
+    pub kind: Kind
+    pub pen: front.pen.Pen = front.pen.Pen {}
+    pub words: Vec<Word> = []
+    pub at: Option<u64> = .None
+    pub typed: str = ""
+    pub back: Option<u64> = .None
+    pub born: u64 = 0
+    pub from: Option<front.modes.Eye> = .None
+    pub hand: str = ""
+    pub sheet: front.sheet.Sheet = front.sheet.Sheet {}
+    pub list: front.sheet.Sheet = front.sheet.Sheet {}
+    pub caret: f32 = 0.0
+    pub box: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub due: bool = true
+}
+
+const MORE: [(str, str, front.sign.Sign); 17] = [
+    ("edit", "Open a file by its path", .FileText), ("buffer", "Go to a session", .MessageSquare), ("quit", "Close the tab", .X), ("write", "Send what is written", .ArrowUp), ("noh", "Put out the search", .Search), ("set", "leader, wrap, nowrap, keys", .Settings)
+    ("bind", "Give an action a key", .Settings), ("free", "Take a key away", .Settings), ("delete", "Take out lines", .X), ("yank", "Take lines along", .Copy), ("substitute", "s/old/new/g", .PenLine), ("model", "Change the model", .Bot), ("new", "New session, in a project", .MessageSquarePlus)
+    ("tabedit", "Open a file in a tab", .FileText), ("marks", "Marks", .Pin), ("jumps", "Places you came from", .RotateCw), ("registers", "What was taken", .Copy)
+]
+
+pub const SHORT: [(str, str); 22] = [
+    ("e", "edit"), ("b", "buffer"), ("buffers", "sessions"), ("ls", "sessions"), ("q", "quit"), ("bd", "quit"), ("wq", "write"), ("w", "write"), ("vs", "vsplit"), ("sp", "split"), ("on", "only"), ("tabn", "tabnext"), ("tabp", "tabprevious"), ("bn", "tabnext"), ("bp", "tabprevious"), ("h", "help"), ("reg", "registers"), ("ju", "jumps"), ("d", "delete"), ("y", "yank"), ("s", "substitute"), ("nohlsearch", "noh")
+]
+
+pub fn every() -> Vec<Word> {
+    let out: Vec<Word> = [Word { text: m.0.clone(), name: m.1.clone(), sign: m.2 } for m in MORE]
+    for k in front.keys.all() { if !k.word.is_empty() && !out.any({ o => o.text == k.word }) { out.push(Word { text: k.word.clone(), name: k.name.clone(), sign: k.sign }) } }
+    out.sort_by_key({ w => w.text.clone() })
+    out
+}
+
+pub struct Range {
+    pub from: Option<u64> = .None
+    pub to: Option<u64> = .None
+    pub all: bool = false
+    pub picked: bool = false
+}
+
+priv fn number(text: str, at: u64) -> (u64, u64) {
+    let i = at
+    let n: u64 = 0
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' && n < 100_000_000 {
+        n = n * 10 + (text.byte(i) - '0').to_u64()
+        i += 1
+    }
+    (n, i)
+}
+
+pub fn split(text: str, here: u64, last: u64) -> (Range, str) {
+    let said = text.trim()
+    if said.starts_with("'<,'>") { return (Range { picked: true }, said[5..].trim()) }
+    if said.starts_with("%") { return (Range { all: true }, said[1..].trim()) }
+    let r = Range {}
+    let at: u64 = 0
+    for part in 0..2u64 {
+        if at >= said.len() { break }
+        let c = said.byte(at)
+        let one: Option<u64> = .None
+        if c >= '0' && c <= '9' {
+            let (n, end) = number(said, at)
+            one = .Some(n)
+            at = end
+        } else if c == '.' || c == '$' {
+            one = .Some(if c == '.' { here } else { last })
+            at += 1
+        } else { break }
+        while at < said.len() && (said.byte(at) == '+' || said.byte(at) == '-') {
+            let more = said.byte(at) == '+'
+            let (n, end) = number(said, at + 1)
+            let by = if end == at + 1 { 1 } else { n }
+            one = .Some(if more { (one ?? 0) + by } else { (one ?? 0).saturating_sub(by) })
+            at = end
+        }
+        if part == 0 { r.from = one } else { r.to = one }
+        if part == 0 && at < said.len() && said.byte(at) == ',' { at += 1 } else { break }
+    }
+    (r, said[at..].trim())
+}
+
+pub fn swap(line: str, old: str, new: str, every_one: bool) -> (str, u64) {
+    let out = ""
+    let (from, n): (u64, u64) = (0, 0)
+    let loose = !vim.capital(old)
+    let at: u64 = 0
+    while !old.is_empty() && at + old.len() <= line.len() {
+        if (every_one || n == 0) && line.is_char_boundary(at) && line.is_char_boundary(at + old.len()) && vim.same_at(line, at, old, loose) {
+            out.push(line[from..at])
+            out.push(new)
+            at += old.len()
+            from = at
+            n += 1
+        } else { at += 1 }
+    }
+    out.push(line[from..])
+    (out, n)
+}
+
+namespace front
+
+const PAST: u64 = 200
+const SEEN: u64 = 9
+
+fn State.open_colon(mut s: State, kind: front.colon.Kind) needs { front.ink.Letters } {
+    let seat = s.on_seat()
+    let visual = s.vim.core.mode is .Visual | .Lines
+    let c = front.colon.Colon { kind, born: s.time.ns }
+    if kind is .Command && visual { c.pen.put("'<,'>") }
+    if seat is .Talk(_) | .Paper(_) {
+        s.flatten(seat)
+        c.from = .Some(s.eye(seat))
+    }
+    s.colon = .Some(move c)
+    s.show_caret()
+    s.colon_words()
+}
+
+fn State.shut_colon(mut s: State) {
+    let had = std.mem.take(mut s.colon)
+    if move had is .Some(c) { s.colon_gone = .Some((move c, s.time.ns)) }
+}
+
+priv fn State.changes_colon(mut s: State, change: (mut front.colon.Colon) -> ()) needs { front.ink.Letters } {
+    let had = std.mem.take(mut s.colon)
+    let .Some(c) = move had else { return }
+    change(mut c)
+    c.due = true
+    s.colon = .Some(move c)
+}
+
+fn full(word: str) -> str {
+    for (a, b) in front.colon.SHORT { if a == word { return b.clone() } }
+    "$word"
+}
+
+priv fn State.colon_words(mut s: State) needs { front.ink.Letters } {
+    let .Some(c) = s.colon else { return }
+    if !(c.kind is .Command) { return }
+    let (_, said) = front.colon.split(c.pen.text(), 1, 1)
+    let out: Vec<front.colon.Word> = []
+    let cut = said.find(" ") ?? said.len()
+    if cut < said.len() || c.pen.text().ends_with(" ") && !said.is_empty() {
+        let (verb, arg) = (full(said[..cut]), std.text.lower(said[cut..].trim()))
+        let kind: Option<front.pick.Kind> = match verb {
+            "buffer" | "vsplit" | "split" => .Some(.Sessions)
+            "edit" | "tabedit" => .Some(.Files)
+            "new" => .Some(.Projects)
+            _ => .None
+        }
+        if kind is .Some(k) { for i in s.pick_items(k) { if out.len() < 60 && (arg.is_empty() || std.text.lower(i.text).contains(arg)) { out.push(front.colon.Word { text: "${said[..cut]} ${i.text}", hint: i.hint.clone(), sign: if i.mark is .Sign(x) { x } else { .MessageSquare } }) } } }
+        let offer = s.offer_at(s.host_of(s.box_here()))
+        if verb == "model" { for m in offer.makers { if m.ready { for x in t3.models.shown(m, offer.book.likes) { if arg.is_empty() || std.text.lower(x.name).contains(arg) { out.push(front.colon.Word { text: "${said[..cut]} ${x.name}", hint: front.spent.brief(m, s.desk.offer.makers), sign: .Bot }) } } } } }
+        if verb == "bind" { for k in front.keys.all() { if arg.contains(" ") && front.keys.id(k).starts_with(arg[(arg.find(" ") ?? 0)..].trim()) { out.push(front.colon.Word { text: "bind ${said[cut..].trim().split(" ")[0]} ${front.keys.id(k)}", name: k.name.clone(), sign: k.sign }) } } }
+    } else {
+        let low = std.text.lower(said)
+        let long = full(low)
+        for w in front.colon.every() { if w.text.starts_with(low) || w.text == long { out.push(w.clone()) } }
+        if !low.is_empty() { for w in front.colon.every() { if !out.any({ o => o.text == w.text }) && std.text.lower(w.name).contains(low) { out.push(w.clone()) } } }
+        out.sort_by_key({ w => (w.text != low && w.text != long, !w.text.starts_with(low)) })
+        for w in mut out { if front.keys.named(w.text) is .Some(k) { w.hint = s.caps_for(k) } }
+    }
+    s.changes_colon { mut x =>
+        x.words = move std.mem.take(mut out)
+        x.at = .None
+        x.typed = x.pen.text()
+    }
+}
+
+fn State.colon_key(mut s: State, t: front.modes.Tap) needs { front.ink.Letters, front.look.Skin } {
+    let .Some(c) = s.colon else { return }
+    let kind = c.kind
+    let k = t.chord() ?? t3.keys.Chord { key: "" }
+    if front.modes.escapes(k) || k.ctrl && k.key == "c" || k.key == "backspace" && c.pen.is_empty() {
+        if !(kind is .Command) {
+            let seat = s.on_seat()
+            if c.from is .Some(e) {
+                let key = s.eye_key(seat)
+                s.vim.eyes.insert(key, e)
+                s.shows_eye(seat)
+            }
+            s.dims()
+        }
+        s.vim.core.drops()
+        return s.shut_colon()
+    }
+    if k.key == "enter" { return s.gives_line() }
+    let by: i64 = if k.key == "tab" { if k.shift { -1 } else { 1 } } else if k.ctrl && k.key == "n" { 1 } else if k.ctrl && k.key == "p" { -1 } else { 0 }
+    if by != 0 && kind is .Command && !c.words.is_empty() {
+        return s.changes_colon { mut x =>
+            let n = x.words.len().to_i64() + 1
+            let at = std.i64.rem_floor((if x.at is .Some(i) { i.to_i64() + 1 } else { 0 }) + by, n)
+            x.at = if at == 0 { .None } else { .Some(at.to_u64() - 1) }
+            let lead = front.colon.split(x.typed, 1, 1).1
+            let before = x.typed[..x.typed.len() - std.num.min(lead.len(), x.typed.len())].clone()
+            x.pen.set(if x.at is .Some(i) { "$before${x.words[i].text}" } else { x.typed.clone() })
+        }
+    }
+    if k.key == "arrowup" || k.key == "arrowdown" || by != 0 {
+        let up = k.key == "arrowup" || by < 0
+        let past = if kind is .Command { s.colon_past.clone() } else { s.sought.clone() }
+        return s.changes_colon { mut x =>
+            let some = [i for i in 0..past.len() if past[i].starts_with(x.typed)]
+            if some.is_empty() { return }
+            let now = if x.back is .Some(b) { some.find_index({ i => i == b }) ?? some.len() } else { some.len() }
+            if up && now == 0 { return }
+            let to = if up { now - 1 } else { now + 1 }
+            x.back = if to < some.len() { .Some(some[to]) } else { .None }
+            x.pen.set(if to < some.len() { past[some[to]].clone() } else { x.typed.clone() })
+        }
+    }
+    let had = c.pen.text()
+    let text = if t.key is .None && !t.mods.opt { t.text.clone() } else if t.key is .Some(.Space) { " " } else { "" }
+    s.changes_colon { mut x =>
+        if !text.is_empty() { x.pen.put(one_line(text)) } else if k.ctrl && k.key == "w" { x.pen.rub(.WordLeft) } else if k.ctrl && k.key == "u" {
+            x.pen.go(.Home, true)
+            x.pen.rub(.Left)
+        } else if t.key is .Some(key) { let _ = pen_key(mut x.pen, key, t.mods) }
+    }
+    if k.ctrl && k.key == "v" { s.errands.push(.Paste("colon")) }
+    let now = if s.colon is .Some(x) { x.pen.text() } else { "" }
+    if now == had { return }
+    let who = s.helm.who.clone()
+    s.changes_colon { mut x =>
+        x.back = .None
+        if now.is_empty() { x.hand = "" } else if !who.is_empty() { x.hand = who.clone() }
+    }
+    s.colon_typed()
+}
+
+fn State.colon_typed(mut s: State) needs { front.ink.Letters } {
+    let .Some(c) = s.colon else { return }
+    if c.kind is .Command { return s.colon_words() }
+    let seat = s.on_seat()
+    let (now, back, from) = (c.pen.text(), c.kind is .Back, c.from)
+    s.changes_colon { mut x => x.typed = now.clone() }
+    if !(seat is .Talk(_) | .Paper(_)) { return }
+    let key = s.eye_key(seat)
+    if from is .Some(e) { s.vim.eyes.insert(key, e) }
+    s.seek_near(seat, now, back)
+}
+
+priv fn State.seek_near(mut s: State, seat: front.modes.Seat, words: str, back: bool) needs { front.ink.Letters } {
+    s.light_up(seat, words)
+    let e = s.eye(seat)
+    let here = s.offset(seat, e.row, e.at) ?? 0
+    if s.vim.hits.is_empty() { return s.shows_eye(seat) }
+    let to = if back { s.vim.hits.len() - 1 } else { 0 }
+    for i in 0..s.vim.hits.len() { if back { if s.vim.hits[i].0 < here { to = i } } else if s.vim.hits[s.vim.hits.len() - 1 - i].0 >= here { to = s.vim.hits.len() - 1 - i } }
+    let off = s.vim.hits[to].0
+    s.look_from(seat, off, if s.vim.core.mode is .Visual | .Lines { s.offset(seat, e.mark_row, e.mark_at) } else { .None })
+    s.vim.hit = to
+    if s.coded(seat) is .Some(i) {
+        s.sights[i].paper.hit = to
+        s.sights[i].paper.due = true
+    }
+}
+
+priv fn State.gives_line(mut s: State) needs { front.ink.Letters, front.look.Skin } {
+    let .Some(c) = s.colon else { return }
+    let (text, kind) = (c.pen.text(), c.kind)
+    let from = c.from
+    let (who, hand) = (s.helm.who.clone(), c.hand.clone())
+    s.shut_colon()
+    if who.is_empty() && !hand.is_empty() {
+        let before = s.writes_as(hand)
+        s.gives_words(kind, text, from)
+        let _ = s.written(before)
+        return
+    }
+    s.gives_words(kind, text, from)
+}
+
+priv fn State.gives_words(mut s: State, kind: front.colon.Kind, text: str, from: Option<front.modes.Eye>) needs { front.ink.Letters, front.look.Skin } {
+    if !(kind is .Command) {
+        let seat = s.on_seat()
+        let words = if text.is_empty() { s.vim.core.seeks().0 } else { text.clone() }
+        if words.is_empty() { return }
+        s.sought.retain { w => w != words }
+        s.sought.push(words.clone())
+        s.vim.core.seek_for(words, kind is .Back)
+        if seat is .Box(i) {
+            let at = s.chats[i].pen.at
+            let mark = if s.vim.core.mode is .Visual | .Lines { s.chats[i].pen.from } else { at }
+            let act = s.vim.core.search(vim.Text { text: s.chats[i].pen.view_of(), caret: at, mark }, words, false)
+            if act is .Nothing { s.vim_says("$words is not in it") }
+            let _ = s.box_act(i, act)
+            return
+        }
+        if from is .Some(e) {
+            let key = s.eye_key(seat)
+            let now = s.eye(seat)
+            s.vim.eyes.insert(key.clone(), e)
+            s.keep_jump()
+            s.vim.eyes.insert(key, now)
+        }
+        s.vim.core.drops()
+        s.light_up(seat, words)
+        if s.vim.hits.is_empty() { s.vim_says("$words is not here") }
+        return
+    }
+    if text.trim().is_empty() { return }
+    s.gives(text)
+}
+
+fn State.gives(mut s: State, text: str) needs { front.ink.Letters, front.look.Skin } {
+    let said = text.trim()
+    s.colon_past.retain { p => p != said }
+    s.colon_past.push(said.clone())
+    if s.colon_past.len() > PAST { let _ = try s.colon_past.remove(0) }
+    s.vim.saves = true
+    let seat = s.on_seat()
+    let (here, last) = s.lines_now(seat)
+    let (range, rest) = front.colon.split(said, here, last)
+    let verb_end: u64 = 0
+    while verb_end < rest.len() && (std.text.is_ascii_alnum(rest.byte(verb_end)) || rest.byte(verb_end) == '-') { verb_end += 1 }
+    let (verb, arg) = (full(rest[..verb_end]), rest[verb_end..].trim())
+    if rest.starts_with("s/") || rest.starts_with("s#") { return s.swaps(seat, range, rest[1..].clone()) }
+    if verb.is_empty() {
+        let to = if range.to is .Some(_) { range.to } else { range.from }
+        if to is .Some(n) { s.to_line(seat, n) }
+        return
+    }
+    match verb {
+        "quit" => s.do_key(.CloseTab)
+        "write" => { if seat is .Box(i) {
+            let id = s.chats[i].id.clone()
+            s.send(id, false, true)
+        } }
+        "noh" => s.dims()
+        "delete" | "yank" => s.line_deed(seat, range, verb == "delete")
+        "quote" if range.from is .Some(_) || range.all => {
+            s.picks_lines(seat, range)
+            s.quote_here()
+        }
+        "set" => match arg {
+            "wrap" | "nowrap" => { if s.files.wraps != (arg == "wrap") { s.wraps() } }
+            _ => s.config_said("set ${arg.replace("=", " ")}")
+        }
+        "bind" | "free" => s.config_said(rest)
+        "edit" | "tabedit" => if arg.is_empty() { s.open_pick(.Files) } else {
+            let session = s.box_here()
+            let place = t3.show.place(arg)
+            let (path, line): (str, u64) = if place is .Some(p) { (p.path.clone(), p.line) } else { (arg.clone(), 0) }
+            s.keep_jump()
+            let thing = t3.show.Thing.Path(t3.show.whole(s.place_of(session), path))
+            if verb == "tabedit" {
+                s.put_tab(.View { session: session.clone(), thing: thing.clone() }, .None)
+                s.sight_for(session, thing)
+            } else { s.open_thing(session, thing, line) }
+        }
+        "buffer" | "vsplit" | "split" => {
+            let side: Option<front.room.Side> = if verb == "vsplit" { .Some(.Right) } else if verb == "split" { .Some(.Bottom) } else { .None }
+            if arg.is_empty() { return if side is .Some(_) { s.open_pick_at(.Sessions, side) } else { s.do_key(.Other) } }
+            let need = std.text.lower(arg)
+            for i in s.pick_items(.Sessions) { if std.text.lower(i.text).contains(need) && i.goal is .Session(id) {
+                s.keep_jump()
+                return if side is .Some(x) { s.lays_beside(id, x) } else { s.enter(id) }
+            } }
+            s.vim_says("No session has $arg in its name")
+        }
+        "new" => {
+            for p in s.projects.values() { if !arg.is_empty() && std.text.lower(p.name).contains(std.text.lower(arg)) { s.desk.near = p.id.clone() } }
+            let near = s.desk.near.clone()
+            s.do_key(.New)
+            s.settle_box()
+            let id = s.box_here()
+            if !arg.is_empty() && id.starts_with("new-") && s.projects.contains(near) { s.start_in(id, near) }
+        }
+        "model" if !arg.is_empty() => {
+            let id = s.box_here()
+            let offer = s.offer_at(s.host_of(id))
+            for m in offer.makers { for x in m.models { if m.ready && std.text.lower(x.name) == std.text.lower(arg) {
+                let next = offer.moved(s.pick_of(id), m.id, x.id)
+                return s.set_pick(id, next)
+            } } }
+            s.vim_says("No model is called $arg")
+        }
+        "text" if !arg.is_empty() => s.open_inside(arg)
+        "sessions" | "files" | "projects" | "grep" if !arg.is_empty() => s.open_pick_at(match verb { "files" => .Files, "projects" => .Projects, "grep" => .Everywhere, _ => .Sessions }, .None, arg)
+        _ => {
+            if front.keys.named(verb) is .Some(k) { return s.do_key(k.deed, range.from) }
+            let near = [w.text.clone() for w in front.colon.every() if w.text.starts_with(verb)]
+            if near.len() == 1 { if front.keys.named(near[0]) is .Some(k) { return s.do_key(k.deed, range.from) } }
+            s.vim_says("There is no command $verb")
+        }
+    }
+}
+
+priv fn State.config_said(mut s: State, line: str) {
+    let why = s.config_line(line)
+    if why.is_empty() { s.vim.tells = true } else { s.vim_says(why) }
+}
+
+priv fn State.whole_text(s: State, seat: front.modes.Seat) -> str { if seat is .Box(i) { s.chats[i].pen.text() } else if seat is .Talk(_) | .Paper(_) { s.read_text(seat).to_owned() } else { "" } }
+
+priv fn State.caret_now(mut s: State, seat: front.modes.Seat) -> u64 needs { front.ink.Letters } {
+    if seat is .Box(i) { return s.chats[i].pen.at }
+    s.flatten(seat)
+    let e = s.eye(seat)
+    s.offset(seat, e.row, e.at) ?? 0
+}
+
+priv fn State.lines_now(mut s: State, seat: front.modes.Seat) -> (u64, u64) needs { front.ink.Letters } {
+    if !(seat is .Box(_) | .Talk(_) | .Paper(_)) { return (1, 1) }
+    let at = s.caret_now(seat)
+    let text = s.whole_text(seat)
+    let (here, last): (u64, u64) = (1, 1)
+    for i in 0..text.len() { if text.byte(i) == '\n' {
+        last += 1
+        if i < at { here += 1 }
+    } }
+    (here, last)
+}
+
+priv fn line_start(text: str, n: u64) -> u64 {
+    let line: u64 = 1
+    if n <= 1 { return 0 }
+    for i in 0..text.len() { if text.byte(i) == '\n' {
+        line += 1
+        if line == n { return i + 1 }
+    } }
+    vim.whole_lines(text, text.len(), text.len()).0
+}
+
+priv fn State.to_line(mut s: State, seat: front.modes.Seat, n: u64) needs { front.ink.Letters } {
+    if s.coded(seat) is .Some(i) && !s.sights[i].paper.kins.is_empty() {
+        s.keep_jump()
+        let e = s.eye(seat)
+        let of = s.sights[i].paper.kins[e.row].of
+        if s.sights[i].paper.line_of(of, n) is .Some(line) { s.leaps_to(seat, line, 0, 0.4) }
+        return
+    }
+    let at = line_start(s.whole_text(seat), n)
+    if seat is .Box(i) { return s.chats[i].pen.rests(at, at) }
+    if !(seat is .Talk(_) | .Paper(_)) { return }
+    s.keep_jump()
+    s.look_from(seat, at)
+}
+
+priv fn State.span(mut s: State, seat: front.modes.Seat, r: front.colon.Range) -> (u64, u64) needs { front.ink.Letters } {
+    let text = s.whole_text(seat)
+    if r.all { return (0, text.len()) }
+    let at = s.caret_now(seat)
+    if r.picked {
+        let mark = if seat is .Box(i) { s.chats[i].pen.from } else {
+            let e = s.eye(seat)
+            s.offset(seat, e.mark_row, e.mark_at) ?? at
+        }
+        return vim.whole_lines(text, at, mark)
+    }
+    let from = if r.from is .Some(n) { line_start(text, n) } else { at }
+    vim.whole_lines(text, from, if r.to is .Some(n) { line_start(text, n) } else { from })
+}
+
+priv fn State.line_deed(mut s: State, seat: front.modes.Seat, r: front.colon.Range, cuts: bool) needs { front.ink.Letters } {
+    let (a, b) = s.span(seat, r)
+    let text = s.whole_text(seat)
+    if a >= b && text.is_empty() { return }
+    let taken = "${text[a..b]}\n"
+    s.vim.core.set('"', vim.Register { text: taken.clone(), lines: true })
+    s.vim.clip = taken.clone()
+    s.errands.push(.Copy(taken))
+    s.vim.core.calm()
+    if cuts && seat is .Box(i) {
+        let end = if b < text.len() { b + 1 } else { b }
+        s.chats[i].pen.runs = .None
+        s.chats[i].pen.swap(if b >= text.len() && a > 0 { a - 1 } else { a }, end, "")
+        s.box_rests(i)
+        s.chats[i].pen.wide = .None
+    }
+}
+
+priv fn State.picks_lines(mut s: State, seat: front.modes.Seat, r: front.colon.Range) needs { front.ink.Letters } {
+    if !(seat is .Talk(_) | .Paper(_)) { return }
+    let (a, b) = s.span(seat, r)
+    s.vim.core.mode = .Lines
+    let last = vim.before(s.read_text(seat), b)
+    s.look_from(seat, last, .Some(a))
+}
+
+priv fn State.swaps(mut s: State, seat: front.modes.Seat, r: front.colon.Range, said: str) needs { front.ink.Letters } {
+    let .Box(i) = seat else { return s.vim_says("Only what you write can be changed") }
+    let mark = "${said[..1]}"
+    let rest = "${said[1..]}"
+    let parts = rest.split(mark)
+    if parts.len() < 2 || parts[0].is_empty() { return s.vim_says("Write it as s/old/new/g") }
+    let (a, b) = s.span(seat, r)
+    let every_one = parts.len() > 2 && parts[2].contains("g")
+    let text = s.chats[i].pen.text()
+    let part = "${text[a..b]}"
+    let (out, n): (Vec<str>, u64) = ([], 0)
+    for l in part.split("\n") {
+        let (next, k) = front.colon.swap(l, parts[0], parts[1], every_one)
+        out.push(next.clone())
+        n += k
+    }
+    s.vim.core.calm()
+    s.chats[i].pen.wide = .None
+    if n == 0 { return s.vim_says("${parts[0]} is not in it") }
+    s.chats[i].pen.runs = .None
+    s.chats[i].pen.swap(a, b, std.text.join(out, "\n"))
+    s.chats[i].pen.rests(a, a)
+    s.box_rests(i)
+    s.vim_says("$n changed")
+}
+
+fn State.settle_colon(mut s: State) needs { front.ink.Letters } {
+    if s.colon_gone is .Some((_, at)) && s.time.ns > at + LEAVES { s.colon_gone = .None }
+    let hall = s.hall()
+    let had = std.mem.take(mut s.colon)
+    let .Some(c) = move had else { return }
+    let foot = hall.y + hall.h + (if s.vim.on { 4.0 } else { -28.0 })
+    if c.due || c.box.x != hall.x || c.box.y != foot {
+        c.due = false
+        c.pen.settle(4000.0)
+        c.caret = c.pen.spot(c.pen.at).0
+        c.box = ui.Rect { x: hall.x, y: foot, w: hall.w, h: 20.0 }
+        let sheet = front.sheet.Sheet {}
+        let wide = std.num.min(480.0, hall.w)
+        let n = std.num.min(c.words.len(), SEEN)
+        let top = if c.at is .Some(k) && k >= SEEN { k + 1 - SEEN } else { 0 }
+        for k in 0..n {
+            let w = c.words[top + k]
+            let y = 6.0 + k.to_f32() * 28.0
+            if c.at == .Some(top + k) { sheet.slabs.push(front.sheet.Slab { x: 5.0, y, w: wide - 10.0, h: 28.0, fill: .Veil2, round: 7.0 }) }
+            sheet.sign(w.sign, 14.0, y + 6.0, .Quiet, 15.0)
+            sheet.fade(w.text, 39.0, y + 4.0, front.sheet.SMALL, .Text, .Strong, if w.name.is_empty() { wide - 150.0 } else { 150.0 })
+            if !w.name.is_empty() { sheet.fade(w.name, 170.0, y + 4.0, front.sheet.SMALL, .Text, .Quiet, wide - 184.0 - (if w.hint.is_empty() || wide < 420.0 { 0.0 } else { 100.0 })) }
+            if !w.hint.is_empty() && (wide >= 420.0 || w.name.is_empty()) { let _ = sheet.line_end(front.ink.clip(w.hint, .Text, 12.0, 100.0), wide - 14.0, y + 5.0, front.sheet.TINY, .Text, .Faint) }
+        }
+        sheet.w = wide
+        sheet.h = if n == 0 { 0.0 } else { 12.0 + n.to_f32() * 28.0 }
+        c.list = move sheet
+    }
+    s.colon = .Some(move c)
+}
+
+fn State.colon_moves(s: State) -> bool { s.colon_gone is .Some(_) || s.colon is .Some(c) && s.time.ns < c.born + LEAVES }
+
+fn draw_colon(s: State, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let now = s.time.ns
+    if s.colon_gone is .Some((c, at)) && s.colon is .None { draw_line_in(s, c, leaves(now, at), false, "colon-out", mut v) }
+    if s.colon is .Some(c) { draw_line_in(s, c, std.num.max(arrives(now, c.born), 0.02), true, "colon", mut v) }
+}
+
+priv fn draw_line_in(s: State, c: front.colon.Colon, light: f32, live: bool, name: str, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let size = front.pen.SIZE
+    if c.list.h > 0.0 {
+        let y = c.box.y - c.list.h - 8.0
+        v.col("$name-words", ui.Box { w: .Fixed(c.box.x + c.list.w), h: .Fixed(y + c.list.h), pad: ui.Insets { left: c.box.x, top: y, right: 0.0, bottom: 0.0 } }) { mut v => v.stack("sheet", ui.Box { w: .Fixed(c.list.w), h: .Fixed(c.list.h), style: v.style(glass_sheet(light, false)) }) { mut v => paint(mut v, c.list, 0.0, 0.0) } }
+    }
+    let bare = v.style(ui.Style { overlay: true, blocks_input: false, opacity: light, group_opacity: true, bg: if s.vim.on { .None } else { .Some(front.look.ink(.Pill)) }, radius: 7.0, transition: .Snap })
+    v.col(name, ui.Box { w: .Fixed(c.box.x + c.box.w), h: .Fixed(c.box.y + 22.0), pad: ui.Insets { left: c.box.x, top: c.box.y - 1.0, right: 0.0, bottom: 0.0 } }) { mut v => v.stack("line", ui.Box { w: .Fixed(c.box.w), h: .Fixed(22.0), style: bare }) { mut v =>
+        let mark = match c.kind {
+            .Command => ":"
+            .Seek => "/"
+            .Back => "?"
+        }
+        paint_word(mut v, mark, front.sheet.Word { at: 0, end: 0, x: 8.0, base: 15.0, w: 12.0, size: 14.0, face: .Medium, tone: .Gold }, 0.0, 0.0, front.look.ink(.Gold))
+        for r in c.pen.lines.runs { if r.line == 0 { paint_word(mut v, c.pen.laid[r.at..r.end], front.sheet.Word { at: r.at, end: r.end, x: 20.0 + r.x, base: 15.0, w: r.w, size: size.pt, face: .Text, tone: .Strong }, 0.0, 0.0, front.look.ink(.Strong)) } }
+        if live && s.focused && s.caret_on { paint_slab(mut v, front.sheet.Slab { x: 20.0 + c.caret, y: 3.0, w: 1.5, h: 16.0, fill: .Strong }, 0.0, 0.0) }
+    } }
+    if live { v.on_input { move ev => match ev.kind {
+        .Key { .. } | .Text { .. } => ui.Reply.Send(Msg.Keys(move ev))
+        _ => .Pass
+    } } }
+}

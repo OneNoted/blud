@@ -1,0 +1,181 @@
+namespace t3.settings
+
+pub const CHANGE: str = "server.updateSettings"
+
+@derive(Eq, Show)
+pub enum Value { None, Yes(bool), Word(str), Count(i64), Pick(t3.pick.Pick) }
+
+@derive(Eq, Show)
+pub struct Book {
+    pub values: Map<str, Value> = Map.new()
+    pub homes: Map<str, str> = Map.new()
+    pub camps: Map<str, str> = Map.new()
+    pub servers: Map<str, str> = Map.new()
+    pub quiets: Vec<str> = []
+    pub likes: Map<str, t3.models.Likes> = Map.new()
+    pub stars: Vec<(str, str)> = []
+    pub keeper: str = ""
+    pub locked: Vec<str> = []
+}
+
+const KEYS: [str; 37] = [
+    "threadGroupsEnabled", "enableDeviceSupport", "defaultModelSelection", "defaultRuntimeMode", "defaultThreadEnvMode", "newWorktreesStartFromOrigin", "defaultAutoPull", "addProjectBaseDirectory", "sidebarAutoSettleAfterDays", "sidebarAutoSettleOnMerge", "sidebarAutoSettleKeepPullRequests", "keepAwakeWhileAgentsWork"
+    "continueThreadsAfterServerUpdate", "autoResumeLimitedThreads", "enableAgentBrowserAccess", "responseStreamingMode", "agentFeedback", "pullRequestMergeMethod", "removeAgentCreditsOnMerge", "branchNamePrefix", "autoUpdateProviders", "usageHistoryRetentionDays", "guestSharingEnabled"
+    "promptSuggestionsEnabled", "snoozeLimitedThreads", "threadTitleInstructions", "worktreeSubmodules", "branchNamingMode", "branchNameInstructions", "worktreesDirectory", "fastWorktreeCheckout", "ghqCloneLayout", "reviewGuidesEnabled"
+    "environmentName", "enableProviderUpdateChecks", "requireConnectDeviceApproval", "enablePreviewTunnel"
+]
+
+priv fn value(c: std.json.Cursor) -> Value fails { std.json.Bad } {
+    match c.kind()? {
+        .Bool => .Yes(c.as_bool()?)
+        .Str => .Word(c.as_str()?)
+        .Number => .Count(std.f64.round(c.as_f64()?).to_i64())
+        .Object => {
+            let p = t3.pick.read(c)?
+            if !p.is_empty() { return .Pick(p) }
+            let mode = t3.read.text(c, "mode")?
+            if mode.is_empty() { .None } else { .Word(mode) }
+        }
+        _ => .None
+    }
+}
+
+pub const STORE: str = "storageCleanup."
+const STORED: [str; 8] = ["worktreeKeepWhen", "worktreeAfterDays", "worktreeSettledAfterDays", "worktreeOnMerge", "worktreeOnDelete", "worktreeUnchanged", "browserArtifactsAfterDays", "logsAfterDays"]
+
+pub fn read(settings: std.json.Cursor) -> Book fails { std.json.Bad } {
+    let b = Book {}
+    if settings.opt_field("storageCleanup")? is .Some(s) && s.kind()? is .Object { for k in STORED { if s.opt_field(k)? is .Some(v) { b.values.insert("$STORE$k", value(v)?) } } }
+    for k in KEYS { if settings.opt_field(k)? is .Some(v) { b.values.insert(k.clone(), value(v)?) } }
+    raw_of(settings, "projectSettingsOverrides", mut b.homes)?
+    raw_of(settings, "providerInstances", mut b.camps)?
+    raw_of(settings, "mcpServers", mut b.servers)?
+    b.likes = t3.models.likes(settings)?
+    if settings.opt_field("favorites")? is .Some(f) && f.kind()? is .Array { t3.read.each(settings, "favorites") { x => b.stars.push((t3.read.text(x, "provider")?, t3.read.text(x, "model")?)) }? }
+    t3.read.each(settings, "disabledSkills") { k => if k.kind()? is .Str { b.quiets.push(k.as_str()?) } }?
+    b
+}
+
+priv fn raw_of(settings: std.json.Cursor, key: str, mut into: Map<str, str>) fails { std.json.Bad } {
+    let .Some(found) = settings.opt_field(key)? else { return }
+    if !(found.kind()? is .Object) { return }
+    let all = found
+    while all.next_field()? is .Some(one) { if one.value.kind()? is .Object { into.insert(one.key_str()?, std.text.from_utf8_lossy(one.value.raw()?)) } }
+}
+
+pub fn Book.home(b: Book, project: str, key: str) -> Value {
+    let .Some(raw) = b.homes.get_cloned(project) else { return .None }
+    try {
+        let .Some(v) = std.json.Cursor.new(raw).opt_field(key)? else { return .None }
+        value(v)?
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn Book.with_home(b: Book, project: str, key: str, to: Value) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    let raw = b.homes.get_cloned(project) ?? "{}"
+    w.object { mut w =>
+        let _ = try {
+            let all = std.json.Cursor.new(raw)
+            while all.next_field()? is .Some(one) { if one.key_str()? != key { w.field_raw(one.key_str()?, std.text.from_utf8_lossy(one.value.raw()?))? } }
+        }
+        if !(to is .None) { field(mut w, key, to) }
+    }
+    w.finish()
+}
+
+pub fn ask_home(project: str, whole: str) -> str {
+    let w = std.json.Writer.with_capacity(whole.len() + 96)
+    w.object { mut w => w.field_object("patch") { mut w => w.field_object("projectSettingsOverrides") { mut w => let _ = try w.field_raw(project, whole) } } }
+    w.finish()
+}
+
+priv fn field(mut w: std.json.Writer, key: str, to: Value) {
+    match to {
+        .None => w.field_null(key)
+        .Yes(v) => w.field_bool(key, v)
+        .Word(v) => if key == "agentFeedback" { w.field_object(key) { mut w => w.field_str("mode", v) } } else { w.field_str(key, v) }
+        .Count(v) => w.field_i64(key, v)
+        .Pick(p) => t3.pick.write(mut w, key, p)
+    }
+}
+
+pub fn Book.manage(mut b: Book, config: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(p) = config.opt_field("managedPolicy")? else { return }
+    if !(p.kind()? is .Object) { return }
+    b.keeper = t3.read.text(p, "organization")?
+    t3.read.each(p, "lockedSettings") { k => if k.kind()? is .Str { b.locked.push(k.as_str()?) } }?
+}
+
+pub fn Book.get(b: Book, key: str) -> Value { b.values.get_cloned(key) ?? .None }
+
+pub fn Book.holds(b: Book, key: str) -> bool { b.locked.any({ k => k == key || k.starts_with("$key.") }) }
+
+pub fn ask(key: str, to: Value) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.object { mut w => w.field_object("patch") { mut w => if key.starts_with(STORE) { w.field_object("storageCleanup") { mut w => field(mut w, key[STORE.len()..].clone(), to) } } else { field(mut w, key, to) } } }
+    w.finish()
+}
+
+pub fn ask_stars(all: Vec<(str, str)>) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w => w.field_object("patch") { mut w => w.field_array("favorites") { mut w => for x in all { w.object { mut w =>
+        w.field_str("provider", x.0)
+        w.field_str("model", x.1)
+    } } } } }
+    w.finish()
+}
+
+priv fn sentence(text: str) -> str {
+    let one = text.trim()
+    let end = one.find("\n") ?? one.len()
+    let line = one[..end].trim()
+    while line.ends_with(".") { line = line[..line.len() - 1].clone() }
+    line
+}
+
+priv fn told(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if t3.read.text(c, "_tag")?.contains("Authorization") { return "This computer may not do that in T3 Code" }
+    match t3.read.text(c, "operation")? {
+        "write-managed-setting" => {
+            let by = t3.read.text(c, "managedBy")?
+            return "Kept by ${if by.is_empty() { "your organization" } else { by }}, so it cannot be changed here"
+        }
+        "use-disallowed-provider" => return "Your organization does not allow this agent"
+        _ => {}
+    }
+    for key in ["message", "detail"] {
+        let words = sentence(t3.read.text(c, key)?)
+        if !words.is_empty() { return words }
+    }
+    "T3 Code did not take it"
+}
+
+priv fn fault(c: std.json.Cursor, deep: u64) -> str fails { std.json.Bad } {
+    if deep > 6 { return "" }
+    match c.kind()? {
+        .Object => {
+            if t3.read.text(c, "_tag")?.contains("Error") { return told(c)? }
+            let all = c
+            while all.next_field()? is .Some(one) {
+                let found = fault(one.value, deep + 1)?
+                if !found.is_empty() { return found }
+            }
+            ""
+        }
+        .Array => {
+            let all = c
+            while all.next_elem()? is .Some(one) {
+                let found = fault(one, deep + 1)?
+                if !found.is_empty() { return found }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+pub fn why(exit: str) -> str {
+    let words = fault(std.json.Cursor.new(exit), 0) ?? ""
+    if words.is_empty() { "T3 Code did not take it" } else { words }
+}

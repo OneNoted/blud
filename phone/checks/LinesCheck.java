@@ -1,0 +1,52 @@
+package io.github.onenoted.blud;
+
+public final class LinesCheck {
+    private static int bad;
+
+    private static void hides(String said, String... secrets) {
+        String out = Lines.clean(said);
+        for (String one : secrets) if (out.contains(one)) {
+            bad++;
+            System.out.println("kept a secret in: " + out.replace(one, "****"));
+        }
+    }
+
+    private static void keeps(String said) {
+        if (Lines.clean(said).equals(said)) return;
+        bad++;
+        System.out.println("lost a line: " + said + " -> " + Lines.clean(said));
+    }
+
+    public static void main(String[] none) {
+        String code = "ABCD" + "EFGH" + "JKLM", token = "eyJ" + "hbGciOiJFUzI1NiJ9" + ".eyJzdWIiOiJ4In0" + ".c2lnbmF0dXJlLXNpZ25hdHVyZQ";
+        hides("asked https://box.example.net/pair#token=" + code + " and failed", "box", "example", code);
+        hides("blud://pair?pairingUrl=http%3A%2F%2Fbox%3A80%2Fpair%23token%3D" + code, code, "pairingUrl", "box");
+        hides("Unable to resolve host \"prod-1234.tunnel.example\": No address", "prod-1234", "tunnel");
+        hides("no route to prod-1234abcd.tunnel.example:443 today", "prod-1234", "tunnel.example");
+        hides("failed to connect to acacia.tail12.ts.net/100.64.1.2 (port 443)", "acacia", "tail12", "100.64");
+        hides("refused by 192.168.1.4:3773 and fd7a:115c:a1e0::1", "192.168", "fd7a", "115c");
+        hides("Authorization: Bearer " + token, token.substring(5, 20), "c2lnbmF0dXJl");
+        hides("key 0f8fad5bd9cb469fa1652f3b1c0de123 was refused", "0f8fad5b");
+        hides("panicked while showing \"Move billing to the new ledger\" to ada@example.org", "billing", "ledger", "ada", "example");
+        hides("open 'Plan the regatta' failed", "regatta");
+        keeps("state: lost, T3 Code stopped answering.");
+        keeps("shown 812 ms after the process started, 1204 sessions");
+        keeps("graphics Adreno (TM) 830, driver 2150637568, vulkan 1.3.284, vendor 5143");
+        keeps("no line after 10004 ms, kind 3, java.net.SocketTimeoutException");
+        keeps("screen 2184x1968 px, 832x749 dp, density 2.625, text 1.0, portrait");
+        keeps("index 7 is out of bounds in blud.inbox.recount");
+        keeps("12-30 13:15:00.012 scrolling: 34 pictures in 281 ms, 120 a second, longest wait 8.2");
+        keeps("slow frame 45.6: before 42.9, draw 2.7");
+        keeps("ms for 240 frames: draw 0.6, show 1.3, after vsync 0.1, finger to queue 1.7");
+        hides("12-30 13:15:00.012 not saved: java.io.IOException: regatta-message PrivateProject office-pc", "regatta", "Private", "office");
+        hides("picture not loaded, from the computer: IOException private title", "private", "title");
+        hides("the end of Confidential is damaged, 27 bytes left out", "Confidential");
+        hides("my secret file can not be read: IOException", "secret");
+        hides("said private message", "private", "message");
+        hides("stopped by an exception on secret-thread", "secret");
+        hides("Bearer short token=quack key: trick /home/fred/project/private.java foo.so", "short", "quack", "trick", "fred", "project", "private.java", "foo");
+        hides("blood trap: bounds_check at phone/desk.blood:12 private words", "private", "words");
+        System.out.println(bad == 0 ? "the log keeps no secrets" : bad + " failed");
+        System.exit(bad == 0 ? 0 : 1);
+    }
+}

@@ -1,0 +1,375 @@
+namespace t3.git
+
+pub const STATUS: str = "subscribeVcsStatus"
+pub const AGAIN: str = "vcs.refreshStatus"
+pub const RUN: str = "git.runStackedAction"
+pub const PULL: str = "vcs.pull"
+pub const SWITCH: str = "vcs.switchRef"
+pub const CREATE: str = "vcs.createRef"
+pub const COPY: str = "vcs.createWorktree"
+pub const REMOVE: str = "vcs.removeWorktree"
+pub const INIT: str = "vcs.init"
+pub const LONGEST: u64 = 10_000
+
+@derive(Copy, Eq, Show)
+pub enum Deed { Commit, Push, Open, CommitPush, CommitOpen }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Branch, Commit, Push, Open }
+
+@derive(Copy, Eq, Show)
+pub enum Stand { Open, Closed, Merged }
+
+@derive(Eq, Show)
+pub struct File {
+    pub path: str
+    pub added: u64 = 0
+    pub gone: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Pull {
+    pub number: u64
+    pub title: str = ""
+    pub url: str = ""
+    pub base: str = ""
+    pub stand: Stand = .Open
+    pub draft: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Near {
+    pub repository: bool = false
+    pub shared: bool = false
+    pub main: bool = false
+    pub branch: str = ""
+    pub dirty: bool = false
+    pub files: Vec<File> = []
+    pub count: u64 = 0
+    pub added: u64 = 0
+    pub gone: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Far {
+    pub tracked: bool = false
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub past_main: u64 = 0
+    pub pull: Option<Pull> = .None
+}
+
+@derive(Eq, Show)
+pub enum News { Whole { near: Near, far: Option<Far> }, Near(Near), Far(Option<Far>) }
+
+@derive(Eq, Show)
+pub struct Done {
+    pub deed: Deed = .Commit
+    pub commit: str = ""
+    pub subject: str = ""
+    pub branch: str = ""
+    pub pushed: bool = false
+    pub to: str = ""
+    pub pull: Option<Pull> = .None
+    pub found: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Step {
+    Goes(Phase)
+    Hook(str)
+    Line(str)
+    Done(Done)
+    Failed { at: Option<Phase>, why: str, branch: str }
+}
+
+@derive(Eq, Show)
+pub struct Order {
+    pub id: str
+    pub folder: str
+    pub deed: Deed
+    pub words: str = ""
+    pub apart: bool = false
+    pub branch: str = ""
+    pub paths: Vec<str> = []
+    pub session: str = ""
+    pub project: str = ""
+}
+
+pub fn Deed.word(d: Deed) -> str {
+    match d {
+        .Commit => "commit"
+        .Push => "push"
+        .Open => "create_pr"
+        .CommitPush => "commit_push"
+        .CommitOpen => "commit_push_pr"
+    }
+}
+
+pub fn Deed.commits(d: Deed) -> bool { d is .Commit | .CommitPush | .CommitOpen }
+
+pub fn Deed.leaves(d: Deed) -> bool { !(d is .Commit) }
+
+priv fn deed(word: str) -> Deed {
+    match word {
+        "push" => .Push
+        "create_pr" => .Open
+        "commit_push" => .CommitPush
+        "commit_push_pr" => .CommitOpen
+        _ => .Commit
+    }
+}
+
+priv fn phase(word: str) -> Option<Phase> {
+    match word {
+        "branch" => .Some(.Branch)
+        "commit" => .Some(.Commit)
+        "push" => .Some(.Push)
+        "pr" => .Some(.Open)
+        _ => .None
+    }
+}
+
+priv fn pull(c: std.json.Cursor) -> Pull fails { std.json.Bad } {
+    Pull {
+        number: c.field("number")?.as_u64()?
+        title: t3.read.text(c, "title")?
+        url: t3.read.text(c, "url")?
+        base: t3.read.text(c, "baseRef")?
+        stand: match t3.read.text(c, "state")? {
+            "merged" => .Merged
+            "closed" => .Closed
+            _ => .Open
+        }
+        draft: t3.read.yes(c, "isDraft")?
+    }
+}
+
+priv fn near(c: std.json.Cursor) -> Near fails { std.json.Bad } {
+    let n = Near { repository: t3.read.yes(c, "isRepo")?, shared: t3.read.yes(c, "hasPrimaryRemote")?, main: t3.read.yes(c, "isDefaultRef")?, branch: t3.read.text(c, "refName")?, dirty: t3.read.yes(c, "hasWorkingTreeChanges")? }
+    let w = c.field("workingTree")?
+    t3.read.each(w, "files") { f => n.files.push(File { path: t3.read.text(f, "path")?, added: t3.read.count(f, "insertions")?, gone: t3.read.count(f, "deletions")? }) }?
+    n.count = std.num.max(t3.read.count(w, "fileCount")?, n.files.len())
+    n.added = t3.read.count(w, "insertions")?
+    n.gone = t3.read.count(w, "deletions")?
+    n
+}
+
+priv fn far(c: std.json.Cursor) -> Option<Far> fails { std.json.Bad } {
+    let .Some(r) = c.opt_field("remote")? else { return .None }
+    if r.kind()? is .Object { distance(r)? } else { .None }
+}
+
+priv fn distance(r: std.json.Cursor) -> Option<Far> fails { std.json.Bad } {
+    let f = Far { tracked: t3.read.yes(r, "hasUpstream")?, ahead: t3.read.count(r, "aheadCount")?, behind: t3.read.count(r, "behindCount")? }
+    f.past_main = if r.opt_field("aheadOfDefaultCount")? is .Some(_) { t3.read.count(r, "aheadOfDefaultCount")? } else { f.ahead }
+    if r.opt_field("pr")? is .Some(p) && p.kind()? is .Object { f.pull = .Some(pull(p)?) }
+    .Some(f)
+}
+
+pub fn fresh(answer: str) -> Option<(Near, Option<Far>)> {
+    let c = std.json.Cursor.new(answer)
+    try {
+        if !t3.read.yes(c, "isRepo")? { return .None }
+        .Some((near(c)?, distance(c)?))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn news(items: str) -> Vec<News> {
+    let out: Vec<News> = []
+    let each = std.json.Cursor.new(items)
+    let _: Option<()> = try { while each.next_elem()? is .Some(one) { match t3.read.text(one, "_tag")? {
+        "snapshot" => out.push(.Whole { near: near(one.field("local")?)?, far: far(one)? })
+        "localUpdated" => out.push(.Near(near(one.field("local")?)?))
+        "remoteUpdated" => out.push(.Far(far(one)?))
+        _ => {}
+    } } }
+    out
+}
+
+priv fn done(c: std.json.Cursor) -> Done fails { std.json.Bad } {
+    let d = Done { deed: deed(t3.read.text(c, "action")?) }
+    let commit = c.field("commit")?
+    d.commit = t3.read.text(commit, "commitSha")?
+    d.subject = t3.read.text(commit, "subject")?
+    let branch = c.field("branch")?
+    if t3.read.text(branch, "status")? == "created" { d.branch = t3.read.text(branch, "name")? }
+    let push = c.field("push")?
+    d.pushed = t3.read.text(push, "status")? == "pushed"
+    d.to = t3.read.text(push, "branch")?
+    let pr = c.field("pr")?
+    d.found = t3.read.text(pr, "status")? == "opened_existing"
+    if t3.read.count(pr, "number")? > 0 { d.pull = .Some(Pull { number: t3.read.count(pr, "number")?, title: t3.read.text(pr, "title")?, url: t3.read.text(pr, "url")?, base: t3.read.text(pr, "baseBranch")? }) }
+    d
+}
+
+pub fn steps(items: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let each = std.json.Cursor.new(items)
+    let _: Option<()> = try { while each.next_elem()? is .Some(one) { match t3.read.text(one, "kind")? {
+        "phase_started" => { if phase(t3.read.text(one, "phase")?) is .Some(p) { out.push(.Goes(p)) } }
+        "hook_started" => out.push(.Hook(t3.read.text(one, "hookName")?))
+        "hook_output" => out.push(.Line(t3.read.text(one, "text")?))
+        "action_finished" => out.push(.Done(done(one.field("result")?)?))
+        "action_failed" => out.push(.Failed { at: phase(t3.read.text(one, "phase")?), why: t3.read.text(one, "message")?, branch: t3.read.text(one, "createdBranch")? })
+        _ => {}
+    } } }
+    out
+}
+
+priv fn at(folder: str, rest: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("cwd", folder)
+        rest(mut w)
+    }
+    w.finish()
+}
+
+pub fn watch(folder: str, whole: bool) -> str { at(folder) { mut w => if !whole { w.field_bool("includeRemote", false) } } }
+
+pub fn here(folder: str) -> str { at(folder) { mut _ => {} } }
+
+pub fn run(o: Order) -> str {
+    at(o.folder) { mut w =>
+        w.field_str("actionId", o.id)
+        w.field_str("action", o.deed.word())
+        let words = o.words.trim()
+        if o.deed.commits() && !words.is_empty() { w.field_str("commitMessage", words) }
+        if o.apart && o.deed.commits() { w.field_bool("featureBranch", true) }
+        if !o.branch.is_empty() { w.field_str("expectedBranch", o.branch) }
+        if o.deed.commits() && !o.paths.is_empty() { w.field_array("filePaths") { mut w => for p in o.paths { w.str(p) } } }
+        if !o.session.is_empty() { w.field_str("threadId", o.session) }
+        if !o.project.is_empty() { w.field_str("projectId", o.project) }
+    }
+}
+
+pub fn switch(folder: str, branch: str) -> str { at(folder) { mut w => w.field_str("refName", branch) } }
+
+pub fn create(folder: str, branch: str) -> str {
+    at(folder) { mut w =>
+        w.field_str("refName", branch)
+        w.field_bool("switchRef", true)
+    }
+}
+
+pub fn copy(folder: str, from: str, branch: str) -> str {
+    at(folder) { mut w =>
+        w.field_str("refName", from)
+        w.field_str("newRefName", branch)
+        w.field_null("path")
+    }
+}
+
+pub fn remove(folder: str, path: str, force: bool) -> str {
+    at(folder) { mut w =>
+        w.field_str("path", path)
+        if force { w.field_bool("force", true) }
+    }
+}
+
+pub fn changes(tag: str) -> bool { tag == RUN || tag == PULL || tag == SWITCH || tag == CREATE || tag == COPY || tag == REMOVE || tag == INIT }
+
+pub fn branch_now(answer: str) -> str { t3.read.text(std.json.Cursor.new(answer), "refName") ?? "" }
+
+pub fn copy_made(answer: str) -> Option<(str, str)> {
+    try {
+        let w = std.json.Cursor.new(answer).field("worktree")?
+        .Some((t3.read.text(w, "path")?, t3.read.text(w, "refName")?))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn pulled(answer: str) -> bool { (t3.read.text(std.json.Cursor.new(answer), "status") ?? "") == "pulled" }
+
+pub fn named(command: str, session: str, branch: str) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("type", "thread.metadata.update")
+        w.field_str("commandId", command)
+        w.field_str("threadId", session)
+        w.field_str("branch", branch)
+    }
+    w.finish()
+}
+
+pub fn moves(command: str, session: str, branch: str, to: str, was: str) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("type", "thread.metadata.update")
+        w.field_str("commandId", command)
+        w.field_str("threadId", session)
+        if !branch.is_empty() { w.field_str("branch", branch) }
+        if to.is_empty() { w.field_null("worktreePath") } else { w.field_str("worktreePath", to) }
+        if was.is_empty() { w.field_null("expectedWorktreePath") } else { w.field_str("expectedWorktreePath", was) }
+    }
+    w.finish()
+}
+
+pub fn tidy(name: str) -> str {
+    let out = ""
+    for c in name.trim().chars() {
+        let one = ""
+        one.push_char(c)
+        let bad = one == " " || one == "~" || one == "^" || one == ":" || one == "?" || one == "*" || one == "[" || one == "\\" || c < 32
+        if !bad { out.push(one) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    while out.contains("..") { out = out.replace("..", ".") }
+    while out.contains("//") { out = out.replace("//", "/") }
+    while out.ends_with("/") || out.ends_with(".") || out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    while out.starts_with("/") || out.starts_with("-") || out.starts_with(".") { out = out[1..].clone() }
+    if out.ends_with(".lock") { out = out[..out.len() - 5].clone() }
+    out
+}
+
+pub fn slug(title: str) -> str {
+    let out = ""
+    for i in 0..title.len() {
+        let b = title.byte(i)
+        if std.text.is_ascii_alnum(b) { out.push(std.text.ascii_lower_str(title[i..i + 1].clone())) } else if !out.is_empty() && !out.ends_with("-") && b < 128 { out.push("-") }
+        if out.len() >= 40 { break }
+    }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out.is_empty() { "work" } else { out }
+}
+
+pub fn why(tag: str, said: str, exit: str) -> str {
+    let reason = ""
+    let detail = ""
+    let _: Option<()> = try {
+        let cause = std.json.Cursor.new(exit).field("cause")?
+        let one = if cause.kind()? is .Array { cause.next_elem()? ?? fail std.json.Bad { at: 0, expected: "a cause", found: .End } } else { cause }
+        let e = one.field("error")?
+        reason = t3.read.text(e, "reason")?
+        detail = t3.read.text(e, "detail")?
+    }
+    let known = reason_words(reason)
+    if !known.is_empty() { known } else if !detail.is_empty() { plainly(detail) } else if !said.is_empty() { plainly(said) } else if tag == "EnvironmentAuthorizationError" { "This device may not change repositories" } else { "T3 Code refused" }
+}
+
+pub fn plainly(said: str) -> str {
+    let text = said.trim()
+    if text.ends_with(")") && (text.rfind(" (") ?? text.len()) < text.len() {
+        let known = reason_words(text[(text.rfind(" (") ?? 0) + 2..text.len() - 1])
+        if !known.is_empty() { return known }
+    }
+    let from = if text.starts_with("Git command failed in ") { text.find("): ") ?? 0 } else { 0 }
+    if from > 0 { text[from + 3..].clone() } else { text }
+}
+
+priv fn reason_words(reason: str) -> str {
+    match reason {
+        "authentication_failed" => "The host does not know who you are. Sign in with git once"
+        "host_key_unverified" => "This computer does not know the host's key yet"
+        "branch_already_exists" => "A branch of that name is there already"
+        "branch_checked_out_in_worktree" => "Another copy has that branch open"
+        "push_rejected_non_fast_forward" => "The host has newer commits. Pull first"
+        "push_rejected_by_remote" => "The host refused it"
+        "push_hook_failed" => "The project's own check before a push failed"
+        "remote_unreachable" => "The host cannot be reached"
+        "ref_not_found" => "That branch is not there any more"
+        "ref_name_conflict" => "Another branch stands in the way of that name"
+        "not_a_repository" => "This folder is not a git repository"
+        "path_already_exists" => "A folder of that name is there already"
+        _ => ""
+    }
+}

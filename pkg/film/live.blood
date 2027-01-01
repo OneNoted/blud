@@ -1,0 +1,120 @@
+namespace film
+
+const RESTS: u64 = 400_000_000
+const OWES: u64 = 10_000_000_000
+const STEP: u64 = 5_000_000
+const BEHIND: u64 = 6_291_456
+const CUT: [u8; 6] = [0, 0, 0, 1, 9, 0xf0]
+
+pub enum Feed {
+    Bytes { id: u64, key: bool, bytes: Vec<u8>, w: u32 }
+    Stop(u64)
+}
+
+pub struct Frame {
+    pub id: u64
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn Kit.decodes(k: Kit, w: u32) -> std.sys.Command {
+    let room = cell.Room { env: [("HOME", "/tmp"), ("LANG", "C.UTF-8")] }
+    room.hold(k.guard, [
+        k.ffmpeg.clone(), "-v", "error", "-protocol_whitelist", "pipe", "-threads", "1", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0", "-fpsprobesize", "0", "-f", "h264", "-i", "pipe:0"
+        "-an", "-vf", "scale='min($w,iw)':-2:flags=fast_bilinear", "-fps_mode", "passthrough", "-c:v", "pam", "-pix_fmt", "rgba", "-flush_packets", "1", "-f", "image2pipe", "pipe:1",
+    ])
+}
+
+pub fn cut_frame(raw: [u8]) -> Option<(u64, u32, u32, u64)> {
+    let end = std.bytes.find(raw, 0, std.num.min(raw.len(), 256), "ENDHDR\n")
+    if end >= std.num.min(raw.len(), 256) { return .None }
+    let (w, h): (u32, u32) = (0, 0)
+    let head = std.bytes.to_str_ascii(raw[..end]) ?? return .None
+    for line in head.lines() {
+        if line.starts_with("WIDTH ") { w = (std.num.parse_u64(line[6..]) ?? 0).to_u32() }
+        if line.starts_with("HEIGHT ") { h = (std.num.parse_u64(line[7..]) ?? 0).to_u32() }
+    }
+    let size = w.to_u64() * h.to_u64() * 4
+    if size == 0 || raw.len() < end + 7 + size { .None } else { .Some((end + 7, w, h, size)) }
+}
+
+struct Deck {
+    id: u64
+    w: u32
+    child: std.sys.IoChild
+    todo: std.bytes.Bytes
+    held: std.bytes.Bytes
+    owed: u64
+    used: u64
+}
+
+priv fn Deck.busy(d: Deck, now: u64) -> bool { !d.todo.is_empty() || now <= d.used + (if d.owed == 0 { RESTS } else { OWES }) }
+
+priv fn Deck.ends(move d: Deck) needs { std.sys.Process } {
+    let Deck { child, .. } = move d
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn ends_deck(mut decks: Vec<Deck>, i: u64) needs { std.sys.Process } { if move (try decks.remove(i)) is .Ok(d) { Deck.ends(move d) } }
+
+priv fn Kit.feeds(k: Kit, mut decks: Vec<Deck>, move f: Feed) needs { std.sys.Process, std.sys.Clock } {
+    match move f {
+        .Stop(id) => { if decks.find_index({ d => d.id == id }) is .Some(i) { ends_deck(mut decks, i) } }
+        .Bytes { id, key, bytes, w } => {
+            let at = decks.find_index({ d => d.id == id })
+            if at is .Some(i) && key && (decks[i].todo.len() > BEHIND || decks[i].w != w) {
+                ends_deck(mut decks, i)
+                at = .None
+            }
+            if at is .None {
+                if !key { return }
+                let options = std.sys.SpawnOptions.piped()
+                options.stderr = .Null
+                let child = std.sys.spawn_io(k.decodes(w), options) ?? return
+                decks.push(Deck { id, w, child, todo: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), owed: 0, used: 0 })
+            }
+            let i = at ?? decks.len() - 1
+            decks[i].todo.push_bytes(bytes)
+            decks[i].todo.push_bytes(CUT)
+            decks[i].owed += 1
+            decks[i].used = std.sys.Clock.now()
+        }
+    }
+}
+
+priv fn Deck.runs(mut d: Deck, step: u64, tell: (move Frame) -> ()) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if !d.todo.is_empty() {
+        let went = d.child.write_some(d.todo.view_of()) ?? return false
+        d.todo.consume(went)
+        if went > 0 { d.used = std.sys.Clock.now() }
+    }
+    let _ = try d.child.read_stdout_within(mut d.held, step)
+    let fresh: Option<Frame> = .None
+    while cut_frame(d.held.view_of()) is .Some((from, fw, fh, size)) {
+        fresh = .Some(Frame { id: d.id, w: fw, h: fh, pixels: d.held.view_range(from, from + size).to_vec() })
+        d.held.consume(from + size)
+        d.owed = d.owed.saturating_sub(1)
+    }
+    let .Some(f) = move fresh else { return (try d.child.try_wait()) is .Ok(.None) }
+    d.used = std.sys.Clock.now()
+    tell(move f)
+    true
+}
+
+pub fn Kit.live(k: Kit, feeds: std.sync.Channel<Feed>, tell: (move Frame) -> ()) needs { std.sys.Process, std.sys.Clock } {
+    let decks: Vec<Deck> = []
+    loop {
+        let now = std.sys.Clock.now()
+        let heard = feeds.recv_timeout(if decks.any({ d => d.busy(now) }) { 0 } else { 3_600_000_000_000 })
+        if heard is .Err(.Closed) { break }
+        if move heard is .Ok(f) {
+            k.feeds(mut decks, move f)
+            continue
+        }
+        let step = STEP / std.num.max(decks.len(), 1)
+        let i: u64 = 0
+        while i < decks.len() { if decks[i].runs(step, tell) { i += 1 } else { ends_deck(mut decks, i) } }
+    }
+    for d in move decks { Deck.ends(move d) }
+}

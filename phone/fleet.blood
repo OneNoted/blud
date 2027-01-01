@@ -1,0 +1,130 @@
+namespace phone
+
+@derive(std.Json)
+struct Other {
+    id: str
+    name: str
+    handle: u64
+    desk: str = ""
+    sheets: str = ""
+}
+
+fn Page.handle(p: Page, id: str) -> u64 {
+    if id.is_empty() { return p.connected }
+    for o in p.others { if o.id == id { return o.handle } }
+    0
+}
+
+fn Page.arrive(mut p: Page) {
+    if p.waiting_for.is_empty() || !p.s.sessions.contains(p.waiting_for) { return }
+    let id = std.mem.take(mut p.waiting_for)
+    p.choose(id)
+    p.dirty = true
+}
+
+priv fn on_board(mut start: Option<front.drafts.Began>, host: str) {
+    if std.mem.take(mut start) is .Some(b) { b.on = host.clone(); start = .Some(move b) }
+}
+
+fn Page.restore_words(mut p: Page, host: str, desk: Desk, words: str) {
+    let saved = front.drafts.read(words)
+    if !desk.before.is_empty() {
+        let old = front.State { time: p.s.time }
+        let box = std.enc.base64_decode_vec(std.bytes.of_str(desk.outbox), .Standard) ?? []
+        old.took_over(desk.before, "", line.fleet.waiting(box))
+        saved = front.drafts.read(old.drafts())
+        p.dirty = true
+    }
+    for box in move std.mem.take(mut saved.boxes) {
+        if box.id.is_empty() { continue }
+        if !desk.before.is_empty() && box.id == "new-before" {
+            box.id = "new-before-$host"
+            box.held = true
+            box.start = .Some(front.drafts.Began {})
+        }
+        on_board(mut box.start, host)
+        if box.start is .None && !host.is_empty() { p.s.far.whose.insert(box.id.clone(), host.clone()) }
+        p.s.desk.drafts.insert(box.id.clone(), move box)
+    }
+    for g in move std.mem.take(mut saved.goes) {
+        g.on = host.clone()
+        on_board(mut g.left.start, host)
+        p.s.desk.goes.push(move g)
+    }
+    for x in mut saved.edits {
+        x.on = host.clone()
+        if !host.is_empty() { p.s.far.whose.insert(x.session.clone(), host.clone()) }
+    }
+    for x in mut saved.answers {
+        x.on = host.clone()
+        if !host.is_empty() { p.s.far.whose.insert(x.session.clone(), host.clone()) }
+    }
+    for x in mut saved.notes { x.on = host.clone() }
+    for x in mut saved.remarks { x.on = host.clone() }
+    for x in mut saved.heads { x.on = host.clone() }
+    for x in mut saved.filings { x.on = host.clone() }
+    for x in mut saved.spots { x.on = host.clone() }
+    for x in move std.mem.take(mut saved.lates) {
+        if !(host.is_empty() && x.start is .Some(b) && p.s.far.find(b.on) is .Some(_)) { on_board(mut x.start, host) }
+        if x.start is .None && !host.is_empty() { p.s.far.whose.insert(x.chat.clone(), host.clone()) }
+        x.tried = true
+        p.s.hub.tasks.lates.push(move x)
+    }
+    p.s.desk.said.append_move(move std.mem.take(mut saved.said))
+    p.s.take_written(saved)
+    p.s.list_due = true
+}
+
+fn Page.more(mut p: Page, words: str) {
+    let first = p.others.len()
+    let peers = std.json.decode<Vec<Other>>(words) ?? []
+    for peer in move peers { if p.s.far.find(peer.id) is .None { p.others.push(move peer) } }
+    for i in first..p.others.len() {
+        let host = p.others[i].id.clone()
+        p.s.hear_fleet(.Changed(line.fleet.Far { id: host.clone(), name: p.others[i].name.clone() }))
+        let parts = std.mem.take(mut p.others[i].desk).split("\n")
+        if parts.len() > 1 { p.restore_words(host, std.json.decode<Desk>(parts[0]) ?? Desk {}, parts[1]) }
+        let sheets = std.mem.take(mut p.others[i].sheets)
+        if !sheets.is_empty() { p.s.inks_saved(sheets) }
+    }
+}
+
+fn Page.saved_for(p: Page, all: front.drafts.All, host: str) -> str {
+    let own = all.for_host(host)
+    if host.is_empty() { own.said = all.said.clone() }
+    for box in all.boxes {
+        let on = if box.start is .Some(b) { b.on.clone() } else { p.s.host(box.id) }
+        if host == on { own.boxes.push(box.clone()) }
+    }
+    for g in all.goes { if g.on == host { own.goes.push(g.clone()) } }
+    own.lates.clear()
+    for x in all.lates {
+        let on = if x.start is .Some(b) { b.on.clone() } else { p.s.host(x.chat) }
+        if host == on { own.lates.push(x.clone()) }
+    }
+    let desk = Desk { host: if host.is_empty() { p.s.host(p.s.here()) } else { "" }, session: if host.is_empty() { p.s.here() } else { "" }, reading: p.reading && host.is_empty() }
+    "${std.json.encode(desk)}\n${std.json.encode(own)}"
+}
+
+fn Page.store(p: Page) needs { Java } {
+    if p.others.is_empty() { return tell(76, identity(p.connected), p.save()) }
+    let all = front.drafts.read(p.s.drafts())
+    tell(76, identity(p.connected), p.saved_for(all, ""))
+    for o in p.others { tell(76, identity(o.handle), p.saved_for(all, o.id)) }
+}
+
+fn Page.store_inks(p: Page, saved: str) needs { Java } {
+    if p.others.is_empty() { return tell(78, identity(p.connected), saved) }
+    let hosts: Vec<str> = [""]
+    for o in p.others { hosts.push(o.id.clone()) }
+    for host in hosts {
+        let cursor = std.json.Cursor.new(saved)
+        let keep: Vec<str> = []
+        loop {
+            let .Ok(.Some(item)) = try cursor.next_elem() else { break }
+            let chat = item.str_or("chat", "") ?? ""
+            if p.s.host_of(chat) == host && (try item.raw()) is .Ok(bytes) { keep.push(std.text.from_utf8_lossy(bytes)) }
+        }
+        tell(78, identity(p.handle(host)), "[${std.text.join(keep, ",")}]")
+    }
+}

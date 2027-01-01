@@ -1,0 +1,269 @@
+namespace t3.tools
+
+pub const LIST: str = "tools.list"
+pub const STATES: str = "mcpGateway.servers"
+pub const FOUND: str = "tools.agentMcpServers"
+pub const SIGN: str = "mcpGateway.signIn.start"
+pub const SIGNED: str = "mcpGateway.signIn.complete"
+pub const LEAVE: str = "mcpGateway.signOut"
+
+@derive(Eq, Show)
+pub struct Server {
+    pub name: str
+    pub summary: str = ""
+    pub project: bool = false
+    pub on: bool = true
+}
+
+@derive(Eq, Show)
+pub struct Skill {
+    pub name: str
+    pub about: str = ""
+    pub makers: Vec<str> = []
+    pub on: bool = true
+}
+
+@derive(Eq, Show)
+pub struct Kit {
+    pub servers: Vec<Server> = []
+    pub skills: Vec<Skill> = []
+}
+
+@derive(Eq, Show)
+pub struct Found {
+    pub name: str
+    pub summary: str = ""
+    pub agent: str = ""
+    pub raw: str = ""
+    pub asks: Vec<str> = []
+}
+
+pub fn read(json: str) -> Option<Kit> {
+    try {
+        let c = std.json.Cursor.new(json)
+        let _ = c.field("mcpServers")?
+        let k = Kit {}
+        t3.read.each(c, "mcpServers") { s => k.servers.push(Server { name: t3.read.text(s, "name")?, summary: t3.read.text(s, "summary")?, project: t3.read.text(s, "definedBy")? == "project", on: t3.read.yes(s, "enabled")? }) }?
+        t3.read.each(c, "skills") { s =>
+            let one = Skill { name: t3.read.text(s, "name")?, about: t3.read.text(s, "description")?, on: t3.read.yes(s, "enabled")? }
+            t3.read.each(s, "providers") { p => if p.kind()? is .Str { one.makers.push(p.as_str()?) } }?
+            k.skills.push(one)
+        }?
+        .Some(k)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn said(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if t3.read.text(c, "type")? == "http" { return t3.read.text(c, "url")? }
+    let out = t3.read.text(c, "command")?
+    t3.read.each(c, "args") { a => if a.kind()? is .Str { out.push(" ${a.as_str()?}") } }?
+    out
+}
+
+pub fn found(json: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let _ = try t3.read.each(std.json.Cursor.new(json), "servers") { s =>
+        let .Some(t) = s.opt_field("transport")? else { return }
+        let one = Found { name: t3.read.text(s, "name")?, summary: said(t)?, raw: std.text.from_utf8_lossy(t.raw()?) }
+        t3.read.each(s, "sources") { x => if one.agent.is_empty() { one.agent = t3.read.text(x, "agent")? } }?
+        t3.read.each(s, "valuesToEnter") { v => if v.kind()? is .Str { one.asks.push(v.as_str()?) } }?
+        out.push(one)
+    }
+    out
+}
+
+pub fn ask(project: str) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.object { mut w => if !project.is_empty() { w.field_str("projectId", project) } }
+    w.finish()
+}
+
+pub fn clean(name: str) -> str {
+    let low = std.text.lower(name.trim())
+    let out = ""
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let letter = b >= 'a' && b <= 'z'
+        if letter || !out.is_empty() && (b >= '0' && b <= '9' || b == '-' || b == '_') { out.push(low[i..i + 1]) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+        if out.len() >= 48 { break }
+    }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+pub fn free(name: str, taken: Vec<str>) -> str {
+    let base = clean(name)
+    if base.is_empty() { base = "server" }
+    let one = base.clone()
+    let n: u64 = 2
+    while taken.contains(one) || one == "t3-code" || one == "t3-code-direct" {
+        one = "${base[..std.num.min(base.len(), 44)]}-$n"
+        n += 1
+    }
+    one
+}
+
+pub fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let one = ""
+    let open = false
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 } else { push_at(mut one, line, i) }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            open = true
+        } else if b == ' ' || b == '\t' {
+            if open || !one.is_empty() { out.push(one.clone()) }
+            one = ""
+            open = false
+        } else { push_at(mut one, line, i) }
+    }
+    if open || !one.is_empty() { out.push(one) }
+    out
+}
+
+priv fn push_at(mut s: str, from: str, i: u64) {
+    if !from.is_char_boundary(i) { return }
+    let end = i + 1
+    while end < from.len() && !from.is_char_boundary(end) { end += 1 }
+    s.push(from[i..end])
+}
+
+pub fn variables(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for l in text.lines() {
+        let cut = l.find("=") ?? continue
+        let name = l[..cut].trim()
+        if !name.is_empty() { out.push((name, l[cut + 1..].trim())) }
+    }
+    out
+}
+
+priv fn vars(mut w: std.json.Writer, key: str, all: Vec<(str, str)>) {
+    w.field_array(key) { mut w => for v in all { w.object { mut w =>
+        w.field_str("name", v.0)
+        w.field_str("value", v.1)
+        w.field_bool("sensitive", true)
+    } } }
+}
+
+pub fn transport(line: str, all: Vec<(str, str)>) -> str {
+    let w = std.json.Writer.with_capacity(line.len() + 256)
+    let web = line.trim().starts_with("http://") || line.trim().starts_with("https://")
+    w.object { mut w =>
+        if web {
+            w.field_str("type", "http")
+            w.field_str("url", line.trim())
+            vars(mut w, "headers", all)
+        } else {
+            let parts = words(line)
+            w.field_str("type", "stdio")
+            w.field_str("command", if parts.is_empty() { "" } else { parts[0] })
+            w.field_array("args") { mut w => for i in 1..parts.len() { w.str(parts[i]) } }
+            vars(mut w, "env", all)
+        }
+    }
+    w.finish()
+}
+
+priv fn patch(rest: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.object { mut w => w.field_object("patch") { mut w => rest(mut w) } }
+    w.finish()
+}
+
+pub fn save(name: str, on: bool, carries: str, project: str = "") -> str {
+    patch { mut w =>
+        if project.is_empty() {
+            w.field_object("mcpServers") { mut w => w.field_object(name) { mut w =>
+                w.field_bool("enabled", on)
+                let _ = try w.field_raw("transport", carries)
+            } }
+        } else {
+            w.field_object("setProjectMcpServer") { mut w =>
+                w.field_str("projectId", project)
+                w.field_str("name", name)
+                w.field_object("server") { mut w =>
+                    w.field_bool("enabled", on)
+                    if !carries.is_empty() { let _ = try w.field_raw("transport", carries) }
+                }
+            }
+        }
+    }
+}
+
+pub fn drop(name: str, project: str = "") -> str {
+    patch { mut w => if project.is_empty() { w.field_object("mcpServers") { mut w => w.field_null(name) } } else {
+        w.field_object("removeProjectMcpServer") { mut w =>
+            w.field_str("projectId", project)
+            w.field_str("name", name)
+        }
+    } }
+}
+
+pub fn quiet(all: Vec<str>) -> str { patch { mut w => w.field_array("disabledSkills") { mut w => for s in all { w.str(s) } } } }
+
+pub fn with_skill(raw: str, name: str, off: Option<bool>) -> str {
+    let w = std.json.Writer.with_capacity(raw.len() + 96)
+    w.object { mut w =>
+        let was = "{}"
+        let _ = try {
+            let all = std.json.Cursor.new(if raw.is_empty() { "{}" } else { raw })
+            while all.next_field()? is .Some(one) { if one.key_str()? == "disabledSkills" { was = std.text.from_utf8_lossy(one.value.raw()?) } else { w.field_raw(one.key_str()?, std.text.from_utf8_lossy(one.value.raw()?))? } }
+        }
+        w.field_object("disabledSkills") { mut w =>
+            let _ = try {
+                let all = std.json.Cursor.new(was)
+                while all.next_field()? is .Some(one) { if one.key_str()? != name { w.field_raw(one.key_str()?, std.text.from_utf8_lossy(one.value.raw()?))? } }
+            }
+            if off is .Some(v) { w.field_bool(name, v) }
+        }
+    }
+    w.finish()
+}
+
+pub fn carried(raw: str) -> str {
+    let out = ""
+    let _ = try { if std.json.Cursor.new(raw).opt_field("transport")? is .Some(t) && t.kind()? is .Object { out = std.text.from_utf8_lossy(t.raw()?) } }
+    out
+}
+
+pub fn own(home: str, name: str) -> str {
+    let out = ""
+    let _ = try { if std.json.Cursor.new(if home.is_empty() { "{}" } else { home }).opt_field("mcpServers")? is .Some(all) && all.kind()? is .Object { if all.opt_field(name)? is .Some(one) { out = std.text.from_utf8_lossy(one.raw()?) } } }
+    out
+}
+
+pub fn target(server: str, project: str, back: str = "") -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("server", server)
+        if !project.is_empty() { w.field_str("projectId", project) }
+        if !back.is_empty() { w.field_str("callbackUrl", back) }
+    }
+    w.finish()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Door { Unknown, In, Out, None, Closed }
+
+pub fn doors(json: str) -> Map<str, Door> {
+    let out: Map<str, Door> = Map.new()
+    let _ = try t3.read.each(std.json.Cursor.new(json), "servers") { s => out.insert(t3.read.text(s, "name")?, match t3.read.text(s, "signIn")? {
+        "signed-in" => .In
+        "signed-out" => if t3.read.text(s, "unavailable")?.is_empty() { .Out } else { .Unknown }
+        "unreachable" => .Closed
+        _ => .None
+    }) }
+    out
+}
+
+pub fn page(json: str) -> str {
+    let url = t3.read.text(std.json.Cursor.new(json), "authorizationUrl") ?? ""
+    if url.starts_with("https://") || url.starts_with("http://") { url } else { "" }
+}
+
+pub fn changes(tag: str) -> bool { tag == SIGN || tag == SIGNED || tag == LEAVE }

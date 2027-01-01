@@ -1,0 +1,180 @@
+namespace next.door
+
+const DOOR: u64 = 3
+const ROPE: u64 = 4
+const FIRST: u64 = 16
+const CHUNK: u64 = 65_536
+const GUESTS: u64 = 64
+
+pub enum Heard { Asked { id: u64, ask: front.helm.Ask }, Left(u64) }
+
+pub struct Out { pub id: u64, pub line: str }
+
+priv struct Guest { fd: std.os.Fd, raw: i32, id: u64, who: str, got: std.bytes.Bytes, owed: std.bytes.Bytes, writes: bool = false }
+
+pub shareable service Porter { fn hear(move said: Heard) }
+
+pub fn told(s: front.eyes.Say) -> str {
+    let shape: steer.Shape = match s.shape {
+        .List => .List
+        .Facts => .Facts
+        .Talk => .Talk
+    }
+    steer.Say { why: s.why.clone(), note: s.note.clone(), shape, rows: [steer.Row { cells: r.cells.clone(), deep: r.deep } for r in s.rows], more: s.more }.write()
+}
+
+priv fn Guest.pull(mut g: Guest) -> bool needs { std.sys.Net } {
+    loop {
+        match try std.sys.Net.recv_upto(g.fd, mut g.got, CHUNK) {
+            .Ok(0) => return false
+            .Ok(_) => if g.got.len() > steer.LONGEST { return false }
+            .Err(e) => return e.kind is .WouldBlock
+        }
+    }
+}
+
+priv fn Guest.push(mut g: Guest) -> bool needs { std.sys.Net } {
+    while !g.owed.is_empty() {
+        match try std.sys.Net.send_vectored2(g.fd, g.owed, []) {
+            .Ok(n) => g.owed.consume(n)
+            .Err(e) => return e.kind is .WouldBlock
+        }
+    }
+    true
+}
+
+priv fn Guest.next(mut g: Guest) -> Option<str> {
+    let at = std.bytes.find_byte(g.got, 0, g.got.len(), '\n')
+    if at == g.got.len() { return .None }
+    let words = std.text.from_utf8_lossy(g.got.view_range(0, at))
+    g.got.consume(at + 1)
+    .Some(words)
+}
+
+pub fn sweep(folder: str) needs { std.sys.Fs } {
+    for path in steer.doors(folder) {
+        let pid = path[(path.rfind("-") ?? 0) + 1..].clone()
+        if !(std.sys.Fs.exists("/proc/$pid") ?? true) { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+const SEAT: str = "T3CODE_THREAD_ID="
+const AGENTS: str = "t3code-agents"
+const NAMELESS: str = "an agent without a session"
+
+fn seat_of(pid: u64, server: u64) -> str needs { std.sys.Fs } {
+    let agent = (std.sys.Fs.read_text("/proc/$pid/cgroup") ?? "").contains(AGENTS)
+    let found = if agent { NAMELESS } else { "" }
+    if pid < 2 { return NAMELESS }
+    let at = pid
+    for _ in 0..64u64 {
+        if at < 2 || at == server { break }
+        for one in std.text.from_utf8_lossy(std.sys.Fs.read("/proc/$at/environ") ?? []).split("\0") { if one.starts_with(SEAT) && one.len() > SEAT.len() { found = one[SEAT.len()..].clone() } }
+        let stat = std.sys.Fs.read_text("/proc/$at/stat") ?? {
+            if at == pid && found.is_empty() { return NAMELESS }
+            break
+        }
+        let parts = stat[(stat.rfind(")") ?? break) + 1..].trim().split(" ")
+        if parts.len() < 2 { break }
+        at = std.num.parse_u64(parts[1]) ?? break
+    }
+    if agent && server > 1 && at != server { NAMELESS } else { found }
+}
+
+priv fn caller(fd: std.os.Fd, runtime: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let (value, len) = (std.os.SockValue { bytes: [0; 128] }, std.os.SockLen { len: 12 })
+    if (try std.os.Libc.getsockopt(fd.borrow().raw_fd(), PEER.0, PEER.1, mut value, mut len)) is .Err(_) { return NAMELESS }
+    let server = std.json.Cursor.new(std.sys.Fs.read(runtime) ?? []).u64_or("pid", 0) ?? 0
+    seat_of(value.load_u32_le(0).to_u64(), server)
+}
+
+const PEER: (i32, i32) = (1, 17)
+
+priv fn own(folder: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let _ = try std.sys.Fs.create_dir_mode(folder, 0o700)
+    let fd = std.sys.Fs.open(folder, .ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.stat_fd(fd)) is .Ok(s) && s.kind is .Dir && (try std.os.fchmod(fd.borrow().raw_fd(), 0o700)) is .Ok(_)
+}
+
+pub fn serve(outs: std.sync.Channel<Out>, rope: view std.os.Fd, folder: str, pid: u64, runtime: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc, Porter } {
+    let poll = std.sys.Poll.open() ?? return
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    if !own(folder) { return }
+    sweep(folder)
+    let path = steer.door(folder, pid)
+    let _ = try std.sys.Fs.remove(path)
+    let door = std.sys.Unix.listen_with_mode(path, 16, 0o600) ?? return
+    defer {
+        std.sys.Net.close_quiet(move door)
+        let _ = try std.sys.Fs.remove(path)
+    }
+    let _ = try std.sys.Net.set_nonblocking(door, true)
+    let _ = try std.sys.Poll.register(mut poll, door.borrow().raw_fd(), std.sys.Token { raw: DOOR }, std.sys.Interest.of(.Readable))
+    let _ = try std.sys.Poll.register(mut poll, rope.borrow().raw_fd(), std.sys.Token { raw: ROPE }, std.sys.Interest.of(.Readable))
+    let guests: Vec<Guest> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let drain = std.bytes.Bytes.new()
+    let count = FIRST
+    loop {
+        if (try std.sys.Poll.wait(mut poll, mut events, .None)) is .Err(_) && !poll.was_interrupted() { break }
+        if events.any({ e => e.token.raw == ROPE }) {
+            drain.clear()
+            let _ = try std.sys.Net.recv_upto(rope, mut drain, 4096)
+        }
+        let shut = false
+        loop {
+            match move outs.try_recv() {
+                .Ok(o) => { if guests.find_index({ g => g.id == o.id }) is .Some(i) { guests[i].owed.push_str(o.line) } }
+                .Err(e) => {
+                    shut = e is .Closed
+                    break
+                }
+            }
+        }
+        if shut { break }
+        for e in events { if e.token.raw == DOOR {
+            while move (try std.sys.Unix.accept(door)) is .Ok(fd) {
+                if guests.len() >= GUESTS {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                let raw = fd.borrow().raw_fd()
+                let _ = try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: count }, std.sys.Interest.of(.Readable))
+                let who = caller(fd, runtime)
+                guests.push(Guest { fd, raw, id: count, who, got: std.bytes.Bytes.new(), owed: std.bytes.Bytes.new() })
+                count += 1
+            }
+        } }
+        for _ in 0..guests.len() {
+            let .Some(g) = move guests.try_remove(0) else { break }
+            let here = true
+            if events.any({ e => e.token.raw == g.id }) { here = g.pull() }
+            while g.next() is .Some(line) {
+                if line.trim().is_empty() { continue }
+                match move (try steer.Ask.read(line)) {
+                    .Ok(a) => Porter.hear(.Asked { id: g.id, ask: front.helm.Ask { words: a.words.clone(), who: if g.who.is_empty() { a.who.clone() } else { g.who.clone() }, at: a.at.clone(), given: a.given.clone() } })
+                    .Err(t) => g.owed.push_str(steer.failed(t.why).write())
+                }
+            }
+            here = g.push() && here
+            if !here {
+                Porter.hear(.Left(g.id))
+                let _ = try std.sys.Poll.deregister(mut poll, g.raw)
+                let Guest { fd, .. } = move g
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            if g.writes != !g.owed.is_empty() {
+                g.writes = !g.owed.is_empty()
+                let _ = try std.sys.Poll.modify(mut poll, g.raw, std.sys.Token { raw: g.id }, if g.writes { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) })
+            }
+            guests.push(move g)
+        }
+    }
+    for one in move guests {
+        let Guest { fd, .. } = move one
+        std.sys.Net.close_quiet(move fd)
+    }
+}

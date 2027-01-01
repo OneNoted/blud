@@ -1,0 +1,235 @@
+namespace t3.apps
+
+pub const CALL: str = "mcpApps.callTool"
+pub const INFO: str = "mcpApps.toolInfo"
+pub const READ: str = "mcpApps.readResource"
+pub const CONTEXT: str = "mcpApps.updateModelContext"
+pub const VERSION: str = "2026-01-26"
+const SCHEME: str = "ui://"
+const LONGEST_NAME: u64 = 256
+const LONGEST_URI: u64 = 4096
+const DOMAINS: u64 = 32
+
+pub fn changes(tag: str) -> bool { tag == CALL || tag == CONTEXT }
+
+@derive(Eq, Show)
+pub struct App {
+    pub attachment: str
+    pub server: str
+    pub tool: str
+    pub uri: str = ""
+    pub reach: Vec<str> = []
+    pub frames: Vec<str> = []
+    pub allow: str = ""
+    pub pen: str = "{}"
+    pub border: bool = false
+}
+
+priv fn plain_part(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let n: u32 = c
+        let fine = n < 128 && (n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' || n >= '0' && n <= '9' || n == '_' || n == '-')
+        if fine { out.push_char(c) } else { out.push("_") }
+    }
+    out
+}
+
+priv fn claude_name(server: str, tool: str) -> str {
+    let part = plain_part(server)
+    if server.starts_with("claude.ai ") {
+        while part.contains("__") { part = part.replace("__", "_") }
+        if part.starts_with("_") { part = part[1..].clone() }
+        if part.ends_with("_") { part = part[..part.len() - 1].clone() }
+    }
+    "mcp__${part}__${plain_part(tool)}"
+}
+
+pub fn is_domain(text: str) -> bool {
+    if text.len() > LONGEST_NAME { return false }
+    let low = std.text.lower(text)
+    let end = (try low.find("://")).ok() ?? return false
+    if !(low[..end] is "http" | "https" | "ws" | "wss") { return false }
+    let host = low[end + 3..].clone()
+    if host.starts_with("*.") { host = host[2..].clone() }
+    if (try host.find(":")) is .Ok(at) {
+        let port = host[at + 1..].clone()
+        if port.is_empty() || port.len() > 5 || (std.num.parse_u64(port) ?? 0) == 0 { return false }
+        host = host[..at].clone()
+    }
+    if host.is_empty() { return false }
+    for p in host.split(".") {
+        if p.is_empty() { return false }
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+        }
+    }
+    true
+}
+
+priv fn domains(c: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if c.opt_field(name)? is .Some(found) && found.kind()? is .Array {
+        let all = found
+        while all.next_elem()? is .Some(one) { if one.kind()? is .Str {
+            let text = one.as_str()?
+            if is_domain(text) && out.len() < DOMAINS { out.push(text) }
+        } }
+    }
+    out
+}
+
+const RIGHTS: [(str, str); 4] = [("camera", "camera"), ("microphone", "microphone"), ("geolocation", "geolocation"), ("clipboardWrite", "clipboard-write")]
+const RULES: [str; 4] = ["connectDomains", "resourceDomains", "frameDomains", "baseUriDomains"]
+
+priv fn read_app(o: std.json.Cursor) -> Option<App> fails { std.json.Bad } {
+    let .Some(a) = o.opt_field("t3McpApp")? else { return .None }
+    if !(a.kind()? is .Object) { return .None }
+    let app = App { attachment: t3.read.text(a, "attachmentId")?, server: t3.read.text(a, "server")?, tool: t3.read.text(a, "tool")?, uri: t3.read.text(a, "resourceUri")?, border: t3.read.yes(a, "prefersBorder")? }
+    for name in [app.attachment.clone(), app.server.clone(), app.tool.clone()] { if name.trim().is_empty() || name.len() > LONGEST_NAME { return .None } }
+    if !app.uri.starts_with(SCHEME) || app.uri.len() > LONGEST_URI { return .None }
+    let w = std.json.Writer.new()
+    let allows: Vec<str> = []
+    w.begin_object()
+    if a.opt_field("csp")? is .Some(csp) && csp.kind()? is .Object {
+        w.key("csp")
+        w.begin_object()
+        for rule in RULES {
+            let own = domains(csp, rule)?
+            if own.is_empty() { continue }
+            w.field_array(rule) { mut w => for d in own { w.str(d) } }
+            if rule == "frameDomains" { app.frames = move own } else if rule != "baseUriDomains" { app.reach.append_move(move own) }
+        }
+        w.end_object()
+    }
+    if a.opt_field("permissions")? is .Some(rights) && rights.kind()? is .Object {
+        w.key("permissions")
+        w.begin_object()
+        for (key, name) in RIGHTS { if rights.opt_field(key)? is .Some(one) && one.kind()? is .Object {
+            w.field_object(key) { mut _ => }
+            allows.push(name.clone())
+        } }
+        w.end_object()
+    }
+    w.end_object()
+    app.pen = w.finish()
+    app.allow = std.text.join(allows, "; ")
+    .Some(app)
+}
+
+pub fn of_item(c: std.json.Cursor) -> Option<App> fails { std.json.Bad } {
+    let name = t3.read.text(c, "toolName")?
+    if !name.contains(".") && !name.starts_with("mcp__") { return .None }
+    let .Some(o) = c.opt_field("output")? else { return .None }
+    if !(o.kind()? is .Object) { return .None }
+    let app = read_app(o)?
+    if app is .Some(a) && (name == "${a.server}.${a.tool}" || name == claude_name(a.server, a.tool)) { app } else { .None }
+}
+
+pub fn App.file(a: App) -> str {
+    let name = ""
+    for c in a.tool.chars() {
+        let n: u32 = c
+        let fine = n < 128 && (n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' || n >= '0' && n <= '9' || n == '_' || n == '.' || n == '-')
+        if fine { name.push_char(c) } else if !name.ends_with("-") { name.push("-") }
+        if name.len() >= 80 { break }
+    }
+    "${if name.is_empty() { "app" } else { name }}.html"
+}
+
+pub fn address(a: App, document: str) -> str {
+    let w = std.json.Writer.with_capacity(320)
+    w.object { mut w =>
+        w.field_object("resource") { mut w =>
+            w.field_str("_tag", "attachment")
+            w.field_str("attachmentId", a.attachment)
+            w.field_str("fileName", a.file())
+            w.field_str("mimeType", "text/html")
+            w.field_str("disposition", "inline")
+            w.field_str("renderIntent", "mcp-app")
+            w.field_str("mcpAppDocumentId", document)
+        }
+    }
+    w.finish()
+}
+
+pub fn read_address(answer: str) -> Option<(str, str)> {
+    try {
+        let c = std.json.Cursor.new(answer)
+        let path = t3.read.text(c, "relativeUrl")?
+        if !path.starts_with("/") || path.starts_with("//") { return .None }
+        .Some((path, t3.read.text(c, "mcpAppDocumentProof")?))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn target(session: str, item: str, more: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        w.field_str("itemId", item)
+        more(mut w)
+    }
+    w.finish()
+}
+
+priv fn raw(mut w: std.json.Writer, name: str, json: str) { let _ = try w.field_raw(name, json) }
+
+pub fn info(session: str, item: str, tool: str) -> str { target(session, item) { mut w => w.field_str("name", tool) } }
+
+pub fn call(session: str, item: str, tool: str, arguments: str) -> str {
+    target(session, item) { mut w =>
+        w.field_str("name", tool)
+        raw(mut w, "arguments", if arguments.is_empty() { "{}" } else { arguments })
+    }
+}
+
+pub fn resource(session: str, item: str, uri: str) -> str { target(session, item) { mut w => w.field_str("uri", uri) } }
+
+pub fn context(session: str, item: str, talk: str, content: str, facts: str) -> str {
+    target(session, item) { mut w =>
+        w.field_str("conversationThreadId", talk)
+        if !content.is_empty() { raw(mut w, "content", content) }
+        if !facts.is_empty() { raw(mut w, "structuredContent", facts) }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Tool {
+    pub callable: bool = false
+    pub reads: bool = false
+    pub title: str = ""
+    pub whole: str = ""
+}
+
+pub fn piece(c: std.json.Cursor, name: str) -> str {
+    let .Ok(.Some(f)) = try c.opt_field(name) else { return "" }
+    let bytes = f.raw() ?? return ""
+    let text = std.text.from_utf8_lossy(bytes).trim()
+    if text == "null" { "" } else { text }
+}
+
+pub fn read_tool(answer: str) -> Tool {
+    let c = std.json.Cursor.new(answer)
+    try { Tool { callable: t3.read.yes(c, "callable")?, reads: t3.read.yes(c, "readOnly")?, title: t3.read.text(c, "title")?, whole: piece(c, "tool") } } catch { std.json.Bad { .. } => Tool {} }
+}
+
+pub fn read_call(answer: str) -> Option<(str, str)> {
+    try {
+        let .Some(i) = std.json.Cursor.new(answer).opt_field("item")? else { return .None }
+        if !(i.kind()? is .Object) { return .None }
+        let result = if i.opt_field("output")? is .Some(o) && o.kind()? is .Object { piece(o, "result") } else { "" }
+        .Some((piece(i, "input"), result))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+const REASONS: [(str, str); 6] = [
+    ("not-an-app", "This tool call has no MCP app."), ("provider-unsupported", "This thread's provider cannot run MCP app requests.")
+    ("session-stopped", "The app's thread is not running. Send a message in the thread that created it to use the app again."), ("tool-not-callable", "This app cannot call that tool.")
+    ("unsupported-content", "Only text and structured content are supported."), ("request-failed", "The app's MCP server request failed."),
+]
+
+pub fn why(exit: str) -> str {
+    for r in REASONS { if exit.contains("\"${r.0}\"") { return r.1.clone() } }
+    "Request failed."
+}

@@ -1,0 +1,356 @@
+namespace front.hunt
+
+pub const FIND: str = "orchestration.searchThread"
+pub const LONGEST: u64 = 200
+
+@derive(Eq, Show)
+pub struct Found {
+    pub total: u64
+    pub index: u64
+    pub entry: str
+    pub nth: u64
+}
+
+pub fn ask(session: str, words: str, index: u64) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        w.field_str("query", words)
+        w.field_u64("index", index)
+    }
+    w.finish()
+}
+
+pub fn read(answer: str) -> Option<Found> {
+    try {
+        let c = std.json.Cursor.new(answer)
+        let f = Found { total: c.field("totalMatches")?.as_u64()?, index: c.field("activeIndex")?.as_u64()?, entry: "", nth: 0 }
+        if c.opt_field("match")? is .Some(m) && m.kind()? is .Object {
+            f.entry = t3.read.text(m, "entryId")?
+            f.nth = t3.read.count(m, "occurrence")?
+        }
+        .Some(f)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn hits(text: str, words: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if words.is_empty() { return out }
+    let at: u64 = 0
+    while at + words.len() <= text.len() {
+        if text.is_char_boundary(at) && vim.same_at(text, at, words, true) {
+            out.push(at)
+            at += words.len()
+        } else { at += 1 }
+    }
+    out
+}
+
+pub fn places(s: front.sheet.Sheet, words: str) -> Vec<front.sheet.Slab> needs { front.ink.Letters } {
+    let out: Vec<front.sheet.Slab> = []
+    for at in hits(s.text, words) {
+        let end = at + words.len()
+        let first = true
+        for w in s.words {
+            if w.face is .Sign || w.set > 0 || w.end <= at || w.at >= end { continue }
+            let lo = std.num.max(w.at, at)
+            let hi = std.num.min(w.end, end)
+            let before: view str = s.text[w.at..lo]
+            let inside: view str = s.text[lo..hi]
+            let slab = front.sheet.Slab { x: w.x + front.ink.lies(s.text[w.at..w.end], w.w, front.ink.Letters.width(before, w.face, w.size), front.ink.Letters.width(inside, w.face, w.size)) - 1.0, y: std.f32.round(w.base - w.size * 1.15), w: front.ink.Letters.width(inside, w.face, w.size) + 2.0, h: std.f32.round(w.size * 1.5), fill: .Hit, round: 3.0 }
+            if first { out.push(slab) } else {
+                let last = out.len() - 1
+                if (out[last].y - slab.y).abs() < 2.0 {
+                    let (left, right) = (std.num.min(out[last].x, slab.x), std.num.max(out[last].x + out[last].w, slab.x + slab.w))
+                    out[last].x = left
+                    out[last].w = right - left
+                }
+            }
+            first = false
+        }
+    }
+    out
+}
+
+pub fn dark(s: front.sheet.Sheet, words: str, nth: u64) -> front.sheet.Sheet needs { front.ink.Letters } {
+    let out = front.sheet.Sheet {}
+    let all = hits(s.text, words)
+    if nth >= all.len() { return out }
+    let (at, end) = (all[nth], all[nth] + words.len())
+    for w in s.words {
+        if w.face is .Sign || w.set > 0 || w.end <= at || w.at >= end { continue }
+        let lo = std.num.max(w.at, at)
+        let inside: view str = s.text[lo..std.num.min(w.end, end)]
+        let before: view str = s.text[w.at..lo]
+        let from = out.text.len()
+        out.text.push(inside)
+        out.words.push(front.sheet.Word { at: from, end: out.text.len(), x: w.x + front.ink.lies(s.text[w.at..w.end], w.w, front.ink.Letters.width(before, w.face, w.size), front.ink.Letters.width(inside, w.face, w.size)), w: front.ink.Letters.width(inside, w.face, w.size), tone: .Night, ..w })
+    }
+    out
+}
+
+pub fn here(t: t3.talk.Talk, words: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in t.items {
+        if !(i.kind is .Asked { .. } | .Said | .Proposed) { continue }
+        for n in 0..hits(i.text, words).len() { out.push((i.id.clone(), n)) }
+    }
+    out
+}
+
+namespace front
+
+const HUNT_RESTS: u64 = 140_000_000
+const HUNT_ROOM: f32 = 46.0
+
+@derive(Eq)
+pub enum Hunted { Keys(ui.InputEvent), Step(i64), Ends, Field }
+
+pub struct Hunt {
+    pub chat: str
+    pub pen: front.pen.Pen = front.pen.Pen {}
+    pub caret: f32 = 0.0
+    pub typed: bool = true
+    pub words: str = ""
+    pub wants: Option<(u64, u64)> = .None
+    pub asked: Option<u64> = .None
+    pub found: Option<front.hunt.Found> = .None
+    pub near: bool = false
+    pub said: str = ""
+    pub count: front.sheet.Sheet = front.sheet.Sheet {}
+    pub lit: Vec<(u64, front.sheet.Slab)> = []
+    pub on: Option<(u64, front.sheet.Sheet)> = .None
+    stamp: u64 = 0
+}
+
+fn hunt_id(leaf: u64) -> ui.Id { pane_id(leaf).child("body").child("hunt").child("box").child("field") }
+
+fn State.hunts(s: State, chat: str) -> bool { s.hub.hunt is .Some(h) && h.chat == chat }
+
+fn State.hunting(s: State, chat: str) -> bool { s.hub.hunt is .Some(h) && h.typed && h.chat == chat }
+
+fn State.hunt_rests(mut s: State) { s.hunt_edits { mut h => h.typed = false } }
+
+pub fn State.seek_here(mut s: State) -> bool needs { front.ink.Letters } {
+    let .Some(n) = s.room else { return false }
+    let .Some(l) = front.room.find(n, s.focus) else { return false }
+    let .Talk(id) = l.tab() else { return false }
+    let .Some(i) = s.chat(id) else { return false }
+    let picked = front.word.first_line(s.chats[i].picked())
+    if !s.hunts(id) { s.hub.hunt = .Some(Hunt { chat: id.clone() }) }
+    s.keys = .Room
+    s.hunt_edits { mut h =>
+        h.typed = true
+        if !picked.is_empty() && picked.len() <= front.hunt.LONGEST { h.pen.set(picked) }
+        h.pen.all()
+    }
+    s.hunt_typed()
+    s.show_caret()
+    true
+}
+
+priv fn State.hunt_edits(mut s: State, change: (mut Hunt) -> ()) {
+    let had = std.mem.take(mut s.hub.hunt)
+    let .Some(h) = move had else { return }
+    change(mut h)
+    s.hub.hunt = .Some(move h)
+}
+
+priv fn State.hunt_typed(mut s: State) {
+    let now = s.time.ns
+    let wipes = false
+    s.hunt_edits { mut h =>
+        let words = h.pen.text().trim()
+        if words.len() > front.hunt.LONGEST { words = words[..words.floor_char_boundary(front.hunt.LONGEST)].clone() }
+        if words == h.words { return }
+        h.words = words
+        h.stamp = 0
+        h.asked = .None
+        h.near = false
+        h.wants = if h.words.is_empty() { .None } else { .Some((now + HUNT_RESTS, 1_000_000_000)) }
+        if h.words.is_empty() { h.found = .None }
+        wipes = true
+    }
+    if wipes { s.hub.leap = .None }
+}
+
+fn State.does_hunt(mut s: State, act: Hunted) needs { front.ink.Letters, front.look.Skin } {
+    match act {
+        .Ends => {
+            s.hub.hunt = .None
+            s.hub.leap = .None
+        }
+        .Field => s.hunt_edits { mut h => h.typed = true }
+        .Step(by) => {
+            let now = s.time.ns
+            s.hunt_edits { mut h => if h.found is .Some(f) && f.total > 0 {
+                let total = f.total.to_i64()
+                let to = ((f.index.to_i64() + by) % total + total) % total
+                h.found = .Some(front.hunt.Found { index: to.to_u64(), entry: "", ..f.clone() })
+                h.wants = .Some((now, to.to_u64()))
+            } }
+        }
+        .Keys(ev) => s.hunt_key(ev)
+    }
+}
+
+fn State.hunt_key(mut s: State, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
+    s.show_caret()
+    match ev.kind {
+        .Text { text } => {
+            if ev.mods.opt && !ev.mods.cmd && text.len() == 1 {
+                let _ = s.room_key(.Char { ch: text.byte(0).to_u32() }, ev.mods)
+                return
+            }
+            s.hunt_edits { mut h => h.pen.put(text) }
+            s.hunt_typed()
+        }
+        .Key { key, .. } => {
+            if key is .Char { ch: 'f' } && ev.mods.cmd && !ev.mods.shift {
+                let _ = s.seek_here()
+                return
+            }
+            match key {
+                .Escape => return s.does_hunt(.Ends)
+                .Enter => return s.does_hunt(.Step(if ev.mods.shift { -1 } else { 1 }))
+                .Down => return s.does_hunt(.Step(1))
+                .Up => return s.does_hunt(.Step(-1))
+                _ => {}
+            }
+            if s.room_key(key, ev.mods) { return }
+            let did = front.pen.Stroke.Pass
+            s.hunt_edits { mut h => did = h.pen.key(key, ev.mods, false) }
+            if did is .Paste { s.errands.push(.Paste("hunt")) } else if did is .Copy(some) { s.errands.push(.Copy(some)) }
+            s.hunt_typed()
+        }
+        _ => {}
+    }
+}
+
+fn State.hunt_pasted(mut s: State, text: str) {
+    s.hunt_edits { mut h => h.pen.put(front.word.first_line(text)) }
+    s.hunt_typed()
+}
+
+fn State.told_hunt(mut s: State, ticket: u64, move said: Hubbed) {
+    if !(s.hub.hunt is .Some(h) && h.asked == .Some(ticket)) { return }
+    s.hunt_edits { mut h => h.asked = .None }
+    if move said is .Found(f) { return s.hunt_lands(move f) }
+    s.hunt_near(1_000_000_000)
+}
+
+priv fn State.hunt_near(mut s: State, index: u64) {
+    let (chat, words) = if s.hub.hunt is .Some(h) { (h.chat.clone(), h.words.clone()) } else { return }
+    let .Some(i) = s.chat(chat) else { return }
+    let all = front.hunt.here(s.chats[i].talk, words)
+    s.hunt_edits { mut h => h.near = true }
+    if all.is_empty() { return s.hunt_lands(front.hunt.Found { total: 0, index: 0, entry: "", nth: 0 }) }
+    let at = std.num.min(index, all.len() - 1)
+    s.hunt_lands(front.hunt.Found { total: all.len(), index: at, entry: all[at].0.clone(), nth: all[at].1 })
+}
+
+priv fn State.hunt_lands(mut s: State, move f: front.hunt.Found) {
+    let (chat, words) = if s.hub.hunt is .Some(h) { (h.chat.clone(), h.words.clone()) } else { return }
+    if !f.entry.is_empty() { s.leap(chat, f.entry, words, f.nth) }
+    s.hunt_edits { mut h =>
+        h.found = .Some(f.clone())
+        h.stamp = 0
+    }
+}
+
+fn State.hunt_moves(s: State) -> bool { s.hub.hunt is .Some(h) && h.wants is .Some(_) && s.shows(h.chat) }
+
+fn State.settle_hunt(mut s: State) needs { front.ink.Letters } {
+    let had = std.mem.take(mut s.hub.hunt)
+    let .Some(h) = move had else { return }
+    let .Some(i) = s.chat(h.chat) else { return }
+    if !s.holds(h.chat) { return }
+    let asks: Option<u64> = if h.wants is .Some((at, index)) && s.time.ns >= at { .Some(index) } else { .None }
+    if asks is .Some(index) {
+        h.wants = .None
+        if h.near || !(s.status_at(s.host_of(h.chat)) is .Live) {
+            s.hub.hunt = .Some(move h)
+            s.hunt_near(index)
+            return s.settle_hunt()
+        }
+        h.asked = .Some(s.quiz(.Find, front.hunt.FIND, front.hunt.ask(h.chat, h.words, std.num.min(index, 9_007_199_254_740_991))))
+    }
+    h.pen.settle(4000.0)
+    h.caret = h.pen.spot(h.pen.at).0
+    let reads = s.hub.leap is .Some(l) && l.chat == h.chat && s.reads_back(h.chat)
+    let said = if h.words.is_empty() { "" } else if reads { "Reading back" } else if h.found is .Some(f) { "${if f.total == 0 { 0 } else { f.index + 1 }} of ${f.total}${if h.near && !s.chats[i].talk.before.is_empty() { " so far" } else { "" }}" } else if h.asked is .Some(_) { "Searching" } else { "" }
+    if h.said != said {
+        h.said = said.clone()
+        h.count = front.sheet.Sheet {}
+        h.count.w = h.count.line(said, 0.0, 8.0, front.sheet.TINY, .Text, .Faint)
+    }
+    s.light_hunt(mut h, i)
+    s.hub.hunt = .Some(move h)
+}
+
+priv fn State.light_hunt(s: State, mut h: Hunt, i: u64) needs { front.ink.Letters } {
+    let c = s.chats[i]
+    let from = c.scroll + c.shift
+    let (a, b) = c.flow.span(from - c.view(), from + 2.0 * c.view())
+    let on: Option<(u64, u64)> = if h.found is .Some(f) && !f.entry.is_empty() && c.talk.entry(f.entry) is .Some(k) && c.flow.holds(c.talk.items[k].id) is .Some(r) { .Some((c.flow.rows[r].key, f.nth)) } else { .None }
+    let stamp = std.hash.fnv1a("${h.words} $a $b ${c.flow.read_stamp} ${if on is .Some(o) { "${o.0} ${o.1}" } else { "" }}")
+    if stamp == h.stamp { return }
+    h.stamp = stamp
+    h.lit.clear()
+    h.on = .None
+    if h.words.is_empty() { return }
+    for r in a..b {
+        let row = c.flow.rows[r]
+        if row.window is .Some(_) || row.card is .Some(_) || row.presses() { continue }
+        let all = front.hunt.places(row.sheet, h.words)
+        for n in 0..all.len() {
+            let slab = all[n]
+            if on is .Some((key, nth)) && key == row.key && std.num.min(nth, all.len() - 1) == n {
+                slab.fill = .Found
+                h.on = .Some((key, front.hunt.dark(row.sheet, h.words, n)))
+            }
+            h.lit.push((row.key, slab))
+        }
+    }
+}
+
+priv fn draw_hunt_act(mut v: ui.View<Msg>, name: str, sign: front.sign.Sign, hint: str, act: Hunted) needs { front.look.Skin } {
+    v.stack(name, ui.Box { w: .Fixed(25.0), h: .Fixed(25.0), style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(front.look.ink(.Veil2)), transition: .Curve(SOON) }) }) { mut v =>
+        let sheet = front.sheet.Sheet {}
+        sheet.sign(sign, 4.5, 4.5, .Quiet, 16.0)
+        paint(mut v, sheet, 0.0, 0.0)
+        v.on_input { move ev => match ev.kind {
+            .Down { .. } => .Take
+            .Up { button } => if button is .Left && ev.x >= 0.0 && ev.y >= 0.0 && ev.x < ev.rect.w && ev.y < ev.rect.h { ui.Reply.Send(Msg.Hunt(act.clone())) } else { .Take }
+            .Move => .Send(Msg.Side(.Tip { text: hint.clone(), at: ev.rect }))
+            .Leave => .Send(Msg.Side(.NoTip(hint.clone())))
+            _ => .Pass
+        } }
+    }
+}
+
+fn draw_hit(s: State, chat: str, row: u64, x: f32, y: f32, mut v: ui.View<Msg>) needs { front.look.Skin } { if s.hub.hunt is .Some(h) && h.chat == chat && h.on is .Some((key, sheet)) && key == row { paint(mut v, sheet, x, y) } }
+
+fn draw_hunt(s: State, c: front.chat.Chat, leaf: u64, w: f32, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let .Some(h) = s.hub.hunt else { return }
+    if h.chat != c.id { return }
+    let wide = std.num.min(360.0, w - 16.0)
+    let look = v.style(ui.Style { radius: 10.0, bg: .Some(front.look.ink(.Card).with_alpha(1.0)), border_w: 1.0, border: .Some(front.look.ink(.Edge)), shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.6, fade_enter: true, fade_exit: true, transition: .Curve(SOON) })
+    v.row("hunt", ui.Box { w: .Fixed(w - 14.0), h: .Fixed(42.0), justify: .End, align: .End }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed(wide), h: .Fixed(34.0), align: .Center, gap: 1.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: look }) { mut v =>
+            let room = wide - 75.0 - 8.0
+            v.stack("field", ui.Box { w: .Fixed(room), h: .Fixed(34.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                draw_field(s, mut v, h.pen, h.caret, 12.0, 7.0, h.typed && leaf == s.focus, "Find in the conversation")
+                paint(mut v, h.count, room - h.count.w - 8.0, 0.0)
+            }
+            v.on_input { move ev => match ev.kind {
+                .Down { .. } => ui.Reply.Send(Msg.Hunt(.Field))
+                .Key { .. } | .Text { .. } => .Send(Msg.Hunt(.Keys(move ev)))
+                _ => .Pass
+            } }
+            draw_hunt_act(mut v, "before", .ChevronUp, "Before  Shift+Enter", .Step(-1))
+            draw_hunt_act(mut v, "next", .ChevronDown, "Next  Enter", .Step(1))
+            draw_hunt_act(mut v, "ends", .X, "Close  Esc", .Ends)
+        }
+    }
+}

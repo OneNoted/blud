@@ -1,0 +1,195 @@
+namespace t3.say
+
+pub struct Ids {
+    pub command: str
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Way { Auto, Steer, Queue }
+
+pub const DISPATCH: str = "orchestration.dispatchCommand"
+pub const ITEM: str = "orchestration.getTurnItem"
+const SEED: u64 = 200
+
+priv fn command(kind: str, id: str, session: str, rest: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.object { mut w =>
+        w.field_str("type", kind)
+        w.field_str("commandId", id)
+        w.field_str("threadId", session)
+        rest(mut w)
+    }
+    w.finish()
+}
+
+pub fn message(ids: Ids, session: str, text: str, way: Way, kept: Vec<Kept> = [], seed: str = "", anew: bool = false, plan: str = "") -> str {
+    command("message.dispatch", ids.command, session) { mut w =>
+        w.field_str("createdBy", "user")
+        w.field_str("creationSource", "web")
+        w.field_str("messageId", ids.message)
+        w.field_str("text", text)
+        write_kept(mut w, kept)
+        let first = if seed.trim().is_empty() { text.trim() } else { seed.trim() }
+        w.field_str("titleSeed", first[..first.floor_char_boundary(SEED)].trim())
+        if anew { w.field_bool("freshContext", true) }
+        if !plan.is_empty() { w.field_object("sourcePlanRef") { mut w =>
+            w.field_str("threadId", session)
+            w.field_str("planId", plan)
+        } }
+        match way {
+            .Auto => w.field_str("deliveryIntent", "auto")
+            .Steer => w.field_str("deliveryIntent", "steer")
+            .Queue => {}
+        }
+        w.field_object("dispatchMode") { mut w => w.field_str("type", if way is .Queue { "queue_after_active" } else { "start_immediately" }) }
+    }
+}
+
+pub fn stop(id: str, session: str) -> str { command("thread.stop", id, session) { mut _ => {} } }
+
+pub fn settle(id: str, session: str) -> str { command("thread.settle", id, session) { mut _ => {} } }
+
+pub fn unsettle(id: str, session: str) -> str { command("thread.unsettle", id, session) { mut w => w.field_str("reason", "user") } }
+
+pub fn pin(id: str, session: str, on: bool, key: str = "") -> str { command(if on { "thread.pin" } else { "thread.unpin" }, id, session) { mut w => if on && !key.is_empty() { w.field_str("orderKey", key) } } }
+
+pub fn order(id: str, session: str, key: str, pinned: bool) -> str { command(if pinned { "thread.pin.reorder" } else { "thread.active.reorder" }, id, session) { mut w => w.field_str("orderKey", key) } }
+
+priv fn write_group(mut w: std.json.Writer, name: str, g: Option<t3.list.Group>) {
+    let .Some(one) = g else { return w.field_null(name) }
+    if !one.raw.is_empty() && (try w.field_raw(name, one.raw)) is .Ok(_) { return }
+    w.field_object(name) { mut w =>
+        w.field_str("id", one.id)
+        w.field_str("name", one.name)
+    }
+}
+
+pub fn group(id: str, session: str, was: Option<t3.list.Group>, to: Option<t3.list.Group>) -> str {
+    command("thread.group.set", id, session) { mut w =>
+        write_group(mut w, "group", to)
+        write_group(mut w, "expectedGroup", was)
+    }
+}
+
+pub fn goes_on(id: str, session: str, run: str, back: str, on: bool) -> str {
+    command("thread.metadata.update", id, session) { mut w => w.field_object("limitRecovery") { mut w =>
+        w.field_str("runId", run)
+        w.field_str("resetAt", back)
+        w.field_bool("autoResume", on)
+    } }
+}
+
+pub fn archive(id: str, session: str) -> str { command("thread.archive", id, session) { mut _ => {} } }
+
+pub fn unarchive(id: str, session: str) -> str { command("thread.unarchive", id, session) { mut _ => {} } }
+
+pub fn unread(id: str, session: str) -> str { command("thread.mark-unread", id, session) { mut _ => {} } }
+
+pub fn rename(id: str, session: str, title: str) -> str { command("thread.metadata.update", id, session) { mut w => w.field_str("title", title.trim()) } }
+
+pub fn retitle(id: str, session: str) -> str { command("thread.metadata.update", id, session) { mut w => w.field_bool("regenerateTitle", true) } }
+
+pub fn unsnooze(id: str, session: str) -> str { command("thread.unsnooze", id, session) { mut w => w.field_str("reason", "user") } }
+
+pub fn delete(id: str, session: str) -> str { command("thread.delete", id, session) { mut _ => {} } }
+
+pub fn snooze(id: str, session: str, until: str) -> str { command("thread.snooze", id, session) { mut w => w.field_str("snoozedUntil", until) } }
+
+pub fn visit(id: str, session: str, at: str) -> str { command("thread.visit", id, session) { mut w => w.field_str("visitedAt", at) } }
+
+pub const SHARE: str = "guestShare.create"
+
+pub fn ask_share(session: str) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.object { mut w => w.field_str("threadId", session) }
+    w.finish()
+}
+
+pub fn read_share(answer: str) -> str { t3.read.text(std.json.Cursor.new(answer), "url") ?? "" }
+
+pub fn unshare(id: str, session: str) -> str { command("thread.guest-share.close", id, session) { mut _ => {} } }
+
+pub fn rollback(id: str, session: str, scope: str, check: str, files: bool) -> str {
+    command("checkpoint.rollback", id, session) { mut w =>
+        w.field_str("scopeId", scope)
+        w.field_str("checkpointId", check)
+        w.field_bool("restoreFiles", files)
+    }
+}
+
+pub fn fork(id: str, session: str, to: str, run: str, title: str) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.object { mut w =>
+        w.field_str("type", "thread.fork")
+        w.field_str("commandId", id)
+        w.field_str("createdBy", "user")
+        w.field_str("creationSource", "web")
+        w.field_str("sourceThreadId", session)
+        w.field_str("targetThreadId", to)
+        w.field_object("sourcePoint") { mut w =>
+            w.field_str("type", "run")
+            w.field_str("runId", run)
+        }
+        w.field_str("title", title)
+    }
+    w.finish()
+}
+
+pub fn aside(id: str, session: str, to: str, run: str) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.object { mut w =>
+        w.field_str("type", "thread.fork")
+        w.field_str("commandId", id)
+        w.field_str("createdBy", "user")
+        w.field_str("creationSource", "web")
+        w.field_str("sourceThreadId", session)
+        w.field_str("targetThreadId", to)
+        w.field_object("sourcePoint") { mut w =>
+            w.field_str("type", if run.is_empty() { "latest_stable" } else { "run" })
+            if !run.is_empty() { w.field_str("runId", run) }
+        }
+        w.field_bool("sideChat", true)
+        w.field_str("title", "Side chat")
+    }
+    w.finish()
+}
+
+pub fn unused(id: str, session: str) -> str { command("thread.delete", id, session) { mut w => w.field_bool("onlyIfUnused", true) } }
+
+pub fn ask_item(session: str, item: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        w.field_str("itemId", item)
+    }
+    w.finish()
+}
+
+pub fn read_item(answer: str) -> Option<t3.session.Item> {
+    let c = std.json.Cursor.new(answer)
+    try {
+        let .Some(i) = c.opt_field("item")? else { return .None }
+        if !(i.kind()? is .Object) { return .None }
+        .Some(t3.session.item(i)?)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn history_to(session: str, cursor: str, entry: str) -> str {
+    let out = history_path(session, cursor)
+    out.push("&throughEntryId=")
+    std.url.encode_component(mut out, entry)
+    out
+}
+
+pub fn history_path(session: str, cursor: str, within: str = "") -> str {
+    let out = "/api/orchestration/threads/"
+    std.url.encode_component(mut out, session)
+    out.push("/history?cursor=")
+    std.url.encode_component(mut out, cursor)
+    if !within.is_empty() {
+        out.push("&view=work&throughEntryId=")
+        std.url.encode_component(mut out, within)
+    }
+    out
+}

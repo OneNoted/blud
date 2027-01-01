@@ -1,0 +1,268 @@
+namespace front.spend
+
+@derive(Eq, Show)
+pub struct Tally {
+    pub kin: Option<Vec<str>> = .None
+    pub every: bool = false
+}
+
+pub fn about(c: t3.usage.Count) -> str { if c.cost > 0.0 { front.spent.usd(c.cost) } else { front.spent.count(c.tokens().to_f64()) } }
+
+pub fn tokens(c: t3.usage.Count) -> str { "${front.spent.count(c.tokens().to_f64())} tokens" }
+
+pub fn hint(c: t3.usage.Count, models: Vec<str>, pace: Option<u64>) -> str {
+    let out = if c.cost > 0.0 { "About ${front.spent.usd(c.cost)} at API prices\n" } else { "" }
+    out.push(tokens(c))
+    if c.cached > 0 { out.push(", ${front.spent.count(c.cached.to_f64())} of them read again") }
+    if c.out > 0 { out.push("\n${front.spent.count(c.out.to_f64())} written") }
+    if pace is .Some(n) { out.push(", $n a second") }
+    for m in models { if !m.is_empty() { out.push("\n${front.card.model(m)}") } }
+    if c.cost > 0.0 && c.unpriced > 0 { out.push("\n${front.spent.count(c.unpriced.to_f64())} tokens have no known price") }
+    out
+}
+
+pub struct Bill {
+    pub words: str
+    pub hint: str
+}
+
+pub fn bill(t: t3.talk.Talk, turn: t3.talk.Turn, prices: Map<str, t3.cost.Price>) -> Option<Bill> {
+    let all = t.spent_on(turn.run)
+    if all.is_empty() { return .None }
+    let c = t3.cost.sum(all, prices)
+    if c.tokens() == 0 { return .None }
+    let models: Vec<str> = []
+    for x in all { if !models.contains(x.model) { models.push(x.model.clone()) } }
+    .Some(Bill { words: about(c), hint: hint(c, models, t.pace(turn)) })
+}
+
+namespace front
+
+const PRICE_DAYS: i64 = 30
+const PRICES_LAST: u64 = 3_600_000_000_000
+const AT_ONCE: u64 = 4
+const HANDFUL: u64 = 24
+
+pub struct Spend {
+    pub prices: Map<str, t3.cost.Price> = Map.new()
+    pub grounds: Map<str, u64> = Map.new()
+    pub mark: u64 = 1
+    pub asked: Option<u64> = .None
+    pub asked_at: u64 = 0
+    pub tallies: Map<str, front.spend.Tally> = Map.new()
+    pub held: Map<str, Vec<t3.cost.Turn>> = Map.new()
+    pub queue: Vec<str> = []
+    pub waits: Map<u64, str> = Map.new()
+    pub lost: Set<str> = Set.new()
+    pub asked_old: Set<str> = Set.new()
+}
+
+fn State.price(mut s: State, all: t3.usage.Summary, span: u64) {
+    let next = t3.cost.prices(all.parts)
+    s.hub.spend.asked_at = std.num.max(s.time.ns, 1)
+    if next.len() == 0 { return }
+    for (k, v) in next.entries() { if (s.hub.spend.grounds.get_cloned(k) ?? 0) <= span {
+        s.hub.spend.prices.insert(k.clone(), v)
+        s.hub.spend.grounds.insert(k.clone(), span)
+    } }
+    s.hub.spend.mark += 1
+    s.peek_due = true
+    s.hub_due()
+}
+
+fn State.need_prices(mut s: State) {
+    let now = s.time.ns
+    if !(s.status is .Live) || s.hub.spend.asked is .Some(_) || !s.hub.usage.asked.is_empty() || s.hub.spend.asked_at > 0 && now < s.hub.spend.asked_at + PRICES_LAST { return }
+    s.hub.spend.asked_at = std.num.max(now, 1)
+    let today = front.word.day(s.time.now, s.time.zone)
+    s.hub.spend.asked = .Some(s.quiz(.Prices, t3.usage.SUMMARY, t3.usage.ask(front.spent.date(today - PRICE_DAYS + 1), front.spent.date(today), s.hub.zone, .Quick)))
+}
+
+fn State.told_spend(mut s: State, ticket: u64, move said: Hubbed) {
+    if s.hub.spend.asked == .Some(ticket) {
+        s.hub.spend.asked = .None
+        if said is .Usage(all) { s.price(all, PRICE_DAYS.to_u64()) }
+        return
+    }
+    let .Some(id) = s.hub.spend.waits.remove(ticket) else { return }
+    match move said {
+        .Family(all) => {
+            let kin = t3.cost.below(all, id)
+            let host = s.host_of(id)
+            if !host.is_empty() { for k in kin { s.far.whose.insert(k.clone(), host.clone()) } }
+            let every = if s.hub.spend.tallies.get_view(id) is .Some(t) { t.every } else { false }
+            s.hub.spend.tallies.insert(id.clone(), front.spend.Tally { kin: .Some(kin.clone()), every })
+            if every || kin.len() <= HANDFUL { for k in kin { s.want_turns(k) } }
+        }
+        .Turns(all) => {
+            let _ = s.hub.spend.lost.remove(id)
+            if s.hub.spend.asked_old.contains(id) { let _ = s.fills_older(id, all) }
+            s.hub.spend.held.insert(id, t3.cost.fold(all))
+        }
+        _ => if s.hub.spend.held.contains(id) || s.hub.spend.lost.contains(id) || !s.hub.spend.tallies.contains(id) { let _ = s.hub.spend.lost.insert(id) } else {
+            let _ = s.hub.spend.lost.insert(id.clone())
+            s.hub.spend.tallies.insert(id, front.spend.Tally { kin: .Some([]) })
+        }
+    }
+    s.peek_due = true
+    s.count_on()
+}
+
+fn State.want_turns(mut s: State, id: str) {
+    if s.hub.spend.held.contains(id) || s.hub.spend.lost.contains(id) || s.hub.spend.queue.contains(id) || s.hub.spend.waits.values_view().any({ w => w == id }) { return }
+    s.hub.spend.queue.push(id.clone())
+}
+
+fn State.count_on(mut s: State) {
+    while !s.hub.spend.queue.is_empty() && s.hub.spend.waits.len() < AT_ONCE {
+        let id = (try s.hub.spend.queue.remove(0)).ok() ?? return
+        let host = s.host_of(id)
+        let ticket = s.quiz_on(host, .Turns, t3.cost.TURNS, t3.cost.ask(id))
+        s.hub.spend.waits.insert(ticket, id)
+    }
+}
+
+fn State.tally(mut s: State, id: str, every: bool = false) {
+    if id.is_empty() || !(s.status_at(s.host_of(id)) is .Live) { return }
+    s.need_prices()
+    let was = s.hub.spend.tallies.get_cloned(id)
+    if was is .Some(t) {
+        if !every || t.every { return }
+        s.hub.spend.tallies.insert(id.clone(), front.spend.Tally { kin: t.kin.clone(), every: true })
+        if t.kin is .Some(kin) { for k in kin { s.want_turns(k) } }
+        return s.count_on()
+    }
+    s.hub.spend.tallies.insert(id.clone(), front.spend.Tally { every })
+    s.want_turns(id)
+    s.count_on()
+    let ticket = s.quiz_on(s.host_of(id), .Family, t3.cost.FAMILY, t3.cost.ask_family(id))
+    s.hub.spend.waits.insert(ticket, id.clone())
+}
+
+fn State.recount(mut s: State, id: str) {
+    let ids: Vec<str> = [id.clone()]
+    for one in s.sessions.values() { if one.parent == id && front.list.busy(one) { ids.push(one.id.clone()) } }
+    for k in ids {
+        let _ = s.hub.spend.held.remove(k)
+        let _ = s.hub.spend.lost.remove(k)
+    }
+    let _ = s.hub.spend.tallies.remove(id)
+}
+
+pub struct Summed {
+    pub own: t3.usage.Count = t3.usage.Count {}
+    pub kids: t3.usage.Count = t3.usage.Count {}
+    pub many: u64 = 0
+    pub done: u64 = 0
+    pub known: bool = false
+    pub ready: bool = false
+}
+
+pub fn Summed.all(x: Summed) -> t3.usage.Count {
+    let c = x.own
+    c.add(x.kids)
+    c
+}
+
+fn State.summed(s: State, id: str) -> Summed {
+    let p = s.hub.spend
+    let out = Summed {}
+    if s.chat(id) is .Some(i) && s.chats[i].talk.loaded && s.chats[i].talk.before.is_empty() && !s.chats[i].talk.books.spent.is_empty() {
+        out.own = t3.cost.sum(s.chats[i].talk.books.spent, p.prices)
+        out.known = true
+    } else if p.held.get_view(id) is .Some(all) {
+        out.own = t3.cost.sum(all.to_owned(), p.prices)
+        out.known = true
+    }
+    let .Some(t) = p.tallies.get_view(id) else { return out }
+    let .Some(kin) = t.kin else { return out }
+    out.many = kin.len()
+    for k in kin {
+        if p.held.get_view(k) is .Some(all) {
+            out.kids.add(t3.cost.sum(all.to_owned(), p.prices))
+            out.done += 1
+        } else if p.lost.contains(k) { out.done += 1 }
+    }
+    out.ready = out.known && out.done == out.many
+    out
+}
+
+fn State.spend_line(s: State, id: str) -> Option<(str, str)> {
+    let x = s.summed(id)
+    if !x.known { return .None }
+    let c = x.all()
+    if c.tokens() == 0 { return .None }
+    if x.ready { return .Some(("About ${front.spend.about(c)}", front.spend.tokens(c))) }
+    .Some(("About ${front.spend.about(x.own)}", if x.many > HANDFUL { "without ${x.many} helpers" } else { "counting" }))
+}
+
+priv fn spend_row(key: str, sign: front.sign.Sign, tone: front.look.Tone, words: str, c: t3.usage.Count, whole: f64, w: f32) -> front.hub.Block needs { front.ink.Letters } {
+    let b = front.hub.Block { key: key.clone(), at: ui.Rect { x: 0.0, y: 0.0, w, h: 30.0 } }
+    let name = std.num.min(std.f32.floor(w * 0.34), 210.0)
+    b.sheet.sign(sign, 1.0, 7.0, tone, 15.0)
+    b.sheet.fade(words, 27.0, 5.0, front.sheet.SMALL, .Text, .Body, name - 34.0)
+    let _ = b.sheet.line_end(front.spend.about(c), w, 5.0, front.sheet.SMALL, .Text, .Strong)
+    let much = if whole > 0.0 { (if c.cost > 0.0 { c.cost } else { c.tokens().to_f64() }) / whole } else { 0.0 }
+    let track = w - name - 74.0
+    if much > 0.0 { b.sheet.slabs.push(front.sheet.Slab { x: name, y: 12.0, w: std.num.max(std.f32.round(track * std.num.min(much, 1.0).to_f32()), 2.0), h: 6.0, fill: tone, round: 3.0 }) }
+    b.tip = front.spend.hint(c, [], .None).replace("\n", ", ")
+    b
+}
+
+fn State.pour_session(mut s: State, mut p: front.hub.Pour) needs { front.ink.Letters } {
+    let id = s.last_session()
+    if id.is_empty() { return }
+    let .Some(one) = s.sessions.get_cloned(id) else { return }
+    s.tally(id, true)
+    let x = s.summed(id)
+    let all = x.all()
+    p.heading("Last session")
+    p.y -= 6.0
+    let row = front.hub.Block { key: "session-sum", at: ui.Rect { x: p.x - 10.0, y: p.y, w: p.w + 20.0, h: 46.0 }, look: .Row, act: .Session(id.clone()), waits: !x.ready && s.status_at(s.host_of(id)) is .Live }
+    row.marks.push(front.hub.Mark { tile: s.tile(id), x: 10.0, y: 14.0 })
+    let right = p.w + 10.0 - (if row.waits { 22.0 } else { 0.0 })
+    let end = if x.known && all.tokens() > 0 { row.sheet.line_end(front.spend.about(all), right, 12.0, front.sheet.Size { pt: 15.0, pitch: 22.0 }, .Bold, .Strong) } else { right }
+    row.sheet.fade(one.title, 38.0, 4.0, front.sheet.SMALL, .Medium, .Strong, end - 50.0)
+    let about = if !x.known { if row.waits { "Counting" } else { "Not counted" } } else if !x.ready { "${front.spend.tokens(all)}, ${x.done} of ${x.many} helpers counted" } else { front.spend.tokens(all) }
+    row.sheet.fade(about, 38.0, 23.0, front.sheet.TINY, .Text, .Faint, end - 50.0)
+    row.tip = if all.tokens() > 0 { front.spend.hint(all, [], .None).replace("\n", ", ") } else { "" }
+    p.blocks.push(move row)
+    p.y += 50.0
+    if !x.known || x.many == 0 { return }
+    let whole = if all.cost > 0.0 { all.cost } else { all.tokens().to_f64() }
+    let (sign, ink) = front.list.maker(one)
+    p.line(spend_row("spend-own", sign, ink, "Main agent", x.own, whole, p.w))
+    p.line(spend_row("spend-kids", .Bot, .Muses, if x.many == 1 { "1 helper" } else { "${x.many} helpers" }, x.kids, whole, p.w))
+}
+
+fn State.last_session(s: State) -> str {
+    let id = s.hub.last.clone()
+    if !id.is_empty() && s.sessions.contains(id) { return id }
+    let best = ""
+    let at: i64 = 0
+    s.sessions.for_each { _, one => if one.root() && !one.settled && front.list.latest(one) > at {
+        at = front.list.latest(one)
+        best = one.id.clone()
+    } }
+    best
+}
+
+fn State.settle_spend(mut s: State) {
+    let here = s.here()
+    if !here.is_empty() && s.hub.last != here && s.sessions.contains(here) {
+        s.hub.last = if s.sessions.get_view(here) is .Some(one) && !one.parent.is_empty() && s.sessions.contains(one.parent) { one.parent.clone() } else { here }
+        s.recount(s.hub.last.clone())
+    }
+    let mark = s.hub.spend.mark
+    let needs = false
+    for p in s.panes { if p.leaf.tab() is .Talk(id) && s.chats.find_index({ c => c.id == id }) is .Some(i) {
+        needs = needs || !s.chats[i].talk.books.spent.is_empty()
+        s.note_paces(i)
+        if s.chats[i].priced != mark {
+            s.chats[i].priced = mark
+            s.chats[i].can = s.can_of(id)
+            s.chats[i].due = true
+        }
+    } }
+    if needs { s.need_prices() }
+}

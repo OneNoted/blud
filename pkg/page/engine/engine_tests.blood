@@ -1,0 +1,192 @@
+namespace page.engine
+
+priv fn way() -> Way needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w = Way.find(["${std.sys.Env.var("HOME") ?? "/"}/.t3/tools/chrome-headless-shell/linux64"], "")
+    while !w.others.is_empty() {
+        let only = Way { others: [], ..w.clone() }
+        if once(only, .Draw { id: 1, paper: paper("a"), cut: 400 }) is .Drawn { .. } { return only }
+        w = w.other()
+    }
+    w
+}
+
+priv fn paper(body: str) -> page.Paper { page.Paper { body: std.bytes.of_str(body), w: 300, h: 200, ground: "rgb(20, 20, 20)" } }
+
+priv fn drawn(n: page.News) -> Vec<image.Image> fails { image.Error } {
+    let .Drawn { cuts, .. } = n else { return [] }
+    let out: Vec<image.Image> = []
+    for c in cuts { out.push(image.decode(c, image.Caps.default())?) }
+    out
+}
+
+priv fn at(p: image.Image, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let i = (y * p.w.to_u64() + x) * 4
+    (p.pixels[i], p.pixels[i + 1], p.pixels[i + 2], p.pixels[i + 3])
+}
+
+test "a page is drawn in pieces at the size asked for, without its ground, and with its movements finished" {
+    provide { std.sys.Host } {
+        let w = way()
+        if !w.works() { return }
+        let body = "<style>html{background:#141414}body{margin:0}#a{width:0;height:50px;background:#00ff00;animation:g 2s forwards}@keyframes g{to{width:300px}}</style><div id=a></div><canvas id=c width=300 height=50></canvas><script>let t=performance.now(),x=c.getContext('2d');(function f(){let k=Math.min((performance.now()-t)/1500,1);x.fillStyle='#0000ff';x.fillRect(0,0,300*k,50);if(k<1)requestAnimationFrame(f)})()</script>"
+        let p = paper(body)
+        p.scale = 2.0
+        let n = once(w, .Draw { id: 7, paper: move p, cut: 120 })
+        let all = drawn(n)?
+        assert n.id() == 7 && all.len() == 2
+        assert all[0].w == 600 && all[0].h == 240 && all[1].w == 600 && all[1].h == 160
+        assert at(all[0], 590, 20) == (0, 255, 0, 255)
+        assert at(all[0], 590, 150) == (0, 0, 255, 255)
+        assert at(all[1], 300, 100).3 == 0
+    }
+}
+
+const TRIES: str = "<style>body{margin:0;background:#00ff00}</style><script>const bad=k=>document.documentElement.append(Object.assign(document.createElement('style'),{textContent:'body{background:rgb(255,'+k*10+',0)!important}'}));if(self.origin!=='null')bad(1);try{localStorage.a=1;bad(2)}catch{}try{document.cookie='a=1';if(document.cookie)bad(3)}catch{}['http://127.0.0.1:3773/','http://localhost:3773/','https://example.com/','file:///etc/passwd','http://page.localhost/other'].forEach((u,i)=>fetch(u,{mode:'no-cors'}).then(()=>bad(4+i),()=>{}));['file:///usr/share/icons/hicolor/index.theme','http://127.0.0.1:3773/a.png'].forEach((u,k)=>{const i=new Image;i.onload=()=>bad(9+k);i.src=u});try{const s=new WebSocket('ws://127.0.0.1:3773/');s.onopen=()=>bad(11)}catch{}if(window.RTCPeerConnection)bad(12);if(window.webkitRTCPeerConnection)bad(13);if(window.WebTransport)bad(14);const f=document.createElement('iframe');f.onload=()=>{try{if(f.contentDocument&&f.contentDocument.body.innerText)bad(15)}catch{}};f.src='file:///etc/passwd';f.hidden=true;document.documentElement.append(f)</script>"
+
+priv fn verdict(w: Way, body: str) -> (u8, u8, u8, u8) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { image.Error } {
+    let n = once(w, .Draw { id: 1, paper: paper(body), cut: 400 })
+    let all = drawn(n)?
+    if all.len() == 1 { at(all[0], 150, 100) } else { (0, 0, 0, 0) }
+}
+
+test "a page made by an agent reaches no file, no server on this computer, no other site and nothing it could keep, also without walls around the browser" {
+    provide { std.sys.Host } {
+        let w = way()
+        if !w.works() { return }
+        let bare = Way { engine: w.engine.clone(), scratch: w.scratch.clone() }
+        for one in [w, bare] {
+            for _ in 0..5u64 { assert verdict(one, TRIES)? == (0, 255, 0, 255) }
+            assert verdict(one, "$TRIES<script>fetch('data:,a').then(()=>bad(0))</script>")? == (255, 0, 0, 255)
+        }
+    }
+}
+
+test "a page that never ends is given up, and the browser with it" {
+    provide { std.sys.Host } {
+        let w = way()
+        if !w.works() { return }
+        assert once(w, .Draw { id: 3, paper: paper("<p>a<script>for(;;);</script>"), cut: 400 }) is .Lost { why: .Slow, .. }
+    }
+}
+
+test "closing the way to the browser ends it at once, also while a page is open and alive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = way()
+        if !w.works() { return }
+        let orders = std.sync.Channel.unbounded<page.Order>()
+        let news = std.sync.Channel.unbounded<page.News>()
+        let from = std.sys.Clock.now()
+        scope {
+            let work = fork { serve(w, orders) { move n => let _ = news.try_send(move n) } }
+            let _ = orders.try_send(.Open { id: 5, paper: paper("<p>alive") })
+            assert (try news.recv()) is .Ok(.Shown { id: 5, .. })
+            orders.close()
+            let _ = work.join()
+        }
+        assert std.sys.Clock.now() - from < 5_000_000_000
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move news)
+    }
+}
+
+const TALKS: str = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' https://cdn.example.com; connect-src https://api.example.com\"><script>(()=>{const c=new MessageChannel();window.parent.postMessage({t3:'t3-mcp-app-document',proof:'P'},'*',[c.port2]);c.port1.onmessage=e=>{if('alive' in e.data)c.port1.postMessage({alive:e.data.alive});else window.dispatchEvent(new MessageEvent('message',{data:e.data.message}))}})()</script><p style=\"cursor:pointer;margin:0;height:100px\">press</p><script>const say=(method,params)=>window.parent.postMessage({jsonrpc:'2.0',method,params},'*');say('hello',{bound:typeof blud,own:self.origin});window.addEventListener('message',e=>say('heard',e.data));let k=0;setInterval(()=>say('tick',{k:++k}),50)</script><script src=\"https://cdn.example.com/a.js\"></script><script>fetch('https://api.example.com/open').then(r=>r.text()).then(t=>say('open',t),()=>say('shut',1));fetch('https://api.example.com/secret').then(()=>say('leak',1),()=>say('kept',1))</script>"
+
+test "a live app talks through its bridge, gets what we fetch for it, obeys the rules of the web, and sleeps and wakes" {
+    provide { std.sys.Host } {
+        let w = way()
+        if !w.works() { return }
+        let e = w.start(page.Machine.new())?
+        e.order(.Open { id: 5, paper: page.Paper { body: [], w: 300, h: 200, inner: .Some(page.Inner { body: std.bytes.of_str(TALKS), proof: "P", reach: ["https://cdn.example.com", "https://api.example.com"] }) } })
+        let (all, hand, shown) = ("", false, 0u64)
+        let listen = 0u64
+        let phase: u64 = 0
+        let until = std.sys.Clock.now() + 20_000_000_000
+        let (quiet, woken) = (0u64, 0u64)
+        while !e.dead && std.sys.Clock.now() < until && phase < 4 {
+            for n in move e.turn(20_000_000) { match move n {
+                .Says { text, .. } => { if text.contains("\"tick\"") { listen += 1 } else { all.push("$text\n") } }
+                .Wants { wanted, .. } => {
+                    let body: [u8] = if wanted.url.ends_with("a.js") { b"say('loaded',1)" } else { b"fine" }
+                    let headers: Vec<(str, str)> = [("Content-Type", if wanted.url.ends_with("a.js") { "text/javascript" } else { "text/plain" })]
+                    if wanted.url.ends_with("/open") { headers.push(("Access-Control-Allow-Origin", "*")) }
+                    e.order(.Give { id: 5, given: page.Given { request: wanted.request.clone(), status: 200, headers, body: body.to_vec() } })
+                }
+                .Hand { hand: yes, .. } => hand = yes
+                .Shown { .. } => shown += 1
+                .Lost { .. } => e.dead = true
+                _ => {}
+            } }
+            let now = std.sys.Clock.now()
+            if phase == 0 && all.contains("\"loaded\"") && all.contains("\"open\"") && all.contains("\"kept\"") && shown > 0 && listen > 2 {
+                e.order(.Tell { id: 5, text: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"mark\":\"it's <fine>\"}}" })
+                e.order(.Touch { id: 5, touch: .Move { x: 20.0, y: 20.0, down: false } })
+                phase = 1
+            }
+            if phase == 1 && all.contains("\"heard\"") && hand {
+                e.order(.Shows { id: 5, yes: false })
+                phase = 2
+                quiet = now
+                woken = now + 6_000_000_000
+            }
+            if phase == 2 {
+                if listen > 0 {
+                    listen = 0
+                    quiet = now
+                }
+                assert now < woken
+                if now > quiet + 900_000_000 {
+                    e.order(.Shows { id: 5, yes: true })
+                    phase = 3
+                }
+            }
+            if phase == 3 && listen > 5 { phase = 4 }
+        }
+        e.end()
+        assert phase == 4
+        assert all.contains("\"bound\":\"undefined\"") && all.contains("\"own\":\"null\"") && all.contains("\"mark\":\"it's <fine>\"") && !all.contains("leak")
+    }
+}
+
+test "without a folder for the running session the browser's own things lie with the person, never where anyone can write" {
+    provide { std.sys.Host } {
+        let home = std.sys.EnvMap.from([("HOME", "/home/keeper"), ("PATH", "/usr/bin")])?
+        provide { std.sys.Env.Fixed(move home) } { assert Way.find([], "").scratch == "/home/keeper/.cache/blud/page" }
+    }
+}
+
+test "a browser that ends before it says anything is left for the next one, for one page and for a whole session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = way()
+        if !w.works() { return }
+        let all: Vec<str> = ["/bin/true", w.engine.clone()]
+        let odd = Way { engine: "/bin/false", others: all, guard: w.guard.clone(), scratch: w.scratch.clone() }
+        let green = "<style>body{margin:0;background:#00ff00}</style>"
+        assert verdict(odd, green)? == (0, 255, 0, 255)
+        let orders = std.sync.Channel.unbounded<page.Order>()
+        let news = std.sync.Channel.unbounded<page.News>()
+        scope {
+            let work = fork { serve(odd, orders) { move n => let _ = news.try_send(move n) } }
+            let _ = orders.try_send(.Draw { id: 9, paper: paper(green), cut: 400 })
+            assert news.recv_timeout(60_000_000_000) is .Ok(n) && n is .Drawn { .. }
+            orders.close()
+            let _ = work.join()
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move news)
+    }
+}
+
+test "two browsers without walls work side by side, and leave no folder behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = way()
+        if !w.works() { return }
+        let t = std.r#test.TempDir.with_prefix("pages")?
+        defer { let _ = try t.close() }
+        let bare = Way { engine: w.engine.clone(), scratch: t.path().clone() }
+        scope {
+            let some = [fork { for _ in 0..3u64 { assert once(bare, .Draw { id: 1, paper: paper("<p>side by side"), cut: 400 }) is .Drawn { .. } } } for _ in 0..3u64]
+            for f in move some { let _ = f.join() }
+        }
+        assert (std.sys.Fs.list(t.path()) ?? []).is_empty()
+    }
+}

@@ -1,0 +1,575 @@
+namespace front
+
+fn boarded(note: line.Note) -> Option<Word> {
+    match note {
+        .Answer { ticket, value } if ticket >= front.board.TICKET && ticket < front.board.LAST => .Some(.Board(front.board.Heard { ticket, value: value.clone() }))
+        .Refusal { ticket, exit } if ticket >= front.board.TICKET && ticket < front.board.LAST => .Some(.Board(front.board.Heard { ticket, why: .Some(git_why(exit)) }))
+        .Unanswered(ticket) if ticket >= front.board.TICKET && ticket < front.board.LAST => .Some(.Board(front.board.Heard { ticket, sure: false, why: .Some("T3 Code did not answer, so it may have happened. Look before you try again") }))
+        _ => .None
+    }
+}
+
+fn State.issue_of(s: State, session: str, url: str) -> Option<t3.issues.Ref> {
+    if s.board.refs.get_cloned(url) is .Some(r) { return .Some(r) }
+    let r = t3.issues.of(url)?
+    let project = if s.sessions.get_view(session) is .Some(one) { one.project.clone() } else { "" }
+    if project.is_empty() { s.projects.for_each { _, p => if project.is_empty() && std.text.eq_ignore_ascii_case(p.repository, r.scope) && std.text.eq_ignore_ascii_case(p.host, r.host) { project = p.id.clone() } } }
+    if project.is_empty() { .None } else { .Some(t3.issues.Ref { project, ..r }) }
+}
+
+fn State.board_known(s: State, url: str) -> Option<t3.pull.Pull> {
+    let k = s.pulled(url)?
+    s.files.pulls[k].pull.clone()
+}
+
+fn State.board_project(s: State, session: str, url: str) -> str {
+    let own = if s.sessions.get_view(session) is .Some(one) { one.project.clone() } else { "" }
+    if own.is_empty() { s.project_of(url) } else { own }
+}
+
+fn State.board_does(mut s: State, session: str, url: str, d: front.board.Deed, text: str = "") {
+    if s.board.goes.contains(url) { return }
+    let .Some(p) = s.board_known(url) else { return }
+    let sent: (str, str) = if s.issue_of(session, url) is .Some(r) && p.issue is .Some(_) {
+        match d {
+            .Say => (t3.issues.SAY, t3.issues.say(r, text))
+            .Move(to) => (t3.issues.MOVE, t3.issues.move_to(r, to))
+            .File => {
+                let (title, body) = front.board.parted(text)
+                if title.is_empty() || r.scope.is_empty() { return }
+                let (labels, given): (Vec<str>, Vec<str>) = if s.board.drafts.get_view(url) is .Some(d) { (d.labels.clone(), [g.id.clone() for g in d.given]) } else { ([], []) }
+                (t3.issues.NEW, t3.issues.create(r, title, body, labels[..], given[..]))
+            }
+            .Rewrite => {
+                let (title, body) = front.board.parted(text)
+                if title.is_empty() { return }
+                (t3.issues.EDIT, t3.issues.rewrite(r, title, body))
+            }
+            _ => return
+        }
+    } else {
+        let .Some(r) = t3.pull.of(url) else { return }
+        let project = s.board_project(session, url)
+        if project.is_empty() { return }
+        match d {
+            .Merge(way) => (t3.pull.RUN, t3.pull.merge(project, r, way, p.head))
+            .Turn(.Waits) => (t3.pull.RUN, t3.pull.turn(project, r, .Waits, front.board.first_way(p, s.merge_wish())))
+            .Turn(to) => (t3.pull.RUN, t3.pull.turn(project, r, to))
+            .Say => (t3.pull.SAY, t3.pull.say(project, r, text))
+            .Answer { thread, .. } => (t3.pull.ANSWER, t3.pull.answer(project, r, thread, text))
+            .Settle { thread, on } => (t3.pull.SETTLE, t3.pull.settle(project, r, thread, on))
+            .Review(v) => (t3.pull.REVIEW, t3.pull.review(project, r, v, text, (s.board.own.get_cloned(url) ?? [])[..], p.head))
+            .Move(_) | .Crowd { .. } | .File | .Rewrite => return
+        }
+    }
+    s.board_sends(url, d, sent.0, sent.1)
+}
+
+fn State.board_sends(mut s: State, url: str, d: front.board.Deed, tag: str, payload: str) {
+    if !s.may(tag) { return }
+    let ticket = s.show_ticket(front.board.TICKET)
+    s.board.asked.insert(ticket, (url.clone(), d.clone()))
+    s.board.goes.insert(url.clone(), d.goes())
+    let _ = s.board.said.remove(url)
+    s.order(.Ask { ticket, tag: tag.clone(), payload: payload.clone(), repeat: false })
+    s.asks.due = true
+}
+
+priv fn State.merge_wish(s: State) -> str { if s.desk.offer.book.get("pullRequestMergeMethod") is .Word(w) { w } else { "" } }
+
+fn State.hear_board(mut s: State, h: front.board.Heard) {
+    if s.heard_views(h) { return }
+    let .Some((url, d)) = s.board.asked.remove(h.ticket) else { return }
+    let _ = s.board.goes.remove(url)
+    s.asks.due = true
+    if s.pulled(url) is .Some(k) { s.files.pulls[k].rev = 0 }
+    let session = if s.slips.card is .Some(c) && c.url == url { c.session.clone() } else if s.pulled(url) is .Some(k) { s.files.pulls[k].session.clone() } else { "" }
+    if h.why is .Some(why) {
+        s.board.said.insert(url.clone(), front.git.Told { fine: false, words: "${if h.sure { d.failed() } else { "Not certain" }}: $why", at: s.time.ns })
+        if !h.sure || d is .Review(_) | .Merge(_) { s.board_again(url) }
+        return s.heard_crowd(url, d, false)
+    }
+    if d is .File { return s.filed_issue(url, h.value) }
+    s.board.said.insert(url.clone(), front.git.Told { fine: true, words: d.done(), at: s.time.ns })
+    if d is .Say | .Answer { .. } | .Review(_) | .Rewrite {
+        let kind: front.slip.Kind = match d {
+            .Answer { thread, .. } => .Answer(thread.clone())
+            .Review(_) => .Review
+            .Rewrite => .Rewrite
+            _ => .Say
+        }
+        let of = kind.draft(url)
+        if std.mem.take(mut s.slips.card) is .Some(c) {
+            let own = c.of == of
+            if own { c.pen.set("") }
+            s.slips.card = .Some(move c)
+            if own { s.shut_card() }
+        }
+        let _ = s.slips.drafts.remove(of)
+        s.saves_words = true
+    }
+    if d is .Review(_) {
+        let _ = s.board.own.remove(url)
+        let _ = s.board.heads.remove(url)
+    }
+    if d is .Answer { thread, settle: true } { s.board_does(session, url, .Settle { thread: thread.clone(), on: true }) }
+    if s.pulled(url) is .Some(k) && s.files.pulls[k].pull is .Some(p) {
+        let next = p.clone()
+        match d {
+            .Merge(_) => next.state = .Merged
+            .Turn(.Close) => next.state = .Closed
+            .Turn(.Ready) | .Turn(.Reopen) => next.state = .Open
+            .Turn(.Draft) => next.state = .Draft
+            .Turn(.Waits) => next.waits = true
+            .Turn(.WaitsNot) => next.waits = false
+            _ => {}
+        }
+        s.files.pulls[k].pull = .Some(move next)
+    }
+    s.board_again(url)
+    s.heard_crowd(url, d, true)
+}
+
+priv fn State.board_again(mut s: State, url: str) {
+    if s.pulled(url) is .Some(k) {
+        s.files.revs += 1
+        s.files.pulls[k].rev = s.files.revs
+        s.files.pulls[k].asks = .None
+        s.ask_pull(k, true)
+    }
+    for name in STOCK { if s.hub.boards.kept.remove(name) is .Some(k) {
+        k.at = 0
+        s.hub.boards.kept.insert(name.clone(), k)
+    } }
+    s.board.issues.at = [0, 0]
+}
+
+fn State.head_read(s: State, url: str) -> str {
+    if s.board.heads.get_cloned(url) is .Some(read) { return read }
+    if s.patched(url) is .Some(k) && !s.files.sets[k].rolls.is_empty() { return s.files.sets[k].head.clone() }
+    if s.board_known(url) is .Some(p) { p.head.clone() } else { "" }
+}
+
+priv fn State.begins_review(mut s: State, session: str, url: str) {
+    if s.reviews(url) && s.board.heads.contains(url) { return }
+    let _ = s.board.heads.remove(url)
+    let head = s.head_read(url)
+    s.board.heads.insert(url.clone(), head)
+    let .Some(k) = s.patched(url) else { return }
+    s.files.sets[k].pinned = true
+    let _ = s.want_patch(session, url, false)
+}
+
+fn State.reviews(s: State, url: str) -> bool { s.board.own.contains(url) || s.slips.card is .Some(c) && !c.leaves && c.kind is .Review && c.url == url || s.notes().any({ n => n.0 == "$url review" || n.0.starts_with("$url remark ") }) }
+
+fn State.sends_review(mut s: State, session: str, url: str, v: t3.pull.Verdict, text: str) {
+    let .Some(p) = s.board_known(url) else { return }
+    let read = s.head_read(url)
+    if read == p.head { return s.board_does(session, url, .Review(v), text) }
+    let (title, began) = if read.is_empty() || p.head.is_empty() { ("Newer commits may have come", if read.is_empty() { "It is not certain which commits you read" } else { "You read ${t3.show.short(read)}" }) } else { ("New commits came since you read it", "You read ${t3.show.short(read)}") }
+    s.ask_sure(.Review { session: session.clone(), url: url.clone(), verdict: v, head: p.head.clone() }, title, "$began, and ${if p.head.is_empty() { "T3 Code does not say where #${p.number} is" } else { "#${p.number} is at ${t3.show.short(p.head)}" }} now. Load the changes again to read what is new, or send the review for it as it is.", "Send it anyway", s.middle())
+}
+
+fn State.open_note(mut s: State, session: str, url: str, kind: front.slip.Kind) {
+    let .Some(p) = s.board_known(url) else { return }
+    let of = kind.draft(url)
+    let leaf = s.focus
+    if s.slips.card is .Some(c) && c.of == of && !c.leaves { return s.shut_card() }
+    if s.slips.card is .Some(c) && !c.leaves { s.shut_card() }
+    let mark = if p.issue is .Some(i) { i.mark.clone() } else { "#${p.number}" }
+    let old = if kind is .Remark { path, line, old, .. } { if s.board.own.get_cloned(url) is .Some(all) && all.find({ o => o.path == path && o.line == line && o.old == old }) is .Some(o) { o.text.clone() } else { "" } } else { "" }
+    let asks = match kind {
+        .Answer(_) => "Answer"
+        .Review => "Say something about the whole"
+        .Issue => "The title, and below it what it is about"
+        .Rewrite => "The title, and below it what it is about"
+        .Remark { path, line, old, .. } => "About ${front.board.place(t3.pull.Own { path: path.clone(), line, old })}"
+        _ => if p.issue is .Some(i) && i.inside { "A note on $mark for the people inside" } else { "Comment on $mark" }
+    }
+    let pen = front.pen.Pen {}
+    if is_draft(url) { s.keeps_draft(url) }
+    if kind is .Review | .Remark { .. } { s.begins_review(session, url) }
+    if kind is .Rewrite { old = "${p.title}\n\n${p.body.trim_end()}" }
+    pen.set(s.slips.drafts.get_cloned(of) ?? old)
+    let c = front.slip.Card { kind: kind.clone(), session: session.clone(), of, url: url.clone(), asks, leaf, pen: move pen, first: old }
+    front.slide.line(mut c.rise, 1.0, s.time.ns)
+    s.slips.card = .Some(move c)
+    s.keys = .Room
+    s.asks.due = true
+    s.show_caret()
+}
+
+fn State.board_link(mut s: State, session: str, url: str, link: str, from: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) needs { front.ink.Letters, front.look.Skin } {
+    let cut = link.find(" ") ?? link.len()
+    let thread = link[std.num.min(cut + 1, link.len())..].clone()
+    match link[..cut] {
+        "answer" => s.open_note(session, url, .Answer(thread))
+        "settle" => s.board_does(session, url, .Settle { thread, on: true })
+        "reopen" => s.board_does(session, url, .Settle { thread, on: false })
+        "talk" => s.open(thread)
+        "form" => s.chose_form(url, thread)
+        "write" => s.board_act(session, url, .Write)
+        "people" | "tags" | "place" => s.chose_page(session, url, link[..cut].clone(), from)
+        _ => {}
+    }
+}
+
+priv fn State.chose_page(mut s: State, session: str, url: str, what: str, from: ui.Rect) needs { front.ink.Letters, front.look.Skin } {
+    match what {
+        "people" => s.opened_box(.Crowd { session: session.clone(), url: url.clone(), kind: .People }, from)
+        "tags" => s.opened_box(.Crowd { session: session.clone(), url: url.clone(), kind: .Tags }, from)
+        _ => s.opened_scope(url, from)
+    }
+}
+
+fn State.remark_on(mut s: State, i: u64, line: u64) -> bool {
+    let .Patch(url) = s.sights[i].thing.clone() else { return false }
+    let .Some(p) = s.board_known(url) else { return false }
+    if !p.may.lines || !(p.state is .Open | .Draft) || line >= s.sights[i].paper.kins.len() { return false }
+    let kin = s.sights[i].paper.kins[line]
+    let (new, old): (u64, u64) = match kin.sort {
+        .Plus => (kin.new.to_u64(), 0)
+        .Minus => (0, kin.old.to_u64())
+        .Same => (kin.new.to_u64(), kin.old.to_u64())
+        _ => return false
+    }
+    let f = s.sights[i].heads[kin.of.to_u64()].clone()
+    let session = s.sights[i].session.clone()
+    s.focus_leaf(s.sights[i].leaf)
+    s.open_note(session, url, .Remark { path: f.path.clone(), was: f.was.clone(), line: new, old })
+    true
+}
+
+fn Sight.noted(x: Sight, o: t3.pull.Own) -> Option<u64> {
+    let of = x.heads.find_index({ f => f.path == o.path })?.to_u32()
+    x.paper.kins.find_index({ k => k.of == of && (if o.line > 0 { k.sort is .Plus | .Same && k.new.to_u64() == o.line } else { k.sort is .Minus && k.old.to_u64() == o.old }) })
+}
+
+fn State.talk_about(mut s: State, session: str, project: str, words: str) needs { front.ink.Letters, front.look.Skin } {
+    if session.is_empty() {
+        s.does_home(.New(project.clone()), ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+        let .Some(n) = s.room else { return }
+        let .Some(l) = front.room.find(n, s.focus) else { return }
+        let .Blank(k) = l.tab() else { return }
+        if s.chat(blank_id(k)) is .Some(i) { s.chats[i].pen.put(words) }
+    } else {
+        s.open(session)
+        if s.chat(session) is .Some(i) { s.chats[i].pen.put(if s.chats[i].pen.is_empty() { words.clone() } else { "\n$words" }) }
+    }
+    s.show_caret()
+    s.focus_box()
+}
+
+fn State.on_board(mut s: State, leaf: u64, session: str, move act: front.board.Act) needs { front.ink.Letters, front.look.Skin } {
+    if act is .Menu { url, from } { return s.opened_box(.Board { session: session.clone(), url: url.clone() }, from) }
+    let url = if s.foot(leaf) is .Some(k) { s.slips.feet[k].of.clone() } else if s.slips.card is .Some(c) { c.url.clone() } else { "" }
+    if url.is_empty() { return }
+    s.board_act(session, url, move act)
+}
+
+fn State.board_act(mut s: State, session: str, url: str, move act: front.board.Act) needs { front.ink.Letters, front.look.Skin } {
+    let text = if s.slips.card is .Some(c) && c.url == url { c.pen.text().trim() } else { "" }
+    let kind: front.slip.Kind = if s.slips.card is .Some(c) { c.kind.clone() } else { .Say }
+    match move act {
+        .Say => s.open_note(session, url, .Say)
+        .Review => s.open_note(session, url, .Review)
+        .Answer(thread) => s.open_note(session, url, .Answer(thread))
+        .Remark { path, was, line, old } => s.open_note(session, url, .Remark { path, was, line, old })
+        .Settle { thread, on } => s.board_does(session, url, .Settle { thread, on })
+        .Merge(way) => s.board_does(session, url, .Merge(way))
+        .Turn(to) => s.board_does(session, url, .Turn(to))
+        .Verdict(v) => { if !text.is_empty() || v is .Approve || !(s.board.own.get_cloned(url) ?? []).is_empty() { s.sends_review(session, url, v, text) } }
+        .Send(settle) => {
+            if text.is_empty() { return }
+            if kind is .Answer(thread) { s.board_does(session, url, .Answer { thread: thread.clone(), settle }, text) } else { s.board_does(session, url, .Say, text) }
+        }
+        .Keep => s.keep_remark(url, kind, text)
+        .Drop => s.keep_remark(url, kind, "")
+        .Fix => {
+            let .Some(p) = s.board_known(url) else { return }
+            let own = if session.is_empty() { s.session_for(s.board_project(session, url), url) } else { session.clone() }
+            s.talk_about(own, s.board_project(session, url), front.board.broken(p))
+        }
+        .Start => {
+            let .Some(p) = s.board_known(url) else { return }
+            let project = if s.issue_of(session, url) is .Some(r) { r.project.clone() } else { s.board_project(session, url) }
+            s.talk_about("", project, front.board.told(p, url))
+        }
+        .Move(to) => s.board_does(session, url, .Move(to))
+        .Write => s.open_note(session, url, if is_draft(url) { .Issue } else { .Rewrite })
+        .File => s.board_does(session, url, if kind is .Rewrite { .Rewrite } else { .File }, text)
+        .Menu { .. } => {}
+    }
+}
+
+priv fn State.keep_remark(mut s: State, url: str, kind: front.slip.Kind, text: str) {
+    let .Remark { path, was, line, old } = kind else { return }
+    let all = s.board.own.get_cloned(url) ?? []
+    all.retain { o => !(o.path == path && o.line == line && o.old == old) }
+    if !text.is_empty() { all.push(t3.pull.Own { path: path.clone(), was: was.clone(), line, old, text: text.clone() }) }
+    all.sort_by { a, b => if a.path == b.path { a.line.cmp(b.line) } else { a.path.cmp(b.path) } }
+    if all.is_empty() { let _ = s.board.own.remove(url) } else { s.board.own.insert(url.clone(), all) }
+    let _ = s.slips.drafts.remove(kind.draft(url))
+    s.saves_words = true
+    if std.mem.take(mut s.slips.card) is .Some(c) {
+        c.pen.set("")
+        s.slips.card = .Some(move c)
+        s.shut_card()
+    }
+    s.asks.due = true
+}
+
+fn State.see_remark(mut s: State, session: str, url: str, nth: str) {
+    let all = s.board.own.get_cloned(url) ?? return
+    let k = std.num.parse_u64(nth) ?? return
+    if k >= all.len() { return }
+    let o = all[k].clone()
+    s.open_note(session, url, .Remark { path: o.path.clone(), was: o.was.clone(), line: o.line, old: o.old })
+}
+
+fn State.board_busy(s: State, url: str) -> bool { !url.is_empty() && s.board.goes.contains(url) }
+
+fn State.settle_board(mut s: State) needs { front.ink.Letters } {
+    let now = s.time.ns
+    let old: Vec<str> = []
+    s.board.said.for_each { u, t => if t.fine && now > t.at + SAYS { old.push(u.clone()) } }
+    for u in old { let _ = s.board.said.remove(u) }
+    for k in 0..s.panes.len() {
+        let .View { session, thing } = s.panes[k].leaf.tab() else { continue }
+        let url = match thing {
+            .Pull(url) | .Patch(url) => url.clone()
+            _ => continue
+        }
+        if s.pulled(url) is .None { s.files.pulls.push(Pulled { url: url.clone(), session: session.clone() }) }
+        if s.pulled(url) is .Some(n) && s.files.pulls[n].at == 0 && s.status is .Live { s.ask_pull(n, false) }
+        let .Some(p) = s.board_known(url) else { continue }
+        let (leaf, w) = (s.panes[k].leaf.id, s.panes[k].at.w)
+        s.slips.feet.push(s.lay_board_foot(session, url, leaf, w, p))
+        if s.slip_typed(leaf) && !s.board_busy(url) { s.lay_words(p, url, w) }
+    }
+    if s.slips.card is .Some(c) && !c.leaves && !(c.kind is .Commit) && !s.slips.feet.any({ f => f.leaf == c.leaf && f.of == c.url }) { s.shut_card() }
+}
+
+priv fn way_out(key: str, words: str, act: front.board.Act, main: bool = false, hint: str = "") -> front.slip.Button { front.slip.Button { key: key.clone(), words: words.clone(), act: .Board(act.clone()), main, hint: hint.clone() } }
+
+fn State.board_next(s: State, p: t3.pull.Pull) -> Option<front.slip.Button> {
+    if p.issue is .Some(i) && i.draft { return .Some(way_out("write", "Write it", .Write, true)) }
+    if p.issue is .Some(_) { return .Some(way_out("start", "Start a session on it", .Start, true)) }
+    let (_, bad, runs) = p.tally()
+    match p.state {
+        .Merged => return .None
+        .Closed => return if p.may.turns.contains(.Reopen) { .Some(way_out("reopen", "Open it again", .Turn(.Reopen))) } else { .None }
+        .Draft => return if p.may.turns.contains(.Ready) { .Some(way_out("ready", "Ready for review", .Turn(.Ready), true)) } else { .None }
+        .Open => {}
+    }
+    if bad > 0 { return .Some(way_out("fix", if bad == 1 { "Hand the failed check to the session" } else { "Hand the failed checks to the session" }, .Fix, true)) }
+    let way = front.board.first_way(p, s.merge_wish())
+    if way is .Some(w) && front.board.ready(p) { return .Some(way_out("merge", front.board.merges(w, p.into), .Merge(w), true)) }
+    if runs > 0 && !p.clashes && !p.waits && p.may.turns.contains(.Waits) { return .Some(way_out("waits", "Merge once everything passes", .Turn(.Waits))) }
+    .None
+}
+
+fn State.lay_board_foot(s: State, session: str, url: str, leaf: u64, w: f32, p: t3.pull.Pull) -> front.slip.Foot needs { front.ink.Letters } {
+    let f = front.slip.Foot { leaf, session: session.clone(), w, of: url.clone() }
+    let goes = s.board.goes.get_cloned(url)
+    let own = (s.board.own.get_cloned(url) ?? []).len()
+    let all: Vec<front.slip.Button> = []
+    if goes is .None {
+        let reviews = p.issue is .None && !p.may.verdicts.is_empty() && p.state is .Open | .Draft
+        if reviews && own > 0 { all.push(way_out("review", "Review, ${front.git.many(own, "remark", "remarks")}", .Review, true)) } else {
+            if s.board_next(p) is .Some(b) { all.push(b) }
+            if reviews { all.push(way_out("review", "Review", .Review)) }
+        }
+        if if p.issue is .Some(i) { i.says } else { p.may.says } { all.push(way_out("say", if p.issue is .Some(i) && i.inside { "Add a note" } else { "Comment" }, .Say)) }
+    }
+    let x = w - 10.0
+    let least: f32 = if s.board.said.get_cloned(url) is .Some(told) { 122.0 + front.ink.Letters.width(front.git.brief(told.words), .Text, 13.0) } else { 100.0 }
+    let stop = REACH + 46.0 + front.ink.Letters.width(if p.issue is .Some(i) { i.mark.clone() } else { "#${p.number}" }, .Medium, 13.0)
+    for b in move all {
+        let one = b
+        one.waits = match one.key {
+            "say" => s.waits_unsent("$url say")
+            "review" => s.waits_unsent("$url review") || own > 0
+            "write" => s.waits_unsent(url)
+            _ => false
+        }
+        one.w = std.f32.ceil(front.ink.Letters.width(one.words, .Medium, 13.0)) + 26.0 + (if one.waits { PEN } else { 0.0 })
+        if x - one.w < (if one.waits { stop } else if one.main { stop + 14.0 } else { std.num.max(least, stop) }) {
+            f.waits = f.waits || one.waits
+            continue
+        }
+        x -= one.w
+        one.x = x
+        x -= 8.0
+        f.more.push(move one)
+    }
+    let room = x - 8.0
+    let (words, sign, tone) = if p.issue is .Some(i) { (i.now.clone(), front.sign.Sign.Ring, if p.state is .Closed { front.look.Tone.Key } else { front.look.Tone.Done }) } else { front.pull.state(p) }
+    f.sheet.sign(sign, REACH, 12.0, tone, 15.0)
+    let at = f.sheet.line(if p.issue is .Some(i) { i.mark.clone() } else { "#${p.number}" }, REACH + 21.0, 10.0, front.sheet.SMALL, .Medium, .Body) + 5.0
+    f.sheet.sign(.ChevronDown, at, 14.0, .Faint, 12.0)
+    f.name = at + 17.0
+    at += 26.0
+    if f.waits {
+        f.sheet.sign(.PenLine, at - 4.0, 13.0, .Quiet, 13.0)
+        at += 17.0
+    }
+    if goes is .Some(g) {
+        f.goes = true
+        f.sheet.still = f.sheet.words.len()
+        f.sheet.fade(g, at + 20.0, 10.0, front.sheet.SMALL, .Text, .Body, room - at - 20.0)
+        return f
+    }
+    if s.board.said.get_cloned(url) is .Some(told) {
+        f.full = told.words.clone()
+        f.sheet.sign(if told.fine { .Check } else { .X }, at, 13.0, if told.fine { .Done } else { .Fail }, 14.0)
+        f.sheet.fade(if told.fine { told.words.clone() } else { front.git.brief(told.words) }, at + 20.0, 10.0, front.sheet.SMALL, .Text, if told.fine { .Body } else { .Strong }, room - at - 20.0)
+        return f
+    }
+    if room - at > 60.0 { f.sheet.fade(if p.waits && p.state is .Open { "Merges once everything passes" } else { words }, at, 10.0, front.sheet.SMALL, .Text, .Quiet, room - at) }
+    f
+}
+
+priv fn State.lay_words(mut s: State, p: t3.pull.Pull, url: str, w: f32) needs { front.ink.Letters } {
+    let own = s.board.own.get_cloned(url) ?? []
+    let .Some(c) = std.mem.take(mut s.slips.card) else { return }
+    c.lay_pen(w)
+    c.rows = []
+    c.fork = .None
+    let empty = c.pen.text().trim().is_empty()
+    let ways: Vec<front.slip.Button> = []
+    match c.kind {
+        .Commit => {}
+        .Issue => ways.push(front.slip.Button { off: front.board.parted(c.pen.text()).0.is_empty() || !s.board.refs.contains(url), ..way_out("file", "File the issue", .File, true, "Ctrl+Enter") })
+        .Rewrite => ways.push(front.slip.Button { off: front.board.parted(c.pen.text()).0.is_empty(), ..way_out("save", "Save", .File, true, "Ctrl+Enter") })
+        .Say => ways.push(front.slip.Button { off: empty, ..way_out("send", if p.issue is .Some(i) && i.inside { "Add the note" } else { "Comment" }, .Send(false), true, "Ctrl+Enter") })
+        .Answer(_) => {
+            ways.push(front.slip.Button { off: empty, ..way_out("send", "Answer", .Send(false), !p.may.settles, "Ctrl+Enter") })
+            if p.may.settles { ways.push(front.slip.Button { off: empty, ..way_out("settle", "Answer and settle", .Send(true), true) }) }
+        }
+        .Remark { path, line, old, .. } => {
+            if own.any({ o => o.path == path && o.line == line && o.old == old }) { ways.push(way_out("drop", "Take the remark back", .Drop)) }
+            ways.push(front.slip.Button { off: empty, ..way_out("keep", "Keep it for the review", .Keep, true, "Ctrl+Enter") })
+        }
+        .Review => {
+            for i in 0..own.len() {
+                let row = front.sheet.Sheet {}
+                row.sign(.PenLine, 8.0, 6.0, .Quiet, 14.0)
+                let end = row.line(front.ink.clip(front.board.place(own[i]), .Code, 12.0, 220.0), 31.0, 4.0, front.sheet.TINY, .Code, .Quiet) + 10.0
+                row.fade(front.word.first_line(own[i].text), end, 3.0, front.sheet.SMALL, .Text, .Body, std.num.max(w - 2.0 * REACH - end - 10.0, 40.0))
+                c.rows.push(("$i", true, move row))
+            }
+            for v in p.may.verdicts { match v {
+                .Comment => ways.push(front.slip.Button { off: empty && own.is_empty(), ..way_out("only", "Only comment", .Verdict(.Comment), false, "Ctrl+Enter") })
+                .Changes => ways.push(front.slip.Button { off: empty && own.is_empty(), ..way_out("changes", "Ask for changes", .Verdict(.Changes)) })
+                .Approve => ways.push(way_out("approve", "Approve", .Verdict(.Approve), true))
+            } }
+            if ways.find_index({ b => b.key == "approve" }) is .Some(k) { if (try ways.remove(k)) is .Ok(b) { ways.push(b) } }
+        }
+    }
+    c.lay_ways(move ways, w)
+    s.slips.card = .Some(move c)
+}
+
+fn State.board_menu(s: State, session: str, url: str, from: ui.Rect) -> front.menu.Menu needs { front.ink.Letters } {
+    let items: Vec<front.menu.Item> = []
+    let head = front.sheet.Sheet { w: 290.0 }
+    let y: f32 = 0.0
+    let busy = s.board_busy(url)
+    let p = s.board_known(url) ?? t3.pull.Pull { title: "" }
+    if s.board.said.get_cloned(url) is .Some(told) { y += paragraph_in(mut head, told.words, 2.0, y, 290.0, if told.fine { .Body } else { .Strong }) }
+    head.h = y
+    if p.issue is .Some(i) && i.draft {
+        items.push(front.menu.Item { id: "write", text: "Write it", mark: .Sign(.PenLine) })
+        items.push(front.menu.Item { id: "place", text: "Where it goes", hint: if s.board.refs.get_view(url) is .Some(r) { r.scope.clone() } else { "" }, mark: .Sign(.Folder) })
+        items.push(front.menu.Item { id: "people", text: "Give it to someone", hint: front.board.listed(i.given[..]), mark: .Sign(.User) })
+        items.push(front.menu.Item { id: "tags", text: "Labels", hint: front.board.listed(i.labels[..]), mark: .Sign(.Tag) })
+        items.push(front.menu.Item { id: "gone", text: "Throw it away", mark: .Sign(.X), rule: true })
+        let m = front.menu.of("board", from, move items)
+        m.least = 300.0
+        return m
+    }
+    if p.issue is .Some(i) {
+        items.push(front.menu.Item { id: "start", text: "Start a session on it", mark: .Sign(.MessageSquarePlus) })
+        if i.says { items.push(front.menu.Item { id: "say", text: if i.inside { "Add a note" } else { "Comment" }, mark: .Sign(.MessageSquare), off: busy }) }
+        if i.edits { items.push(front.menu.Item { id: "write", text: "Edit its words", mark: .Sign(.PenLine), off: busy }) }
+        if i.gives { items.push(front.menu.Item { id: "people", text: "Give it to someone", hint: front.board.listed(i.given[..]), mark: .Sign(.User), rule: true }) }
+        if i.tags { items.push(front.menu.Item { id: "tags", text: "Labels", hint: front.board.listed(i.labels[..]), mark: .Sign(.Tag), rule: !i.gives }) }
+        items.push(front.menu.Item { id: "ties", text: "Link to sessions", hint: front.board.listed([h.1.clone() for h in s.homes_of(url)]), mark: .Sign(.Link), rule: !i.gives && !i.tags })
+        for k in 0..i.stages.len() { items.push(front.menu.Item { id: "move $k", text: "Set it to ${i.stages[k].name}", mark: .Sign(if i.stages[k].open { .Ring } else { .Check }), on: i.stages[k].name == i.now, off: busy || i.stages[k].name == i.now, rule: k == 0 }) }
+    } else {
+        let open = p.state is .Open | .Draft
+        if p.may.says { items.push(front.menu.Item { id: "say", text: "Comment", mark: .Sign(.MessageSquare), off: busy }) }
+        if open && !p.may.verdicts.is_empty() { items.push(front.menu.Item { id: "review", text: "Review", mark: .Sign(.PenLine), off: busy }) }
+        if p.may.answers && s.pulled(url) is .Some(k) && s.files.pulls[k].talk is .Some((all, _)) { for r in [r.clone() for r in all if !r.thread.is_empty() && !r.settled] { if items.len() < 7 { items.push(front.menu.Item { id: "answer ${r.thread}", text: "Answer ${if r.by.is_empty() { "the thread" } else { r.by.clone() }}", hint: if r.path.is_empty() { "" } else { "${t3.files.name(r.path)}:${r.line}" }, mark: .Sign(.Quote), off: busy }) } } }
+        if p.tally().1 > 0 { items.push(front.menu.Item { id: "fix", text: "Hand the failed checks to the session", mark: .Sign(.MessageSquarePlus) }) }
+        let rule = true
+        if open && p.may.asks {
+            items.push(front.menu.Item { id: "people", text: "Ask for a review", hint: front.board.listed(p.asked[..]), mark: .Sign(.User), rule })
+            rule = false
+        }
+        if p.may.tags {
+            items.push(front.menu.Item { id: "tags", text: "Labels", hint: front.board.listed(p.tags[..]), mark: .Sign(.Tag), rule })
+            rule = false
+        }
+        items.push(front.menu.Item { id: "ties", text: "Link to sessions", hint: front.board.listed([h.1.clone() for h in s.homes_of(url)]), mark: .Sign(.Link), rule })
+        if open && s.sessions.contains(session) { items.push(front.menu.Item { id: "watch", text: "Wake this session for its checks and comments", mark: .Sign(.Eye), on: s.watches(session, url) }) }
+        let first = true
+        if open { for w in p.may.ways {
+            let why = if p.state is .Draft { "A draft" } else if p.clashes { "Clashes" } else { "" }
+            items.push(front.menu.Item { id: "merge ${w.word()}", text: front.board.merges(w, p.into), hint: why, mark: .Sign(.GitMerge), off: busy || !why.is_empty(), rule: first })
+            first = false
+        } }
+        let rows: [(t3.pull.Turn, bool, str, front.sign.Sign); 8] = [
+            (.Waits, p.state is .Open && !p.waits, "Merge once everything passes", .Clock), (.WaitsNot, open && p.waits, "Don't merge by itself", .X), (.Update, open, "Bring its branch up to date", .RotateCw), (.Ready, p.state is .Draft, "Ready for review", .Check)
+            (.Draft, p.state is .Open, "Make it a draft again", .PenLine), (.Close, open, "Close without merging", .X), (.Reopen, p.state is .Closed, "Open it again", .GitPullRequest), (.Branch, !open, "Delete its branch ${p.from}", .GitBranch),
+        ]
+        first = true
+        for r in rows { if r.1 && p.may.turns.contains(r.0) {
+            items.push(front.menu.Item { id: "turn ${r.0.word()}", text: r.2.clone(), mark: .Sign(r.3), off: busy, rule: first })
+            first = false
+        } }
+    }
+    items.push(front.menu.Item { id: "out", text: "Open on ${front.pull.host(url)}", mark: .Sign(.ExternalLink), rule: !items.is_empty() })
+    items.push(front.menu.Item { id: "copy", text: "Copy its address", mark: .Sign(.Copy) })
+    let m = front.menu.of("board", from, move items)
+    if y > 0.0 { m.head = .Some(move head) }
+    m.least = 300.0
+    m.tallest = 520.0
+    m
+}
+
+fn State.chose_board(mut s: State, session: str, url: str, item: str, rest: str) needs { front.ink.Letters, front.look.Skin } {
+    match item {
+        "say" => s.board_act(session, url, .Say)
+        "review" => s.board_act(session, url, .Review)
+        "fix" => s.board_act(session, url, .Fix)
+        "answer" => s.board_act(session, url, .Answer(rest.clone()))
+        "start" => s.board_act(session, url, .Start)
+        "write" => s.board_act(session, url, .Write)
+        "place" => s.opened_scope(url, s.menu_from)
+        "gone" => s.drops_issue(url)
+        "merge" => { if s.board_known(url) is .Some(p) { for w in p.may.ways { if w.word() == rest { return s.board_does(session, url, .Merge(w)) } } } }
+        "turn" => { if s.board_known(url) is .Some(p) { for t in p.may.turns { if t.word() == rest { return s.board_does(session, url, .Turn(t)) } } } }
+        "move" => {
+            let k = std.num.parse_u64(rest) ?? return
+            if s.board_known(url) is .Some(p) && p.issue is .Some(i) && k < i.stages.len() { s.board_does(session, url, .Move(i.stages[k].name.clone())) }
+        }
+        "people" => s.opened_box(.Crowd { session: session.clone(), url: url.clone(), kind: .People }, s.menu_from)
+        "tags" => s.opened_box(.Crowd { session: session.clone(), url: url.clone(), kind: .Tags }, s.menu_from)
+        "ties" => s.opened_box(.Ties { session: session.clone(), url: url.clone() }, s.menu_from)
+        "watch" => s.turn_watch(session, url)
+        "out" => s.errands.push(.Browse(url.clone()))
+        "copy" => s.errands.push(.Copy(url.clone()))
+        _ => {}
+    }
+}
+
+fn State.open_board(mut s: State) -> bool needs { front.ink.Letters, front.look.Skin } {
+    let .Some(k) = s.foot(s.focus) else { return false }
+    if s.slips.feet[k].of.is_empty() { return false }
+    let .Some(p) = s.panes.find({ p => p.leaf.id == s.focus }) else { return false }
+    let from = ui.Rect { x: p.at.x + 8.0, y: p.at.y + p.at.h - 34.0, w: s.slips.feet[k].name, h: 26.0 }
+    s.opened_box(.Board { session: s.slips.feet[k].session.clone(), url: s.slips.feet[k].of.clone() }, from)
+    true
+}

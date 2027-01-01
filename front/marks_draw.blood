@@ -1,0 +1,167 @@
+namespace front
+
+const ROUND: f32 = 7.0
+const CHUNK: u64 = 250
+const LOOSE: f32 = 14.0
+const FAR_OUT: f32 = 4000.0
+const FAST: motion.Spring = motion.Spring { duration: 0.2, bounce: 0.0 }
+
+@derive(Copy)
+struct Paper { x: f32, y: f32, zoom: f32, thick: f32, light: f32 }
+
+priv fn Paper.pt(p: Paper, q: marks.Spot) -> ui.canvas.Pt { ui.canvas.Pt.new(p.x + q.x * p.zoom, p.y + q.y * p.zoom) }
+
+priv fn heavy(heft: [f32], i: u64, more: f32, by: f32) -> f32 { ((if i < heft.len() { heft[i] } else { marks.THICK }) + more) * by }
+
+priv fn trace(mut c: ui.canvas.Ctx, p: Paper, line: [marks.Spot], heft: [f32], more: f32, ink: ui.Color) {
+    let n = line.len()
+    if n == 0 { return }
+    let style = ui.canvas.StrokeStyle { width: heavy(heft, 0, more, p.thick), caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ink) }
+    if n == 1 {
+        let at = p.pt(line[0])
+        return c.line(at, ui.canvas.Pt.new(at.x + 0.1, at.y), style)
+    }
+    if n == 2 { return c.line(p.pt(line[0]), p.pt(line[1]), style) }
+    if n > 8 && marks.apart(line[0], line[n - 1]) * p.zoom < 0.6 {
+        let m = n - 1
+        for i in 0..m {
+            let (a, b, e) = (p.pt(line[(i + m - 1) % m]), p.pt(line[i]), p.pt(line[(i + 1) % m]))
+            c.quad_bezier(ui.canvas.Pt.mid(a, b), b, ui.canvas.Pt.mid(b, e), ui.canvas.StrokeStyle { width: heavy(heft, i, more, p.thick), caps: 0, ..style })
+        }
+        return
+    }
+    let from = p.pt(line[0])
+    for i in 1..n - 1 {
+        let to = if i == n - 2 { p.pt(line[n - 1]) } else { ui.canvas.Pt.mid(p.pt(line[i]), p.pt(line[i + 1])) }
+        c.quad_bezier(from, p.pt(line[i]), to, ui.canvas.StrokeStyle { width: heavy(heft, i, more, p.thick), caps: if i == 1 || i == n - 2 { ui.CAP_ROUND } else { 0 }, ..style })
+        from = to
+    }
+}
+
+priv fn draw_stroke(p: Paper, m: marks.Mark, look: front.easel.Look, w: f32, h: f32, light: f32, mut v: ui.View<Msg>) {
+    let extra = marks.extras(m.shape, look.line, look.part, 1.0 / p.zoom * p.thick)
+    v.canvas_static("line", ui.Size { w, h }) { mut c =>
+        for step in [(marks.RIM, ui.Color.from_rgb(0x000000, marks.SHADE * light)), (0.0, ui.Color.from_rgb(m.color(), light))] {
+            for e in extra { trace(mut c, p, if step.0 > 0.0 { marks.rim_of(m.shape, e) } else { e.clone() }, [], step.0, step.1) }
+            trace(mut c, p, look.line, look.thick, step.0, step.1)
+        }
+    }
+}
+
+priv fn draw_wet(p: Paper, line: [marks.Spot], heft: [f32], w: f32, h: f32, mut v: ui.View<Msg>) {
+    let own = front.easel.calm(line)
+    let n = own.len()
+    for step in [(marks.RIM, ui.Color.from_rgb(0x000000, marks.SHADE)), (0.0, ui.Color.from_rgb(marks.INK, 1.0))] {
+        let at: u64 = 0
+        loop {
+            let end = std.num.min(at + CHUNK, n)
+            v.canvas_static("live${at / CHUNK}-${step.0.to_u64()}", ui.Size { w, h }) { mut c => trace(mut c, p, own[at..end], heft[at..end], step.0, step.1) }
+            if end >= n { break }
+            at = end - 2
+        }
+    }
+}
+
+priv fn draw_badge(m: marks.Mark, t: front.easel.Tag, at: ui.canvas.Pt, grown: f32, light: f32, over: bool, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let big = v.spring("grows", if over { 1.5 } else { 0.0 }, NIMBLE)
+    let r = (marks.BADGE + big) * grown
+    let half = std.num.max(r, (t.wide * 0.5 + 4.5) * grown)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: at.x - half - 1.25, y: at.y - r - 1.25, w: (half + 1.25) * 2.0, h: (r + 1.25) * 2.0 }, fill: ui.Color.from_rgb(0x000000, marks.SHADE * light), radius: r + 1.25 })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: at.x - half, y: at.y - r, w: half * 2.0, h: r * 2.0 }, fill: ui.Color.from_rgb(m.color(), light), radius: r })
+    paint_word(mut v, t.number, front.sheet.Word { at: 0, end: 0, x: at.x - t.wide * 0.5, base: at.y + 4.3, w: t.wide, size: 12.0, face: .Bold, tone: .Night }, 0.0, 0.0, front.look.ink(.Night).with_alpha(light * std.num.max(grown * 2.0 - 1.0, 0.0)))
+}
+
+priv fn draw_label(s: State, m: marks.Mark, t: front.easel.Tag, at: ui.canvas.Pt, by: ui.canvas.Pt, picked: bool, rests: bool, light: f32, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let (to, h) = t.size()
+    let w = glide(mut v, "wide", to, NIMBLE)
+    let (dx, dy) = if rests { (v.spring("off-x", at.x - by.x, NIMBLE), v.spring("off-y", at.y - by.y, NIMBLE)) } else { (at.x - by.x, at.y - by.y) }
+    let plate = v.style(ui.Style { radius: ROUND, bg: .Some(ui.Color.from_rgb(m.color(), 1.0)), shadow_blur: 14.0, shadow_dy: 3.0, shadow_alpha: 0.35, opacity: light, blocks_input: false, fade_enter: true, transition: .Curve(FAST) })
+    v.col("at", away(std.f32.round(by.x + dx), std.f32.round(by.y + dy), w, h)) { mut v => v.stack("plate", ui.Box { w: .Fixed(w), h: .Fixed(h), style: plate }) { mut v =>
+        paint(mut v, t.words, front.easel.INSET, 2.0)
+        if !picked { return }
+        if s.caret_on { paint_slab(mut v, front.sheet.Slab { x: s.inks.pen.caret, y: s.inks.pen.row.to_f32() * front.pen.SIZE.pitch + 2.0, w: 1.5, h: 16.0, fill: .Night }, front.easel.INSET, 2.0) }
+        if !s.shuts_mark() { return }
+        let shut = front.sheet.Sheet {}
+        shut.sign(.X, w - 18.0, h * 0.5 - 6.0, .Night, 12.0)
+        paint(mut v, shut, 0.0, 0.0, 0.75)
+    } }
+}
+
+fn draw_marks(s: State, key: str, session: str, thing: t3.show.Thing, r: ui.Rect, seen: ui.Rect, light: f32, near: f32, place: front.easel.Place, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let .Some(i) = s.sheet_at(session, thing) else { return }
+    let one = s.inks.sheets[i]
+    if light <= 0.0 { return }
+    let mine = place != .Nowhere && s.draws(place) && s.inks.pen.sheet == one.id
+    if one.all.is_empty() && one.gone.is_empty() && one.waits.is_empty() && !mine { return }
+    let now = s.time.ns
+    let long = if one.w > 0.0 { one.w } else { std.num.max((s.eye_at(place) ?? front.show.Eye { nw: r.w }).nw * s.scale, 1.0) }
+    let loose = LOOSE * near
+    let (w, h) = (seen.w + loose * 2.0, seen.h + loose * 2.0)
+    let p = Paper { x: r.x - seen.x + loose, y: r.y - seen.y + loose, zoom: r.w / long, thick: 0.5 + 0.5 * near, light }
+    let unit = 1.0 / p.zoom
+    let words = std.num.max(near * 2.0 - 1.0, 0.0)
+    let dusk = one.dusk(now) * light * near
+    if dusk > 0.0 && one.lit is .Some(l) {
+        let hole = if one.find(l.2) is .Some(n) && !(one.all[n].shape is .Arrow | .Line) { marks.around(one.look(one.all[n], now).line) } else { l.0.grown(5.0 * unit) }
+        v.col("$key-dusk", away(seen.x, seen.y, seen.w, seen.h)) { mut v => v.stack("shade", ui.Box { w: .Fixed(seen.w), h: .Fixed(seen.h), style: v.style(ui.Style { clip_children: true, blocks_input: false }) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: r.x - seen.x + hole.x0 * p.zoom - FAR_OUT, y: r.y - seen.y + hole.y0 * p.zoom - FAR_OUT, w: hole.w() * p.zoom + 2.0 * FAR_OUT, h: hole.h() * p.zoom + 2.0 * FAR_OUT }, fill: ui.Color.clear(), radius: FAR_OUT + 8.0, border_w: FAR_OUT, border_color: ui.Color.from_rgb(0x000000, 0.3 * dusk) })
+        } }
+    }
+    v.col(key, away(seen.x - loose, seen.y - loose, w, h)) { mut v => v.stack("ink", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true, blocks_input: false }) }) { mut v =>
+        for g in one.gone {
+            let k = 1.0 - std.num.min(now.saturating_sub(g.1).to_f32() / 1.0e6 / front.easel.LEAVES, 1.0)
+            v.stack_at("gone", g.0.id, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => draw_stroke(p, g.0, front.easel.Look { line: g.0.line(), part: if g.0.free { 0.0 } else { 1.0 } }, w, h, light * k, mut v) }
+        }
+        let looks = [one.look(m, now) for m in one.all]
+        for n in 0..one.all.len() { v.stack_at("mark", one.all[n].id, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => draw_stroke(p, one.all[n], looks[n], w, h, light * looks[n].light, mut v) } }
+        for x in one.waits { v.stack_at("wait", x.nth, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => draw_wet(p, x.line, x.thick, w, h, mut v) } }
+        if mine && s.inks.pen.stroke is .Some(line) { v.stack("now", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => draw_wet(p, line.line, line.thick, w, h, mut v) } }
+        for n in 0..one.all.len() {
+            let m = one.all[n]
+            let .Some(t) = one.tags.find_index({ t => t.id == m.id }) else { continue }
+            let picked = mine && s.inks.pen.pick == .Some(m.id)
+            let busy = mine && s.inks.pen.stroke is .Some(_)
+            let size = one.tags[t].size()
+            let comes = if m.words.is_empty() { std.num.min(std.num.max(looks[n].part * 6.0 - 5.0, 0.0), 1.0) } else { 1.0 }
+            if !(m.words.is_empty() && !picked) && words > 0.0 {
+                let seat = front.easel.seat(m, size, (one.w, one.h), unit)
+                v.stack_at("label", m.id, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => draw_label(s, m, one.tags[t], p.pt(seat), p.pt(m.badge(unit)), picked, near >= 1.0, light * words * comes * (if busy { 0.5 } else { 1.0 }), mut v) }
+            }
+            let line = looks[n].line
+            let at = p.pt(marks.badge(m.shape, looks[n].part < 0.5, line, unit))
+            let own = p.pt(line[0])
+            let to = p.pt(marks.badge(m.shape, false, line, unit))
+            let k = std.num.min(std.num.max(looks[n].part, 0.0), 1.0)
+            let spot = if m.shape is .Arrow || k >= 1.0 { at } else { ui.canvas.Pt.new(own.x + (to.x - own.x) * k, own.y + (to.y - own.y) * k) }
+            if words > 0.0 { v.stack_at("badge", m.id, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => draw_badge(m, one.tags[t], spot, words, light * words, mine && s.inks.pen.over == .Some(m.id), mut v) } }
+            if picked && s.inks.pen.over == .Some(m.id) && m.tip() is .Some(tip) {
+                let q = p.pt(tip)
+                v.stack_at("tip", m.id, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: q.x - 5.0, y: q.y - 5.0, w: 10.0, h: 10.0 }, fill: ui.Color.from_rgb(0xffffff, light), radius: 5.0, border_w: 2.0, border_color: ui.Color.from_rgb(m.color(), light) }) } }
+            }
+        }
+        if mine && s.inks.pen.stroke is .None && s.inks.pen.grip is .None && s.inks.pen.over is .None && s.inks.pen.nib is .Some(q) && !s.pen_rests() {
+            let (x, y) = (q.0 - seen.x + loose, q.1 - seen.y + loose)
+            v.stack("nib", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - 3.0, y: y - 3.0, w: 6.0, h: 6.0 }, fill: ui.Color.from_rgb(marks.INK, 1.0), radius: 3.0, border_w: 1.0, border_color: ui.Color.from_rgb(0x000000, marks.SHADE) }) } }
+        }
+    } }
+}
+
+fn draw_chip_marks(s: State, chat: str, k: front.box.Chip, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let f = front.show.Frame { x: 0.0, y: 0.0, w: k.w, h: k.h, thing: k.thing() }
+    let size = s.shelf.size(chat, f.thing)
+    let .Some(r) = f.picture(size, s.scale) else { return }
+    draw_marks(s, "marks", chat, f.thing, r, ui.Rect { x: 0.0, y: 0.0, w: k.w, h: k.h }, 1.0, 0.0, .Nowhere, mut v)
+    if k.sheet.words.is_empty() { return }
+    let w = k.sheet.w + 9.0
+    v.stack("count", ui.Box { w: .Fixed(k.w), h: .Fixed(k.h) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 2.0, y: k.h - 18.0, w: w + 2.0, h: 16.0 }, fill: ui.Color.from_rgb(0x000000, marks.SHADE), radius: 8.0 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 3.0, y: k.h - 17.0, w, h: 14.0 }, fill: ui.Color.from_rgb(marks.INK, 1.0), radius: 7.0 })
+        paint(mut v, k.sheet, 7.5, k.h - 17.0)
+    }
+}
+
+fn State.pen_rests(s: State) -> bool {
+    let .Some(q) = s.inks.pen.nib else { return true }
+    let .Some(e) = s.eye_at(s.inks.pen.place) else { return true }
+    !e.on(q.0, q.1, s.time.ns)
+}

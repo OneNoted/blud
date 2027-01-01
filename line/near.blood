@@ -1,0 +1,285 @@
+namespace line.near
+
+const MOST: u64 = 2_048
+const FORGES: [str; 9] = ["github.com", "gist.github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "git.sr.ht", "ssh.dev.azure.com", "aur.archlinux.org"]
+
+@derive(Eq, Show)
+pub struct Near {
+    pub host: str
+    pub port: u16 = 0
+    pub names: Vec<str> = []
+    pub dns: str = ""
+    pub used: bool = false
+    pub config: bool = false
+}
+
+pub struct Sources { pub config: str = "", pub known: str = "", pub tailnet: str = "", pub here: str = "" }
+
+priv struct Row { near: Near, port: u16 = 22 }
+
+pub fn plain(name: str) -> bool {
+    if name.is_empty() || name.len() > 253 || name.starts_with("-") || name.ends_with(".") { return false }
+    if name.contains(":") { return (try std.sys.IpAddr.parse(name)) is .Ok(.V6(_)) }
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+        }
+    }
+    true
+}
+
+pub fn own(name: str) -> bool { line.route.Address { host: name.clone(), port: 22, tls: false }.loopback() || name is "::1" | "::" | "0.0.0.0" || name.ends_with(".localhost") }
+
+priv fn port_of(value: str) -> Option<u16> {
+    let n: Option<u64> = try std.num.parse_u64(value)
+    if n is .Some(p) && p > 0 && p <= 65_535 { .Some(p.to_u16()) } else { .None }
+}
+
+pub fn target(value: str) -> Option<Near> {
+    let name = std.text.ascii_lower_str(value)
+    let port: u16 = 0
+    if name.starts_with("[") {
+        let i = name.find("]:") ?? return .None
+        port = port_of(name[i + 2..].clone())?
+        name = name[1..i].clone()
+    }
+    if plain(name) && !own(name) { .Some(Near { host: name.clone(), port, names: [name] }) } else { .None }
+}
+
+pub fn Near.name(n: Near) -> str { if n.port == 0 { n.host.clone() } else { "[${n.host}]:${n.port}" } }
+
+priv fn words(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let quote: u8 = 0
+    let word = ""
+    if line.len() > 4_096 || line.contains("\\") { return [] }
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '#' && quote == 0 && word.is_empty() { break }
+        if b == '"' || b == 39 {
+            if quote == b { quote = 0 } else if quote == 0 { quote = b } else { return [] }
+        } else if quote == 0 && (b == ' ' || b == '\t' || b == '=' && (parts.is_empty() || parts.len() == 1 && word.is_empty())) {
+            if !word.is_empty() { parts.push(std.mem.take(mut word)) }
+        } else if b < '!' || b > '~' { return [] } else { word.push(line[i..i + 1]) }
+    }
+    if quote != 0 { return [] }
+    if !word.is_empty() { parts.push(move word) }
+    parts
+}
+
+pub fn includes(config: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in config.lines() {
+        let args = words(l.trim())
+        if args.len() < 2 || std.text.ascii_lower_str(args[0]) != "include" { continue }
+        for one in args[1..] {
+            let name = if one.starts_with("~/.ssh/") { one[7..].clone() } else { one.clone() }
+            if name.starts_with("config.d/") && !name[9..].contains("/") && !out.contains(name) { out.push(name) }
+        }
+    }
+    out
+}
+
+priv fn aliases(config: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let from: u64 = 0
+    for l in config.lines() {
+        let args = words(l.trim())
+        if args.is_empty() { continue }
+        match std.text.ascii_lower_str(args[0]) {
+            "host" => {
+                from = out.len()
+                for one in args[1..] { if out.len() < MOST && plain(one) { out.push(Row { near: Near { host: one.clone(), names: [std.text.ascii_lower_str(one)], config: true } }) } }
+            }
+            "match" => from = out.len()
+            "hostname" if args.len() == 2 => for i in from..out.len() {
+                let name = std.text.ascii_lower_str(args[1].replace("%h", out[i].near.host))
+                if plain(name) && out[i].near.names.len() == 1 { out[i].near.names.push(name) }
+            }
+            "port" if args.len() == 2 => for i in from..out.len() { out[i].port = port_of(args[1]) ?? 22 }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn add(mut rows: Vec<Row>, move r: Row) {
+    if r.near.names.is_empty() || r.near.names.any({ n => own(n) }) { return }
+    for x in mut rows {
+        if x.port != r.port && (r.near.used || r.near.config) || !r.near.names.any({ n => x.near.names.contains(n) }) { continue }
+        x.near.used = x.near.used || r.near.used
+        for n in r.near.names { if !x.near.names.contains(n) && x.near.names.len() < 32 { x.near.names.push(n.clone()) } }
+        if !r.near.dns.is_empty() { x.near.dns = r.near.dns.clone() }
+        return
+    }
+    if rows.len() < MOST { rows.push(move r) }
+}
+
+priv fn known(mut rows: Vec<Row>, text: str) {
+    for l in text.lines() {
+        let fields = l.trim().replace("\t", " ").split(" ")
+        let at: u64 = if fields[0] == "@cert-authority" { 1 } else { 0 }
+        if fields.len() <= at + 1 { continue }
+        for one in fields[at].split(",") { if target(one) is .Some(n) { add(mut rows, Row { near: Near { used: true, ..n.clone() }, port: if n.port == 0 { 22 } else { n.port } }) } }
+    }
+}
+
+priv fn peer(c: std.json.Cursor) -> Option<Near> fails { std.json.Bad } {
+    let dns = std.text.ascii_lower_str(c.str_or("DNSName", "")?)
+    if dns.ends_with(".") { dns = dns[..dns.len() - 1].clone() }
+    if !plain(dns) || !dns.ends_with(".ts.net") { dns = "" }
+    let short = if dns.is_empty() { std.text.ascii_lower_str(c.str_or("HostName", "")?) } else { dns.split(".")[0].clone() }
+    if !plain(short) || own(short) { return .None }
+    let out = Near { host: short.clone(), names: [short], dns: dns.clone() }
+    if !dns.is_empty() { out.names.push(dns) }
+    if c.opt_field("TailscaleIPs")? is .Some(some) && some.kind()? is .Array {
+        let ips = some
+        while ips.next_elem()? is .Some(ip) {
+            let value = ip.as_str()?
+            if (try std.sys.IpAddr.parse(value)) is .Ok(_) && out.names.len() < 6 { out.names.push(value) }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn mesh(mut rows: Vec<Row>, mut skip: Vec<str>, text: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    if root.opt_field("Self")? is .Some(me) && peer(me)? is .Some(n) { skip.append_cloned(n.names) }
+    let all = root.field("Peer")?
+    while all.next_field()? is .Some(one) {
+        let .Some(n) = peer(one.value)? else { continue }
+        let system = std.text.ascii_lower_str(one.value.str_or("OS", "")?)
+        if system is "ios" | "android" | "ipados" { skip.append_cloned(n.names) } else if system is "linux" | "macos" | "darwin" && one.value.bool_or("Online", false)? { add(mut rows, Row { near: n }) }
+    }
+}
+
+pub fn gather(from: Sources) -> (Vec<Near>, bool) {
+    let rows: Vec<Row> = []
+    let here = std.text.ascii_lower_str(from.here)
+    let skip: Vec<str> = [here.clone(), here.split(".")[0].clone()]
+    for r in move aliases(from.config) { add(mut rows, move r) }
+    known(mut rows, from.known)
+    let fine = true
+    if !from.tailnet.is_empty() {
+        fine = (try mesh(mut rows, mut skip, from.tailnet)) is .Ok(_)
+        let again: Vec<Row> = []
+        for r in move rows { add(mut again, move r) }
+        rows = move again
+    }
+    let out = [r.near.clone() for r in rows if !r.near.names.any({ n => skip.contains(n) || FORGES.any({ f => f == n }) })]
+    let bare = [n.host.clone() for n in out if (try std.sys.IpAddr.parse(n.host)) is .Ok(_)]
+    out.sort_by { a, b => if bare.contains(a.host) != bare.contains(b.host) { bare.contains(a.host).cmp(bare.contains(b.host)) } else if a.used != b.used { b.used.cmp(a.used) } else if a.config != b.config { b.config.cmp(a.config) } else { a.names[0].cmp(b.names[0]) } }
+    (out, fine)
+}
+
+const PAIR: str = r#"sh -c '
+base=${T3CODE_HOME:-"$HOME/.t3"}
+PATH="$PATH:$base/bin:$HOME/.t3/bin:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:$HOME/.volta/bin:$HOME/.local/share/mise/shims:$HOME/.asdf/shims"
+for bin in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin; do
+  if [ -d "$bin" ]; then PATH="$PATH:$bin"; fi
+done
+export PATH
+cli=$(command -v t3) || {
+  for exe in "$base"/runtime/versions/*/t3; do
+    if [ -x "$exe" ] && [ -f "$(dirname "$exe")/.install-complete" ]; then cli=$exe; fi
+  done
+}
+[ -n "$cli" ] || exit 81
+dir="$base/userdata"
+[ -f "$dir/server-runtime.json" ] || dir="$base/dev"
+[ -f "$dir/server-runtime.json" ] || exit 82
+[ -f "$dir/environment-id" ] || exit 83
+printf "blud-id "
+head -c 129 "$dir/environment-id" || exit 83
+printf "\nblud-runtime "
+head -c 16385 "$dir/server-runtime.json" || exit 83
+printf "\n"
+exec "$cli" pair --ttl 2m --label blud
+'"#
+
+priv fn numeric(a: line.route.Address) -> bool {
+    let host = a.host.replace("[", "").replace("]", "")
+    (try std.sys.IpAddr.parse(host)) is .Ok(_) && host != "0.0.0.0" && host != "::"
+}
+
+pub fn carries(a: line.route.Address) -> bool { !a.tls && a.port != 0 && (a.loopback() || numeric(a)) }
+
+pub fn args(to: Near, through: Option<line.route.Address>) -> Vec<str> {
+    if !plain(to.host) || own(std.text.ascii_lower_str(to.host)) { return [] }
+    let out: Vec<str> = [
+        "-T", "-oBatchMode=yes", "-oConnectTimeout=5", "-oConnectionAttempts=1", "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no", "-oVerifyHostKeyDNS=no", "-oCheckHostIP=no", "-oRemoteCommand=none"
+        "-oSessionType=default", "-oControlPath=none", "-oControlMaster=no", "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oForwardX11=no", "-oPermitLocalCommand=no", "-oForkAfterAuthentication=no"
+        "-oServerAliveInterval=15", "-oServerAliveCountMax=2"
+    ]
+    if to.port != 0 { out.append_cloned(["-p", "${to.port}"]) }
+    if through is .Some(a) {
+        if !carries(a) { return [] }
+        out.append_cloned(["-oStdinNull=no", "-W", "${a.host}:${a.port}"])
+    } else { out.push("-n") }
+    out.append_cloned(["--", to.host.clone()])
+    if through is .None { out.push(PAIR.clone()) }
+    out
+}
+
+const TROUBLES: [(str, str); 19] = [
+    ("bad owner or permissions", "SSH on this computer does not accept its own settings. Try ssh in a terminal"), ("bad configuration option", "SSH on this computer does not accept its own settings. Try ssh in a terminal"),
+    ("no running t3 code", "T3 Code is not running there"), ("orchestration protocol", "T3 Code there is too old"), ("unknown command", "T3 Code there is too old"), ("unknown option", "T3 Code there is too old")
+    ("host identification has changed", "Its SSH key changed. Make sure it is the right computer before you go on"), ("host key verification", "Its SSH key is not known yet. Connect once in a terminal and compare the key")
+    ("no host key", "Its SSH key is not known yet. Connect once in a terminal and compare the key"), ("signing failed", "Unlock your SSH key first"), ("agent refused", "Unlock your SSH key first")
+    ("user presence", "Touch your security key, then try again"), ("keyboard-interactive", "SSH there asks for a password. Set up a key, or paste a pairing link"), ("password", "SSH there asks for a password. Set up a key, or paste a pairing link")
+    ("permission denied", "SSH there did not let you in. Look at the user in your SSH settings"), ("timed out", "No answer in time"), ("resolve hostname", "Nothing is found under that name"), ("name or service", "Nothing is found under that name")
+    ("policy", "Pairing is not allowed there")
+]
+
+pub fn explain(code: i64, said: str) -> str {
+    if code == 81 { return "The command t3 is not installed there" }
+    if code == 82 { return "T3 Code is not running there" }
+    if code == 83 { return "T3 Code there is too old" }
+    let low = std.text.ascii_lower_str(said)
+    for t in TROUBLES { if low.contains(t.0) { return t.1.clone() } }
+    if code == 255 { "SSH does not answer there" } else { ODD.clone() }
+}
+
+const ODD: str = "It answered in a way blud does not know. Run t3 pair there and paste the link"
+
+priv fn relay(c: std.json.Cursor) -> Option<line.route.Address> {
+    let found: Option<line.route.Address> = try {
+        let .Some(t) = c.opt_field("connectTunnel")? else { return .None }
+        if !(t.kind()? is .Object) || t.bool_or("unreachable", false)? { return .None }
+        let name = std.text.ascii_lower_str(t.str_or("hostname", "")?)
+        if !plain(name) || !name.starts_with("prod-") || !name.ends_with(".t3coderelay.com") || name.split(".").len() != 3 { return .None }
+        line.route.Address { host: name, port: 443, tls: true }
+    }
+    found
+}
+
+pub fn answer(to: Near, text: str) -> (line.pairing.Invite, str) fails { line.pairing.Odd } {
+    let odd = line.pairing.Odd { why: ODD }
+    let (id, runtime, token, direct) = ("", "", "", "")
+    for l in text.lines() {
+        if l.starts_with("blud-id ") { id = l[8..].trim() } else if l.starts_with("blud-runtime ") { runtime = l[13..].trim() } else if l.starts_with("Token: ") { token = l[7..].trim() } else if l.starts_with("Pairing URL: ") {
+            direct = l[13..l.find_from("/pair#", 13) ?? 13].clone()
+        }
+    }
+    if id.is_empty() || id.len() > 128 || token.is_empty() || token.len() > 256 { fail odd.clone() }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { fail odd.clone() }
+    }
+    let c = std.json.Cursor.new(runtime)
+    let origin = c.str_or("origin", "") ?? fail odd.clone()
+    let a = line.route.Address.read(origin) ?? fail odd.clone()
+    let host = a.host.replace("[", "").replace("]", "")
+    if a.tls || !(a.loopback() || numeric(a) && to.names.contains(host)) { fail line.pairing.Odd { why: "T3 Code there listens at another address. Paste its pairing link" } }
+    let out = line.pairing.Invite { environment: id, name: to.host.clone(), addresses: [a.clone()], code: token, transient: true }
+    if relay(c) is .Some(r) { out.addresses.push(r) }
+    if !to.dns.is_empty() {
+        out.addresses.push(line.route.Address { host: to.dns.clone(), port: 443, tls: true })
+        let bound = c.str_or("host", "") ?? ""
+        if bound is "0.0.0.0" | "::" || a.reach() is .Mesh { out.addresses.push(line.route.Address { host: to.dns.clone(), port: a.port, tls: false }) }
+    }
+    if (try line.route.Address.read(direct)) is .Ok(url) && url.tls && !url.loopback() && url.for_pairing() && to.names.contains(url.host) && !out.addresses.contains(url) { out.addresses.push(url) }
+    (out, a.origin())
+}

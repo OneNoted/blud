@@ -1,0 +1,611 @@
+namespace front
+
+const LINES: f32 = 46.0
+
+@derive(Copy)
+struct Spotted {
+    x: f32
+    y: f32
+    w: f32
+    pitch: f32
+    inner: f32
+}
+
+fn State.eye_key(s: State, seat: front.modes.Seat) -> str {
+    match seat {
+        .Talk(i) => s.chats[i].id.clone()
+        .Paper(i) => "${s.sights[i].key} ${if s.sights[i].paper.prose() { "read" } else { "lines" }}"
+        _ => ""
+    }
+}
+
+fn State.coded(s: State, seat: front.modes.Seat) -> Option<u64> { if seat is .Paper(i) && !s.sights[i].paper.prose() { .Some(i) } else { .None } }
+
+priv fn add_sheet(mut f: front.modes.Flat, sheet: front.sheet.Sheet, row: u64, bare: bool = false) {
+    let first = f.segs.len()
+    let started = false
+    let (end, base): (u64, f32) = (0, 0.0)
+    for k in 0..sheet.words.len() {
+        let w = sheet.words[k]
+        if w.face is .Sign | .Icon || w.end <= w.at || bare && w.tone is .Faint && w.size <= front.sheet.TINY.pt { continue }
+        if started {
+            let between: view str = if w.at >= end { sheet.text[end..w.at] } else { "\n" }
+            let turns = (w.base - base).abs() > 8.0
+            if between.contains("\n") { f.text.push(if turns || w.at < end { "\n" } else { "  " }) } else if !between.is_empty() { f.text.push(between) } else if turns && !f.text.ends_with(" ") { f.text.push(" ") }
+        }
+        started = true
+        let from = f.text.len()
+        f.text.push(sheet.text[w.at..w.end])
+        f.segs.push(front.modes.Seg { from, to: f.text.len(), row, word: k, at: w.at, base: w.base })
+        end = w.end
+        base = w.base
+    }
+    if started {
+        f.text.push("\n")
+        f.spans.insert(row, (first, f.segs.len()))
+    }
+}
+
+fn State.flatten(mut s: State, seat: front.modes.Seat) {
+    let key = s.eye_key(seat)
+    let stamp: u64 = 7
+    match seat {
+        .Talk(i) => stamp = s.chats[i].flow.read_stamp
+        .Paper(i) => stamp = std.hash.fnv1a(s.sights[i].paper.sheet.text) ^ s.sights[i].paper.sheet.words.len()
+        _ => return
+    }
+    if s.vim.flat.key == key && s.vim.flat.stamp == stamp { return }
+    let f = front.modes.Flat { key, stamp }
+    match seat {
+        .Talk(i) => { for r in s.chats[i].flow.rows { if !r.leaves() && r.card is .None { add_sheet(mut f, r.sheet, r.key, !r.presses()) } } }
+        .Paper(i) => { if s.sights[i].paper.prose() { add_sheet(mut f, s.sights[i].paper.sheet, 0) } }
+        _ => {}
+    }
+    if f.text.ends_with("\n") { f.text = f.text[..f.text.len() - 1].clone() }
+    s.vim.flat = move f
+    if s.vim.lights {
+        let needle = s.vim.needle.clone()
+        s.refresh_hits(seat, needle)
+    }
+}
+
+fn ended(body: str) -> view str from { body } { if body.ends_with("\n") { body[..body.len() - 1] } else { body } }
+
+fn State.read_text(s: State, seat: front.modes.Seat) -> view str from { s } { if s.coded(seat) is .Some(i) { ended(s.sights[i].paper.code.body) } else { s.vim.flat.text } }
+
+fn State.offset(s: State, seat: front.modes.Seat, row: u64, at: u64) -> Option<u64> {
+    if s.coded(seat) is .Some(i) {
+        if row >= s.sights[i].paper.code.count() { return .None }
+        let (a, b) = s.sights[i].paper.code.line(row)
+        return .Some(s.sights[i].paper.code.body.floor_char_boundary(a + std.num.min(at, b - a)))
+    }
+    let best: Option<u64> = .None
+    let (a, b) = s.vim.flat.spans.get_cloned(row)?
+    for k in a..b {
+        let g = s.vim.flat.segs[k]
+        if at >= g.at || best is .None { best = .Some(s.vim.flat.text.floor_char_boundary(g.from + std.num.min(at.saturating_sub(g.at), g.to - g.from))) }
+        if at < g.at + g.to - g.from { break }
+    }
+    best
+}
+
+fn State.spot_of(s: State, seat: front.modes.Seat, off: u64) -> (u64, u64) {
+    if s.coded(seat) is .Some(i) {
+        let (lo, hi): (u64, u64) = (0, std.num.max(s.sights[i].paper.code.count(), 1))
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if s.sights[i].paper.code.starts[mid].to_u64() <= off { lo = mid } else { hi = mid }
+        }
+        return (lo, if s.sights[i].paper.code.count() == 0 { 0 } else { off - std.num.min(off, s.sights[i].paper.code.line(lo).0) })
+    }
+    if s.seg_at(off) is .Some(k) {
+        let g = s.vim.flat.segs[k]
+        return (g.row, g.at + std.num.min(off.saturating_sub(g.from), g.to - g.from))
+    }
+    (0, 0)
+}
+
+fn State.seg_at(s: State, off: u64) -> Option<u64> {
+    let n = s.vim.flat.segs.len()
+    if n == 0 { return .None }
+    let (lo, hi): (u64, u64) = (0, n)
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.vim.flat.segs[mid].from <= off { lo = mid } else { hi = mid }
+    }
+    .Some(lo)
+}
+
+fn State.seg_word(s: State, seat: front.modes.Seat, g: front.modes.Seg) -> Option<(front.sheet.Word, f32, f32, f32)> {
+    match seat {
+        .Talk(i) => {
+            let k = s.chats[i].flow.find(g.row)?
+            let r = s.chats[i].flow.rows[k]
+            if g.word >= r.sheet.words.len() { return .None }
+            let w = r.sheet.words[g.word]
+            let top = r.y + front.flow.HEAD
+            if r.window is .Some(x) { .Some((w, x.x, top + x.y + std.num.clamp(w.base - x.at, 14.0, std.num.max(x.h, 14.0)) - w.base, w.base)) } else { .Some((w, 0.0, top, -1.0)) }
+        }
+        .Paper(i) => {
+            let p = s.sights[i].paper
+            if g.word >= p.sheet.words.len() { return .None }
+            .Some((p.sheet.words[g.word], p.left, p.from, -1.0))
+        }
+        _ => .None
+    }
+}
+
+fn State.eye(mut s: State, seat: front.modes.Seat) -> front.modes.Eye {
+    let key = s.eye_key(seat)
+    if s.vim.eyes.get_cloned(key) is .Some(e) && s.offset(seat, e.row, e.at) is .Some(_) { return e }
+    let e = front.modes.Eye {}
+    if s.coded(seat) is .Some(i) {
+        let p = s.sights[i].paper
+        if p.code.count() > 0 && p.tops.len() > p.code.count() { e.row = if p.line > 0 { std.num.min(p.line - 1, p.code.count() - 1) } else { std.num.min(p.line_at(p.at + (if p.at > 0.0 { p.h * 0.3 } else { 6.0 })), p.code.count() - 1) } }
+    } else {
+        let low = match seat {
+            .Talk(i) => s.chats[i].target + s.chats[i].shift + s.chats[i].view() - s.chats[i].box_height() - 24.0
+            .Paper(i) => s.sights[i].paper.at + 60.0
+            _ => 0.0
+        }
+        let last: Option<front.modes.Seg> = .None
+        let says: Set<u64> = Set.new()
+        if seat is .Talk(i) { for r in s.chats[i].flow.rows { if r.speaks { let _ = says.insert(r.key) } } }
+        for g in s.vim.flat.segs {
+            if !says.is_empty() && !says.contains(g.row) { continue }
+            let .Some((w, _, dy, _)) = s.seg_word(seat, g) else { continue }
+            if last is .Some(o) && w.base + dy > low { break }
+            if last is .None || last is .Some(o) && (o.row != g.row || (o.base - g.base).abs() > 8.0) { last = .Some(g) }
+        }
+        if last is .Some(g) {
+            e.row = g.row
+            e.at = g.at
+        }
+    }
+    e.mark_row = e.row
+    e.mark_at = e.at
+    s.vim.eyes.insert(key, e)
+    e
+}
+
+fn State.look_from(mut s: State, seat: front.modes.Seat, off: u64, mark: Option<u64> = .None) needs { front.ink.Letters } {
+    let (row, at) = s.spot_of(seat, off)
+    let (mark_row, mark_at) = if mark is .Some(m) { s.spot_of(seat, m) } else { (row, at) }
+    let key = s.eye_key(seat)
+    s.vim.eyes.insert(key, front.modes.Eye { row, at, mark_row, mark_at })
+    s.shows_eye(seat)
+}
+
+fn State.eye_rect(s: State, seat: front.modes.Seat, off: u64) -> Option<Spotted> needs { front.ink.Letters } {
+    if s.coded(seat) is .Some(i) {
+        let p = s.sights[i].paper
+        if p.code.count() == 0 || p.tops.len() <= p.code.count() { return .None }
+        let (line, at) = s.spot_of(seat, off)
+        let pitch = front.show.PITCH
+        if !p.has_ink(line) { return .Some(Spotted { x: 0.0, y: p.tops[line], w: p.w, pitch: p.natural(line), inner: -1.0 }) }
+        let all = p.folded(line)
+        let k = all.find_index({ f => at < f.end }) ?? (all.len() - 1)
+        let x = p.x_in(line, all[k], at)
+        let (a, b) = p.code.line(line)
+        let next = std.num.min(vim.after(p.code.body, a + at), b) - a
+        return .Some(Spotted { x: x + p.gutter() + p.origin(line) - p.aside, y: p.tops[line] + k.to_f32() * pitch, w: if next > at { p.x_in(line, all[k], next) - x } else { p.letter }, pitch, inner: -1.0 })
+    }
+    let g = s.vim.flat.segs[s.seg_at(off)?]
+    let (w, dx, dy, inner) = s.seg_word(seat, g)?
+    let at = std.num.clamp(off, g.from, g.to)
+    let next = std.num.min(vim.after(s.vim.flat.text, at), g.to)
+    let before: view str = s.vim.flat.text[g.from..at]
+    let upto: view str = s.vim.flat.text[g.from..next]
+    let x = front.ink.Letters.width(before, w.face, w.size)
+    let wide = if next > at { front.ink.Letters.width(upto, w.face, w.size) - x } else { w.size * 0.52 }
+    .Some(Spotted { x: dx + w.x + x, y: dy + std.f32.round(w.base - w.size * 1.12), w: wide, pitch: std.f32.round(w.size * 1.5), inner })
+}
+
+fn State.shows_eye(mut s: State, seat: front.modes.Seat, share: Option<f32> = .None) needs { front.ink.Letters } {
+    s.flatten(seat)
+    let e = s.eye(seat)
+    let .Some(off) = s.offset(seat, e.row, e.at) else { return }
+    let .Some(r) = s.eye_rect(seat, off) else { return }
+    match seat {
+        .Talk(i) => {
+            if r.inner >= 0.0 && s.chats[i].flow.find(e.row) is .Some(k) && s.chats[i].flow.rows[k].window is .Some(w) && (r.inner < w.at + 18.0 || r.inner > w.at + w.h - 6.0) {
+                let next = w.clone()
+                next.bar.to = .Some(std.num.clamp(r.inner - w.h / 2.0, 0.0, std.num.max(w.whole - w.h, 0.0)))
+                s.chats[i].flow.rows[k].window = .Some(move next)
+            }
+            let view = std.num.max(s.chats[i].view() - s.chats[i].box_height(), 60.0)
+            let at = s.chats[i].target + s.chats[i].shift
+            let edge = std.num.min(LINES, view / 4.0)
+            let to = if share is .Some(k) { r.y - (view - r.pitch) * k } else if r.y - edge < at { r.y - edge } else if r.y + r.pitch + edge > at + view { r.y + r.pitch + edge - view } else { return }
+            let by = std.num.max(to, 0.0) - at
+            s.chats[i].follow = false
+            s.chats[i].roll = by
+            s.chats[i].precise = by.abs() > view * 1.5
+        }
+        .Paper(i) => {
+            let p = s.sights[i].paper
+            let lid: f32 = if p.kins.is_empty() { 0.0 } else { front.show.HEAD }
+            let (high, now, most) = (p.h, p.at, p.most())
+            let edge = std.num.min(LINES, high / 4.0)
+            let (gutter, aside, room, wide) = (p.gutter() + (if p.half_at(r.x) is .New { p.half() } else { 0.0 }), p.aside, p.room() - p.gutter() - 24.0, p.most_aside())
+            if !p.prose() && !p.wraps {
+                let x = r.x - gutter + aside
+                if x < aside + 8.0 || x + 40.0 > aside + room { s.sights[i].paper.aside = std.num.clamp(x - room / 3.0, 0.0, wide) }
+            }
+            let to = if share is .Some(k) { r.y - lid - (high - lid - r.pitch) * k } else if r.y - edge - lid < now { r.y - edge - lid } else if r.y + r.pitch + edge > now + high { r.y + r.pitch + edge - high } else {
+                s.sights[i].paper.goes = .None
+                return
+            }
+            let y = std.num.clamp(to, 0.0, most)
+            s.sights[i].paper.goes = .Some(if (y - now).abs() < high * 2.0 { .To(y) } else { .At(y) })
+        }
+        _ => {}
+    }
+}
+
+priv fn State.line_from(s: State, seat: front.modes.Seat, off: u64, down: bool, goal: f32) -> Option<u64> needs { front.ink.Letters } {
+    if s.coded(seat) is .Some(i) {
+        let p = s.sights[i].paper
+        let n = p.code.count()
+        if n == 0 { return .None }
+        let (line, at) = s.spot_of(seat, off)
+        let all = p.folded(line)
+        let k = all.find_index({ f => at < f.end }) ?? (all.len() - 1)
+        let y: Option<f32> = .None
+        let lands: Option<u64> = .None
+        if down && k + 1 < all.len() && p.has_ink(line) { y = .Some(p.tops[line] + (k + 1).to_f32() * front.show.PITCH) } else if !down && k > 0 && p.has_ink(line) { y = .Some(p.tops[line] + (k - 1).to_f32() * front.show.PITCH) } else {
+            let .Some(to) = p.beside(line, down) else { return .None }
+            if !p.has_ink(to) { return .Some(p.code.line(to).0) }
+            lands = .Some(to)
+            y = .Some(p.tops[to] + (if down { 0.0 } else { (p.folded(to).len() - 1).to_f32() * front.show.PITCH }))
+        }
+        let spot = p.point(goal, (y ?? 0.0) + front.show.PITCH / 2.0)
+        if p.twin.two && lands is .Some(to) && spot.line != to { spot = p.point_in(to, goal) }
+        let (a, b) = p.code.line(spot.line)
+        return .Some(vim.rest_at(p.code.body, std.num.min(a + spot.at, b)))
+    }
+    let k = s.seg_at(off)?
+    let here = s.vim.flat.segs[k]
+    let step: i64 = if down { 1 } else { -1 }
+    let j = k.to_i64() + step
+    while j >= 0 && j < s.vim.flat.segs.len().to_i64() && s.same_line(here, s.vim.flat.segs[j.to_u64()]) { j += step }
+    if j < 0 || j >= s.vim.flat.segs.len().to_i64() { return .None }
+    let there = s.vim.flat.segs[j.to_u64()]
+    let (best, far): (Option<u64>, f32) = (.None, 1.0e9)
+    while j >= 0 && j < s.vim.flat.segs.len().to_i64() && s.same_line(there, s.vim.flat.segs[j.to_u64()]) {
+        let g = s.vim.flat.segs[j.to_u64()]
+        j += step
+        let .Some((w, dx, _, _)) = s.seg_word(seat, g) else { continue }
+        let left = w.x + dx
+        let miss = if goal < left { left - goal } else if goal > left + w.w { goal - left - w.w } else { 0.0 }
+        if miss >= far { continue }
+        far = miss
+        let at = g.from
+        while true {
+            let next = vim.after(s.vim.flat.text, at)
+            if next >= g.to { break }
+            let part: view str = s.vim.flat.text[g.from..next]
+            if left + front.ink.Letters.width(part, w.face, w.size) > goal + 0.5 { break }
+            at = next
+        }
+        best = .Some(at)
+    }
+    best
+}
+
+priv fn State.same_line(s: State, a: front.modes.Seg, b: front.modes.Seg) -> bool { a.row == b.row && (a.base - b.base).abs() <= 8.0 }
+
+fn State.read_lines(mut s: State, seat: front.modes.Seat, down: bool, n: u64) needs { front.ink.Letters } {
+    s.flatten(seat)
+    let e = s.eye(seat)
+    let .Some(off) = s.offset(seat, e.row, e.at) else { return }
+    let goal = e.goal ?? (if s.eye_rect(seat, off) is .Some(r) { r.x + 1.0 } else { 0.0 })
+    let at = off
+    for _ in 0..std.num.min(n, 5000) { if s.line_from(seat, at, down, goal) is .Some(to) { at = to } else { break } }
+    s.lands(seat, at, goal)
+}
+
+priv fn State.lands(mut s: State, seat: front.modes.Seat, at: u64, goal: f32) needs { front.ink.Letters } {
+    let visual = s.vim.core.mode is .Visual | .Lines
+    let key = s.eye_key(seat)
+    let e = s.eye(seat)
+    let (row, spot) = s.spot_of(seat, at)
+    s.vim.eyes.insert(key, front.modes.Eye { row, at: spot, mark_row: if visual { e.mark_row } else { row }, mark_at: if visual { e.mark_at } else { spot }, goal: .Some(goal) })
+    s.shows_eye(seat)
+}
+
+priv fn State.read_far(mut s: State, seat: front.modes.Seat, by: f32) needs { front.ink.Letters } {
+    s.flatten(seat)
+    let e = s.eye(seat)
+    let .Some(off) = s.offset(seat, e.row, e.at) else { return }
+    let .Some(r) = s.eye_rect(seat, off) else { return }
+    let goal = e.goal ?? r.x + 1.0
+    let at = off
+    let gone = 0.0f32
+    while gone < by.abs() {
+        let .Some(to) = s.line_from(seat, at, by > 0.0, goal) else { break }
+        at = to
+        gone = if s.eye_rect(seat, at) is .Some(q) { std.num.max((q.y - r.y).abs(), gone + 1.0) } else { gone + 20.0 }
+    }
+    s.lands(seat, at, goal)
+}
+
+priv fn State.read_view(s: State, seat: front.modes.Seat) -> f32 {
+    match seat {
+        .Talk(i) => std.num.max(s.chats[i].view() - s.chats[i].box_height(), 80.0)
+        .Paper(i) => std.num.max(s.sights[i].paper.h, 80.0)
+        _ => 200.0
+    }
+}
+
+fn State.read_vim(mut s: State, seat: front.modes.Seat, t: front.modes.Tap) -> bool needs { front.ink.Letters, front.look.Skin } {
+    let .Some(k) = t.vim() else { return t.key is .None }
+    s.flatten(seat)
+    let e = s.eye(seat)
+    let rests = s.vim.core.rests()
+    let code = s.coded(seat) is .Some(_)
+    if rests && k is .Char('j') | .Char('k') | .Down | .Up && (!code || s.vim.core.counted() is .None && !(s.vim.core.mode is .Lines)) {
+        let n = s.vim.core.count() ?? 1
+        s.read_lines(seat, k is .Char('j') | .Down, n)
+        return true
+    }
+    let view = s.read_view(seat)
+    let far: Option<f32> = match k {
+        .Ctrl('d') => .Some(view / 2.0)
+        .Ctrl('u') => .Some(0.0 - view / 2.0)
+        .Ctrl('f') | .PageDown => .Some(view - 40.0)
+        .Ctrl('b') | .PageUp => .Some(40.0 - view)
+        _ => .None
+    }
+    if rests && far is .Some(by) {
+        s.vim.core.drops()
+        s.read_far(seat, by)
+        return true
+    }
+    if k is .Ctrl(_) { return false }
+    if rests && !(s.vim.core.mode is .Visual | .Lines) && k is .Char('y') && s.takes_mouse(seat) { return true }
+    let .Some(off) = s.offset(seat, e.row, e.at) else { return t.key is .None }
+    let mark = s.offset(seat, e.mark_row, e.mark_at) ?? off
+    let leaps = rests && (k is .Char('G') | .Char('n') | .Char('N') | .Char('*') | .Char('#') | .Char('%'))
+    if leaps { s.keep_jump() }
+    let was = s.vim.core.seeks()
+    let text = std.mem.take(mut s.vim.flat.text)
+    let act = if s.coded(seat) is .Some(i) { s.vim.core.key(vim.Text { text: ended(s.sights[i].paper.code.body), caret: off, mark }, k, true) } else { s.vim.core.key(vim.Text { text, caret: off, mark }, k, true) }
+    s.vim.flat.text = move text
+    match act {
+        .Pass => return t.key is .None || t.key is .Some(.Space)
+        .Go { caret, mark: m } => {
+            let to = s.past_hidden(seat, caret, caret > off)
+            s.look_from(seat, to, if s.vim.core.mode is .Visual | .Lines { .Some(m) } else { .None })
+        }
+        .Write(_) => s.do_key(.Write)
+        .Ask { back } => s.open_colon(if back { .Back } else { .Seek })
+        _ => {}
+    }
+    let now = s.vim.core.seeks()
+    if now.0 != was.0 || leaps && k is .Char('n') | .Char('N') | .Char('*') | .Char('#') { s.light_up(seat, now.0) }
+    true
+}
+
+priv fn State.past_hidden(s: State, seat: front.modes.Seat, off: u64, down: bool) -> u64 {
+    let .Some(i) = s.coded(seat) else { return off }
+    let p = s.sights[i].paper
+    let (line, _) = s.spot_of(seat, off)
+    if p.code.count() == 0 || !p.hidden(line) { return off }
+    let to = line
+    while to > 0 && p.hidden(to) { to -= 1 }
+    if down {
+        let next = line
+        while next + 1 < p.code.count() && p.hidden(next) { next += 1 }
+        if !p.hidden(next) { to = next }
+    }
+    p.code.line(to).0
+}
+
+priv fn State.takes_mouse(mut s: State, seat: front.modes.Seat) -> bool {
+    let text = match seat {
+        .Talk(i) => s.chats[i].picked()
+        .Paper(i) => s.sights[i].paper.picked()
+        _ => ""
+    }
+    if text.is_empty() { return false }
+    s.vim.core.set('"', vim.Register { text: text.clone() })
+    s.vim.clip = text.clone()
+    s.errands.push(.Copy(text))
+    s.lets_go(seat)
+    true
+}
+
+fn State.lets_go(mut s: State, seat: front.modes.Seat) {
+    match seat {
+        .Talk(i) => s.chats[i].unpick()
+        .Paper(i) => {
+            s.sights[i].paper.pick = .None
+            s.sights[i].paper.due = true
+        }
+        _ => {}
+    }
+}
+
+fn State.read_plain(mut s: State, seat: front.modes.Seat, t: front.modes.Tap, c: t3.keys.Chord) -> bool needs { front.ink.Letters, front.look.Skin } {
+    if c.alt || c.super || c.ctrl && c.key != "c" { return false }
+    match c.key {
+        "escape" | "f6" => return false
+        "enter" => s.do_key(.Follow)
+        "r" | "q" => s.do_key(.Quote)
+        "/" => s.open_colon(.Seek)
+        "n" => return s.read_vim(seat, t)
+        "c" if c.ctrl => { if !(s.vim.core.mode is .Visual) || !s.read_vim(seat, front.modes.Tap { text: "y" }) { let _ = s.takes_mouse(seat) } }
+        " " | "tab" => s.do_key(.Fold(.Turn))
+        "arrowup" | "arrowdown" | "arrowleft" | "arrowright" | "home" | "end" | "pageup" | "pagedown" => {
+            let visual = s.vim.core.mode is .Visual
+            if c.shift != visual { let _ = s.read_vim(seat, front.modes.Tap { text: "v" }) }
+            let key = t.key ?? .Escape
+            let _ = s.read_vim(seat, front.modes.Tap { key: .Some(key) })
+        }
+        _ => {}
+    }
+    true
+}
+
+fn State.light_up(mut s: State, seat: front.modes.Seat, words: str) needs { front.ink.Letters } {
+    s.flatten(seat)
+    s.refresh_hits(seat, words)
+}
+
+priv fn State.refresh_hits(mut s: State, seat: front.modes.Seat, words: str) {
+    let whole = s.vim.core.seeks().1
+    s.vim.needle = words.clone()
+    s.vim.lights = !words.is_empty()
+    s.vim.hits.clear()
+    s.vim.hit = 0
+    if words.is_empty() { return s.dims() }
+    let loose = !whole && !vim.capital(words)
+    let e = s.eye(seat)
+    let here = s.offset(seat, e.row, e.at) ?? 0
+    let hits: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let text = s.read_text(seat)
+    while at + words.len() <= text.len() && hits.len() < 20_000 {
+        if vim.same_at(text, at, words, loose) && (!whole || vim.alone(text, at, at + words.len())) {
+            hits.push((at, at + words.len()))
+            at += words.len()
+        } else { at += 1 }
+    }
+    for k in 0..hits.len() { if hits[k].0 <= here { s.vim.hit = k } }
+    if s.coded(seat) is .Some(i) {
+        let all: Vec<front.show.Hit> = []
+        for (a, b) in hits {
+            let (line, from) = s.spot_of(seat, a)
+            all.push(front.show.Hit { line: line.to_u32(), at: from.to_u32(), end: (from + b - a).to_u32() })
+        }
+        s.sights[i].paper.hits = move all
+        s.sights[i].paper.hit = s.vim.hit
+        s.sights[i].paper.due = true
+    }
+    s.vim.hits = move hits
+}
+
+fn State.dims(mut s: State) {
+    s.vim.lights = false
+    s.vim.hits.clear()
+    for x in mut s.sights { if !x.paper.hits.is_empty() {
+        x.paper.hits.clear()
+        x.paper.due = true
+    } }
+    for c in mut s.chats { if !c.marks.is_empty() && c.pick is .None { c.marks.clear() } }
+}
+
+fn State.place_words(s: State) -> (str, str) {
+    let seat = s.on_seat()
+    let hits = if s.vim.lights { if s.vim.hits.is_empty() { "Nothing found" } else { "${s.vim.hit + 1} of ${s.vim.hits.len()}" } } else { "" }
+    if s.coded(seat) is .Some(i) && s.vim.eyes.get_cloned(s.eye_key(seat)) is .Some(e) {
+        let p = s.sights[i].paper
+        let n = p.code.count()
+        if n == 0 { return ("", hits) }
+        if !p.kins.is_empty() && e.row < p.kins.len() {
+            let k = p.kins[e.row]
+            let of = k.of.to_u64()
+            let name = if of < s.sights[i].heads.len() { t3.find.name(s.sights[i].heads[of].path) } else { "" }
+            let number = if k.sort is .Minus { k.old } else { k.new }
+            return (if number > 0 { "$name  $number:${e.at + 1}" } else { name }, hits)
+        }
+        return ("${e.row + 1}:${e.at + 1}   ${(e.row + 1) * 100 / n}%", hits)
+    }
+    ("", hits)
+}
+
+fn State.settle_read(mut s: State) needs { front.ink.Letters } {
+    for c in mut s.chats { if c.eye is .Some(_) { c.eye = .None } }
+    for x in mut s.sights { if !x.paper.eye.slabs.is_empty() { x.paper.eye = front.sheet.Sheet {} } }
+    let seat = s.on_seat()
+    if !(seat is .Talk(_)) && !(s.vim.on && seat is .Paper(_)) { return }
+    s.flatten(seat)
+    let e = s.eye(seat)
+    let .Some(off) = s.offset(seat, e.row, e.at) else { return }
+    let .Some(r) = s.eye_rect(seat, off) else { return }
+    let visual = s.vim.core.mode is .Visual | .Lines
+    if visual || seat is .Talk(_) && s.vim.lights { s.read_marks(seat, off, s.offset(seat, e.mark_row, e.mark_at) ?? off, visual) }
+    let text = s.read_text(seat)
+    let end = std.num.min(vim.after(text, off), text.len())
+    let letter = if end > off && text.byte(off) != '\n' { text[off..end].clone() } else { "" }
+    match seat {
+        .Talk(i) => {
+            let .Some(at) = s.seg_at(off) else { return }
+            let .Some((w, _, _, _)) = s.seg_word(seat, s.vim.flat.segs[at]) else { return }
+            let before: view str = s.vim.flat.text[s.vim.flat.segs[at].from..off]
+            let x = w.x + front.ink.Letters.width(before, w.face, w.size)
+            s.chats[i].eye = .Some((e.row, eye_block(letter, x, w.base, w.size, w.face, s.vim.core.awaits())))
+        }
+        .Paper(i) => {
+            let p = s.sights[i].paper
+            if s.coded(seat) is .None {
+                let .Some(at) = s.seg_at(off) else { return }
+                let .Some((w, _, _, _)) = s.seg_word(seat, s.vim.flat.segs[at]) else { return }
+                s.sights[i].paper.eye = eye_block(letter, r.x - p.left, w.base, w.size, w.face, s.vim.core.awaits())
+            } else if p.has_ink(e.row) { s.sights[i].paper.eye = eye_block(letter, r.x - p.gutter() + p.aside, front.sheet.baseline(r.y - p.from, front.sheet.code()), front.sheet.code().pt, .Code, s.vim.core.awaits()) } else { s.sights[i].paper.eye = front.sheet.Sheet { slabs: [front.sheet.Slab { x: 0.0 - p.gutter(), y: r.y - p.from, w: 3.0, h: r.pitch, fill: .Strong }] } }
+        }
+        _ => {}
+    }
+}
+
+priv fn eye_block(letter: str, x: f32, base: f32, pt: f32, face: front.ink.Face, waits: u32) -> front.sheet.Sheet needs { front.ink.Letters } {
+    let pitch = std.f32.round(pt * 1.5)
+    let size = front.sheet.Size { pt, pitch }
+    block(letter, x, base - front.sheet.baseline(0.0, size), size, face, waits)
+}
+
+priv fn State.read_marks(mut s: State, seat: front.modes.Seat, off: u64, mark: u64, visual: bool) needs { front.ink.Letters } {
+    let text = s.read_text(seat)
+    let (lo, hi) = if s.vim.core.mode is .Lines { vim.whole_lines(text, off, mark) } else { (std.num.min(off, mark), vim.after(text, std.num.max(off, mark))) }
+    match seat {
+        .Paper(i) => {
+            let end = vim.before(text, hi)
+            let (a, b) = (s.spot_of(seat, lo), s.spot_of(seat, std.num.max(end, lo)))
+            let code = s.coded(seat) is .Some(_)
+            let want = Option<(front.show.Point, front.show.Point)>.Some((front.show.Point { line: if code { a.0 } else { 0 }, at: a.1 }, front.show.Point { line: if code { b.0 } else { 0 }, at: b.1 + (if hi > lo { hi - std.num.max(end, lo) } else { 0 }) }))
+            if s.sights[i].paper.pick != want {
+                s.sights[i].paper.pick = want
+                s.sights[i].paper.mark()
+            }
+        }
+        .Talk(i) => {
+            let marks: Vec<(u64, front.sheet.Slab)> = []
+            let from = s.chats[i].scroll + s.chats[i].shift - 400.0
+            let low = from + s.chats[i].view() + 800.0
+            let (a, b) = s.chats[i].flow.span(from, low)
+            for row in a..b {
+                let r = s.chats[i].flow.rows[row]
+                let .Some((first, end)) = s.vim.flat.spans.get_cloned(r.key) else { continue }
+                let (hit, limit): (u64, u64) = (0, s.vim.hits.len())
+                while hit < limit {
+                    let mid = (hit + limit) / 2
+                    if s.vim.hits[mid].1 <= s.vim.flat.segs[first].from { hit = mid + 1 } else { limit = mid }
+                }
+                for n in first..end {
+                    let g = s.vim.flat.segs[n]
+                    let .Some((w, _, dy, _)) = s.seg_word(seat, g) else { continue }
+                    if w.base + dy < from || w.base + dy > low { continue }
+                    if visual { slab_in(mut marks, s.vim.flat.text, g, w, lo, hi, .Mark) }
+                    while hit < s.vim.hits.len() && s.vim.hits[hit].1 <= g.from { hit += 1 }
+                    let k = hit
+                    while s.vim.lights && k < s.vim.hits.len() && s.vim.hits[k].0 < g.to {
+                        slab_in(mut marks, s.vim.flat.text, g, w, s.vim.hits[k].0, s.vim.hits[k].1, .Hit)
+                        k += 1
+                    }
+                }
+            }
+            s.chats[i].marks = move marks
+        }
+        _ => {}
+    }
+}
+
+priv fn slab_in(mut marks: Vec<(u64, front.sheet.Slab)>, text: str, g: front.modes.Seg, w: front.sheet.Word, lo: u64, hi: u64, fill: front.look.Tone) needs { front.ink.Letters } {
+    let (a, b) = (std.num.max(lo, g.from), std.num.min(hi, g.to))
+    if a >= b { return }
+    let before: view str = text[g.from..a]
+    let inside: view str = text[g.from..b]
+    let x = front.ink.Letters.width(before, w.face, w.size)
+    marks.push((g.row, front.sheet.Slab { x: w.x + x, y: std.f32.round(w.base - w.size * 1.15), w: front.ink.Letters.width(inside, w.face, w.size) - x, h: std.f32.round(w.size * 1.5), fill, round: if fill is .Hit { 2.0 } else { 0.0 } }))
+}

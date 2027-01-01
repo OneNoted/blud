@@ -22,6 +22,7 @@ fi
 news=${2:+$(readlink -f "$2")} notes=${3:+$(readlink -f "$3")}
 repo=OneNoted/blud
 cd "$(dirname "$0")/.."
+. tools/program.sh
 here=$(mktemp -d)
 trap 'rm -rf "$here"' EXIT
 head=$(git rev-parse HEAD)
@@ -49,12 +50,12 @@ if [ "$mode" != --prepare ] && [ -f "$ready/source" ]; then
     read -r source _ < "$ready/source"
     if [ "$source" != "$head" ]; then
         [ "$source" = "$(git rev-parse HEAD^)" ] || stop "prepared a different commit"
-        git diff --quiet "$source" HEAD -- . ':!app/version.blood' || stop "prepared a different commit"
+        git diff --quiet "$source" HEAD -- . ":!$version_file" || stop "prepared a different commit"
     fi
 fi
-git show "$source:app/version.blood" > "$here/original"
+git show "$source:$version_file" > "$here/original"
 sed "s/^pub const VERSION: str = \".*\"$/pub const VERSION: str = \"$version\"/" "$here/original" > "$here/version.blood"
-if [ "$source" != "$head" ] || [ -n "$tag" ]; then cmp "$here/version.blood" app/version.blood || stop "version commit differs"; fi
+if [ "$source" != "$head" ] || [ -n "$tag" ]; then cmp "$here/version.blood" "$version_file" || stop "version commit differs"; fi
 echo "$source $version $build" > "$here/source"
 
 desktop() {
@@ -64,7 +65,8 @@ desktop() {
         "$(cat "$here/image")" sh -ec '
             cp -a /src/. .
             .github/packages.sh
-            blood build --opt s desktop.main -o dist/blud
+            . tools/program.sh
+            blood build --opt s "$entry" -o dist/blud
             tools/package.sh --check
             cp dist/*.tar.gz dist/*.sha256 dist/*.deb dist/*.rpm /out/
         '
@@ -78,14 +80,14 @@ if [ "$mode" = --prepare ]; then
     mkdir "$here/src" "$here/out"
     git archive "$head" -o "$here/src.tar"
     tar -xf "$here/src.tar" -C "$here/src"
-    cp "$here/version.blood" "$here/src/app/version.blood"
+    cp "$here/version.blood" "$here/src/$version_file"
     cp -a "$here/src" "$here/phone"
     desktop &
     linux=$!
     (
         cd "$here/phone"
         blood pkg fetch
-        BLUD_VERSION=$version BLUD_BUILD=$build sh android/build.sh --unsigned "$here/out/unsigned.apk"
+        TMPDIR=$here BLUD_VERSION=$version BLUD_BUILD=$build sh phone/build.sh --unsigned "$here/out/unsigned.apk"
         says "phone built, version $version, number $build"
     ) &
     phone=$!
@@ -113,7 +115,11 @@ for file do cp "$ready/$file" "$here/"; done
     sha256sum --quiet -c "$tarball.sha256"
 )
 says "checked $head and packages"
-sh android/build.sh --sign "$here/unsigned.apk" "$here/$apk"
+if [ "$mode" = --dry-run ]; then
+    export BLUD_KEYSTORE="$here/debug.keystore" BLUD_KEYSTORE_PASS=android
+    keytool -genkeypair -keystore "$BLUD_KEYSTORE" -storepass:env BLUD_KEYSTORE_PASS -alias blud -keyalg RSA -keysize 2048 -validity 365 -dname CN=blud
+fi
+sh phone/build.sh --sign "$here/unsigned.apk" "$here/$apk"
 python3 - "$here" "$version" "$build" "$news" "$tarball" <<'PY'
 import hashlib, json, sys
 here, version, build, news, tarball = sys.argv[1:]
@@ -138,8 +144,8 @@ fi
 
 [ "$(git rev-parse HEAD)" = "$head" ] || stop "commit changed"
 git diff --quiet HEAD || stop "checkout changed"
-cp "$here/version.blood" app/version.blood
-git diff --quiet HEAD || git commit -q -m "${BLUD_TITLE:-blud $version}" -- app/version.blood
+cp "$here/version.blood" "$version_file"
+git diff --quiet HEAD || git commit -q -m "${BLUD_TITLE:-blud $version}" -- "$version_file"
 [ -n "$tag" ] || git tag "v$version"
 git push -q --atomic origin HEAD:main "v$version"
 says "pushed"

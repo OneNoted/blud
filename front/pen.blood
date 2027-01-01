@@ -1,0 +1,475 @@
+namespace front.pen
+
+pub const SIZE: front.sheet.Size = front.sheet.Size { pt: 14.0, pitch: 20.0 }
+const MOST: u64 = 9
+const EDGE: f32 = 5.0
+
+@derive(Copy, Eq, Show)
+pub struct Atom {
+    pub at: u64
+    pub end: u64
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Eq, Show)
+pub struct Then {
+    pub text: str
+    pub at: u64
+}
+
+const STEPS: u64 = 400
+
+pub struct Pen {
+    doc: ui.doc.Document = ui.doc.Document.new("", ui.doc.HistoryLimit {})
+    pub at: u64 = 0
+    pub from: u64 = 0
+    pub laid: str = ""
+    pub lines: front.ink.Lines = front.ink.Lines { count: 1 }
+    pub width: f32 = 0.0
+    pub goal: Option<f32> = .None
+    pub draft: str = ""
+    pub stale: bool = true
+    pub links: bool = false
+    pub atoms: Vec<Atom> = []
+    pub past: Vec<Then> = []
+    pub ahead: Vec<Then> = []
+    pub runs: Option<u64> = .None
+    pub whole_step: bool = false
+    pub wide: Option<(u64, u64)> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Left, Right, WordLeft, WordRight, Up, Down, Home, End, Top, Bottom }
+
+pub fn Pen.text(p: Pen) -> str { p.doc.to_str() }
+
+pub fn Pen.is_empty(p: Pen) -> bool { p.doc.len() == 0 }
+
+pub fn Pen.selected(p: Pen) -> str {
+    let (a, b) = p.range()
+    p.doc.text()[a..b].clone()
+}
+
+pub fn Pen.range(p: Pen) -> (u64, u64) { (std.num.min(p.at, p.from), std.num.max(p.at, p.from)) }
+
+priv fn Pen.read_atoms(mut p: Pen) -> front.ink.Para {
+    p.atoms.clear()
+    let text = p.doc.to_str()
+    if !p.links { return front.ink.plain(text, .Text, .Strong) }
+    let out = front.ink.Para {}
+    let done: u64 = 0
+    for m in t3.find.mentions(text) {
+        out.push(text[done..m.at].clone(), front.ink.Span { end: 0, tone: .Strong })
+        let from = out.text.len()
+        let link = (p.atoms.len() + 1).to_u32()
+        out.push(sign_for(m.name).mark(), front.ink.Span { end: 0, face: .Sign, tone: .Quiet, chip: true, link })
+        out.push(m.name.replace(" ", "\u{a0}"), front.ink.Span { end: 0, tone: .Strong, chip: true, link })
+        p.atoms.push(Atom { at: m.at, end: m.end, from, to: out.text.len() })
+        done = m.end
+    }
+    out.push(text[done..].clone(), front.ink.Span { end: 0, tone: .Strong })
+    out
+}
+
+const PLAIN: [str; 8] = ["Makefile", "Dockerfile", "Containerfile", "LICENSE", "README", "Justfile", "CODEOWNERS", "NOTICE"]
+
+fn sign_for(name: str) -> front.sign.Sign {
+    for p in PLAIN { if p == name { return .FileCode } }
+    if name.contains(".") { front.show.sign_of(name) } else { .Folder }
+}
+
+priv fn Pen.whole(p: Pen, at: u64, onward: bool) -> u64 {
+    for a in p.atoms { if at > a.at && at < a.end { return if onward { a.end } else { a.at } } }
+    at
+}
+
+priv fn Pen.shown_at(p: Pen, at: u64) -> u64 {
+    let shift: i64 = 0
+    for a in p.atoms {
+        if at <= a.at { break }
+        if at < a.end { return a.from }
+        shift += (a.to - a.from).to_i64() - (a.end - a.at).to_i64()
+    }
+    (at.to_i64() + shift).to_u64()
+}
+
+priv fn Pen.meant_at(p: Pen, shown: u64) -> u64 {
+    let shift: i64 = 0
+    for a in p.atoms {
+        if shown <= a.from { break }
+        if shown < a.to { return a.at }
+        shift += (a.end - a.at).to_i64() - (a.to - a.from).to_i64()
+    }
+    (shown.to_i64() + shift).to_u64()
+}
+
+priv fn Pen.land(mut p: Pen, at: u64, keeps: bool) {
+    let to = std.num.min(at, p.doc.len())
+    p.at = if p.stale { to } else { p.whole(to, to >= p.at) }
+    if !keeps { p.from = p.at }
+    if p.runs is .Some(end) && end != p.at && !p.whole_step { p.runs = .None }
+}
+
+pub fn Pen.swap(mut p: Pen, from: u64, to: u64, text: str) {
+    if from > to || to > p.doc.len() { return }
+    p.from = from
+    p.at = to
+    p.put(text)
+}
+
+priv fn Pen.steps(mut p: Pen, a: u64, b: u64, text: str) {
+    let one = !text.is_empty() && ui.doc.boundary(text, 1, .After) == text.len()
+    let rubs = text.is_empty() && b > a && ui.doc.boundary(p.doc.text(), a + 1, .After) == b
+    let on = p.runs is .Some(end) && (if rubs { end == b } else { end == a && a == b })
+    let begins = one && a > 0 && !space(text.byte(0)) && space(p.doc.text().byte(a - 1))
+    let joins = p.runs is .Some(_) && p.whole_step || on && (one || rubs) && !begins
+    if !joins {
+        p.past.push(Then { text: p.doc.to_str(), at: p.at })
+        if p.past.len() > STEPS { let _ = try p.past.remove(0) }
+    }
+    p.ahead.clear()
+    p.runs = if one || rubs || p.whole_step { .Some(a + text.len()) } else { .None }
+}
+
+pub fn Pen.rests(mut p: Pen, at: u64, from: u64) {
+    p.at = std.num.min(at, p.doc.len())
+    p.from = std.num.min(from, p.doc.len())
+    if !p.stale {
+        p.at = p.whole(p.at, true)
+        p.from = p.whole(p.from, false)
+    }
+}
+
+pub fn Pen.view_of(p: Pen) -> view str { p.doc.text() }
+
+pub fn Pen.put(mut p: Pen, text: str) {
+    let (a, b) = p.range()
+    if a == b && text.is_empty() { return }
+    p.steps(a, b, text)
+    let edit = ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: a, caret: b }, text: text.clone() }
+    if p.doc.apply(p.doc.rev(), edit) is .Some(_) {
+        p.stale = true
+        p.land(a + text.len(), false)
+        p.goal = .None
+        if p.whole_step && (text == "," || text == "." || text == ";") { p.runs = .None }
+    }
+}
+
+pub fn Pen.take(mut p: Pen) -> str {
+    let all = p.text()
+    p.doc = ui.doc.Document.new("", ui.doc.HistoryLimit {})
+    p.stale = true
+    p.past.clear()
+    p.ahead.clear()
+    p.runs = .None
+    p.land(0, false)
+    all
+}
+
+pub fn Pen.set(mut p: Pen, text: str) {
+    let _ = p.take()
+    p.put(text)
+}
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
+
+priv fn Pen.near(p: Pen, s: Step) -> u64 {
+    let text = p.doc.text()
+    let n = p.doc.len()
+    let at = p.at
+    match s {
+        .Left => {
+            if at == 0 { return 0 }
+            ui.doc.boundary(text, at - 1, .Before)
+        }
+        .Right => if at >= n { n } else { ui.doc.boundary(text, at + 1, .After) }
+        .WordLeft => {
+            while at > 0 && space(text.byte(at - 1)) { at -= 1 }
+            while at > 0 && !space(text.byte(at - 1)) { at -= 1 }
+            at
+        }
+        .WordRight => {
+            while at < n && space(text.byte(at)) { at += 1 }
+            while at < n && !space(text.byte(at)) { at += 1 }
+            at
+        }
+        .Home => {
+            while at > 0 && text.byte(at - 1) != '\n' { at -= 1 }
+            at
+        }
+        .End => {
+            while at < n && text.byte(at) != '\n' { at += 1 }
+            at
+        }
+        .Top => 0
+        .Bottom => n
+        .Up | .Down => at
+    }
+}
+
+pub fn Pen.go(mut p: Pen, s: Step, keeps: bool) needs { front.ink.Letters } {
+    p.settle(p.width)
+    if s is .Up | .Down {
+        let (x, line) = p.spot(p.at)
+        let want = p.goal ?? x
+        if s is .Up && line == 0 { p.land(0, keeps) } else if s is .Down && line + 1 >= p.lines.count { p.land(p.doc.len(), keeps) } else {
+            p.land(p.hit(want, if s is .Up { line - 1 } else { line + 1 }), keeps)
+        }
+        p.goal = .Some(want)
+        return
+    }
+    p.goal = .None
+    if !keeps && p.at != p.from && s is .Left | .Right {
+        let (a, b) = p.range()
+        p.land(if s is .Left { a } else { b }, false)
+        return
+    }
+    p.land(p.near(s), keeps)
+}
+
+pub fn Pen.rub(mut p: Pen, s: Step) needs { front.ink.Letters } {
+    if p.at == p.from { p.go(s, true) }
+    if p.at != p.from { p.put("") }
+}
+
+pub fn Pen.undo(mut p: Pen, forward: bool) -> bool {
+    let next: Option<Then> = if forward { (try p.ahead.pop()).ok() } else { (try p.past.pop()).ok() }
+    let .Some(to) = next else { return false }
+    let now = Then { text: p.doc.to_str(), at: p.at }
+    if forward { p.past.push(move now) } else { p.ahead.push(move now) }
+    p.doc = ui.doc.Document.new(to.text.clone(), ui.doc.HistoryLimit {})
+    p.stale = true
+    p.runs = .None
+    p.goal = .None
+    p.land(to.at, false)
+    true
+}
+
+@derive(Eq, Show)
+pub enum Stroke { Took, Copy(str), Paste, Pass }
+
+pub fn Pen.key(mut p: Pen, key: ui.KeyIn, m: ui.Mods, tall: bool = false) -> Stroke needs { front.ink.Letters } {
+    match key {
+        .Space => p.put(" ")
+        .Up if tall => p.go(.Up, m.shift)
+        .Down if tall => p.go(.Down, m.shift)
+        .Backspace => p.rub(if m.cmd { .WordLeft } else { .Left })
+        .Delete => p.rub(if m.cmd { .WordRight } else { .Right })
+        .Left => p.go(if m.cmd { .WordLeft } else { .Left }, m.shift)
+        .Right => p.go(if m.cmd { .WordRight } else { .Right }, m.shift)
+        .Home => p.go(.Home, m.shift)
+        .End => p.go(.End, m.shift)
+        .Char { ch } if m.cmd && ch == 'a' => p.all()
+        .Char { ch } if m.cmd && ch == 'z' => { let _ = p.undo(m.shift) }
+        .Char { ch } if m.cmd && ch == 'v' => return .Paste
+        .Char { ch } if m.cmd && (ch == 'c' || ch == 'x') => {
+            let some = p.selected()
+            if ch == 'x' && !some.is_empty() { p.put("") }
+            if !some.is_empty() { return .Copy(some) }
+        }
+        _ => return .Pass
+    }
+    .Took
+}
+
+pub fn Pen.all(mut p: Pen) {
+    p.from = 0
+    p.at = p.doc.len()
+}
+
+pub fn Pen.settle(mut p: Pen, width: f32) needs { front.ink.Letters } {
+    if !p.stale && p.width == width { return }
+    p.width = width
+    p.stale = false
+    let para = p.read_atoms()
+    p.lines = front.ink.lay(para, SIZE.pt, width)
+    if width < 3_000.0 { p.lines.leans(width) }
+    p.laid = move para.text
+    p.at = p.whole(p.at, true)
+    p.from = p.whole(p.from, false)
+}
+
+priv fn wide(r: front.ink.Run, text: view str) -> f32 needs { front.ink.Letters } { front.ink.Letters.width(text, r.span.face, if r.span.chip { SIZE.pt * front.ink.CHIP_SIZE } else { SIZE.pt }) }
+
+priv fn Pen.x_at(p: Pen, r: front.ink.Run, stop: u64) -> f32 needs { front.ink.Letters } {
+    if !r.span.chip {
+        let part: view str = p.laid[r.at..stop]
+        return r.x + front.ink.lies(p.laid[r.at..r.end], r.w, wide(r, part), 0.0)
+    }
+    if stop <= r.at { r.x - EDGE } else { r.x + r.w + EDGE }
+}
+
+pub fn Pen.spot(mut p: Pen, at: u64) -> (f32, u64) needs { front.ink.Letters } {
+    p.settle(p.width)
+    let want = p.shown_at(at)
+    let x: f32 = 0.0
+    let line: u64 = 0
+    let end: u64 = 0
+    for r in p.lines.runs {
+        if r.at > want { break }
+        let stop = std.num.min(want, r.end)
+        x = p.x_at(r, stop)
+        line = r.line
+        end = stop
+    }
+    while end < want {
+        if p.laid.byte(end) == '\n' {
+            line += 1
+            x = 0.0
+        }
+        end += 1
+    }
+    (x, line)
+}
+
+priv fn Pen.nearest(p: Pen, x: f32, line: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let near: f32 = 1.0e9
+    for r in p.lines.runs { if r.line == line {
+        let far = if x < r.x { r.x - x } else if x > r.x + r.w { x - r.x - r.w } else { 0.0 }
+        if far < near {
+            near = far
+            best = .Some(r.at)
+        }
+    } }
+    best
+}
+
+pub fn Pen.hit(mut p: Pen, x: f32, line: u64) -> u64 needs { front.ink.Letters } {
+    p.settle(p.width)
+    let best: Option<u64> = .None
+    let only: Option<u64> = if front.ink.turned(p.laid) { p.nearest(x, line) } else { .None }
+    for r in p.lines.runs {
+        if r.line != line || only is .Some(at) && r.at != at { continue }
+        let x = if r.span.chip { x } else { front.ink.mirrored(p.laid[r.at..r.end], x, r.x, r.w) }
+        if r.span.chip {
+            for a in p.atoms { if r.at >= a.from && r.end <= a.to {
+                let left = if r.at == a.from { r.x - EDGE } else { 0.0 }
+                if r.at == a.from && x < left + 12.0 { return a.at }
+                if x < r.x + r.w + EDGE { return if r.end == a.to && x > r.x + r.w / 2.0 { a.end } else { a.at } }
+                best = .Some(a.end)
+            } }
+            continue
+        }
+        let at = r.at
+        let left = r.x
+        while at < r.end {
+            let next = ui.doc.boundary(p.laid, at + 1, .After)
+            let part: view str = p.laid[r.at..next]
+            let right = r.x + wide(r, part)
+            if x < (left + right) / 2.0 { return p.meant_at(at) }
+            left = right
+            at = next
+        }
+        best = .Some(p.meant_at(r.end))
+    }
+    if best is .Some(b) { return b }
+    let seen: u64 = 0
+    for i in 0..p.laid.len() {
+        if seen == line { return p.meant_at(i) }
+        if p.laid.byte(i) == '\n' && !p.lines.runs.any({ r => r.at <= i && i < r.end }) { seen = p.line_of(i) + 1 }
+    }
+    p.doc.len()
+}
+
+priv fn Pen.line_of(p: Pen, at: u64) -> u64 {
+    let line: u64 = 0
+    let end: u64 = 0
+    for r in p.lines.runs { if r.at <= at {
+        line = r.line
+        end = r.end
+    } }
+    while end < at {
+        if p.laid.byte(end) == '\n' { line += 1 }
+        end += 1
+    }
+    line
+}
+
+pub fn value_at(text: str, at: u64) -> u64 {
+    let start = if (try text[..at].rfind("\n")) is .Ok(n) { n + 1 } else { 0 }
+    let end = text.find_from("\n", start) ?? text.len()
+    std.num.min((text.find_from("=", start) ?? end) + 1, end)
+}
+
+pub fn Pen.veils(mut p: Pen) -> Vec<front.sheet.Slab> needs { front.ink.Letters } {
+    let out: Vec<front.sheet.Slab> = []
+    p.settle(p.width)
+    for r in p.lines.runs {
+        let from = std.num.max(r.at, value_at(p.laid, r.at))
+        if from >= r.end { continue }
+        let x = p.x_at(r, from)
+        out.push(front.sheet.Slab { x, y: r.line.to_f32() * SIZE.pitch + 7.0, w: r.x + r.w - x, h: 6.0, fill: .Strong, round: 3.0 })
+    }
+    out
+}
+
+pub fn Pen.marks(mut p: Pen) -> Vec<front.sheet.Slab> needs { front.ink.Letters } {
+    let out: Vec<front.sheet.Slab> = []
+    let (a, b) = p.wide ?? p.range()
+    if a == b { return out }
+    p.settle(p.width)
+    let (from, to) = (p.shown_at(a), p.shown_at(b))
+    for r in p.lines.runs {
+        let lo = std.num.max(from, r.at)
+        let hi = std.num.min(to, r.end)
+        if lo >= hi { continue }
+        let (a, b) = if r.span.chip { (r.x - EDGE, r.x + r.w + EDGE) } else { (p.x_at(r, lo), p.x_at(r, hi)) }
+        let (left, right) = (std.num.min(a, b), std.num.max(a, b))
+        out.push(front.sheet.Slab { x: left, y: r.line.to_f32() * SIZE.pitch, w: right - left, h: SIZE.pitch, fill: .Mark })
+    }
+    out
+}
+
+pub fn Pen.sheet(p: Pen, up: f32) -> front.sheet.Sheet {
+    let out = front.sheet.Sheet {}
+    let from = std.f32.round(std.num.max(up, 0.0)).to_u64() / SIZE.pitch.to_u64()
+    let to = from + MOST + 2
+    let seen = front.ink.Lines { runs: [r for r in p.lines.runs if r.line >= from && r.line < to], count: p.lines.count }
+    out.write(front.ink.Para { text: p.laid.clone() }, seen, 0.0, 0.0, SIZE)
+    out
+}
+
+pub fn Pen.whole_height(p: Pen) -> f32 { p.lines.count.to_f32() * SIZE.pitch }
+
+@derive(Copy, Eq, Show)
+pub enum Calls { File, Command, Skill }
+
+@derive(Eq, Show)
+pub struct Call {
+    pub calls: Calls
+    pub at: u64
+    pub end: u64
+    pub words: str
+    pub first: bool
+}
+
+priv fn names_line(words: str) -> bool {
+    let n = words.len()
+    while n > 0 && words.byte(n - 1) >= '0' && words.byte(n - 1) <= '9' { n -= 1 }
+    n > 1 && n < words.len() && words.byte(n - 1) == ':'
+}
+
+pub fn Pen.call(p: Pen) -> Option<Call> {
+    if p.at != p.from { return .None }
+    let text = p.doc.text()
+    let from = p.at
+    while from > 0 && !space(text.byte(from - 1)) && !p.atoms.any({ a => a.end == from }) { from -= 1 }
+    if from < p.at && text.byte(from) == '(' { from += 1 }
+    if from >= p.at || !(text.byte(from) == '@' || text.byte(from) == '/' || text.byte(from) == '$') { return .None }
+    let words = text[from + 1..p.at].clone()
+    let first = text[..from].trim().is_empty()
+    match text.byte(from) {
+        '@' => if names_line(words) { .None } else { .Some(Call { calls: .File, at: from, end: p.at, words, first }) }
+        '/' => {
+            let end = p.at
+            while end < p.doc.len() && !space(text.byte(end)) { end += 1 }
+            if text[from + 1..end].contains("/") { .None } else { .Some(Call { calls: .Command, at: from, end: p.at, words, first }) }
+        }
+        '$' => if !words.is_empty() && words.byte(0) >= '0' && words.byte(0) <= '9' { .None } else { .Some(Call { calls: .Skill, at: from, end: p.at, words, first }) }
+        _ => .None
+    }
+}
+
+pub fn Pen.height(p: Pen) -> f32 { std.num.min(p.lines.count, MOST).to_f32() * SIZE.pitch }

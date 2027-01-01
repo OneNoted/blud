@@ -1,0 +1,116 @@
+namespace line
+
+const MOST_WAITING: u64 = 64
+
+priv struct Looking {
+    id: u64
+    path: str
+    pipe: u64 = 0
+    said: Vec<str> = []
+    poured: Vec<Vec<u8>> = []
+    pours: bool = false
+}
+
+priv fn begin_look(mut l: Line, id: u64, path: str, mut out: Vec<Out>) {
+    unlook(mut l, id, mut out)
+    if !path.starts_with("/") || !line.http.on_one_line(path) { return out.push(.Note(.Dark { id, code: 0 })) }
+    l.looks.push(Looking { id, path: path.clone() })
+}
+
+priv fn unlook(mut l: Line, id: u64, mut out: Vec<Out>) {
+    let .Some(k) = l.looks.find_index({ x => x.id == id }) else { return }
+    let pipe = l.looks[k].pipe
+    l.looks.retain { x => x.id != id }
+    if pipe > 0 { lose(mut l, pipe, true, false, mut out) }
+}
+
+priv fn speak(mut l: Line, id: u64, text: str) {
+    let .Some(k) = l.looks.find_index({ x => x.id == id }) else { return }
+    if index_of(l, l.looks[k].pipe) is .Some(i) && l.pipes[i].view is .Some(_) { return line.socket.frame(mut l.pipes[i].tx, .Text, text, l.dice.mask()) }
+    if l.looks[k].said.len() < MOST_WAITING { l.looks[k].said.push(text.clone()) }
+}
+
+priv fn pour(mut l: Line, id: u64, move bytes: Vec<u8>) {
+    let .Some(k) = l.looks.find_index({ x => x.id == id }) else { return }
+    l.looks[k].pours = true
+    if index_of(l, l.looks[k].pipe) is .Some(i) && l.pipes[i].view is .Some(_) { return line.socket.frame(mut l.pipes[i].tx, .Binary, bytes, l.dice.mask()) }
+    if l.looks[k].poured.len() < MOST_WAITING { l.looks[k].poured.push(move bytes) }
+}
+
+priv fn drained(mut l: Line, n: u64, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    let .Look(id) = l.pipes[i].goal else { return }
+    if l.pipes[i].view is .None { return }
+    let .Some(k) = l.looks.find_index({ x => x.id == id }) else { return }
+    if !l.looks[k].pours { return }
+    l.looks[k].pours = false
+    out.push(.Note(.Drained(id)))
+}
+
+priv fn closed_why(reply: line.http.Reply) -> u64 {
+    if reply.header("x-t3-tunnel-disabled") is .Some(_) { return SWITCHED_OFF }
+    if reply.header("x-t3-tunnel-port-refused") is .Some(_) { return if reply.status == 403 { OWN_PORT } else { NOBODY_THERE } }
+    reply.status
+}
+
+priv fn run_looks(mut l: Line, mut out: Vec<Out>) {
+    if !live(l) { return }
+    let .Some(net) = l.network else { return }
+    let .Some(i) = index_of(l, l.main) else { return }
+    let way = Way { address: l.pipes[i].address.clone() }
+    for k in 0..l.looks.len() {
+        if l.looks[k].pipe != 0 { continue }
+        dial(mut l, net, way, .Look(l.looks[k].id), mut out)
+        l.looks[k].pipe = l.last_pipe
+    }
+}
+
+priv fn look_request(l: Line, id: u64) -> Option<Request> {
+    let .Some(k) = l.looks.find_index({ x => x.id == id }) else { return .None }
+    let whole = l.looks[k].path.clone()
+    let cut = whole.find("?") ?? whole.len()
+    .Some(Request { stage: .Upgrading, method: "GET", path: whole[..cut].clone(), query: whole[cut..].clone() })
+}
+
+priv fn lose_look(mut l: Line, id: u64, code: u64, mut out: Vec<Out>) {
+    if !l.looks.any({ x => x.id == id }) { return }
+    l.looks.retain { x => x.id != id }
+    out.push(.Note(.Dark { id, code }))
+}
+
+priv fn looked(mut l: Line, n: u64, id: u64, reply: line.http.Reply, mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    let opened = if reply.status == 101 { (try line.socket.Socket.open(reply, l.pipes[i].nonce, line.pipe.LARGEST_BODY)).ok() } else { Option<line.socket.Socket>.None }
+    let .Some(socket) = opened else {
+        lose_look(mut l, id, closed_why(reply), mut out)
+        return lose(mut l, n, true, false, mut out)
+    }
+    socket.raw = true
+    l.pipes[i].view = .Some(socket)
+    l.pipes[i].stage = .Live
+    let .Some(k) = l.looks.find_index({ x => x.id == id }) else { return }
+    for text in std.mem.take(mut l.looks[k].said) { line.socket.frame(mut l.pipes[i].tx, .Text, text, l.dice.mask()) }
+    for bytes in move std.mem.take(mut l.looks[k].poured) { line.socket.frame(mut l.pipes[i].tx, .Binary, bytes, l.dice.mask()) }
+}
+
+priv fn see(mut l: Line, n: u64, bytes: [u8], mut out: Vec<Out>) {
+    let .Some(i) = index_of(l, n) else { return }
+    let .Look(id) = l.pipes[i].goal else { return }
+    let .Some(socket) = std.mem.replace(mut l.pipes[i].view, .None) else { return }
+    let said: Vec<line.socket.Heard> = []
+    let fine = (try socket.hear(bytes, mut said)) is .Ok(_)
+    l.pipes[i].view = .Some(socket)
+    for one in move said {
+        match move one {
+            .Bytes(raw) => out.push(.Note(.Sight { id, bytes: move raw }))
+            .Text(text) => out.push(.Note(.Spoke { id, text }))
+            .Ping(payload) => line.socket.frame(mut l.pipes[i].tx, .Pong, payload, l.dice.mask())
+            .Pong => ()
+            .Closed(code) => {
+                lose_look(mut l, id, code, mut out)
+                return lose(mut l, n, true, false, mut out)
+            }
+        }
+    }
+    if !fine { lose(mut l, n, true, true, mut out) }
+}

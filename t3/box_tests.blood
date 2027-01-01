@@ -1,0 +1,81 @@
+namespace t3.say
+
+priv fn read_back(json: str, key: str) -> str { t3.read.text(std.json.Cursor.new(json), key) ?? "" }
+
+test "links to files are written as T3 Code writes them, and read back as the same path" {
+    let pairs: [(str, str); 7] = [
+        ("front/view.blood", "[view.blood](front/view.blood)"), ("docs/a b(1).md", "[a b(1).md](docs/a%20b%281%29.md)"), ("x[1].txt", "[x&#91;1&#93;.txt](x%5B1%5D.txt)"), ("/abs/File.rs", "[File.rs](/abs/File.rs)")
+        ("todo:list", "[todo:list](./todo:list)"), ("weird?name#1.md", "[weird?name#1.md](weird%3Fname%231.md)"), ("na\u{ef}ve.md", "[na\u{ef}ve.md](na%C3%AFve.md)")
+    ]
+    for p in pairs {
+        assert t3.find.link(p.0) == p.1
+        let back = t3.find.mentions("see ${p.1} now")
+        assert back.len() == 1 && back[0].path == p.0 && back[0].name == t3.find.name(p.0)
+    }
+}
+
+test "web addresses and pictures of a message are not mistaken for files" {
+    assert t3.find.mentions("[a](https://example.org) ![b](c.png) [d] (e.md) [x](#y)").is_empty()
+}
+
+test "the title of a session is its first line without link code" {
+    assert title(t3.find.spoken("Look at [a.ts](src/a.ts) first\nThen rest")) == "Look at a.ts first"
+}
+
+test "a session's id is a proper one and differs for every message" {
+    let a = id_from("x-1")
+    assert a.len() == 36 && a.byte(14) == '4' && a.byte(19) == 'a' && a != id_from("x-2") && a == id_from("x-1")
+}
+
+test "files go along as attachment and as record under the same name in the text" {
+    let kept: Vec<Kept> = [Kept { id: "pending-1", key: "7", name: "a [b].png", kind: "image/png", bytes: 9 }]
+    let text = with_kept("Look", kept[..])
+    assert text == "Look\n![a  b .png](t3-context://v1/image/image_7)"
+    let c = std.json.Cursor.new(message(Ids { command: "c", message: "m" }, "s", text, .Auto, kept, "Look"))
+    let one = c.field("attachments")?
+    let first = one.next_elem()?
+    assert first is .Some(a) && a.field("type")?.as_str()? == "image" && a.field("id")?.as_str()? == "pending-1"
+    let records = c.field("context")?.field("records")?
+    assert records.next_elem()? is .Some(r) && r.field("contextId")?.as_str()? == "image_7" && r.field("attachmentId")?.as_str()? == "pending-1"
+    assert c.field("titleSeed")?.as_str()? == "Look"
+}
+
+test "a picture with marks carries their list as a record of its own, right behind it" {
+    let more = More { link: "[marks on a.png](t3-context://v1/preview-annotation/p)", record: "{\"contextId\":\"p\",\"kind\":\"preview-annotation\"}", told: "" }
+    let kept: Vec<Kept> = [Kept { id: "u1", key: "7", name: "a.webp", kind: "image/webp", bytes: 9, more: .Some(more) }, Kept { id: "u2", key: "8", name: "b.png", kind: "image/png", bytes: 9 }]
+    let text = with_kept("", kept[..])
+    assert text == "![a.webp](t3-context://v1/image/image_7) [marks on a.png](t3-context://v1/preview-annotation/p) ![b.png](t3-context://v1/image/image_8)"
+    let records = std.json.Cursor.new(message(Ids { command: "c", message: "m" }, "s", text, .Auto, kept)).field("context")?.field("records")?
+    let ids: Vec<str> = []
+    while records.next_elem()? is .Some(r) { ids.push(r.field("contextId")?.as_str()?) }
+    assert ids == ["image_7", "p", "image_8"]
+}
+
+test "only the conversation that runs now counts for the context, and making room empties it" {
+    let t = t3.talk.Talk {}
+    let fills: Vec<t3.session.Fill> = [t3.session.Fill { way: "main", used: 400, of: 1000, at: 5 }, t3.session.Fill { way: "helper", used: 900, of: 1000, at: 9 }]
+    let _ = t.hear(.Whole { items: [], runs: [], before: "", fills })
+    assert t.full("main") is .Some(f) && f.used == 400
+    let _ = t.hear(.Item(t3.session.Item { id: "x", emptied: .Some(t3.session.Fill { way: "main", used: 30, at: 8 }), kind: .Noted }))
+    assert t.full("main") is .Some(g) && g.used == 30 && g.of == 1000
+    let _ = t.hear(.Fill(t3.session.Fill { way: "main", used: 390, of: 1000, at: 6 }))
+    assert t.full("main") is .Some(h) && h.used == 30
+}
+
+test "an upload is only trusted with an id and an address of the upload route" {
+    assert read_upload("{\"attachmentId\":\"a\",\"relativeUrl\":\"/api/attachments/upload/x.y\"}") is .Some(s) && s.id == "a"
+    assert read_upload("{\"attachmentId\":\"a\",\"relativeUrl\":\"https://example.org/x\"}") is .None
+    assert read_back(ask_upload("a.svg", "image/svg+xml", 4), "type") == "file"
+}
+
+test "quoted lines go along as T3 Code's own record, before the words, and come back as a link to the file" {
+    let k = quote("7", Cited { path: "src/auth/callback.ts", first: 14, last: 15, from: 15, to: 16, body: "const next = 1\nreturn next\n" })
+    let more = k.more.clone() ?? More { link: "", record: "", told: "" }
+    assert k.name == "callback.ts L15 to L16" && more.told.contains("const next = 1\nreturn next\n```")
+    let text = with_kept("Why this way?", [k.clone()])
+    assert text == "[callback.ts L15 to L16](t3-context://v1/review-comment/review-comment_7)\nWhy this way?"
+    let sent = message(Ids { command: "c", message: "m" }, "s", text, .Auto, [k], "Why this way?")
+    assert sent.contains("\"kind\":\"review-comment\"") && sent.contains("\"startIndex\":14") && sent.contains("\"attachments\":[]")
+    let back = cites(std.json.Cursor.new("{\"context\":{\"version\":1,\"records\":[${more.record}]}}"))?
+    assert back == [("review-comment_7", "src/auth/callback.ts:15")]
+}
