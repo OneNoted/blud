@@ -7,10 +7,17 @@ import java.util.Random;
 
 final class ReadingCheck {
     private static final int WIDE = 1280, TALL = 960, STRIDE = 1344;
+    private static final double[] grain = grain();
+
+    private static double[] grain() {
+        Random dice = new Random(7);
+        double[] samples = new double[WIDE * TALL];
+        for (int i = 0; i < samples.length; i++) samples[i] = dice.nextGaussian();
+        return samples;
+    }
 
     private static byte[] seen(List<String> rows, double side, double turn, double lean, double blur, boolean dark, int noise) {
         int n = rows.size();
-        Random dice = new Random(7);
         double cos = Math.cos(turn), sin = Math.sin(turn), unit = side / n;
         float[] sharp = new float[WIDE * TALL];
         for (int y = 0; y < TALL; y++) for (int x = 0; x < WIDE; x++) {
@@ -27,7 +34,7 @@ final class ReadingCheck {
             for (int x = -reach; x < WIDE; x++) {
                 if (x + reach < WIDE) sum += sharp[y * WIDE + x + reach];
                 if (x - reach - 1 >= 0) sum -= sharp[y * WIDE + x - reach - 1];
-                if (x >= 0) out[y * STRIDE + x] = (byte)Math.max(0, Math.min(255, sum / (2 * reach + 1) + dice.nextGaussian() * noise));
+                if (x >= 0) out[y * STRIDE + x] = (byte)Math.max(0, Math.min(255, sum / (2 * reach + 1) + grain[y * WIDE + x] * noise));
             }
         }
         return out;

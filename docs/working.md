@@ -13,7 +13,7 @@ What the code cannot tell you. For everything else: `blood map front/state.blood
 | Phone | `TMPDIR=$scratch sh phone/build.sh --fast`, `sh phone/check.sh` |
 | Dead code | `blood lint --dead --entry next.main --entry look.main` |
 | A second checkout | `tools/tree.sh add NAME`, later `tools/tree.sh drop NAME` |
-| Release | From a clean commit, `tools/release.sh --prepare VERSION` builds both packages with Podman and the Android SDK. Then `tools/release.sh [--dry-run] VERSION NEWS [NOTES]` signs and publishes them. A dry run uses a debug key and stops before committing |
+| Release | `tools/release.sh [--dry-run] VERSION NEWS [NOTES]` on a commit of main, see [releases](#releases) |
 
 The program opens your real sessions. Set `BLUD_READ_ONLY=1` whenever a script drives it, and give it its own `BLUD_CONFIG` and `BLUD_RUN`. Then it holds back everything `t3.say.changes` names, streams too. A new request that changes something belongs into that list.
 
@@ -140,3 +140,13 @@ Apps of tool servers run in a frame of their own inside our page. `pkg/page/inne
 - Our icons: edit `assets/signs.txt`, then `uv run --with fonttools --with skia-pathops python tools/signs.py assets/signs.txt assets/fonts/Signs.ttf front/sign.blood`.
 - Formulas: `tools/maths.py` makes `Maths.ttf` from Lete Sans Math.
 - Terminals: `uv run --with fonttools python tools/shell_fonts.py assets/fonts SymbolsNerdFontMono-Regular.ttf front/term_cover.blood`. Blood's window knows one spare font, so letters the code font lacks are left empty there and painted by `front/term_letters.blood`.
+
+## Releases
+
+Nothing in the code names the next version. A build says 0.0.0, and a release writes its version into the finished packages: `pkg/glass/stamp.c` is the place in the program, the manifest the one in the phone app. So one build of a commit serves any version.
+
+- `.github/workflows/ready.yml` builds the packages of every commit on main, without a version and without a signature, and has GitHub attest them.
+- `tools/release.sh VERSION NEWS` takes the packages from `dist/ready`, or else from GitHub, and then only with proof that this workflow built them from this very commit on main. If GitHub has none, it builds them here with Podman and the Android SDK. `tools/release.sh --prepare` does that ahead of time and needs GitHub for nothing but the source of a few dependencies.
+- It refuses a commit that is not on main or whose content GitHub has not checked. `BLUD_CHECKED=COMMIT` says that you have checked it yourself.
+- Everything goes into a draft, `latest.json` last. Phones and desktops see nothing until the draft is published with all of it. After a break, run the same command again.
+- `--dry-run` signs with a temporary key, leaves the files in `dist/dry-run.*` and changes nothing outside.

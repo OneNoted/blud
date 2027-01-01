@@ -8,59 +8,28 @@ case ${1:-} in
     --prepare|--dry-run) mode=$1; shift ;;
 esac
 case $mode:$# in
-    --prepare:1|--dry-run:2|--dry-run:3|release:2|release:3) ;;
-    *) stop "usage: tools/release.sh --prepare VERSION | [--dry-run] VERSION NEWS [NOTES]" ;;
+    --prepare:0|--dry-run:2|--dry-run:3|release:2|release:3) ;;
+    *) stop "usage: tools/release.sh --prepare | [--dry-run] VERSION NEWS [NOTES]" ;;
 esac
-version=$1
-case $version in *[!0-9.]*) stop "invalid version" ;; esac
-echo "$version" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+' || stop "invalid version"
-if [ "$mode" = release ]; then
-    : "${BLUD_KEYSTORE:?the key that signs the phone app}" "${BLUD_KEYSTORE_PASS:?its password}"
-else
-    unset BLUD_KEYSTORE BLUD_KEYSTORE_PASS
-fi
-news=${2:+$(readlink -f "$2")} notes=${3:+$(readlink -f "$3")}
 repo=OneNoted/blud
 cd "$(dirname "$0")/.."
-. tools/program.sh
+top=$PWD
 here=$(mktemp -d)
 trap 'rm -rf "$here"' EXIT
-head=$(git rev-parse HEAD)
 git diff --quiet HEAD || stop "commit changes before preparing or releasing"
-git fetch -q origin main --tags
-git merge-base --is-ancestor origin/main "$head" || stop "main has moved on, rebase first"
-tag=$(git rev-parse -q --verify "refs/tags/v$version" || true)
-[ -z "$tag" ] || [ "$tag" = "$head" ] || stop "v$version belongs to another commit"
-latest=$(gh release view -R "$repo" --json tagName -q .tagName)
-curl -fsSL "https://github.com/$repo/releases/download/$latest/latest.json" -o "$here/before.json"
-build=$(python3 - "$here/before.json" "$version" "${BLUD_BUILD:-0}" <<'PY'
-import json, sys
-last = json.load(open(sys.argv[1]))
-if list(map(int, sys.argv[2].split("."))) <= list(map(int, last["version"].split("."))):
-    sys.exit("version must be newer than the latest release")
-print(max(last["code"] + 1, int(sys.argv[3])))
-PY
-)
-ready=$PWD/dist/release/$version
-tarball=blud-$version-linux-x86_64.tar.gz
-apk=blud-$version.apk
-set -- "$tarball" "$tarball.sha256" "blud_${version}_amd64.deb" "blud-$version-1.x86_64.rpm"
-source=$head
-if [ "$mode" != --prepare ] && [ -f "$ready/source" ]; then
-    read -r source _ < "$ready/source"
-    if [ "$source" != "$head" ]; then
-        [ "$source" = "$(git rev-parse HEAD^)" ] || stop "prepared a different commit"
-        git diff --quiet "$source" HEAD -- . ":!$version_file" || stop "prepared a different commit"
-    fi
-fi
-git show "$source:$version_file" > "$here/original"
-sed "s/^pub const VERSION: str = \".*\"$/pub const VERSION: str = \"$version\"/" "$here/original" > "$here/version.blood"
-if [ "$source" != "$head" ] || [ -n "$tag" ]; then cmp "$here/version.blood" "$version_file" || stop "version commit differs"; fi
-echo "$source $version $build" > "$here/source"
+head=$(git rev-parse HEAD)
+ready=$top/dist/ready/$head
+
+keep() {
+    (cd "$1" && sha256sum desktop.tar.gz phone.tar > sums)
+    mkdir -p "$top/dist/ready"
+    rm -rf "$ready"
+    mv -T "$1" "$ready"
+}
 
 desktop() {
-    podman build -q --layers --iidfile "$here/image" -f "$here/src/tools/Containerfile" "$here/src"
-    podman run --rm -v "$here/src:/src:ro" -v "$here/out:/out" \
+    podman build -q --layers --iidfile "$here/image" -f "$here/src/tools/Containerfile" "$here/src" >/dev/null
+    podman run --rm -v "$here/src:/src:ro" -v "$here/built:/out" \
         -v "$HOME/.blood/toolchains/v$BLOOD_TOOLCHAIN:/blood:ro" -v blud-ship:/home/runner/.cache/blood \
         "$(cat "$here/image")" sh -ec '
             cp -a /src/. .
@@ -68,93 +37,169 @@ desktop() {
             . tools/program.sh
             blood build --opt s "$entry" -o dist/blud
             tools/package.sh --check
-            cp dist/*.tar.gz dist/*.sha256 dist/*.deb dist/*.rpm /out/
+            cp dist/blud-0.0.0-linux-x86_64.tar.gz /out/desktop.tar.gz
         '
     says "desktop built and checked"
 }
 
-if [ "$mode" = --prepare ]; then
+phone() {
+    cd "$here/phone"
+    blood pkg fetch
+    TMPDIR=$here sh phone/build.sh --ready "$here/built/phone.tar"
+    says "phone built"
+}
+
+build() {
     BLOOD_TOOLCHAIN=$(sed -n 's|.*refs/tags/v\([0-9.]*\)".*|\1|p' package.lock | sort -u)
     export BLOOD_TOOLCHAIN BLOOD_CACHE_MAX_GB=40
-    unset BLUD_ID BLUD_NEWER
-    mkdir "$here/src" "$here/out"
+    unset BLUD_ID BLUD_KEYSTORE BLUD_KEYSTORE_PASS
+    mkdir "$here/src" "$here/built"
     git archive "$head" -o "$here/src.tar"
     tar -xf "$here/src.tar" -C "$here/src"
-    cp "$here/version.blood" "$here/src/$version_file"
     cp -a "$here/src" "$here/phone"
-    desktop &
-    linux=$!
-    (
-        cd "$here/phone"
-        blood pkg fetch
-        TMPDIR=$here BLUD_VERSION=$version BLUD_BUILD=$build sh phone/build.sh --unsigned "$here/out/unsigned.apk"
-        says "phone built, version $version, number $build"
-    ) &
-    phone=$!
+    desktop & linux=$!
+    (phone) & android=$!
     failed=
     wait "$linux" || failed=desktop
-    wait "$phone" || failed="$failed phone"
+    wait "$android" || failed="$failed phone"
     [ -z "$failed" ] || stop "build failed: $failed"
-    mkdir -p "$ready"
-    mv "$here/source" "$here/out/"
-    (cd "$here/out" && sha256sum source unsigned.apk "$@" > sums)
-    mv "$here/out/"* "$ready/"
-    says "prepared $head for $version"
+    keep "$here/built"
+}
+
+proven() {
+    gh run download "$1" -R "$repo" -n "$2" -D "$here/got" &&
+        gh attestation verify "$here/got/$3" -R "$repo" --source-digest "$head" --source-ref refs/heads/main --deny-self-hosted-runners \
+            --cert-identity "https://github.com/$repo/.github/workflows/ready.yml@refs/heads/main" >/dev/null
+}
+
+fetch() {
+    run=$(gh run list -R "$repo" -w ready.yml -b main -e push -c "$head" -L 1 --json databaseId,status,conclusion -q '.[] | "\(.databaseId) \(.status) \(.conclusion)"') || return 1
+    case $run in *" completed success") ;; *) return 1 ;; esac
+    run=${run%% *}
+    mkdir "$here/got"
+    proven "$run" desktop desktop.tar.gz & linux=$!
+    proven "$run" phone phone.tar & android=$!
+    wait "$linux" && wait "$android" || stop "nothing proves that GitHub built these packages from $head. tools/release.sh --prepare builds them here"
+    keep "$here/got"
+}
+
+if [ "$mode" = --prepare ]; then
+    build
+    says "ready to release $head"
     exit
 fi
 
-[ -r "$news" ] && [ -r "${notes:-$news}" ] || stop "missing release notes"
-[ -n "$notes" ] || { notes=$here/notes.md; sed 's/^/- /' "$news" > "$notes"; }
-cmp -s "$here/source" "$ready/source" || stop "run tools/release.sh --prepare $version first"
-cp "$ready/unsigned.apk" "$here/"
-for file do cp "$ready/$file" "$here/"; done
-(
-    cd "$here"
-    sha256sum source unsigned.apk "$@" > sums
-    cmp sums "$ready/sums"
-    sha256sum --quiet -c "$tarball.sha256"
+version=$1 tag=v$1
+echo "$version" | grep -qxE '[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}' || stop "invalid version"
+news=$(readlink -f "$2") notes=$(readlink -f "${3:-$2}")
+[ -r "$news" ] && [ -r "$notes" ] || stop "missing release notes"
+[ -n "${3:-}" ] || { sed 's/^/- /' "$news" > "$here/notes.md"; notes=$here/notes.md; }
+if [ "$mode" = release ]; then : "${BLUD_KEYSTORE:?the key that signs the phone app}" "${BLUD_KEYSTORE_PASS:?its password}"; fi
+
+checked() {
+    tree=$(git rev-parse "$head^{tree}")
+    gh api "repos/$repo/actions/workflows/ci.yml/runs?status=success&per_page=100" -q '.workflow_runs[].head_commit.tree_id' | grep -qx "$tree"
+}
+checked & checking=$!
+curl -fsSL "https://github.com/$repo/releases/latest/download/latest.json" -o "$here/before.json" & asking=$!
+git fetch -q origin main --tags || git fetch -q origin main --tags
+wait "$asking" || stop "the latest release could not be read"
+said=$(python3 - "$here/before.json" "$version" "${BLUD_BUILD:-0}" <<'PY'
+import json, sys
+last = json.load(open(sys.argv[1]))
+old, new = ([int(n) for n in v.split(".")] for v in (last["version"], sys.argv[2]))
+print(last["version"], max(last["code"] + 1, int(sys.argv[3])), last["linux"]["sha256"] if new == old else "newer" if new > old else "older")
+PY
 )
-says "checked $head and packages"
+last=${said%% *} state=${said##* } build=${said#* } build=${build%% *}
+tagged=$(git rev-parse -q --verify "refs/tags/$tag^{commit}" || true)
+[ -z "$tagged" ] || [ "$tagged" = "$head" ] || stop "$tag belongs to another commit"
+
+aur() { gh workflow run packages.yml -R OneNoted/aur -f package=blud-bin -f version="$version" -f sha256="$1" >/dev/null 2>&1; }
+case $state in
+    older) stop "$version is older than $last, which is out" ;;
+    newer) ;;
+    *)
+        [ "$mode" = release ] || stop "$version is out already"
+        aur "$state" || gh workflow run packages.yml -R OneNoted/aur >/dev/null
+        says "$version is out already, the aur repository looks at it again"
+        exit ;;
+esac
+git merge-base --is-ancestor "v$last" "$head" || stop "$head does not contain $last"
+if [ "$mode" = release ]; then
+    git merge-base --is-ancestor "$head" origin/main || stop "$head is not on main"
+    wait "$checking" || [ "${BLUD_CHECKED:-}" = "$head" ] || stop "GitHub has not checked $head. If you have, set BLUD_CHECKED=$head"
+else
+    wait "$checking" || says "GitHub has not checked $head, a real release would stop here"
+fi
+
+whole() { (cd "$ready" 2>/dev/null && sha256sum --status -c sums); }
+if whole; then
+    says "packages of $head are here"
+elif fetch; then
+    says "packages of $head came from GitHub, with proof"
+else
+    says "GitHub has no finished packages of $head, building them here"
+    (build)
+fi
+whole || stop "the packages of $head are damaged, remove $ready"
+
+out=$here/out
+mkdir "$out"
+SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$head")
+export SOURCE_DATE_EPOCH
 if [ "$mode" = --dry-run ]; then
     export BLUD_KEYSTORE="$here/debug.keystore" BLUD_KEYSTORE_PASS=android
-    keytool -genkeypair -keystore "$BLUD_KEYSTORE" -storepass:env BLUD_KEYSTORE_PASS -alias blud -keyalg RSA -keysize 2048 -validity 365 -dname CN=blud
+    keytool -genkeypair -keystore "$BLUD_KEYSTORE" -storepass:env BLUD_KEYSTORE_PASS -alias blud -keyalg RSA -keysize 2048 -validity 365 -dname CN=blud 2>/dev/null
 fi
-sh phone/build.sh --sign "$here/unsigned.apk" "$here/$apk"
-python3 - "$here" "$version" "$build" "$news" "$tarball" <<'PY'
+tools/package.sh --stamp "$ready/desktop.tar.gz" "$version" "$out" >/dev/null & linux=$!
+sh phone/build.sh --stamp "$ready/phone.tar" "$version" "$build" "$out/blud-$version.apk" & android=$!
+wait "$linux" && wait "$android" || stop "the packages could not be made"
+python3 - "$out" "$version" "$build" "$news" <<'PY'
 import hashlib, json, sys
-here, version, build, news, tarball = sys.argv[1:]
-data = open(f"{here}/blud-{version}.apk", "rb").read()
+out, version, build, news = sys.argv[1:]
+def sha(name): return hashlib.sha256(open(f"{out}/{name}", "rb").read()).hexdigest()
+app, tarball = f"blud-{version}.apk", f"blud-{version}-linux-x86_64.tar.gz"
 said = {
     "version": version,
     "code": int(build),
     "notes": [line.strip() for line in open(news) if line.strip()],
-    "android": {"file": f"blud-{version}.apk", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)},
-    "linux": {"file": tarball, "sha256": open(f"{here}/{tarball}.sha256").read().split()[0]},
+    "android": {"file": app, "sha256": sha(app), "size": len(open(f"{out}/{app}", "rb").read())},
+    "linux": {"file": tarball, "sha256": sha(tarball)},
 }
-json.dump(said, open(f"{here}/latest.json", "w"), ensure_ascii=False, indent=2)
+json.dump(said, open(f"{out}/latest.json", "w"), ensure_ascii=False, indent=2)
 PY
-says "signed $apk and wrote latest.json"
+cd "$out"
+sha256sum -- * | sort -k 2 > "$here/sums"
+says "signed and packed $version, number $build"
 if [ "$mode" = --dry-run ]; then
-    dry=$(mktemp -d "$PWD/dist/dry-run.XXXXXX")
-    (cd "$here" && mv "$apk" "$@" latest.json "$dry/")
+    dry=$(mktemp -d "$top/dist/dry-run.XXXXXX")
+    mv "$out"/* "$dry/"
     says "debug files in $dry"
-    says "would commit the version, tag v$version, push main and the tag, publish $apk $* latest.json and update AUR"
     exit
 fi
 
-[ "$(git rev-parse HEAD)" = "$head" ] || stop "commit changed"
-git diff --quiet HEAD || stop "checkout changed"
-cp "$here/version.blood" "$version_file"
-git diff --quiet HEAD || git commit -q -m "${BLUD_TITLE:-blud $version}" -- "$version_file"
-[ -n "$tag" ] || git tag "v$version"
-git push -q --atomic origin HEAD:main "v$version"
-says "pushed"
-cd "$here"
-if [ -n "$tag" ] && [ "$(gh release view "v$version" -R "$repo" --json isDraft -q .isDraft)" = true ]; then
-    gh release upload "v$version" -R "$repo" --clobber "$apk" "$@" latest.json
-    gh release edit "v$version" -R "$repo" --title "blud $version" --notes-file "$notes" --draft=false
+there() { gh release view "$tag" -R "$repo" --json assets -q '.assets[] | select(.state == "uploaded") | "\(.digest | ltrimstr("sha256:"))  \(.name)"' | sort -k 2; }
+if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
+    gh release edit "$tag" -R "$repo" --target "$head" --title "blud $version" --notes-file "$notes" >/dev/null
 else
-    gh release create "v$version" -R "$repo" --verify-tag --title "blud $version" --notes-file "$notes" "$apk" "$@" latest.json >/dev/null
+    gh release create "$tag" -R "$repo" --draft --target "$head" --title "blud $version" --notes-file "$notes" >/dev/null
 fi
+asked=
+sum=$(sed -n "s/  blud-$version-linux-x86_64.tar.gz$//p" "$here/sums")
+if aur "$sum"; then asked=1; fi
+there > "$here/there"
+set --
+for file in *; do
+    [ "$file" = latest.json ] || grep -qxF "$(grep "  $file$" "$here/sums")" "$here/there" || set -- "$@" "$file"
+done
+[ $# = 0 ] || gh release upload "$tag" -R "$repo" --clobber "$@" >/dev/null
+gh release upload "$tag" -R "$repo" --clobber latest.json >/dev/null
+there | cmp - "$here/sums" || stop "GitHub holds other files than these. Run it again"
+says "uploaded"
+[ -n "$tagged" ] || git -C "$top" tag "$tag" "$head"
+git -C "$top" push -q origin "refs/tags/$tag"
+gh release edit "$tag" -R "$repo" --draft=false --latest >/dev/null
 says "phones and desktops can update"
-gh workflow run packages.yml -R OneNoted/aur >/dev/null && says "the aur repository is updating"
+[ -n "$asked" ] || gh workflow run packages.yml -R OneNoted/aur >/dev/null
+says "the aur repository is updating"
