@@ -1,0 +1,190 @@
+namespace phone
+
+@derive(std.Json, Eq, Show)
+struct Package {
+    file: str
+    sha256: str
+    size: u64
+}
+
+@derive(std.Json, Eq, Show)
+struct Release {
+    code: u64
+    version: str
+    android: Package
+    notes: Vec<str> = []
+}
+
+fn release_info(text: str) -> Option<Release> {
+    let news = std.json.decode<Release>(text) ?? return .None
+    let apk = news.android
+    if news.version.is_empty() || apk.size == 0 || apk.size > 2_147_483_647 || !apk.file.ends_with(".apk") || apk.file.len() <= 4 { return .None }
+    for i in 0..apk.file.len() {
+        let c = apk.file.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-') { return .None }
+    }
+    if apk.sha256.len() != 64 { return .None }
+    for i in 0..64 {
+        let c = apk.sha256.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return .None }
+    }
+    .Some(move news)
+}
+
+@derive(Copy, Eq)
+enum UpdatePhase { Idle, Checking(bool), Permission, Downloading(u64), Installing }
+
+struct Updates {
+    installed: u64
+    offer: Option<Release> = .None
+    phase: UpdatePhase = .Idle
+}
+
+enum UpdateAction { None, Check, Announce, Review(Release), Permission, Download(Release), Notice(str), Dismiss }
+
+fn Updates.check(mut u: Updates, asked: bool, enabled: bool, last: i64, now: i64) -> UpdateAction {
+    if asked && u.phase is .Checking(false) { u.phase = .Checking(true); return .None }
+    if !(u.phase is .Idle) { return .None }
+    if asked && u.offer is .Some(news) { return .Review(news.clone()) }
+    if !asked && (!enabled || now >= last && now - last < 14_400_000) { return .None }
+    u.phase = .Checking(asked)
+    .Check
+}
+
+fn Updates.found(mut u: Updates, move result: Option<Release>) -> UpdateAction {
+    let .Checking(asked) = u.phase else { return .None }
+    u.phase = .Idle
+    let .Some(news) = move result else { return if asked { .Notice("Could not check for updates") } else { .None } }
+    if news.code <= u.installed {
+        u.offer = .None
+        return if asked { .Notice("You have the latest version") } else { .None }
+    }
+    let fresh = !(u.offer is .Some(current) && current == news)
+    u.offer = .Some(news.clone())
+    if asked { .Review(move news) } else if fresh { .Announce } else { .None }
+}
+
+fn Updates.install(mut u: Updates, hash: str, allowed: bool) -> UpdateAction {
+    let .Some(news) = u.offer else { return .None }
+    if !(u.phase is .Idle) || news.android.sha256 != hash { return .None }
+    if !allowed { u.phase = .Permission; return .Permission }
+    u.phase = .Downloading(0)
+    .Download(news.clone())
+}
+
+fn Updates.resume(mut u: Updates, allowed: bool) -> UpdateAction {
+    if !(u.phase is .Permission) { return .None }
+    u.phase = .Idle
+    if allowed && u.offer is .Some(news) {
+        let hash = news.android.sha256.clone()
+        return u.install(hash, true)
+    }
+    .None
+}
+
+fn Updates.progress(mut u: Updates, percent: u64) -> UpdateAction {
+    let .Downloading(previous) = u.phase else { return .None }
+    if percent > 100 || percent <= previous { return .None }
+    u.phase = .Downloading(percent)
+    .Notice("Downloading blud · $percent%")
+}
+
+fn Updates.settings(u: Updates, text: str) -> str {
+    let page = std.json.decode<front.PhoneSettings>(text) ?? return text.clone()
+    page.checking = u.phase is .Checking(true)
+    page.percent = if u.phase is .Downloading(percent) { percent.to_i64() } else { -1 }
+    page.version = if u.offer is .Some(r) { r.version.clone() } else { "" }
+    std.json.encode(page)
+}
+
+priv fn perform(action: UpdateAction) needs { Java } fails { AndroidError } {
+    match action {
+        .None => {}
+        .Check => { let _ = invoke(.CheckRelease, 0, [])? }
+        .Announce => { let _ = invoke(.UpdateNote, 0, [string("Update available"), string("Review")])? }
+        .Review(r) => {
+            let notes = [r.notes[i].replace("\n", " ") for i in 0..std.num.min(12, r.notes.len())]
+            let text = if notes.is_empty() { "A newer version is ready." } else { std.text.join(notes, "\n") }
+            let _ = invoke(.Review, 0, [string("blud ${r.version}"), r.android.size, string(text), string("Install"), string(r.android.sha256)])?
+        }
+        .Permission => { let _ = invoke(.AllowUpdate, 0, [])? }
+        .Download(r) => {
+            let .Ok(handle) = std.hot.try_box_new_shared(r.android.clone()) else { fail .Transfer }
+            if (try invoke(.Download, 0, [handle, r.code])) is .Err(e) {
+                let _ = std.hot.try_box_drop<Package>(handle)
+                fail e
+            }
+        }
+        .Notice(text) => { let _ = invoke(.UpdateNote, 0, [string(text), 0])? }
+        .Dismiss => { let _ = invoke(.UpdateNote, 0, [0, 0])? }
+    }
+}
+
+priv fn effect(handle: u64, change: (mut Updates) -> UpdateAction) needs { Java } {
+    let next = std.hot.with_box_mut<Updates, UpdateAction>(handle, change)
+    if (try perform(next)) is .Err(_) {
+        std.hot.with_box_mut<Updates, ()>(handle) { mut u => u.phase = .Idle }
+        let _ = try perform(.Notice("Could not check for updates"))
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Newer_create")
+pub fn create_updater(_env: u64, _class: u64, installed: u64, cached: u64) -> u64 needs { Java } {
+    let u = Updates { installed }
+    if release_info(words(cached) ?? "") is .Some(r) && r.code > installed { u.offer = .Some(r.clone()) }
+    std.hot.try_box_new_shared(move u).ok() ?? 0
+}
+
+@export("Java_io_github_onenoted_blud_Newer_settings")
+pub fn release_settings(_env: u64, _class: u64, handle: u64, json: u64) -> u64 needs { Java } {
+    let text = words(json) ?? return json
+    string(std.hot.with_box<Updates, str>(handle) { u => u.settings(text) })
+}
+
+@export("Java_io_github_onenoted_blud_Newer_check")
+pub fn check_release(_env: u64, _class: u64, handle: u64, asked: bool, enabled: bool, last: i64, now: i64) needs { Java } {
+    effect(handle) { mut u => u.check(asked, enabled, last, now) }
+}
+
+@export("Java_io_github_onenoted_blud_Newer_result")
+pub fn found_release(_env: u64, _class: u64, handle: u64, json: u64) -> bool needs { Java } {
+    let news = release_info(words(json) ?? "")
+    let good = news.is_some()
+    effect(handle) { mut u => u.found(news.clone()) }
+    good
+}
+
+@export("Java_io_github_onenoted_blud_Newer_accept")
+pub fn install_release(_env: u64, _class: u64, handle: u64, hash: u64, allowed: bool) needs { Java } {
+    let digest = words(hash) ?? return
+    effect(handle) { mut u => u.install(digest, allowed) }
+}
+
+@export("Java_io_github_onenoted_blud_Newer_resume")
+pub fn resume_release(_env: u64, _class: u64, handle: u64, allowed: bool) needs { Java } {
+    effect(handle) { mut u => u.resume(allowed) }
+}
+
+@export("Java_io_github_onenoted_blud_Newer_progress")
+pub fn release_progress(_env: u64, _class: u64, handle: u64, percent: u64) needs { Java } {
+    effect(handle) { mut u => u.progress(percent) }
+}
+
+@export("Java_io_github_onenoted_blud_Newer_submitted")
+pub fn submitted_release(_env: u64, _class: u64, handle: u64) needs { Java } {
+    effect(handle) { mut u => u.phase = .Installing; .Dismiss }
+}
+
+@export("Java_io_github_onenoted_blud_Newer_finish")
+pub fn finish_release(_env: u64, _class: u64, handle: u64, status: i32) needs { Java } {
+    effect(handle) { mut u =>
+        u.phase = .Idle
+        match status {
+            0 | 3 => .Dismiss
+            6 => .Notice("Not enough space on this phone")
+            4 => .Notice("The update could not be verified")
+            2 => .Notice("Download interrupted. Try again")
+            _ => .Notice("Android could not install the update")
+        }
+    }
+}

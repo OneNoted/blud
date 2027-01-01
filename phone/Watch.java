@@ -12,7 +12,7 @@ import android.os.SystemClock;
 public final class Watch extends Service {
     static volatile boolean runs, refused;
     private static final long CALM = 1_000;
-    private static Tally.Said last;
+    private static String last;
     private static long told;
     private long began, wakes, in, out;
 
@@ -29,7 +29,7 @@ public final class Watch extends Service {
 
     static void start(Context on) {
         if (runs) {
-            Tally.Said said = Bell.quiet();
+            String said = Bell.quiet();
             long wait = told + CALM - SystemClock.uptimeMillis();
             if (said.equals(last)) return;
             if (wait > 0) Bell.soon(wait);
@@ -47,7 +47,7 @@ public final class Watch extends Service {
         }
     }
 
-    private static android.app.Notification say(Context on, Tally.Said said) {
+    private static android.app.Notification say(Context on, String said) {
         last = said;
         told = SystemClock.uptimeMillis();
         return Bell.watching(on, said);

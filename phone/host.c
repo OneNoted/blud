@@ -2,18 +2,14 @@
 #include <jni.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <string.h>
-#include <sys/syscall.h>
-#include <sys/utsname.h>
-#include <unistd.h>
+#include <stdio.h>
 
 static JavaVM *vm;
-static jclass shell;
-static jclass core;
-static jmethodID tell;
-static jmethodID ask;
-static _Thread_local jbyteArray held;
 static pthread_key_t key;
+static uint32_t report;
+static struct { char call[128]; jclass owner; jmethodID id; char result; unsigned count; bool shared; } methods[256];
 
 static void leave(void *env) {
     if (env) (*vm)->DetachCurrentThread(vm);
@@ -24,138 +20,125 @@ static JNIEnv *here(void) {
     if (!vm) return NULL;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) return env;
     if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return NULL;
-    pthread_setspecific(key, env);
+    if (pthread_setspecific(key, env)) { leave(env); return NULL; }
     return env;
 }
 
-
-uint64_t blud_core_begin(uint32_t id, const uint8_t *room, uint64_t len);
-int32_t blud_core_run(uint64_t far, uint32_t id, const uint8_t *room, uint64_t len);
-int32_t blud_core_end(uint64_t near);
-int32_t blud_core_draw(uint64_t batch);
-
-int32_t blud_core_invite(const uint8_t *bytes, uint64_t len);
-int32_t blud_core_reach(const uint8_t *bytes, uint64_t len);
-
-static jboolean check(JNIEnv *env, jclass cls, jbyteArray link, int32_t (*decide)(const uint8_t *, uint64_t)) {
-    (void)cls;
-    jsize len = (*env)->GetArrayLength(env, link);
-    jbyte *bytes = (*env)->GetByteArrayElements(env, link, NULL);
-    if (!bytes) return JNI_FALSE;
-    int32_t ok = decide((const uint8_t *)bytes, (uint64_t)len);
-    (*env)->ReleaseByteArrayElements(env, link, bytes, JNI_ABORT);
-    return ok ? JNI_TRUE : JNI_FALSE;
+bool blud_shell_load(JavaVM *java, uint32_t fault) {
+    if (fault >= 256) return false;
+    report = fault;
+    if (pthread_key_create(&key, leave)) return false;
+    vm = java;
+    return true;
 }
 
-static jboolean valid(JNIEnv *env, jclass cls, jbyteArray data) { return check(env, cls, data, blud_core_invite); }
-static jboolean reach(JNIEnv *env, jclass cls, jbyteArray data) { return check(env, cls, data, blud_core_reach); }
-
-static void draw(JNIEnv *env, jclass cls, jlong batch) {
-    (void)env, (void)cls;
-    blud_core_draw((uint64_t)batch);
-}
-
-static jlong core_begin(JNIEnv *env, jclass cls, jint id, jbyteArray room) {
-    (void)cls;
-    jsize len = (*env)->GetArrayLength(env, room);
-    jbyte *bytes = (*env)->GetByteArrayElements(env, room, NULL);
-    if (!bytes) return 0;
-    uint64_t out = blud_core_begin((uint32_t)id, (const uint8_t *)bytes, (uint64_t)len);
-    (*env)->ReleaseByteArrayElements(env, room, bytes, JNI_ABORT);
-    return (jlong)out;
-}
-
-static void core_run(JNIEnv *env, jclass cls, jlong far, jint id, jbyteArray room) {
-    (void)cls;
-    jsize len = (*env)->GetArrayLength(env, room);
-    jbyte *bytes = (*env)->GetByteArrayElements(env, room, NULL);
-    if (!bytes) return;
-    blud_core_run((uint64_t)far, (uint32_t)id, (const uint8_t *)bytes, (uint64_t)len);
-    (*env)->ReleaseByteArrayElements(env, room, bytes, JNI_ABORT);
-}
-
-static void core_end(JNIEnv *env, jclass cls, jlong near) {
-    (void)env, (void)cls;
-    blud_core_end((uint64_t)near);
-}
-
-int32_t blud_shell_load(uint64_t java) {
-    JavaVM *found = (JavaVM *)(uintptr_t)java;
-    JNIEnv *env = NULL;
-    if ((*found)->GetEnv(found, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return 0;
-    jclass cls = (*env)->FindClass(env, "io/github/onenoted/blud/Shell");
-    if (!cls) return 0;
-    tell = (*env)->GetStaticMethodID(env, cls, "tell", "(IJ[B)J");
-    if (!tell) return 0;
-    jclass mid = (*env)->FindClass(env, "io/github/onenoted/blud/Core");
-    if (!mid) return 0;
-    const JNINativeMethod worker[] = {{"draw", "(J)V", draw}, {"valid", "([B)Z", valid}, {"reach", "([B)Z", reach}};
-    if ((*env)->RegisterNatives(env, cls, worker, 3) != JNI_OK) return 0;
-    ask = (*env)->GetStaticMethodID(env, cls, "ask", "(IJ[B)[B");
-    if (!ask) return 0;
-    const JNINativeMethod theirs[] = {{"begin", "(I[B)J", core_begin}, {"run", "(JI[B)V", core_run}, {"end", "(J)V", core_end}};
-    if ((*env)->RegisterNatives(env, mid, theirs, 3) != JNI_OK) return 0;
-    core = (*env)->NewGlobalRef(env, mid);
-    shell = (*env)->NewGlobalRef(env, cls);
-    pthread_key_create(&key, leave);
-    vm = found;
-    return 1;
-}
-
-uint64_t blud_shell_tell(uint32_t code, uint64_t n, const uint8_t *data, uint64_t len);
-
-static int threw(JNIEnv *env) {
-    if (!(*env)->ExceptionCheck(env)) return 0;
-    (*env)->ExceptionDescribe(env);
+static bool checked(JNIEnv *env, const char *call) {
+    if (!(*env)->ExceptionCheck(env)) return true;
+    jthrowable error = (*env)->ExceptionOccurred(env);
     (*env)->ExceptionClear(env);
-    return 1;
+    if (error && methods[report].id) {
+        jstring name = (*env)->NewStringUTF(env, call);
+        if (name) {
+            (*env)->CallStaticVoidMethod(env, methods[report].owner, methods[report].id, name, error);
+            (*env)->DeleteLocalRef(env, name);
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    if (error) (*env)->DeleteLocalRef(env, error);
+    return false;
 }
 
-uint64_t blud_shell_ask(uint32_t code, uint64_t n, const uint8_t *data, uint64_t len) {
+bool blud_shell_bind(uint32_t slot, const char *owner, const char *name, const char *sig, bool shared) {
     JNIEnv *env = here();
-    if (!env || len > INT32_MAX) return 0;
-    if (held) {
-        (*env)->DeleteGlobalRef(env, held);
-        held = NULL;
+    if (!env || slot >= 256 || methods[slot].id) return false;
+    snprintf(methods[slot].call, sizeof(methods[slot].call), "%s.%s", owner, name);
+    jclass cls = (*env)->FindClass(env, owner);
+    if (!checked(env, methods[slot].call) || !cls) return false;
+    jmethodID id = shared ? (*env)->GetStaticMethodID(env, cls, name, sig) : (*env)->GetMethodID(env, cls, name, sig);
+    if (!checked(env, methods[slot].call) || !id) return false;
+    methods[slot].owner = (*env)->NewGlobalRef(env, cls);
+    (*env)->DeleteLocalRef(env, cls);
+    if (!checked(env, methods[slot].call) || !methods[slot].owner) return false;
+    methods[slot].id = id;
+    methods[slot].shared = shared;
+    const char *p = sig + 1;
+    while (*p != ')') {
+        while (*p == '[') p++;
+        p = *p == 'L' ? strchr(p, ';') + 1 : p + 1;
+        methods[slot].count++;
     }
-    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);
-    if (!bytes) return threw(env), 0;
-    if (len) (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)data);
-    jbyteArray out = (*env)->CallStaticObjectMethod(env, shell, ask, (jint)code, (jlong)n, bytes);
-    (*env)->DeleteLocalRef(env, bytes);
-    if (threw(env) || !out) return 0;
-    uint64_t size = (uint64_t)(*env)->GetArrayLength(env, out);
-    held = (*env)->NewGlobalRef(env, out);
-    (*env)->DeleteLocalRef(env, out);
-    return held ? size : 0;
+    methods[slot].result = p[1];
+    return true;
 }
 
-uint64_t blud_shell_take(uint8_t *out, uint64_t room) {
+bool blud_shell_monitor(uint32_t slot, bool enter) {
     JNIEnv *env = here();
-    if (!env || !held) return 0;
-    uint64_t size = (uint64_t)(*env)->GetArrayLength(env, held);
-    if (size <= room) (*env)->GetByteArrayRegion(env, held, 0, (jsize)size, (jbyte *)out);
-    (*env)->DeleteGlobalRef(env, held);
-    held = NULL;
-    return size <= room ? size : 0;
+    if (!env || slot >= 256 || !methods[slot].owner) return false;
+    jclass owner = methods[slot].owner;
+    jint rc = enter ? (*env)->MonitorEnter(env, owner) : (*env)->MonitorExit(env, owner);
+    return checked(env, methods[slot].call) && rc == JNI_OK;
 }
 
-uint64_t blud_shell_tell(uint32_t code, uint64_t n, const uint8_t *data, uint64_t len) {
+bool blud_shell_call(uint32_t slot, jobject target, const jvalue *args, uint64_t count, uint64_t *result) {
     JNIEnv *env = here();
-    if (!env || len > INT32_MAX) return 0;
-    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);
-    if (!bytes) {
-        (*env)->ExceptionClear(env);
-        return 0;
+    if (!env || slot >= 256 || !methods[slot].id || count != methods[slot].count) return false;
+    jmethodID id = methods[slot].id;
+    jclass owner = methods[slot].owner;
+    bool shared = methods[slot].shared;
+    if (shared != (target == NULL)) return false;
+#define CALL(kind) (shared ? (*env)->CallStatic##kind##MethodA(env, owner, id, args) : (*env)->Call##kind##MethodA(env, target, id, args))
+    switch (methods[slot].result) {
+        case 'L': case '[': *result = (uintptr_t)CALL(Object); break;
+        case 'J': *result = CALL(Long); break;
+        case 'I': *result = (uint32_t)CALL(Int); break;
+        case 'Z': *result = CALL(Boolean); break;
+        case 'V': CALL(Void); break;
+        default: return false;
     }
-    if (len) (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)data);
-    jlong out = (*env)->CallStaticLongMethod(env, shell, tell, (jint)code, (jlong)n, bytes);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionDescribe(env);
-        (*env)->ExceptionClear(env);
-        out = 0;
-    }
-    (*env)->DeleteLocalRef(env, bytes);
-    return (uint64_t)out;
+#undef CALL
+    return checked(env, methods[slot].call);
+}
+
+void blud_shell_drop(jobject ref) {
+    JNIEnv *env = here();
+    if (env && ref) (*env)->DeleteLocalRef(env, ref);
+}
+
+jbyteArray blud_shell_bytes(const jbyte *data, uint64_t n) {
+    JNIEnv *env = here();
+    if (!env || n > INT32_MAX) return NULL;
+    jbyteArray out = (*env)->NewByteArray(env, n);
+    if (!checked(env, __func__) || !out) return NULL;
+    if (n) (*env)->SetByteArrayRegion(env, out, 0, n, data);
+    if (!checked(env, __func__)) { (*env)->DeleteLocalRef(env, out); return NULL; }
+    return out;
+}
+
+jstring blud_shell_string(const jchar *data, uint64_t n) {
+    JNIEnv *env = here();
+    if (!env || n > INT32_MAX) return NULL;
+    jstring out = (*env)->NewString(env, data, n);
+    return checked(env, __func__) ? out : NULL;
+}
+
+int32_t blud_shell_length(jobject ref, bool text) {
+    JNIEnv *env = here();
+    if (!env || !ref) return -1;
+    jsize n = text ? (*env)->GetStringLength(env, ref) : (*env)->GetArrayLength(env, ref);
+    return checked(env, __func__) ? n : -1;
+}
+
+bool blud_shell_read(jbyteArray ref, jbyte *out, uint64_t n) {
+    JNIEnv *env = here();
+    if (!env || !ref || n > INT32_MAX) return false;
+    if (n) (*env)->GetByteArrayRegion(env, ref, 0, n, out);
+    return checked(env, __func__);
+}
+
+bool blud_shell_units(jstring ref, jchar *out, uint64_t n) {
+    JNIEnv *env = here();
+    if (!env || !ref || n > INT32_MAX) return false;
+    if (n) (*env)->GetStringRegion(env, ref, 0, n, out);
+    return checked(env, __func__);
 }
 #endif

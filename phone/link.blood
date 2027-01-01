@@ -1,22 +1,5 @@
 namespace phone
 
-pub shareable extern service Java {
-    fn init(vm: u64) -> i32 = "blud_shell_load"
-    fn tell(code: u32, n: u64, data: [u8]) -> u64 = "blud_shell_tell"
-    fn ask(code: u32, n: u64, data: [u8]) -> u64 = "blud_shell_ask"
-    fn take(mut out: [u8]) -> u64 = "blud_shell_take"
-}
-
-fn tell(code: u32, n: u64, text: str) needs { Java } { let _ = Java.tell(code, n, std.bytes.of_str(text)) }
-
-fn ask(code: u32, n: u64, data: [u8]) -> Vec<u8> needs { Java } {
-    let count = Java.ask(code, n, data)
-    if count == 0 { return [] }
-    let bytes = Vec.zeroed_u8(count)
-    if Java.take(mut bytes) != count { return [] }
-    bytes
-}
-
 enum Packet {
     Returned(Reply)
     Word(front.Word)
@@ -28,15 +11,37 @@ struct Wire {
     id: u64
     notes: std.sync.Channel<Packet>
     orders: std.sync.Channel<line.In>
+    missing: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
 }
 
 struct End { wire: std.sync.Shared<Wire> }
 
 fn release(move n: End) {
     std.sync.Shared.release_with(move n.wire) { move w =>
-        let Wire { notes, orders, id: _, room: _ } = move w
+        let Wire { notes, orders, .. } = move w
         std.sync.Channel.release(move notes)
         std.sync.Channel.release(move orders)
+    }
+}
+
+fn endpoint(handle: u64, retire: bool = false) -> Option<End> {
+    if handle == 0 { return .None }
+    let key = std.hot.box_key<End>()
+    loop {
+        match move std.hot.try_box_lease<End>(handle, key) {
+            .Invalid => return .None
+            .Busy => continue
+            .Claimed(pair) => {
+                let (lease, end) = move pair
+                if retire {
+                    std.hot.box_retire(move lease)
+                    return .Some(move end)
+                }
+                let copy = End { wire: end.wire.share() }
+                std.hot.box_restore(move lease, move end)
+                return .Some(move copy)
+            }
+        }
     }
 }
 
@@ -57,30 +62,36 @@ fn Wire.attach(w: Wire, windows: Map<str, Window>, move pending: Vec<line.fleet.
 }
 
 fn news(handle: u64) -> Vec<Packet> {
-    if handle == 0 { return [] }
-    std.hot.with_box<End, Vec<Packet>>(handle) { e => std.sync.Shared.with(e.wire) { w =>
-        let got: Vec<Packet> = []
-        let _ = w.notes.drain(mut got)
-        got
-    } }
+    let .Some(end) = move endpoint(handle) else { return [] }
+    defer release(move end)
+    std.sync.Shared.with(end.wire) { w => w.read_news() }
+}
+
+fn Wire.read_news(w: Wire) -> Vec<Packet> {
+    let got: Vec<Packet> = []
+    let _ = w.notes.drain(mut got)
+    if w.missing.load(.Acquire) != 0 { got.push(.Word(.Status(.Stuck(.NoKey)))) }
+    got
 }
 
 fn issue(handle: u64, parcels: Vec<front.parcel.Parcel>, mut orders: Vec<line.In>) needs { Java } {
-    if handle == 0 { orders.clear(); return }
     if orders.is_empty() { return }
-    let id = std.hot.with_box<End, u64>(handle) { e => std.sync.Shared.with(e.wire) { w =>
+    let .Some(end) = move endpoint(handle) else { orders.clear(); return }
+    defer release(move end)
+    let id = std.sync.Shared.with(end.wire) { w =>
         for o in move std.mem.take(mut orders) {
             if o is .Order(.Drop(command)) && front.parcel.waits_for_draft(parcels, command) { tell(129, w.id, command) }
             else { let _ = w.orders.try_send(move o) }
         }
         w.id
-    } }
-    let _ = Java.tell(48, id, [])
+    }
+    let _ = signal(48, id, [])
 }
 
-@export("blud_core_begin")
-pub fn connect(id: u32, room: [u8]) -> u64 {
+@export("Java_io_github_onenoted_blud_Core_begin")
+pub fn connect(_env: u64, _class: u64, id: u32, input: u64) -> u64 {
     provide { Java } {
+        let room = array(input) ?? return 0
         let w = Wire { room: std.text.from_utf8_lossy(room), id: id.to_u64() << 48, notes: std.sync.Channel.unbounded(), orders: std.sync.Channel.unbounded() }
         let first = End { wire: std.sync.Shared.new(move w) }
         let other = End { wire: first.wire.share() }
@@ -89,58 +100,176 @@ pub fn connect(id: u32, room: [u8]) -> u64 {
             .Err(back) => { release(move back); release(move other); return 0 }
         }
         match move std.hot.try_box_new_shared<End>(move other) {
-            .Ok(far) => tell(50, far, "$id\n${std.text.from_utf8_lossy(room)}")
-            .Err(back) => { release(move back); release(std.hot.box_take<End>(raw)); return 0 }
+            .Ok(far) => { let _ = signal(50, far, []) }
+            .Err(back) => { release(move back); release(std.hot.box_into_inner<End>(raw)); return 0 }
         }
         raw
     }
 }
 
-@export("blud_core_end")
-pub fn disconnect(handle: u64) -> i32 {
-    if handle != 0 { release(std.hot.box_take<End>(handle)) }
-    0
+@export("Java_io_github_onenoted_blud_Core_end")
+pub fn disconnect(_env: u64, _class: u64, handle: u64) {
+    if move endpoint(handle, true) is .Some(end) { release(move end) }
 }
-
-fn load_file(path: str) -> Vec<u8> needs { Java } { ask(2, 0, std.bytes.of_str(path)) }
 
 fn save(code: u32, n: u64, name: str, bytes: [u8]) needs { Java } {
     let all: Vec<u8> = Vec.with_capacity(name.len() + 1 + bytes.len())
     all.push_str("$name\n")
     all.push_bytes(bytes)
-    let _ = Java.tell(code, n, all)
+    let _ = signal(code, n, all)
 }
 
 priv fn file(f: line.File) -> str { match f { .Computer => "computer", .Outbox => "outbox", .List => "list" } }
 
-priv fn stored(path: str) -> Option<Vec<u8>> needs { Java } {
-    let data = ask(2, 1, std.bytes.of_str(path))
-    if data.len() == 1 && data[0] == 1 { return .Some([]) }
-    if !data.is_empty() && data[0] == 2 { return .Some(data[1..].to_vec()) }
-    .None
+@derive(Eq, Show)
+enum Startup { Damaged, Newer, Storage, Key, LostKey, FileKey, Random, Rejected { serial: u64, message: str } }
+
+fn saved_computer(raw: [u8]) -> (line.Computer, str) fails { Startup } {
+    match move line.disk.open(.Computer, raw) {
+        .Nothing => (line.Computer { routes: line.route.Routes {} }, "")
+        .Whole(body) => {
+            let computer = line.Computer.load(body) ?? fail .Damaged
+            let key = std.json.Cursor.new(std.text.from_utf8_lossy(body)).str_or("phoneKey", "") ?? fail .Damaged
+            (move computer, key)
+        }
+        .Newer(_) => fail .Newer
+        .Damaged => fail .Damaged
+    }
 }
 
-priv fn start(room: str, mut out: Vec<line.Out>) -> Option<line.Line> needs { Java, std.sys.Random } {
-    let raw = stored("$room/computer")?
-    let computer = line.Computer { routes: line.route.Routes {} }
-    if !raw.is_empty() {
-        let .Whole(body) = line.disk.open(.Computer, raw) else { return .None }
-        computer = line.Computer.load(body) ?? return .None
+fn bound_record(raw: [u8], key: [u8]) -> Vec<u8> {
+    let .Whole(body) = move line.disk.open(.Computer, raw) else { return raw.to_vec() }
+    if body.is_empty() || body[0] != '{' { return raw.to_vec() }
+    let bytes = std.bytes.of_str("{\"phoneKey\":\"${std.enc.base64_str(key, .Standard)}\",")
+    bytes.push_bytes(body[1..])
+    line.disk.seal(.Computer, bytes)
+}
+
+fn sign_request(key: [u8], text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(key.len() + text.len())
+    bytes.push_bytes(key)
+    bytes.push_str(text)
+    move bytes
+}
+
+fn Startup.delay(why: Startup, attempt: u64) -> u64 {
+    match why {
+        .Damaged | .Newer | .LostKey | .FileKey | .Rejected { .. } => 0
+        _ => if attempt < 4 { 1000 << attempt } else { 30_000 }
     }
-    let halves = ask(3, 0, [])
-    if halves.len() != 64 { return .None }
-    let key = line.proof.Key { x: halves[..32].to_vec(), y: halves[32..].to_vec() }
-    let model = std.text.from_utf8_lossy(ask(12, 0, [])).trim()
+}
+
+fn Startup.interests(why: Startup) -> u64 {
+    let stop_or_pair: u64 = (1u64 << 14) | (1u64 << 19)
+    if why is .Damaged { stop_or_pair | 1 } else if why.delay(0) == 0 { stop_or_pair } else { std.u64.MAX }
+}
+
+fn Startup.cannot_pair(why: Startup) -> Option<str> {
+    match why {
+        .Damaged => .Some("Set aside the damaged sign-in before pairing this computer again")
+        .Newer => .Some("Update blud to read this computer before pairing it again")
+        .FileKey => .Some("This phone lost its storage key. Start over on this phone before pairing again")
+        .Key => .Some(front.far.KEY_FAILED)
+        .Random => .Some("Android could not start a secure connection")
+        .Storage => .Some("Storage unavailable. Try pairing again later")
+        .LostKey | .Rejected { .. } => .None
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_retryAfter")
+pub fn retry_after(_env: u64, _class: u64, attempt: u64) -> u64 { Startup.Storage.delay(attempt) }
+
+fn journal(move read: Result<Vec<u8>, Startup>) -> Option<Vec<u8>> fails { Startup } {
+    if read is .Err(why) && !(why is .Damaged) { fail why.clone() }
+    read.ok()
+}
+
+service SignIn {
+    fn record(path: str) -> Vec<u8> fails { Startup }
+    fn protect(path: str)
+    fn model() -> str
+    fn seed() -> [u8; 32] fails { Startup }
+    fn public_key(pairing: bool) -> Vec<u8> fails { Startup }
+    fn invitation(id: u64) -> Option<(u64, Vec<u8>)> fails { Startup }
+}
+
+layer AndroidSignIn: SignIn needs { Java, std.sys.Fs, std.sys.Random } {
+    fn record(path: str) -> Vec<u8> fails { Startup } { stored(path)? }
+    fn protect(path: str) { tell(58, 0, path) }
+    fn model() -> str { std.text.from_utf8_lossy(ask(12, 0, [])).trim() }
+    fn seed() -> [u8; 32] fails { Startup } {
+        let out: [u8; 32] = [0; 32]
+        let random = std.sys.Random.bytes(32) ?? fail .Random
+        for i in 0..32u64 { out[i] = random[i] }
+        out
+    }
+    fn public_key(pairing: bool) -> Vec<u8> fails { Startup } {
+        received(.PublicKey, [if pairing { 1 } else { 0 }]) ?? fail .Key
+    }
+    fn invitation(id: u64) -> Option<(u64, Vec<u8>)> fails { Startup } {
+        let data = received(.Invitation, [id]) ?? fail .Key
+        if data.len() < 8 { return .None }
+        .Some((std.bytes.load_u64_le(data, 0), data[8..].to_vec()))
+    }
+}
+
+priv fn public_point(halves: [u8]) -> line.proof.Key fails { Startup } {
+    if halves.is_empty() { fail .LostKey }
+    if halves.len() != 64 { fail .Key }
+    line.proof.Key { x: halves[..32].to_vec(), y: halves[32..].to_vec() }
+}
+
+fn for_computer(computer: line.Computer, invite: line.pairing.Invite) -> bool {
+    computer.id.is_empty() || invite.environment.is_empty() || invite.environment == computer.id
+}
+
+fn start_key(id: u64, mut computer: line.Computer, saved: str) -> Vec<u8> needs { SignIn } fails { Startup } {
+    let halves = SignIn.public_key(false)?
+    let bound = computer.login is .Pass(pass) && pass.bound
+    if !halves.is_empty() {
+        let same = if saved.is_empty() { !bound || SignIn.record("new-sign-in")?.is_empty() } else { saved == std.enc.base64_str(halves, .Standard) }
+        if !bound || same { return halves }
+    }
+    let .Some((serial, waiting)) = SignIn.invitation(id)? else { fail .LostKey }
+    let .Some(invite) = invited(waiting) else { fail .Rejected { serial, message: front.far.BAD_LINK } }
+    if !for_computer(computer, invite) { fail .Rejected { serial, message: front.far.trouble(.WrongComputer) } }
+    let key = SignIn.public_key(true) ?? fail .Rejected { serial, message: front.far.KEY_FAILED }
+    if key.len() != 64 { fail .Rejected { serial, message: front.far.KEY_FAILED } }
+    if bound { computer.login = .Nothing }
+    key
+}
+
+fn pairing_key(mut l: line.Line, invite: line.pairing.Invite, mut current: Vec<u8>) needs { SignIn } fails { Startup } {
+    if !for_computer(l.computer, invite) { return }
+    let halves = SignIn.public_key(true)?
+    let key = public_point(halves)?
+    if halves != current && l.computer.login is .Pass(pass) && pass.bound { l.computer.login = .Nothing }
+    current = move halves
+    l.hold_key(key)
+}
+
+fn start(room: str, id: u64, mut out: Vec<line.Out>) -> (line.Line, Bell, Vec<u8>) needs { SignIn } fails { Startup } {
+    let raw = SignIn.record("$room/computer")?
+    let (computer, saved_key) = saved_computer(raw)?
+    let current = start_key(id, mut computer, saved_key)?
+    let key = public_point(current)?
+    let model = SignIn.model()
     let client = line.pass.Client { label: if model.is_empty() { "Android" } else { model }, kind: "mobile", system: "Android", rights: ["orchestration:read", "orchestration:operate", "filesystem:read", "filesystem:write", "source-control:write", "access:write", "preview:operate", "relay:read", "settings:write", "providers:manage", "diagnostics:read", "terminal:read", "terminal:operate"] }
-    let seed: [u8; 32] = [0; 32]
-    let random = std.sys.Random.bytes(32) ?? return .None
-    for i in 0..32u64 { seed[i] = random[i] }
-    let old = stored("$room/outbox")
+    let seed = SignIn.seed()?
+    let old = journal(try SignIn.record("$room/outbox"))?
+    let events = journal(try SignIn.record("$room/bell"))? ?? []
+    let saved = journal(try SignIn.record("$room/replies"))? ?? []
+    let bell = Bell { events: std.json.decode<Vec<Event>>(std.text.from_utf8_lossy(events)) ?? [] }
+    let replies = std.json.decode<Vec<Reply>>(std.text.from_utf8_lossy(saved)) ?? []
     let failed = old.is_none()
-    let l = line.Line.start(line.Setup { seed, key, client, computer, list: load_file("$room/list"), outbox: old ?? [] }, mut out)
+    let l = line.Line.start(line.Setup { seed, key, client, computer, list: SignIn.record("$room/list") ?? [], outbox: old ?? [] }, mut out)
     if failed { l.outbox_blocked = true }
-    if l.outbox_blocked { tell(58, 0, "$room/outbox") }
-    .Some(move l)
+    if l.outbox_blocked { SignIn.protect("$room/outbox") }
+    for r in move replies {
+        let item = l.item(r.command)
+        bell.restore_reply(move r, item)
+    }
+    (move l, move bell, move current)
 }
 
 struct Window {
@@ -199,10 +328,35 @@ fn note(w: Wire, move n: line.Note) {
     if front.read(n) is .Some(word) { let _ = w.notes.try_send(.Word(move word)) }
 }
 
-@derive(Copy)
+enum Deadline { None, Connecting { at: i64, name: str }, Approval(i64) }
+
 struct Pairing {
     serial: u64 = 0
     saving: u64 = 0
+    deadline: Deadline = .None
+}
+
+fn Pairing.join(serial: u64, name: str, now: i64) -> Pairing {
+    Pairing { serial, deadline: .Connecting { at: now + 30_000, name: if name.is_empty() { "The computer" } else { name.clone() } } }
+}
+
+fn Pairing.approval(mut p: Pairing, now: i64) -> bool {
+    if !(p.deadline is .Connecting { .. }) { return false }
+    p.deadline = .Approval(now + 90_000)
+    true
+}
+
+fn Pairing.due(p: Pairing) -> i64 {
+    match p.deadline { .None => line.NEVER, .Connecting { at, .. } | .Approval(at) => at }
+}
+
+fn Pairing.expired(p: Pairing, now: i64) -> Option<str> {
+    if now < p.due() { return .None }
+    match p.deadline {
+        .None => .None
+        .Connecting { name, .. } => .Some("$name did not answer. Check the address and the network, then try again")
+        .Approval(_) => .Some("Approval timed out. Ask for a new link")
+    }
 }
 
 fn invitation(i: line.pairing.Invite) -> str {
@@ -219,12 +373,17 @@ fn invited(data: [u8]) -> Option<line.pairing.Invite> {
 }
 
 fn Pairing.writes(mut p: Pairing, ticket: u64, computer: line.Computer) {
-    if p.serial != 0 && p.saving == 0 && computer.invite is .None && computer.login is .Pass(_) { p.saving = ticket }
+    if p.serial != 0 && p.saving == 0 && computer.invite is .None && computer.login is .Pass(_) { p.saving = ticket; p.deadline = .None }
 }
 
 fn Pairing.failed(mut p: Pairing, id: u64, why: str) needs { Java } {
     if p.serial != 0 { tell(131, id, "${p.serial}\n$why") }
     p = Pairing {}
+}
+
+fn signature(id: u64, failed: bool, move data: Vec<u8>) -> line.In {
+    if failed || data.is_empty() { return .Unsigned { id, gone: failed && data == [1u8] } }
+    .Signed { id, der: move data }
 }
 
 fn retrying(status: line.Status) -> Option<line.Cause> {
@@ -234,14 +393,44 @@ fn retrying(status: line.Status) -> Option<line.Cause> {
     }
 }
 
-priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
+fn Wire.key_lost(w: Wire) { w.missing.store(1, .Release) }
+
+priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys.Fs } {
     let out: Vec<line.Out> = []
-    let first = start(room, mut out)
-    while first.is_none() {
-        if Java.tell(128, w.id, []) == 0 { return }
-        first = start(room, mut out)
+    let attempt: u64 = 0
+    let first = try start(room, w.id >> 48, mut out)
+    while first is .Err(why) {
+        let delay = why.delay(attempt)
+        if why is .Rejected { serial, message } {
+            tell(131, w.id, "$serial\n$message")
+        } else if why is .LostKey {
+            w.key_lost()
+            let _ = signal(9, w.id, [])
+        } else if why is .FileKey { tell(146, 0, "") } else if why is .Damaged {
+            tell(58, 0, "$room/computer")
+            tell(132, 0, "$room/computer")
+        } else if attempt == 0 || delay == 0 {
+            tell(62, w.id, match why {
+                .Newer => "Update blud to read this computer"
+                .Key => "Android could not open the sign-in key. Trying again."
+                .Random => "Android could not start a secure connection"
+                _ => "Storage unavailable. Trying again."
+            })
+        }
+        let rejected = if why is .Rejected { serial, .. } { serial } else { 0u64 }
+        loop {
+            let wake = invoke(.StorageWait, 0, [w.id >> 48, delay, why.interests(), rejected]) ?? return
+            if wake == 0 { return }
+            if wake == std.u64.MAX { break }
+            let .Some(reason) = why.cannot_pair() else { break }
+            tell(131, w.id, "$wake\n$reason")
+            rejected = wake
+        }
+        attempt = if delay == 0 { 0 } else { attempt + 1 }
+        first = try start(room, w.id >> 48, mut out)
     }
-    let .Some(l) = move first else { return }
+    let .Ok((l, bell, current)) = move first else { return }
+    w.missing.store(0, .Release)
     let now = line.Now { mono: 0, wall: 0 }
     let alarm = line.NEVER
     let active = false
@@ -251,25 +440,21 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
     let previous = ""
     let pairing = Pairing {}
     let retry: Option<line.Cause> = .None
-    let bell = Bell { events: std.json.decode<Vec<Event>>(std.text.from_utf8_lossy(load_file("$room/bell"))) ?? [] }
-    let replies = std.json.decode<Vec<Reply>>(std.text.from_utf8_lossy(load_file("$room/replies"))) ?? []
-    for r in move replies {
-        let item = l.item(r.command)
-        bell.restore_reply(move r, item)
-    }
     loop {
         let stir = false
         for o in move std.mem.take(mut out) {
             match move o {
                 .Dial { pipe, network, address } => tell(40, w.id | pipe, "$network ${address.host} ${address.port} ${if address.tls { "1" } else { "0" }}")
-                .Write { pipe, bytes } => { let _ = Java.tell(41, w.id | pipe, bytes) }
-                .Close(pipe) => { let _ = Java.tell(42, w.id | pipe, []) }
+                .Write { pipe, bytes } => { let _ = signal(41, w.id | pipe, bytes) }
+                .Close(pipe) => { let _ = signal(42, w.id | pipe, []) }
                 .Keep { ticket, file: f, bytes } => {
-                    if f is .Computer { pairing.writes(ticket, l.computer) }
-                    save(43, w.id | ticket, file(f), bytes)
+                    if f is .Computer {
+                        pairing.writes(ticket, l.computer)
+                        save(43, w.id | ticket, file(f), bound_record(bytes, current))
+                    } else { save(43, w.id | ticket, file(f), bytes) }
                 }
                 .Append { ticket, file: f, bytes } => save(44, w.id | ticket, file(f), bytes)
-                .Sign { id, text } => tell(45, w.id | id, text)
+                .Sign { id, text } => { let _ = signal(45, w.id | id, sign_request(current, text)) }
                 .Alarm(at) => alarm = at
                 .Note(n) => {
                     if n is .Fetched { ticket, .. } | .Unanswered(ticket) && ticket is .Revoke {
@@ -286,13 +471,13 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
                         }
                         .Rows { reset, rows } => bell.rows(reset, rows, now.wall)
                         .Held { id: .Bell(id), items, .. } => {
-                            bell.found(id, items)
+                            bell.found(id, items, now.mono)
                             l.step(now, .Order(.Release(.Bell(id))), mut out)
                             continue
                         }
-                        .Over { id: .Bell(id), .. } => { bell.found(id, "[]"); continue }
+                        .Over { id: .Bell(id), .. } => { bell.found(id, "[]", now.mono); continue }
                         .NewAddress(ways) => tell(67, w.id, std.text.join(ways, "\n"))
-                        .Approval => if pairing.serial != 0 { tell(136, w.id, "${pairing.serial}") }
+                        .Approval => if pairing.approval(now.mono) { tell(136, w.id, "${pairing.serial}") }
                         .WrongInvite => pairing.failed(w.id, front.far.trouble(.WrongComputer))
                         .Unpaired(why) => pairing.failed(w.id, front.far.trouble(why))
                         .Item { id, state, .. } => bell.delivered(id, state)
@@ -312,7 +497,7 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
             }
         }
         let owed = l.waiting()
-        if owed != waiting { let _ = Java.tell(39, w.id | owed, []); waiting = owed; bell.changed = true }
+        if owed != waiting { let _ = signal(39, w.id | owed, []); waiting = owed; bell.changed = true }
         let status = "${l.status()}\n${l.computer.name}"
         if pairing.serial != 0 && l.status() is .NoNetwork {
             pairing.failed(w.id, front.far.OFFLINE)
@@ -324,8 +509,9 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
         }
         if status != previous { tell(69, w.id, status); previous = status; bell.changed = true }
         if l.status() is .Live {
-            while bell.look() is .Some(job) { l.step(now, .Order(.Hold { id: .Bell(job.0), tag: "orchestration.subscribeThread", payload: job.1, once: true }), mut out) }
+            while bell.look(now.mono) is .Some(job) { l.step(now, .Order(.Hold { id: .Bell(job.0), tag: "orchestration.subscribeThread", payload: job.1, once: true }), mut out) }
         }
+        let wake = bell.wake(now.mono, l.status() is .Live)
         if bell.saving && now.mono >= bell.save_after {
             let ok = cache("$room/replies", std.bytes.of_str(std.json.encode(bell.replies)))
             if !ok && bell.save_after == 0 { tell(62, w.id, "Could not save notification replies") }
@@ -344,19 +530,22 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
                 save(43, w.id, "bell", std.bytes.of_str(snapshot))
                 bell.written = true
             }
-            tell(49, w.id, bell.write(l.computer.name, l.status(), owed))
+            publish(w.id, bell.bulletin(l.computer.name, l.status(), owed))
         }
-        if stir { let _ = Java.tell(9, w.id, []) }
+        if stir { let _ = signal(9, w.id, []) }
         if !out.is_empty() { continue }
-        let due = std.num.min(alarm, hush(mut windows, w.id, now.mono))
+        let due = std.num.min(wake, std.num.min(alarm, hush(mut windows, w.id, now.mono)))
+        due = std.num.min(due, pairing.due())
         if bell.saving { due = std.num.min(due, bell.save_after) }
-        let at: Vec<u8> = []
-        at.push_u64_le(std.num.max(due, 0).to_u64())
-        let raw = ask(1, w.id >> 48, at)
+        let raw = received(.Next, [w.id >> 48, std.num.max(due, 0).to_u64()]) ?? break
         if raw.len() < 25 || raw[0] == 14 { let _ = hush(mut windows, w.id, now.mono, true); break }
         let kind = raw[0]
         let n = std.bytes.load_u64_le(raw, 1)
         now = line.Now { mono: std.bytes.load_i64_le(raw, 9), wall: std.bytes.load_i64_le(raw, 17) }
+        if pairing.expired(now.mono) is .Some(reason) {
+            pairing.failed(w.id, reason)
+            l.cancel_pairing(mut out)
+        }
         if bell.born == 0 { bell.born = now.wall }
         let data = raw[25..].to_vec()
         if pairing.saving != 0 && n == pairing.saving && (kind == 5 || kind == 6) {
@@ -372,7 +561,7 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
             4 => .Heard { pipe: n, bytes: data }
             5 => .Kept(n)
             6 => .Unkept(n)
-            7 => .Signed { id: n, der: data }
+            7 | 28 => signature(n, kind == 28, move data)
             8 => .Network(if n == 0 { .None } else { .Some(line.Network { id: n, kind: if !data.is_empty() && data[0] == 1 { .Mobile } else { .Local } }) })
             9 => {
                 if n != 0 { let _ = hush(mut windows, w.id, now.mono, true) }
@@ -393,8 +582,13 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
             17 => { bell.receipt(std.text.from_utf8_lossy(data), n != 0); .Tick }
             18 => { bell.visible(std.text.from_utf8_lossy(data)); .Tick }
             19 => {
-                pairing = Pairing { serial: n }
-                let .Some(invite) = invited(data) else { pairing.failed(w.id, front.far.BAD_LINK); continue }
+                let .Some(invite) = invited(data) else { tell(131, w.id, "$n\n${front.far.BAD_LINK}"); continue }
+                pairing = Pairing.join(n, invite.name, now.mono)
+                tell(148, w.id, "$n")
+                if (try pairing_key(mut l, invite, mut current)) is .Err(_) {
+                    pairing.failed(w.id, front.far.KEY_FAILED)
+                    continue
+                }
                 .Order(.Pair(invite))
             }
             20 => {
@@ -406,7 +600,7 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
                     let notes: Vec<line.Note> = []
                     l.recap(mut notes)
                     w.attach(windows, l.pending(), move notes)
-                    let _ = Java.tell(9, w.id, [])
+                    let _ = signal(9, w.id, [])
                 } else {
                     w.detach()
                     for id in windows.keys_view() { l.step(now, .Order(.Leave(id.clone())), mut out) }
@@ -440,7 +634,7 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
                 let stamp = b.stamp.clone()
                 if active && !b.items.is_empty() {
                     w.replay(session, b)
-                    let _ = Java.tell(9, w.id, [])
+                    let _ = signal(9, w.id, [])
                 }
                 windows.insert(session.clone(), move b)
                 l.step(now, .Order(.Watch { session: session.clone(), cursor, stamp }), mut out)
@@ -455,13 +649,9 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
     }
 }
 
-@export("blud_core_run")
-pub fn worker(handle: u64, _id: u32, room: [u8]) -> i32 {
-    let w = std.hot.box_take<End>(handle)
-    provide { std.sys.Host, Java } { std.sync.Shared.with(w.wire) { wire => listen(wire, std.text.from_utf8_lossy(room)) } }
+@export("Java_io_github_onenoted_blud_Core_run")
+pub fn worker(_env: u64, _class: u64, handle: u64) {
+    let w = std.hot.box_into_inner<End>(handle)
+    provide { std.sys.Host, Java, AndroidSignIn } { std.sync.Shared.with(w.wire) { wire => listen(wire, wire.room) } }
     release(move w)
-    0
 }
-
-@export("blud_core_invite")
-pub fn valid(data: [u8]) -> i32 { if (try line.pairing.read(std.text.from_utf8_lossy(data))) is .Ok(_) { 1 } else { 0 } }

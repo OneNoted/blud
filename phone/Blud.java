@@ -2,6 +2,7 @@ package io.github.onenoted.blud;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -17,14 +18,13 @@ import org.bloodlang.ui.BloodView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.UUID;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Executors;
 
 public final class Blud extends Activity {
     private static final int ALERTS = 11;
     private static final int DOWNLOAD = 12;
-    private static final ExecutorService files = Executors.newSingleThreadExecutor();
-    final Updates updates = new Updates(this);
+    private static final ScheduledExecutorService files = Executors.newSingleThreadScheduledExecutor();
     final Media media = new Media(this);
     FrameLayout glass;
     BloodView view;
@@ -34,7 +34,7 @@ public final class Blud extends Activity {
     boolean scanning;
     String forget;
     private final String seed = UUID.randomUUID().toString();
-    private int turn;
+    private volatile int turn;
     final Choices choices = new Choices(this);
     private String pendingNote;
     int mode;
@@ -53,6 +53,7 @@ public final class Blud extends Activity {
     private final Runnable held = () -> view.postEvent(97, null);
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (view == null || storageDialog != null) return super.dispatchTouchEvent(event);
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) inTool = media.apps.contains(event);
         if (inTool) return super.dispatchTouchEvent(event);
@@ -125,8 +126,8 @@ public final class Blud extends Activity {
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
         if (!prefs.getBoolean("imported", false) && Vault.inside("prefs.json").isFile()) {
-            files.execute(() -> {
-                byte[] saved = Vault.load("prefs.json", false);
+            reading(files, () -> !isDestroyed() && !isFinishing(), () -> {
+                byte[] saved = Vault.opened("prefs.json").bytes();
                 try {
                     JSONObject old = new JSONObject(Shell.text(saved));
                     int steps = old.optInt("steps", old.optInt("size") * 2);
@@ -149,6 +150,7 @@ public final class Blud extends Activity {
     private Configuration display;
 
     private void startView() {
+        storage("opening");
         glass = new FrameLayout(this);
         display = new Configuration(getResources().getConfiguration());
         Configuration metrics = new Configuration(display);
@@ -161,15 +163,16 @@ public final class Blud extends Activity {
         glass.addView(view);
         Shell.active = this;
         setContentView(glass);
-        if (updates.supported()) view.postDelayed(() -> Newer.look(getApplicationContext(), false), 2500);
+        if (Measure.PUBLISHED) view.postDelayed(() -> Newer.look(false), 2500);
     }
 
     @Override protected void onResume() {
         super.onResume();
         if (view != null) Shell.active = this;
         Core.front(true);
+        checkAnswers();
         Scan.rest(false);
-        if (updates.supported()) Newer.back(this);
+        if (Measure.PUBLISHED) Newer.back(this);
         if (restored) { view.postEvent(9, null); settings(); }
     }
 
@@ -187,6 +190,7 @@ public final class Blud extends Activity {
             for (Core core : Core.all()) core.post(20, 0, null);
             Scan.close();
         }
+        if (storageDialog != null) storageDialog.dismiss();
         media.close();
         super.onDestroy();
     }
@@ -237,10 +241,10 @@ public final class Blud extends Activity {
             for (String item : themes) if (item.startsWith(skin + " ")) change.putString("theme", skin);
             change.apply();
         }
-        files.execute(() -> {
-            byte[] data = Vault.load("places.json", true);
+        reading(files, () -> Shell.active == this, () -> {
+            Vault.Opened data = Vault.opened("places.json");
             try {
-                JSONObject kept = data.length == 1 && data[0] == 1 ? new JSONObject() : new JSONObject(new String(data, 1, data.length - 1, java.nio.charset.StandardCharsets.UTF_8));
+                JSONObject kept = data.state() == Vault.State.MISSING ? new JSONObject() : new JSONObject(Shell.text(data.bytes()));
                 runOnUiThread(() -> {
                     if (Shell.active != this) return;
                     places = kept;
@@ -256,7 +260,7 @@ public final class Blud extends Activity {
                     select(last, "");
 
                 });
-            } catch (Exception unreadable) {
+            } catch (org.json.JSONException unreadable) {
                 Vault.protect("places.json");
                 Shell.ui(132, 0, "places.json");
             }
@@ -333,25 +337,74 @@ public final class Blud extends Activity {
 
     private final java.util.LinkedHashSet<String> repairs = new java.util.LinkedHashSet<>();
 
+    private static native String storageView(String previous, String event);
+    private String storageState = "";
+    private AlertDialog storageDialog;
+
+    private void reading(ScheduledExecutorService worker, java.util.function.BooleanSupplier current, Vault.Read read) {
+        Vault.whenReady(worker, current, event -> runOnUiThread(() -> {
+            if (current.getAsBoolean()) storage(event);
+        }), read);
+    }
+
+    void storage(String event) {
+        if (isDestroyed() || isFinishing()) return;
+        String next = storageView(storageState, event);
+        if (storageState.equals(next)) return;
+        storageState = next;
+        if (storageDialog != null) storageDialog.dismiss();
+        storageDialog = null;
+        try {
+            JSONObject page = new JSONObject(next);
+            if (page.getString("title").isEmpty()) return;
+            AlertDialog.Builder box = new AlertDialog.Builder(this).setTitle(page.getString("title")).setMessage(page.getString("message"));
+            String action = page.getString("action"), cancel = page.getString("cancel");
+            if (!action.isEmpty()) box.setPositiveButton(action, (dialog, button) -> storage("accept"));
+            if (!cancel.isEmpty()) box.setNegativeButton(cancel, (dialog, button) -> storage("cancel"));
+            box.setOnCancelListener(dialog -> { if (cancel.isEmpty()) finish(); else storage("cancel"); });
+            storageDialog = box.setCancelable(!page.getBoolean("reset")).show();
+            storageDialog.setCanceledOnTouchOutside(false);
+            if (page.getBoolean("reset")) Core.files.execute(() -> {
+                boolean done = Vault.startOver();
+                if (done) Core.retire();
+                runOnUiThread(() -> {
+                    if (done) { turn++; recreate(); }
+                    else storage("failed");
+                });
+            });
+        } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+    }
+
+    void checkAnswers() {
+        if (!loaded || !Bell.prefs(this).getBoolean("check-answers", false)) return;
+        Bell.prefs(this).edit().remove("check-answers").apply();
+        note("Some replies from notifications may not have been sent. Check the sessions before replying again.");
+    }
+
     void damaged(String path) {
+        if (path.equals("places.json")) storage("opening");
         if (repairs.add(path) && repairs.size() == 1 && (loaded || path.equals("places.json"))) repair();
     }
 
     private void repair() {
         if (repairs.isEmpty()) return;
         String path = repairs.iterator().next();
-        String what = path.equals("places.json") ? "list of computers" : path.endsWith("/outbox") ? "waiting messages" : "drafts";
+        String what = path.equals("places.json") ? "list of computers" : path.endsWith("/outbox") ? "waiting messages" : path.endsWith("/computer") ? "computer sign-in" : path.endsWith("/sheets") ? "saved sheets" : "drafts";
         Runnable next = () -> { repairs.remove(path); repair(); };
         choices.confirm("Cannot read the " + what, "Keep a separate copy of the damaged file and start fresh?", "Set aside", () -> Core.files.execute(() -> {
             boolean ok = Vault.aside(path);
+            if (ok && (path.endsWith("/outbox") || path.endsWith("/computer"))) {
+                Core one = Core.named(path.substring(0, path.indexOf('/')));
+                if (one != null) {
+                    if (path.endsWith("/computer")) one.retryStorage();
+                    else one.post(26, 0, null);
+                }
+            }
             runOnUiThread(() -> {
                 if (Shell.active != this) return;
                 if (!ok) { note("Could not set the file aside"); return; }
                 if (path.equals("places.json")) { places = new JSONObject(); restored = true; select("", ""); }
-                else if (path.endsWith("/outbox")) {
-                    Core one = Core.named(path.substring(0, path.indexOf('/')));
-                    if (one != null) one.post(26, 0, null);
-                } else if (path.endsWith("/desk.json")) Vault.allow(path.substring(0, path.length() - 5));
+                else if (path.endsWith("/desk.json")) Vault.allow(path.substring(0, path.length() - 5));
                 next.run();
             });
         }), next);
@@ -364,7 +417,7 @@ public final class Blud extends Activity {
         return "";
     }
 
-    static String namedFiles(String desk) {
+    static String namedFiles(String desk) throws Vault.Unavailable {
         if (!desk.contains("@c-") || !desk.contains("/file")) return desk;
         int line = desk.indexOf('\n') + 1;
         try {
@@ -374,12 +427,12 @@ public final class Blud extends Activity {
         return desk;
     }
 
-    private static boolean restoreNames(JSONObject item) throws org.json.JSONException {
+    private static boolean restoreNames(JSONObject item) throws org.json.JSONException, Vault.Unavailable {
         boolean changed = false;
         String path = item.optString("path");
         if (!path.isEmpty() && path.matches("file-[a-zA-Z0-9-]+@c-[a-zA-Z0-9-]+/file")) {
             String id = path.substring(0, path.indexOf('/'));
-            String name = Shell.text(Vault.load(id.substring(id.indexOf('@') + 1) + "/" + id + ".name", false));
+            String name = Shell.text(Vault.opened(id.substring(id.indexOf('@') + 1) + "/" + id + ".name").bytes());
             if (!name.isEmpty() && !name.equals("file")) {
                 item.put("path", id + "/" + name).put("name", name);
                 return true;
@@ -399,14 +452,19 @@ public final class Blud extends Activity {
         return changed;
     }
 
-    private static String desk(String room) {
+    private static String sheets(String room) throws Vault.Unavailable {
+        Vault.Opened data = Vault.opened(room + "/sheets");
+        return data.state() == Vault.State.DAMAGED ? damagedDesk(room + "/sheets") : Shell.text(data.bytes());
+    }
+
+    private static String desk(String room) throws Vault.Unavailable {
         if (room.isEmpty()) return "";
         byte[] pending = Core.desks.pending(room + "/desk");
         if (pending != null) return namedFiles(Shell.text(pending));
-        byte[] current = Vault.load(room + "/desk", true);
-        if (current.length == 0) return damagedDesk(room + "/desk");
-        if (current[0] == 2) {
-            String value = new String(current, 1, current.length - 1, java.nio.charset.StandardCharsets.UTF_8);
+        Vault.Opened current = Vault.opened(room + "/desk");
+        if (current.state() == Vault.State.DAMAGED) return damagedDesk(room + "/desk");
+        if (current.state() == Vault.State.CONTENT) {
+            String value = Shell.text(current.bytes());
             try {
                 int at = value.indexOf('\n');
                 if (at < 0) return damagedDesk(room + "/desk");
@@ -415,12 +473,12 @@ public final class Blud extends Activity {
             } catch (org.json.JSONException bad) { return damagedDesk(room + "/desk"); }
             return namedFiles(value);
         }
-        byte[] before = Vault.load(room + "/desk.json", true);
-        if (before.length == 0) return damagedDesk(room + "/desk.json");
-        if (before[0] != 2) return "";
-        String old = new String(before, 1, before.length - 1, java.nio.charset.StandardCharsets.UTF_8);
+        Vault.Opened before = Vault.opened(room + "/desk.json");
+        if (before.state() == Vault.State.DAMAGED) return damagedDesk(room + "/desk.json");
+        if (before.state() == Vault.State.MISSING) return "";
+        String old = Shell.text(before.bytes());
         try { new JSONObject(old); } catch (org.json.JSONException bad) { return damagedDesk(room + "/desk.json"); }
-        String outbox = android.util.Base64.encodeToString(Vault.load(room + "/outbox", false), android.util.Base64.NO_WRAP);
+        String outbox = android.util.Base64.encodeToString(Vault.opened(room + "/outbox").bytes(), android.util.Base64.NO_WRAP);
         return new JSONObject(java.util.Map.of("before", old, "outbox", outbox)) + "\n";
     }
 
@@ -443,12 +501,12 @@ public final class Blud extends Activity {
                 names.add(title(id));
             }
         }
-        Core.files.execute(() -> {
+        reading(Core.files, () -> Shell.active == this && turn == generation, () -> {
             String saved = desk(selected);
             java.util.Map<String, String> desks = new java.util.HashMap<>();
             if (!selected.isEmpty()) desks.put(selected, saved);
             if (!saved.contains("\n")) saved += "\n";
-            String sheets = selected.isEmpty() ? "" : Shell.text(Vault.load(selected + "/sheets", false));
+            String sheets = selected.isEmpty() ? "" : sheets(selected);
             JSONArray extra = new JSONArray();
             for (int i = 0; i < others.size(); i++) {
                 String id = others.get(i);
@@ -459,7 +517,7 @@ public final class Blud extends Activity {
                     extra.put(new JSONObject().put("id", id).put("name", names.get(i))
                         .put("handle", new java.math.BigInteger(Long.toUnsignedString(Core.near(id))))
                         .put("desk", desks.get(id))
-                        .put("sheets", Shell.text(Vault.load(id + "/sheets", false))));
+                        .put("sheets", sheets(id)));
                 } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
             }
             if (desks.keySet().stream().noneMatch(id -> Core.desks.pending(id + "/desk") != null))
@@ -470,6 +528,7 @@ public final class Blud extends Activity {
                 media.close();
                 view.postEvent(70, data);
                 loaded = true;
+                storage("open");
                 if (pendingNote != null) { note(pendingNote); pendingNote = null; }
                 if (incoming != null) view.postEvent(102, Shell.bytes(incoming.id));
                 appearance();
@@ -480,6 +539,7 @@ public final class Blud extends Activity {
                 if (requested != null) { openSession(requested); requested = null; }
                 intent(getIntent());
                 repair();
+                checkAnswers();
             });
         });
     }
@@ -567,8 +627,7 @@ public final class Blud extends Activity {
                 .put("hidden", !Bell.prefs(this).getBoolean("names", true))
                 .put("issue", Tones.problem(this));
             for (String key : new String[] { "needs", "finished", "failed" }) data.put(key, Tones.choice(this, key));
-            updates.status(data);
-            view.postEvent(141, Shell.bytes(data.toString()));
+            view.postEvent(141, Shell.bytes(Newer.status(data)));
         } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
     }
 
@@ -585,8 +644,8 @@ public final class Blud extends Activity {
             case "test" -> Bell.test(this);
             case "fix" -> Tones.fix(this);
             case "needs", "finished", "failed" -> Tones.choose(this, parts[0], parts[1]);
-            case "update" -> updates.check();
-            case "auto" -> { if (updates.supported()) Newer.looks(this, enable); }
+            case "update" -> Newer.look(true);
+            case "auto" -> { if (Measure.PUBLISHED) Newer.looks(enable); }
         }
         settings();
     }

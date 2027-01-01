@@ -49,19 +49,22 @@ public final class Check extends JobService {
         all.schedule(new JobInfo.Builder(LOOK, new ComponentName(on, Check.class)).setPeriodic(every).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).build());
     }
 
+    private static native int numberFor(String core, String jobs);
+
     private static int number(JobScheduler all, String core) {
-        Map<Integer, String> jobs = new HashMap<>();
-        for (JobInfo job : all.getAllPendingJobs()) jobs.put(job.getId(), job.getExtras().getString("core"));
+        Map<String, String> jobs = new HashMap<>();
+        for (JobInfo job : all.getAllPendingJobs()) jobs.put(Integer.toString(job.getId()), job.getExtras().getString("core", ""));
         for (var entry : open.entrySet()) {
             JobParameters asked = entry.getValue().asked;
-            if (asked != null) jobs.put(entry.getKey(), asked.getExtras().getString("core"));
+            if (asked != null) jobs.put(entry.getKey().toString(), asked.getExtras().getString("core", ""));
         }
-        return Delivery.number(core, jobs);
+        return numberFor(core, new JSONObject(jobs).toString());
     }
 
     static synchronized void deliver(Context on, String core, boolean now) {
         JobScheduler all = on.getSystemService(JobScheduler.class);
         int id = number(all, core);
+        if (id < 0) return;
         JobInfo old = all.getPendingJob(id);
         if (open.containsKey(id) || (old != null && (!now || old.getMinLatencyMillis() == 0))) return;
         PersistableBundle with = new PersistableBundle();
@@ -75,17 +78,18 @@ public final class Check extends JobService {
     static synchronized void delivered(Context on, String core) {
         JobScheduler all = on.getSystemService(JobScheduler.class);
         int id = number(all, core);
+        if (id < 0) return;
         JobInfo job = all.getPendingJob(id);
         if (!open.containsKey(id) && job != null && core.equals(job.getExtras().getString("core"))) all.cancel(id);
     }
 
-    private static JSONObject kept() {
-        try { return new JSONObject(new String(Vault.load("places.json", false), StandardCharsets.UTF_8)); } catch (JSONException none) { return new JSONObject(); }
+    private static JSONObject kept() throws Vault.Unavailable {
+        try { return new JSONObject(Shell.text(Vault.opened("places.json").bytes())); } catch (JSONException none) { return new JSONObject(); }
     }
 
     private static boolean valid(String id) { return !id.isEmpty() && !id.contains("/") && !id.contains("..") && !id.contains("\n"); }
 
-    private static List<String> places() {
+    private static List<String> places() throws Vault.Unavailable {
         List<String> out = new ArrayList<>();
         JSONArray all = kept().optJSONArray("all");
         for (int i = 0; all != null && i < all.length(); i++) {
@@ -98,13 +102,13 @@ public final class Check extends JobService {
     }
 
     static void glance() {
-        new Thread(() -> {
+        Vault.whenReady(Core.files, () -> !Core.seen && Bell.asked(Core.on), () -> {
             List<String> all = places();
             main.post(() -> {
                 if (Core.seen) return;
                 begin(GLANCE, null, null, all, GLANCES_FOR);
             });
-        }, "glance").start();
+        });
     }
 
     @Override public boolean onStartJob(JobParameters asked) {
@@ -116,7 +120,9 @@ public final class Check extends JobService {
         }
         new Thread(() -> {
             String core = id == LOOK ? "" : asked.getExtras().getString("core", "");
-            List<String> all = id == LOOK ? places() : core.isEmpty() || !Vault.inside(core).isDirectory() ? List.of() : List.of(core);
+            List<String> all;
+            try { all = id == LOOK ? places() : core.isEmpty() || !Vault.inside(core).isDirectory() ? List.of() : List.of(core); }
+            catch (Vault.Unavailable later) { main.post(() -> jobFinished(asked, true)); return; }
             main.post(() -> begin(id, this, asked, all, PATIENCE));
         }, "check").start();
         return true;
@@ -148,10 +154,8 @@ public final class Check extends JobService {
         return asked.getJobId() != LOOK;
     }
 
-    static void heard(Core core, JSONObject now) {
-        if (open.isEmpty()) return;
-        boolean over = now.optBoolean("gone") || (now.optBoolean("live") && now.optInt("looks") == 0 && now.optInt("unsent") == 0);
-        if (over && holds(core.name)) main.postDelayed(() -> drop(core.name), SETTLES);
+    static void heard(Core core) {
+        if (holds(core.name)) main.postDelayed(() -> drop(core.name), SETTLES);
     }
 
     private static void drop(String core) {
