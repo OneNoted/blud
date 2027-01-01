@@ -23,11 +23,11 @@
 
 stdenv.mkDerivation (finalAttrs: {
   pname = "blud";
-  version = "0.52.1";
+  version = "0.53.1";
 
   src = fetchurl {
     url = "https://github.com/OneNoted/blud/releases/download/v${finalAttrs.version}/blud-${finalAttrs.version}-linux-x86_64.tar.gz";
-    hash = "sha256-vMNhL0COcFPbeNDCL/bXDnxkkxHw6GJkmrJghn+bkbw=";
+    hash = "sha256-l0mFxBuPqFfnpRb6SMU5ZOCdMKGo+wNdAWLQKDTqgSQ=";
   };
 
   nativeBuildInputs = [
