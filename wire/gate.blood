@@ -1,6 +1,5 @@
 namespace wire.gate
 
-pub const FIRST: u64 = 2_251_799_813_685_248
 const CHUNK: u64 = 65_536
 const HELD: u64 = 33_554_432
 const LINGERS: u64 = 10_000_000_000
@@ -28,6 +27,7 @@ pub enum Told {
 pub enum Out { Send { computer: str, order: line.Order }, Tell(Told) }
 
 priv linear struct Door {
+    token: u64
     gate: u64
     computer: str
     port: u16
@@ -110,12 +110,12 @@ priv fn six_is_free(port: u16) -> bool needs { std.sys.Net } {
     true
 }
 
-priv fn open_door(mut poller: std.sys.Poller, gate: u64, computer: str, port: u16) -> Option<(Door, u16)> needs { std.sys.Net, std.sys.Poll } {
+priv fn open_door(mut poller: std.sys.Poller, token: u64, gate: u64, computer: str, port: u16) -> Option<(Door, u16)> needs { std.sys.Net, std.sys.Poll } {
     for turn in 0..9u64 {
         let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(if turn == 0 { port } else { 0 }), std.sys.ListenOptions { backlog: 64 }) ?? continue
         let local = std.sys.Net.local_port(fd) ?? 0
-        let fine = local != 0 && six_is_free(local) && (try std.sys.Net.set_nonblocking(fd, true)).is_ok() && (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: gate }, std.sys.Interest.of(.Readable))).is_ok()
-        if fine { return .Some((Door { gate, computer: computer.clone(), port, fd: move fd, ill: false }, local)) }
+        let fine = local != 0 && six_is_free(local) && (try std.sys.Net.set_nonblocking(fd, true)).is_ok() && (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))).is_ok()
+        if fine { return .Some((Door { token, gate, computer: computer.clone(), port, fd: move fd, ill: false }, local)) }
         std.sys.Net.close_quiet(move fd)
     }
     .None
@@ -160,17 +160,20 @@ pub fn serve(orders: std.sync.Channel<In>, ear: std.os.Fd, say: (move Out) -> ()
     let _ = try std.sys.Poll.register_fd(mut poller, ear.borrow(), std.sys.Token { raw: EAR }, std.sys.Interest.of(.Readable))
     let doors = Vec.new_linear<Door>()
     let guests = Vec.new_linear<Guest>()
-    let last = FIRST
+    let last = EAR
     let heard = std.bytes.Bytes.new()
     let events: Vec<std.sys.PollEvent> = []
     loop {
         while orders.try_recv() is .Ok(one) { match move one {
-            .Open { gate, computer, port } => match move open_door(mut poller, gate, computer, port) {
-                .Some((door, local)) => {
-                    doors.push_linear(move door)
-                    say(.Tell(.Opened { gate, port: local }))
+            .Open { gate, computer, port } => {
+                last += 1
+                match move open_door(mut poller, last, gate, computer, port) {
+                    .Some((door, local)) => {
+                        doors.push_linear(move door)
+                        say(.Tell(.Opened { gate, port: local }))
+                    }
+                    .None => say(.Tell(.Failed(gate)))
                 }
-                .None => say(.Tell(.Failed(gate)))
             }
             .Shut(gate) => {
                 if doors.find_index({ d => d.gate == gate }) is .Some(i) && (try doors.swap_remove(i)) is .Ok(d) { shut_door(mut poller, move d) }
@@ -219,8 +222,8 @@ pub fn serve(orders: std.sync.Channel<In>, ear: std.os.Fd, say: (move Out) -> ()
             if e.token.raw == EAR {
                 heard.clear()
                 let _ = try std.sys.Net.recv_upto(ear, mut heard, 4096)
-            } else if e.token.raw < FIRST {
-                if doors.find_index({ d => d.gate == e.token.raw }) is .Some(i) { greet(mut poller, doors[i], mut guests, mut last, say) }
+            } else if doors.find_index({ d => d.token == e.token.raw }) is .Some(i) {
+                greet(mut poller, doors[i], mut guests, mut last, say)
             } else if guests.find_index({ g => g.id == e.token.raw }) is .Some(i) { if !listens(mut poller, mut guests, i, e, say) { part(mut poller, mut guests, i, say) } }
         }
     }
@@ -236,7 +239,7 @@ priv fn meets(mut g: Guest) {
 
 priv fn part(mut poller: std.sys.Poller, mut guests: std.Vec<Guest>, i: u64, say: (move Out) -> ()) needs { std.sys.Net, std.sys.Poll } {
     let .Ok(g) = move try guests.swap_remove(i) else { return }
-    if !g.dark { say(.Send { computer: g.computer.clone(), order: .Unlook(g.id) }) }
+    if !g.dark { say(.Send { computer: g.computer.clone(), order: .Unlook(.Gate(g.id)) }) }
     see_off(mut poller, move g)
 }
 
@@ -250,7 +253,7 @@ priv fn greet(mut poller: std.sys.Poller, d: Door, mut guests: std.Vec<Guest>, m
             continue
         }
         guests.push_linear(Guest { id: last, gate: d.gate, computer: d.computer.clone(), fd: move fd, tx: std.bytes.Bytes.new(), sent: 0, waits: false, ended: false, dark: false, met: false, until: std.sys.Clock.now() + PATIENCE })
-        say(.Send { computer: d.computer.clone(), order: .Look { id: last, path: "/api/preview/tunnel?port=${d.port}" } })
+        say(.Send { computer: d.computer.clone(), order: .Look { id: .Gate(last), path: "/api/preview/tunnel?port=${d.port}" } })
     }
 }
 
@@ -268,7 +271,7 @@ priv fn listens(mut poller: std.sys.Poller, mut guests: std.Vec<Guest>, i: u64, 
             guests[i].until = std.sys.Clock.now() + LINGERS
         } else {
             guests[i].waits = true
-            say(.Send { computer: guests[i].computer.clone(), order: .Pour { id: guests[i].id, bytes: std.bytes.Bytes.into_vec(move got) } })
+            say(.Send { computer: guests[i].computer.clone(), order: .Pour { id: .Gate(guests[i].id), bytes: std.bytes.Bytes.into_vec(move got) } })
         }
     }
     attend(mut poller, guests[i])
