@@ -5,13 +5,16 @@ export LC_ALL=C
 parts="front-1 front-2 front-3 front-4 phone rest"
 usage() { echo "usage: tools/test.sh [list] [PART...]   parts: $parts" >&2; exit 2; }
 
-others() { grep -lE '^test "' front/*_tests.blood | grep -vE '^front/(carry_rough|carry_rough_more|vim_rough|rough)_tests.blood$'; }
+front() {
+    printf 'front/%s_tests.blood\n' $1
+    grep -lE '^test "' front/$2*_tests.blood | grep -vE '/(carry_rough_.|rough|marks|rights|box|vim_rough)_tests'
+}
 list() {
     case $1 in
-        front-1) echo front/carry_rough_tests.blood ;;
-        front-2) echo front/carry_rough_more_tests.blood ;;
-        front-3) printf 'front/%s_tests.blood\n' vim_rough rough; others | grep '^front/[s-z]' ;;
-        front-4) others | grep '^front/[^s-z]' ;;
+        front-1) front "carry_rough_1 rough" "[p-s]" ;;
+        front-2) front "carry_rough_2 marks rights" "[a-d]" ;;
+        front-3) front "carry_rough_3 box" "[t-z]" ;;
+        front-4) front "carry_rough_4 vim_rough" "[e-o]" ;;
         phone) echo phone ;;
         rest) printf '%s\n' t3 wire line next works; find pkg -name '*_tests.blood' | cut -d/ -f1,2 | sort -u ;;
         *) usage ;;

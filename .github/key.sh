@@ -12,4 +12,8 @@ case $part in
 esac
 inputs() { git ls-tree -r HEAD | while IFS=$'\t' read -r blob path; do [[ $path =~ $aside ]] || echo "$blob $path"; done; }
 if [[ -z ${GITHUB_OUTPUT:-} ]]; then inputs; exit; fi
-echo "state=state-$part-$(inputs | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+name() { sha256sum | cut -c1-16; }
+{
+    echo "tools=tools-$(git ls-tree HEAD package.lock tools/setup.sh tools/clang .github/tools.sh .github/dependencies.sh .github/blood.sh | name)"
+    echo "state=state-$part-$(inputs | name)"
+} >> "$GITHUB_OUTPUT"

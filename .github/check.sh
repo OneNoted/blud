@@ -2,17 +2,23 @@
 set -euo pipefail
 
 part=$1
+state=$HOME/.cache/blud
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/vendor/wgpu/bin/clang"
+
 until [[ -s ~/tools.code ]]; do sleep 0.2; done
 if [[ $(< ~/tools.code) != 0 ]]; then
     cat ~/tools.log
     exit 1
 fi
-export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/vendor/wgpu/bin/clang"
+mkdir -p "$state"
+if ! cmp -s package.lock "$state/package.lock"; then
+    blood pkg fetch
+    cp package.lock "$state/package.lock"
+fi
 case $part in
     android)
-        blood pkg fetch
         ls "$ANDROID_HOME"/platforms/*/android.jar > /dev/null
-        sh phone/check.sh
+        TMPDIR=$state sh phone/check.sh
         ;;
     phone)
         sh tools/check-feel.sh
