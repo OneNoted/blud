@@ -2,13 +2,15 @@ namespace look
 
 const STEP: u64 = 24_000_000
 
-priv struct Show {
+pub struct Show {
     s: front.State
     later: Vec<(u64, front.Word)> = []
     beyond: Vec<(u64, str, front.Word)> = []
     wall: i64 = 0
     zone: i64 = 0
     kept: str = ""
+    full: bool = false
+    delays: Vec<Delay> = []
     slow: u64 = 0
     did: Vec<str> = []
     slowest: u64 = 0
@@ -76,6 +78,7 @@ priv fn Show.on_disk(w: Show, id: str, path: str) -> Option<str> needs { std.sys
 fn Show.serve(mut w: Show, o: line.In, now: u64) needs { std.sys.Fs } {
     let at = now + w.slow
     let .Order(order) = o else { return }
+    if w.full && (w.sample(order, at) || w.history("", order, at)) { return }
     if w.around_serves("", order, at) || w.port_serves(order, at) || w.table_serves(order, at) || w.app_serves(order, at) || w.phone_serves(order, at) || w.web_serves(order, at) || w.shell_serves(order, at) || w.git_serves(order, at) || w.board_serves(order, at) || w.box_serves(order, at) || w.box_answers(order, at) { return }
     if order is .Hold { id: .Stream(_, id), tag, .. } && w.pours(id, tag, now) { return }
     if order is .Hold { id: .Stream(_, id), tag, payload, .. } { return w.holds(id, tag, payload, now) }
@@ -90,7 +93,7 @@ fn Show.serve(mut w: Show, o: line.In, now: u64) needs { std.sys.Fs } {
     if order is .Ask { ticket, tag, payload, .. } && w.spend_answer(ticket, tag, payload, now) { return }
     if order is .Ask { ticket, tag, payload, .. } && w.camp_answer(ticket, tag, payload, now) { return }
     if order is .Ask { ticket, tag, payload, .. } && w.hub_answer(ticket, tag, payload, now) { return }
-    if order is .Ask { ticket, tag, payload, .. } && trial_answer(w.trial, tag, payload) is .Some(said) {
+    if order is .Ask { ticket, tag, payload, .. } && trial_answer(w.trial, tag, payload, w.full) is .Some(said) {
         w.did.push("asks $tag $payload")
         if front.read(if said.1 { .Answer { ticket, value: said.0.clone() } } else if said.0.is_empty() { .Unanswered(ticket) } else { .Refusal { ticket, exit: said.0.clone() } }) is .Some(word) { w.later.push((at + 20_000_000, move word)) }
         return
@@ -114,6 +117,7 @@ fn Show.serve(mut w: Show, o: line.In, now: u64) needs { std.sys.Fs } {
         }
         .Fetch(e) if e.method == "GET" => {
             let .Show(ticket) = e.ticket else { return }
+            if !e.path.starts_with("/api/assets/") { return w.later.push((at, .Missed { ticket, sure: true })) }
             let file = ""
             std.enc.push_percent_decode_lossy(mut file, e.path[12..])
             if w.breaks > 0 && e.most > 0 {
@@ -155,20 +159,29 @@ fn Show.serve(mut w: Show, o: line.In, now: u64) needs { std.sys.Fs } {
     }
 }
 
-priv fn Show.pass(mut w: Show, mut scene: ui.Scene<front.Msg>, mut sh: ui.Window, at: eye.Moment, pages: std.sync.Channel<page.Order>, films: std.sync.Channel<film.Order>, drawn: std.sync.Channel<front.plate.Made>, orders: std.sync.Channel<line.In>, told: std.sync.Channel<front.Word>, bell: std.os.Fd) needs { front.look.Skin, std.sys.Net,  front.ink.Letters, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    w.clock(at.now)
+fn Show.advance(mut w: Show, now: u64) -> bool needs { front.ink.Letters, front.look.Skin } {
+    w.clock(now)
     let heard = false
-    while !w.later.is_empty() && w.later[0].0 <= at.now {
+    for wait in w.delays { if wait.until <= now { w.beyond.push((now, wait.host.clone(), .Status(.Live))) } }
+    w.delays.retain { wait => wait.until > now }
+    while !w.later.is_empty() && w.later[0].0 <= now {
         if (try w.later.remove(0)) is .Ok(next) { w.s.hear(next.1) }
         heard = true
     }
     let rest: Vec<(u64, str, front.Word)> = []
-    for (due, host, word) in move std.mem.take(mut w.beyond) { if due <= at.now {
+    for (due, host, word) in move std.mem.take(mut w.beyond) { if due <= now {
         w.s.hear_from(host, move word)
         heard = true
     } else { rest.push((due, host, move word)) } }
     w.beyond = move rest
-    let turned = w.s.pass(.Some(ui.WindowInfo { w: at.w, h: if w.s.fingers { at.h - EDGE - FOOT } else { at.h }, focused: true }))
+    heard
+}
+
+priv fn Show.pass(mut w: Show, mut p: phone.Page, mut scene: ui.Scene<front.Msg>, mut sh: ui.Window, at: eye.Moment, pages: std.sync.Channel<page.Order>, films: std.sync.Channel<film.Order>, drawn: std.sync.Channel<front.plate.Made>, orders: std.sync.Channel<line.In>, told: std.sync.Channel<front.Word>, bell: std.os.Fd) needs { front.look.Skin, std.sys.Net,  front.ink.Letters, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let heard = w.advance(at.now)
+    std.mem.swap(mut w.s, mut p.s)
+    let turned = prepare(mut p, at)
+    std.mem.swap(mut w.s, mut p.s)
     if w.real is .Some(began) {
         let due = began + at.now
         let clock = std.sys.Clock.now()
@@ -182,9 +195,7 @@ priv fn Show.pass(mut w: Show, mut scene: ui.Scene<front.Msg>, mut sh: ui.Window
         for o in move std.mem.take(mut w.s.out) { let _ = orders.try_send(move o) }
         let _ = try std.sys.Net.send(bell, [1])
     }
-    for o in move std.mem.take(mut w.s.out) { w.serve(o, at.now) }
-    w.far_orders(at.now)
-    w.photos(at.now)
+    w.requests(at.now)
     let worked = !w.s.shelf.jobs.is_empty()
     for job in move std.mem.take(mut w.s.shelf.jobs) { w.s.hear(.Made(w.shop.sketch(move job))) }
     w.s.mirrors.feeds.clear()
@@ -242,7 +253,7 @@ priv fn Show.pass(mut w: Show, mut scene: ui.Scene<front.Msg>, mut sh: ui.Window
     let hung = w.s.hang(mut sh)
     w.heaviest = std.num.max(w.heaviest, std.sys.Clock.now() - from)
     w.later.sort_by { a, b => a.0.cmp(b.0) }
-    if w.s.follow(mut scene) || heard || turned || hung || worked || !w.later.is_empty() { scene.invalidate() }
+    if heard || turned || hung || worked || !w.later.is_empty() { scene.invalidate() }
     for e in move std.mem.take(mut w.s.errands) {
         w.did.push(front.say_errand(e))
         if e is .Gate(ask) { w.gates(ask, at.now) }
@@ -491,7 +502,7 @@ priv fn Show.verb(mut w: Show, words: Vec<str>, now: u64) -> bool needs { front.
             true
         }
         "world" => {
-            w.invents(now)
+            if words.len() > 1 && words[1] == "full" { w.populate(now) } else { w.invents(now) }
             true
         }
         "files" => w.filed(words, now)
@@ -738,7 +749,7 @@ priv fn record(home: str, path: str, whom: str = "", secs: u64 = 0) -> u8 needs 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, glass.Pane, std.Unsafe, seal.Here, front.look.Skin.Of(front.look.Palette {}) } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, ui.WindowHost, phone.Java, glass.Pane, std.Unsafe, seal.Here, front.look.Skin.Of(front.look.Palette {}) } {
         let home = std.sys.Env.var("HOME") ?? "/"
         let pocket = std.sys.Env.var("POCKET") ?? ""
         let folder = std.sys.Env.var("EYE") ?? "$home/.cache/blud/eye"
@@ -809,41 +820,29 @@ pub fn main() -> u8 {
             } }
             let press = fork { shop.press(pages, webs) { move made => let _ = drawn.try_send(move made) } }
             let player = fork { shop.play(films) { move made => let _ = drawn.try_send(move made) } }
+            let panel = page(mut show.s, e.moment(), pocket)
+            defer disconnect(mut panel)
+            std.mem.swap(mut panel.s, mut show.s)
             loop {
-                match move e.next() {
+                let began = std.sys.Clock.now()
+                if show.s.closet.fonts_due && show.s.closet.families.is_empty() { show.s.finds_fonts(front.installed_fonts()) }
+                show.clock(e.moment().now)
+                let palette = show.s.palette
+                std.mem.swap(mut panel.s, mut show.s)
+                let turn = provide { front.look.Skin.Of(palette) } { next(mut panel, mut e, dir) }
+                std.mem.swap(mut panel.s, mut show.s)
+                match move turn {
                     .Done => break
-                    .Draw => {
-                        let from = std.sys.Clock.now()
-                        if show.s.closet.fonts_due && show.s.closet.families.is_empty() { show.s.finds_fonts(front.installed_fonts()) }
-                        if show.s.asks_fonts() is .Some(all) {
-                            for f in all { if !e.font(f.0.slot(), front.font_at(dir, f.1), f.0.weight()) { std.sys.Stdio.eprintln("no font ${f.1}") } }
-                            show.s.refits()
-                            show.s.settle()
-                        }
-                        e.moves(if show.s.closet.wear.retro { .Instant } else { .Full })
-                        let skin = show.s.palette
-                        provide { front.look.Skin.Of(skin) } { if pocket.is_empty() { front.draw(show.s, mut e.session.scene.draft) } else { show.pocket(pocket, mut e.session.scene.draft) } }
-                        show.drew.push(std.sys.Clock.now() - from)
-                    }
-                    .On(msg) => {
-                        let cmds = e.cmds()
-                        show.clock(e.moment().now)
-                        let from = std.sys.Clock.now()
-                        let skin = show.s.palette
-                        provide { front.look.Skin.Of(skin) } {
-                            front.on(mut show.s, move msg)
-                            show.s.settle()
-                        }
-                        show.slowest = std.num.max(show.slowest, std.sys.Clock.now() - from)
-                        e.took(move cmds)
-                    }
+                    .Draw => show.drew.push(std.sys.Clock.now() - began)
+                    .On => show.slowest = std.num.max(show.slowest, std.sys.Clock.now() - began)
                     .Beat => {
                         let from = std.sys.Clock.now()
                         let skin = show.s.palette
-                        if !pocket.is_empty() { show.pockets(pocket, w) }
-                        provide { front.look.Skin.Of(skin) } { show.pass(mut e.session.scene, mut e.sh, e.moment(), pages, films, drawn, post.orders, told, post.bell) }
+                        provide { front.look.Skin.Of(skin) } { show.pass(mut panel, mut e.session.scene, mut e.sh, e.moment(), pages, films, drawn, post.orders, told, post.bell) }
+                        std.mem.swap(mut panel.s, mut show.s)
+                        follow(mut panel, mut e, true)
+                        std.mem.swap(mut panel.s, mut show.s)
                         show.passed.push(std.sys.Clock.now() - from)
-                        if show.s.wants(e.session.scene) is .Some(id) { e.focus(id) }
                     }
                     .Verb(said) => { 
                         show.clock(e.moment().now)
