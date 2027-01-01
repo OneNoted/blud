@@ -1,0 +1,88 @@
+namespace next.door
+
+pub struct Address {
+    pub cache: str
+    pub keeps: str
+    pub owner: str
+    pub folder: str
+    pub demo: bool = false
+    pub only_read: bool = false
+}
+
+pub fn Address.of(home: str, state: str) -> Address needs { std.sys.Env, std.sys.Fs } {
+    let demo = std.sys.Env.var("BLUD_DEMO").is_some()
+    let only_read = std.sys.Env.var("BLUD_READ_ONLY").is_some()
+    let root = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
+    let mode = if demo { "blud/demo" } else { "blud/front" }
+    let cache = std.path.join(root, if only_read { "$mode/read-only" } else { mode })
+    let keeps = if demo { std.path.join(root, mode) } else { wire.keep.Drawer.of(home, state).dir }
+    let owner = std.path.join(if only_read { cache.clone() } else { keeps.clone() }, "window")
+    Address { cache, keeps, owner, folder: steer.here(), demo, only_read }
+}
+
+pub struct Window {
+    lock: std.os.Fd
+    pub door: std.os.Fd
+    path: str
+    owner: str
+}
+
+pub fn Window.close(move w: Window) needs { std.sys.Fs, std.sys.Net } {
+    let Window { lock, door, path, owner } = move w
+    let _ = try std.sys.Fs.remove(owner)
+    std.sys.Net.close_quiet(move door)
+    let _ = try std.sys.Fs.remove(path)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn publish(a: Address, move lock: std.os.Fd) -> Window needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    errdefer std.sys.Fs.close_quiet(move lock)
+    if !own(a.folder) { fail std.sys.io(.Denied, a.folder) }
+    if steer.owner(a.owner) is .Some(old) && old.path == steer.door(a.folder, old.pid) { std.sys.Fs.remove(old.path)? }
+    let pid = std.sys.Process.pid().to_u64()
+    let path = steer.door(a.folder, pid)
+    let door = std.sys.Unix.listen_with_mode(path, 16, 0o600)?
+    errdefer {
+        std.sys.Net.close_quiet(move door)
+        let _ = try std.sys.Fs.remove(path)
+    }
+    std.sys.Net.set_nonblocking(door, true)?
+    let text = std.json.encode(steer.Owner { pid, path: path.clone(), socket: std.sys.Fs.stat(path)?.inode })
+    std.sys.Fs.write_atomic(a.owner, std.bytes.of_str(text)[..])?
+    Window { lock, door, path, owner: a.owner.clone() }
+}
+
+const STARTUP: u64 = 30_000_000_000
+
+priv fn claim(a: Address, visits: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, steer.Trouble } {
+    let dir = std.path.parent(a.owner) ?? fail std.sys.io(.Invalid, a.owner)
+    let name = std.path.join(dir, ".window.lock")
+    let lock = std.sys.Fs.open(name, .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    if !(std.sys.Fs.stat_fd(lock)?.kind is .File) { fail std.sys.io(.Invalid, name) }
+    let watch = next.files.open([(.Window, a.owner.clone()), (.Window, name.clone())])?
+    defer watch.close()
+    let until = std.sys.Clock.now() + STARTUP
+    loop {
+        match try std.sys.Fs.lock(lock, .ExclusiveNonBlocking) {
+            .Ok => break
+            .Err(e) => if !(e.kind is .WouldBlock) { fail e }
+        }
+        if move (try steer.open(a.owner)) is .Ok(line) {
+            defer line.close()
+            let words: Vec<str> = if visits.is_empty() { [front.helm.RAISE] } else { ["open", visits.clone(), "--raise"] }
+            line.ask(steer.Ask { words })?
+            let answer = line.next(30_000)?
+            if !answer.ok { fail steer.Trouble { why: answer.why.clone() } }
+            std.sys.Fs.close_quiet(move lock)
+            return .None
+        }
+        if !watch.wait(until)? { fail steer.Trouble { why: "another window holds the state folder but did not open its socket" } }
+    }
+    .Some(move lock)
+}
+
+pub fn first(a: Address, visits: str) -> Option<Window> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, steer.Trouble } {
+    let .Some(lock) = move claim(a, visits)? else { return .None }
+    .Some(publish(a, move lock)?)
+}

@@ -4,10 +4,9 @@ const NAME: str = "org.freedesktop.Notifications"
 const PATH: str = "/org/freedesktop/Notifications"
 const DOCK: str = "com.canonical.Unity.LauncherEntry"
 const APP: str = "blud.desktop"
-const AGAIN: u64 = 20_000_000_000
 const SOFT: str = "0.45"
 
-pub enum Order { Do(front.bell.Job), Raise }
+pub enum Order { Do(front.bell.Job), Raise, Bus }
 
 @derive(Copy, Eq, Show)
 pub enum Desktop { Sway, Hyprland, Other }
@@ -38,7 +37,7 @@ priv struct Can {
     actions: bool = false
     markup: bool = false
     reply: bool = false
-    stays: bool = false
+    owner: str
 }
 
 fn quoted(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
@@ -100,64 +99,60 @@ priv fn Kit.raise(k: Kit) needs { std.sys.Process } {
     }
 }
 
-priv fn meet(k: Kit, mut can: Can) -> bus.line.Line needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bus.Odd } {
-    let l = bus.line.open(k.path)?
-    errdefer l.close()
-    let said = l.ask(bus.call(NAME, PATH, NAME, "GetCapabilities", []))?
-    l.listen(NAME)?
-    if !said.body.is_empty() && said.body[0] is .Texts(all) { can = Can { actions: all.contains("actions"), markup: all.contains("body-markup"), reply: all.contains("inline-reply"), stays: all.contains("persistence") } }
-    move l
+priv fn capabilities(mut l: bus.line.Line) -> Option<Can> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let said = l.ask(bus.call(NAME, PATH, NAME, "GetCapabilities", [])) ?? return .None
+    if said.body.is_empty() || said.from.is_empty() { return .None }
+    let .Texts(all) = said.body[0] else { return .None }
+    .Some(Can { owner: said.from.clone(), actions: all.contains("actions"), markup: all.contains("body-markup"), reply: all.contains("inline-reply") })
 }
 
-fn heard(mut open: Vec<Rung>, m: bus.Mail, tell: (str, str, front.bell.Act) -> ()) {
+fn heard(mut open: Vec<Rung>, m: bus.Mail, tell: (move front.bell.Desktop) -> ()) {
     if !(m.kind is .Signal) || m.interface != NAME || m.body.is_empty() { return }
     let .U32(id) = m.body[0] else { return }
     let .Some(i) = open.find_index({ r => r.id == id && r.from == m.from }) else { return }
     let said = if m.body.len() > 1 && m.body[1] is .Text(t) { t.clone() } else { "" }
-    let r = open[i].clone()
-    match m.member {
-        "ActionInvoked" => { if said != "inline-reply" { tell(r.session, r.stamp, if said == "default" { .Open } else { .Press(said) }) } }
-        "NotificationReplied" => tell(r.session, r.stamp, .Wrote(said))
-        "NotificationClosed" => {}
+    let act: Option<front.bell.Act> = match m.member {
+        "ActionInvoked" if said != "inline-reply" => .Some(if said == "default" { .Open } else { .Press(said) })
+        "NotificationReplied" => .Some(.Wrote(said))
+        "NotificationClosed" => .None
         _ => return
     }
-    let _ = open.remove(i) ?? return
+    let r = open.remove(i) ?? return
+    if act is .Some(a) { tell(.Answer { session: r.session.clone(), stamp: r.stamp.clone(), act: a.clone() }) } else { tell(.Closed { session: r.session.clone(), stamp: r.stamp.clone() }) }
 }
 
-pub fn serve(k: Kit, jobs: std.sync.Channel<Order>, ear: std.os.Fd, tell: (str, str, front.bell.Act) -> ())
+priv fn local(k: Kit, o: Order, mut voice: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match o {
+        .Raise => k.raise()
+        .Do(.Ring(n)) => if !n.sound.is_empty() { k.play(n.sound, mut voice) }
+        .Do(.Play(tone)) => k.play(tone, mut voice)
+        _ => {}
+    }
+}
+
+pub fn serve(k: Kit, jobs: std.sync.Channel<Order>, ear: std.os.Fd, tell: (move front.bell.Desktop) -> ())
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
-    let open: Vec<Rung> = []
-    let owed: Vec<Order> = []
-    let quiet: u64 = 0
     let voice: Option<std.sys.IoChild> = .None
-    loop {
-        if owed.is_empty() { owed.push(jobs.recv() ?? break) }
-        let can = Can {}
-        if !k.path.is_empty() && std.sys.Clock.now() >= quiet {
-            let met = try meet(k, mut can)
-            if move met is .Ok(l) {
-                let _ = try talk(k, can, mut l, jobs, ear, mut open, mut owed, mut voice, tell)
-                l.close()
-                open.clear()
-                continue
-            }
-            quiet = std.sys.Clock.now() + AGAIN
+    let count: u64 = 0
+    while (try jobs.recv()) is .Ok(o) {
+        local(k, o, mut voice)
+        if o is .Do(.Count(n)) { count = n }
+        if k.path.is_empty() || !(o is .Bus | .Do(.Ring(_)) | .Do(.Count(_))) { continue }
+        if move (try bus.line.open(k.path)) is .Ok(l) {
+            let done = try talk(k, mut l, jobs, ear, mut count, mut voice, tell)
+            l.close()
+            if done is .Ok(_) { break }
         }
-        for o in move std.mem.take(mut owed) { alone(k, o, mut voice) }
+        tell(.Disconnected)
     }
     if move voice is .Some(old) { std.sys.IoChild.abort(move old) }
 }
 
-priv fn alone(k: Kit, o: Order, mut voice: Option<std.sys.IoChild>) needs { std.sys.Process } {
-    match o {
-        .Raise => k.raise()
-        .Do(.Ring(n)) => k.play(n.sound, mut voice)
-        .Do(.Play(tone)) => k.play(tone, mut voice)
-        .Do(_) => {}
-    }
+priv fn badge(mut l: bus.line.Line, n: u64) needs { std.sys.Net } fails { bus.Odd } {
+    let _ = l.send(bus.signal("/com/onenoted/blud", DOCK, "Update", [.Text("application://$APP"), .Book([("count", .I64(n.to_i64())), ("count-visible", .Yes(n > 0))])]))?
 }
 
-priv fn talk(k: Kit, can: Can, mut l: bus.line.Line, jobs: std.sync.Channel<Order>, ear: std.os.Fd, mut open: Vec<Rung>, mut owed: Vec<Order>, mut voice: Option<std.sys.IoChild>, tell: (str, str, front.bell.Act) -> ())
+priv fn talk(k: Kit, mut l: bus.line.Line, jobs: std.sync.Channel<Order>, ear: std.os.Fd, mut count: u64, mut voice: Option<std.sys.IoChild>, tell: (move front.bell.Desktop) -> ())
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { bus.Odd } {
     let odd = bus.Odd { why: "The desktop went away" }
     let poller = std.sys.Poll.open() ?? fail odd.clone()
@@ -166,26 +161,57 @@ priv fn talk(k: Kit, can: Can, mut l: bus.line.Line, jobs: std.sync.Channel<Orde
     std.sys.Poll.register_fd(mut poller, l.raw(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail odd.clone()
     let events: Vec<std.sys.PollEvent> = []
     let drain = std.bytes.Bytes.new()
+    let open: Vec<Rung> = []
+    l.listen(NAME)?
+    badge(mut l, count)?
+    let can = capabilities(mut l)
+    tell(if can.is_some() { .Connected } else { .Disconnected })
     while !jobs.is_closed() {
-        while jobs.try_recv() is .Ok(o) { owed.push(move o) }
-        for o in move std.mem.take(mut owed) { match o {
-            .Raise => k.raise()
-            .Do(.Play(tone)) => k.play(tone, mut voice)
-            .Do(.Count(n)) => { let _ = l.send(bus.signal("/com/onenoted/blud", DOCK, "Update", [.Text("application://$APP"), .Book([("count", .I64(n.to_i64())), ("count-visible", .Yes(n > 0))])]))? }
-            .Do(.Drop(session)) => { if open.find_index({ r => r.session == session }) is .Some(i) {
-                let id = open[i].id
-                let _ = open.remove(i) ?? fail odd.clone()
-                let _ = l.send(bus.call(NAME, PATH, NAME, "CloseNotification", [.U32(id)]))?
-            } }
-            .Do(.Ring(n)) => {
-                let was: u32 = if open.find_index({ r => r.session == n.session }) is .Some(i) { open[i].id } else { 0 }
-                open.retain { r => r.session != n.session }
-                let said = l.ask(mail(n, can, was, k.pid))?
-                if !said.body.is_empty() && said.body[0] is .U32(id) { open.push(Rung { id, from: said.from.clone(), session: n.session.clone(), stamp: n.stamp.clone() }) }
-                k.play(n.sound, mut voice)
+        while l.next()? is .Some(m) {
+            if bus.line.changed(m, NAME) is .Some(owner) {
+                if can is .Some(c) && c.owner == owner { continue }
+                if can.is_some() { tell(.Disconnected) }
+                open.retain { r => r.from == owner }
+                can = if owner.is_empty() { .None } else { capabilities(mut l) }
+                if can.is_some() { tell(.Connected) }
+            } else { heard(mut open, m, tell) }
+        }
+        if jobs.try_recv() is .Ok(o) {
+            local(k, o, mut voice)
+            match o {
+                .Do(.Count(n)) => {
+                    count = n
+                    badge(mut l, n)?
+                }
+                .Do(.Drop(session)) => if open.find_index({ r => r.session == session }) is .Some(i) {
+                    let r = open.remove(i) ?? fail odd.clone()
+                    let _ = l.send(bus.call(r.from, PATH, NAME, "CloseNotification", [.U32(r.id)]))?
+                }
+                .Do(.Ring(n)) => {
+                    if can.is_none() {
+                        can = capabilities(mut l)
+                        if can.is_some() { tell(.Connected) }
+                    }
+                    let .Some(c) = can else { continue }
+                    let prior = open.find_index({ r => r.session == n.session })
+                    if prior is .Some(i) && open[i].stamp == n.stamp { continue }
+                    let was: u32 = if prior is .Some(i) { open[i].id } else { 0 }
+                    let request = mail(n, c, was, k.pid)
+                    request.to = c.owner.clone()
+                    let said = l.ask(move request) catch { bus.Odd { .. } => {
+                        can = .None
+                        tell(.Disconnected)
+                        continue
+                    } }
+                    if said.from != c.owner || said.body.is_empty() { fail odd.clone() }
+                    let .U32(id) = said.body[0] else { fail odd.clone() }
+                    open.retain { r => r.session != n.session }
+                    open.push(Rung { id, from: said.from.clone(), session: n.session.clone(), stamp: n.stamp.clone() })
+                }
+                _ => {}
             }
-        } }
-        while l.next()? is .Some(m) { heard(mut open, m, tell) }
+            continue
+        }
         events.clear()
         let _ = std.sys.Poll.wait(mut poller, mut events, .None) ?? fail odd.clone()
         for e in events { if e.token.raw == 0 {

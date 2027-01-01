@@ -1,0 +1,87 @@
+namespace next.files
+
+@derive(Copy, Eq, Show)
+pub enum Change { Settings, Themes, Desktop, Motion, Bus, Program, Window }
+
+const EVENTS: u32 = 0x04 | 0x08 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
+const OVERFLOW: u32 = 0x4000
+const WRITTEN: u32 = 0x08 | 0x80
+
+priv struct Entry { wd: i32, change: Change, name: str }
+
+pub struct Watch {
+    pub handles: std.sys.LinuxWatchHandles
+    paths: Vec<(Change, str)>
+    entries: Vec<Entry> = []
+}
+
+pub fn open(move paths: Vec<(Change, str)>) -> Watch needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let w = Watch { handles: std.sys.pal_watch_linux_open()?, paths }
+    w.follow()
+    if w.entries.is_empty() {
+        w.close()
+        fail std.sys.io(.Denied, "watching files")
+    }
+    move w
+}
+
+pub fn Watch.close(move w: Watch) needs { std.sys.Fs, std.os.Libc } { std.sys.pal_watch_linux_close(w.handles.ifd, w.handles.ep) }
+
+pub fn Watch.wait(mut w: Watch, until: u64) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        if !std.sys.pal_watch_linux_wait(w.handles.ep, ((until - now + 999_999) / 1_000_000).to_i32())? { return false }
+        if !w.changed().is_empty() { return true }
+    }
+}
+
+priv fn Watch.add(mut w: Watch, change: Change, dir: str, name: str) needs { std.sys.Fs, std.os.Libc } {
+    let wd = std.sys.pal_watch_linux_add_watch(w.handles.ifd, std.bytes.of_str(dir), EVENTS)
+    if wd >= 0 { w.entries.push(Entry { wd, change, name: name.clone() }) }
+}
+
+priv fn Watch.path(mut w: Watch, change: Change, path: str) needs { std.sys.Fs, std.os.Libc } {
+    let at = path.clone()
+    while !at.is_empty() && at != "/" && at != "." {
+        let dir = std.path.parent(at) ?? break
+        w.add(change, dir, std.path.file_name(at) ?? break)
+        at = dir
+    }
+    if change is .Themes { w.add(change, path, "") }
+}
+
+priv fn Watch.follow(mut w: Watch) needs { std.sys.Fs, std.os.Libc } {
+    let old = std.mem.take(mut w.entries)
+    for (change, path) in w.paths.clone() {
+        w.path(change, path)
+        if (try std.sys.Fs.resolve(path)) is .Ok(real) && real != path { w.path(change, real) }
+    }
+    for e in old { if !w.entries.any({ one => one.wd == e.wd }) { std.sys.pal_watch_linux_rm_watch(w.handles.ifd, e.wd) } }
+}
+
+pub fn Watch.changed(mut w: Watch) -> Vec<Change> needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<Change> = []
+    let buf: [u8; 8192] = [0; 8192]
+    loop {
+        let got = std.sys.pal_watch_linux_read(w.handles.ifd, mut buf[..])
+        if got <= 0 { break }
+        let at: u64 = 0
+        while at + 16 <= got.to_u64() {
+            let wd = std.bytes.load_i32_le(buf[..], at)
+            let mask = std.bytes.load_u32_le(buf[..], at + 4)
+            let n = std.bytes.load_u32_le(buf[..], at + 12).to_u64()
+            at += 16
+            let end = std.bytes.find_byte(buf[..], at, at + n, 0)
+            let name = std.text.from_utf8_lossy(buf[at..end])
+            at += n
+            if mask & OVERFLOW != 0 { out = [p.0 for p in w.paths] }
+            for e in w.entries {
+                if e.change is .Program && mask & WRITTEN == 0 { continue }
+                if e.wd == wd && (name.is_empty() || name == e.name || e.name.is_empty() && name.ends_with(".toml")) && !out.contains(e.change) { out.push(e.change) }
+            }
+        }
+    }
+    if !out.is_empty() { w.follow() }
+    out
+}
