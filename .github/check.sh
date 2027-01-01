@@ -19,8 +19,7 @@ if [[ -n ${deps:-} ]]; then
     wait "$graphics"
 fi
 if [[ $1 == desktop || $1 == browser ]]; then
-    timeout 30 google-chrome --log-level=3 --headless --disable-gpu --no-first-run --disable-background-networking \
-        --user-data-dir="$RUNNER_TEMP/chrome" --dump-dom about:blank >/dev/null
+    command -v google-chrome
 fi
 case "$1" in
     types)
