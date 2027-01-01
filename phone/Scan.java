@@ -4,7 +4,7 @@ import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.graphics.Canvas;
-import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.ImageFormat;
 import android.graphics.Matrix;
 import android.graphics.Paint;
@@ -29,11 +29,12 @@ import android.view.TextureView;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import android.widget.LinearLayout;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
-final class Scan extends FrameLayout implements TextureView.SurfaceTextureListener {
+final class Scan extends LinearLayout implements TextureView.SurfaceTextureListener {
     static final int ASKED = 10;
     private static final int WIDE = 1280, TALL = 960;
     private static String words = "";
@@ -41,8 +42,17 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
     private static Scan shown;
 
     private final Blud on;
+    private final int previousAccess;
     private final TextureView sight;
-    private final TextView line, leave;
+    private final TextView line, torch;
+    private final String[] said;
+    private final int ground, strong, accent;
+    private Runnable unregister;
+    private Surface preview;
+    private CaptureRequest.Builder request;
+    private boolean flash;
+    private int focus;
+    private volatile boolean lit;
     private final Reading reading = new Reading();
     private static Handler hand;
     private CameraDevice camera;
@@ -54,6 +64,7 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
     private volatile String last = "";
     private volatile int round;
     private boolean runs;
+    private volatile boolean received;
 
     static void open(Blud on, String says) {
         words = says;
@@ -80,7 +91,14 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
             fails("none");
             return;
         }
-        shown = new Scan(on);
+        shown = new Scan(on, words, on.family(false));
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            var dispatcher = on.getOnBackInvokedDispatcher();
+            android.window.OnBackInvokedCallback callback = Scan::cancel;
+            dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback);
+            shown.unregister = () -> dispatcher.unregisterOnBackInvokedCallback(callback);
+        }
+        on.view.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         on.glass.addView(shown, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
     }
 
@@ -93,7 +111,9 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
         Scan had = shown;
         shown = null;
         if (had == null) return;
+        if (had.unregister != null) had.unregister.run();
         had.stop();
+        had.on.view.setImportantForAccessibility(had.previousAccess);
         ((FrameLayout)had.getParent()).removeView(had);
     }
 
@@ -103,57 +123,96 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
         else shown.start();
     }
 
-    static void say(String what) { if (shown != null) shown.line.setText(what); }
-
-    private Scan(Blud on) {
-        super(on);
+    Scan(Blud on, String words, String family) {
+        super(on.glass.getContext());
         this.on = on;
-        setBackgroundColor(Color.BLACK);
+        previousAccess = on.view.getImportantForAccessibility();
+        said = words.split("\n");
+        ground = 0xff000000 | Integer.parseInt(said[6]);
+        strong = 0xff000000 | Integer.parseInt(said[7]);
+        accent = 0xff000000 | Integer.parseInt(said[8]);
+        setBackgroundColor(ground);
         setClickable(true);
-        sight = new TextureView(on);
+        setOrientation(VERTICAL);
+        setGravity(Gravity.CENTER_HORIZONTAL);
+        setOnApplyWindowInsetsListener((v, bars) -> {
+            fitBars(bars);
+            return bars;
+        });
+        fitBars(on.glass.getRootWindowInsets());
+        sight = new TextureView(getContext());
         sight.setSurfaceTextureListener(this);
-        addView(sight, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-        addView(new Frame(on), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-        String[] said = words.split("\n");
-        Typeface face = face(on);
-        float unit = getResources().getDisplayMetrics().density;
+        Typeface face;
+        try { face = Typeface.createFromAsset(getContext().getAssets(), "fonts/" + family + "-Regular.ttf"); }
+        catch (RuntimeException none) { face = Typeface.DEFAULT; }
         line = text(said[0], face, 17);
-        addView(line, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP));
-        TextView back = text(said.length > 1 ? said[1] : "cancel", face, 17);
-        back.setMinHeight(Math.round(56 * unit));
-        back.setClickable(true);
-        back.setOnClickListener(pressed -> Shell.send(Shell.SCANNED, "-left"));
-        addView(back, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
-        leave = back;
-        clear();
+        line.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        line.setPadding(dp(18), dp(12), dp(18), dp(12));
+        addView(line, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        var window = new FrameLayout(getContext());
+        window.addView(sight);
+        window.addView(new Frame(getContext(), ground, accent));
+        addView(window, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
+        var buttons = new LinearLayout(getContext());
+        buttons.setGravity(Gravity.CENTER);
+        TextView back = text(said[2], face, 15);
+        back.setOnClickListener(v -> cancel());
+        torch = text(said[3], face, 15);
+        torch.setVisibility(INVISIBLE);
+        torch.setOnClickListener(v -> {
+            lit = !lit;
+            torch.setText(lit ? said[4] : said[3]);
+            torch.setTextColor(lit ? accent : strong);
+            int mine = round;
+            hand.post(() -> repeat(mine));
+        });
+        TextView type = text(said[1], face, 15);
+        type.setOnClickListener(v -> fails("type"));
+        for (TextView button : new TextView[] {back, torch, type}) {
+            var box = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1);
+            box.setMargins(dp(4), 0, dp(4), 0);
+            buttons.addView(button, box);
+        }
+        buttons.setPadding(dp(10), dp(8), dp(10), dp(8));
+        addView(buttons, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
     }
 
-    @SuppressWarnings("deprecation")
-    private void clear() {
-        WindowInsets all = on.getWindow().getDecorView().getRootWindowInsets();
-        float unit = getResources().getDisplayMetrics().density;
-        int top = all == null ? 0 : all.getSystemWindowInsetTop(), low = all == null ? 0 : all.getSystemWindowInsetBottom(), side = Math.round(24 * unit);
-        line.setPadding(side, top + Math.round(28 * unit), side, 0);
-        leave.setPadding(Math.round(32 * unit), 0, Math.round(32 * unit), low + Math.round(20 * unit));
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        requestApplyInsets();
     }
 
-    @Override protected void onSizeChanged(int wide, int tall, int before, int then) {
-        super.onSizeChanged(wide, tall, before, then);
-        post(this::clear);
+    private void fitBars(WindowInsets bars) {
+        if (bars == null) return;
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            var safe = bars.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            setPadding(safe.left, safe.top, safe.right, safe.bottom);
+        } else {
+            setPadding(bars.getSystemWindowInsetLeft(), bars.getSystemWindowInsetTop(),
+                bars.getSystemWindowInsetRight(), bars.getSystemWindowInsetBottom());
+        }
     }
 
-    private static Typeface face(Context on) {
-        try { return Typeface.createFromAsset(on.getAssets(), "fonts/Inter-Regular.ttf"); }
-        catch (RuntimeException none) { return Typeface.MONOSPACE; }
-    }
+    static void cancel() { if (shown != null) fails("left"); }
+
+    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
 
     private TextView text(String what, Typeface face, float size) {
-        TextView made = new TextView(on);
+        TextView made = new TextView(getContext()) {
+            @Override public CharSequence getAccessibilityClassName() {
+                return isClickable() ? android.widget.Button.class.getName() : super.getAccessibilityClassName();
+            }
+        };
         made.setText(what);
         made.setTypeface(face);
         made.setTextSize(size);
-        made.setTextColor(Color.WHITE);
+        made.setTextColor(strong);
         made.setGravity(Gravity.CENTER);
+        made.setMinHeight(dp(48));
+        GradientDrawable surface = new GradientDrawable();
+        surface.setCornerRadius(dp(14));
+        surface.setColor(ground);
+        made.setBackground(surface);
         return made;
     }
 
@@ -182,21 +241,32 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
     private void start() {
         if (runs || !sight.isAvailable()) return;
         runs = true;
+        received = false;
         last = "";
         int mine = ++round;
+        if (hand == null) {
+            HandlerThread made = new HandlerThread("scan");
+            made.start();
+            hand = new Handler(made.getLooper());
+        }
+        hand.post(() -> openCamera(mine));
+        postDelayed(() -> {
+            if (mine == round && shown == this && !received) fails("broken");
+        }, 8_000);
+    }
+
+    private void openCamera(int mine) {
+        if (mine != round) return;
         CameraManager all = on.getSystemService(CameraManager.class);
         try {
             String id = pick(all);
-            if (id == null) {
-                fails("none");
-                return;
-            }
-            if (hand == null) {
-                HandlerThread made = new HandlerThread("scan");
-                made.start();
-                hand = new Handler(made.getLooper());
-            }
-            fit();
+            if (mine != round) return;
+            if (id == null) { broke(mine, "no camera"); return; }
+            post(() -> {
+                if (mine != round) return;
+                fit();
+                torch.setVisibility(flash ? VISIBLE : INVISIBLE);
+            });
             all.openCamera(id, new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice opened) {
                     if (mine != round) {
@@ -206,7 +276,7 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
                     camera = opened;
                     look(mine);
                 }
-                @Override public void onDisconnected(CameraDevice gone) { gone.close(); }
+                @Override public void onDisconnected(CameraDevice gone) { gone.close(); broke(mine, "disconnected"); }
                 @Override public void onError(CameraDevice gone, int why) {
                     gone.close();
                     broke(mine, "error " + why);
@@ -218,7 +288,7 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
     private void broke(int mine, String why) {
         if (mine != round) return;
         Report.add("camera: " + why);
-        post(() -> { if (shown == this) fails("broken"); });
+        post(() -> { if (shown == this && round == mine) fails("broken"); });
     }
 
     private String pick(CameraManager all) throws CameraAccessException {
@@ -231,8 +301,19 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
             StreamConfigurationMap map = can.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             Size[] sizes = map == null ? null : map.getOutputSizes(ImageFormat.YUV_420_888);
             if (sizes == null || sizes.length == 0) continue;
+            Size[] textures = map.getOutputSizes(SurfaceTexture.class);
+            if (textures == null) continue;
+            Size[] common = Arrays.stream(sizes).filter(Arrays.asList(textures)::contains).toArray(Size[]::new);
+            if (common.length == 0) continue;
             best = id;
-            size = nearest(sizes);
+            size = nearest(common);
+            flash = Boolean.TRUE.equals(can.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
+            int[] modes = can.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+            focus = CaptureRequest.CONTROL_AF_MODE_OFF;
+            if (modes != null) for (int mode : modes) {
+                if (mode == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) focus = mode;
+                if (mode == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) { focus = mode; break; }
+            }
             Integer turned = can.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensor = turned == null ? 90 : turned;
             if (behind) break;
@@ -254,28 +335,36 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
             SurfaceTexture made = sight.getSurfaceTexture();
             if (made == null) return;
             made.setDefaultBufferSize(size.getWidth(), size.getHeight());
-            Surface seen = new Surface(made);
+            preview = new Surface(made);
             frames = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 2);
             frames.setOnImageAvailableListener(from -> read(mine, from), hand);
-            CaptureRequest.Builder asks = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            asks.addTarget(seen);
-            asks.addTarget(frames.getSurface());
-            asks.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-            camera.createCaptureSession(Arrays.asList(seen, frames.getSurface()), new CameraCaptureSession.StateCallback() {
+            request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            request.addTarget(preview);
+            request.addTarget(frames.getSurface());
+            request.set(CaptureRequest.CONTROL_AF_MODE, focus);
+            camera.createCaptureSession(Arrays.asList(preview, frames.getSurface()), new CameraCaptureSession.StateCallback() {
                 @Override public void onConfigured(CameraCaptureSession ready) {
-                    if (mine != round) return;
+                    if (mine != round) { ready.close(); return; }
                     session = ready;
-                    try { ready.setRepeatingRequest(asks.build(), null, hand); }
-                    catch (CameraAccessException | IllegalStateException bad) { broke(mine, bad.toString()); }
+                    repeat(mine);
                 }
                 @Override public void onConfigureFailed(CameraCaptureSession none) { broke(mine, "no session"); }
             }, hand);
         } catch (CameraAccessException | IllegalStateException | IllegalArgumentException bad) { broke(mine, bad.toString()); }
     }
 
+    private void repeat(int mine) {
+        if (mine != round || session == null) return;
+        try {
+            if (flash) request.set(CaptureRequest.FLASH_MODE, lit ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            session.setRepeatingRequest(request.build(), null, hand);
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException bad) { broke(mine, bad.toString()); }
+    }
+
     private void read(int mine, ImageReader from) {
         try (Image one = from.acquireLatestImage()) {
             if (one == null || mine != round) return;
+            received = true;
             Image.Plane plane = one.getPlanes()[0];
             ByteBuffer raw = plane.getBuffer();
             int stride = plane.getRowStride(), tall = one.getHeight(), need = stride * tall;
@@ -284,7 +373,12 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
             String found = reading.read(light, stride, one.getWidth(), tall);
             if (found == null || found.isEmpty() || found.equals(last)) return;
             last = found;
-            Shell.send(Shell.SCANNED, "=" + found);
+            boolean valid = Shell.valid(Shell.bytes(found));
+            post(() -> {
+                if (shown != this || mine != round) return;
+                if (valid) on.scanned("=" + found);
+                else line.setText(said[5]);
+            });
         } catch (IllegalStateException closed) { }
     }
 
@@ -296,6 +390,9 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
             if (session != null) session.close();
             if (camera != null) camera.close();
             if (frames != null) frames.close();
+            if (preview != null) preview.release();
+            preview = null;
+            request = null;
             session = null;
             camera = null;
             frames = null;
@@ -308,18 +405,19 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
         private final Paint shade = new Paint(), edge = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path corner = new Path();
 
-        Frame(Context on) {
+        Frame(Context on, int ground, int accent) {
             super(on);
-            shade.setColor(0x8c000000);
-            edge.setColor(Color.WHITE);
+            shade.setColor(ground);
+            shade.setAlpha(186);
+            edge.setColor(accent);
             edge.setStyle(Paint.Style.STROKE);
-            edge.setStrokeWidth(3 * getResources().getDisplayMetrics().density);
+            edge.setStrokeWidth(2 * getResources().getDisplayMetrics().density);
             edge.setStrokeCap(Paint.Cap.ROUND);
         }
 
         @Override protected void onDraw(Canvas to) {
             float wide = getWidth(), tall = getHeight(), unit = getResources().getDisplayMetrics().density;
-            float side = Math.min(Math.min(wide, tall) * 0.74f, 340 * unit), x = (wide - side) / 2, y = (tall - side) / 2, long_ = 30 * unit;
+            float side = Math.max(0, Math.min(Math.min(wide, tall) * 0.78f, 370 * unit)), x = (wide - side) / 2, y = (tall - side) / 2, long_ = Math.min(30 * unit, side / 5);
             to.drawRect(0, 0, wide, y, shade);
             to.drawRect(0, y + side, wide, tall, shade);
             to.drawRect(0, y, x, y + side, shade);
@@ -328,7 +426,8 @@ final class Scan extends FrameLayout implements TextureView.SurfaceTextureListen
                 float cx = n % 2 == 0 ? x : x + side, cy = n < 2 ? y : y + side, dx = n % 2 == 0 ? long_ : -long_, dy = n < 2 ? long_ : -long_;
                 corner.rewind();
                 corner.moveTo(cx + dx, cy);
-                corner.lineTo(cx, cy);
+                corner.lineTo(cx + dx * 0.4f, cy);
+                corner.quadTo(cx, cy, cx, cy + dy * 0.4f);
                 corner.lineTo(cx, cy + dy);
                 to.drawPath(corner, edge);
             }

@@ -30,7 +30,8 @@ public final class Blud extends Activity {
     BloodView view;
     String room = "";
     private JSONArray all = new JSONArray();
-    private boolean restored, scanning;
+    private boolean restored, returnToSettings;
+    boolean scanning;
     String forget;
     private final String seed = UUID.randomUUID().toString();
     private int turn;
@@ -117,6 +118,7 @@ public final class Blud extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        returnToSettings = state != null && state.getBoolean("settings");
         System.loadLibrary("pocket");
         Meter.start("launch");
         Core.ready(this);
@@ -151,7 +153,8 @@ public final class Blud extends Activity {
         display = new Configuration(getResources().getConfiguration());
         Configuration metrics = new Configuration(display);
         float size = 1f + getPreferences(MODE_PRIVATE).getInt("steps", 0) * .05f;
-        float factor = Math.max(1f, 1.15f * Math.min(1.8f, metrics.fontScale * size));
+        float room = Math.min(display.screenWidthDp, display.screenHeightDp) / 262f;
+        float factor = Math.max(.75f, Math.min(room, Math.max(.7f, metrics.fontScale) * size));
         metrics.densityDpi = Math.round(metrics.densityDpi * factor);
         view = new BloodView(new android.view.ContextThemeWrapper(createConfigurationContext(metrics), android.R.style.Theme_Material_NoActionBar));
         view.setId(1);
@@ -167,7 +170,7 @@ public final class Blud extends Activity {
         Core.front(true);
         Scan.rest(false);
         if (updates.supported()) Newer.back(this);
-        if (restored) view.postEvent(9, null);
+        if (restored) { view.postEvent(9, null); settings(); }
     }
 
     @Override protected void onPause() {
@@ -193,7 +196,14 @@ public final class Blud extends Activity {
         boolean ok = result.length > 0 && result[0] == PackageManager.PERMISSION_GRANTED;
         if (code == DOWNLOAD) Shell.send(Shell.STORAGE, ok ? "Tap Save again to write to Downloads" : "Cannot write to Downloads");
         if (code == Scan.ASKED) Scan.answered(this, ok);
-        if (code == ALERTS && ok) Bell.choose(this, true, Bell.prefs(this).getBoolean("names", true));
+        if (code == ALERTS) {
+            if (ok) {
+                Bell.prefs(this).edit().remove("denied").apply();
+                Bell.choose(this, true, Bell.prefs(this).getBoolean("names", true));
+            }
+            else Bell.prefs(this).edit().putBoolean("denied", true).apply();
+            settings();
+        }
     }
 
     void rung() { Core.rung(Bell.asked(this)); }
@@ -270,8 +280,8 @@ public final class Blud extends Activity {
             String host = uri.getHost();
             java.util.List<String> path = uri.getPathSegments();
             boolean own = "blud".equals(uri.getScheme());
-            if (own && "pair".equals(host) && Shell.valid(Shell.bytes(uri.toString()))) {
-                choices.confirm("Join this computer?", "Only connect if you opened the code from your computer.", "Join", () -> pair("", uri.toString()), null);
+            if (own && "pair".equals(host)) {
+                view.postEvent(139, Shell.bytes(uri.toString()));
             } else if (own && ("thread".equals(host) || "threads".equals(host) || "session".equals(host)) && !path.isEmpty() ||
                     "https".equals(uri.getScheme()) && "app.t3.codes".equals(host) && path.size() >= 2 && "threads".equals(path.get(0))) {
                 openSession(path.get(path.size() - 1));
@@ -463,6 +473,8 @@ public final class Blud extends Activity {
                 if (pendingNote != null) { note(pendingNote); pendingNote = null; }
                 if (incoming != null) view.postEvent(102, Shell.bytes(incoming.id));
                 appearance();
+                settings();
+                if (returnToSettings) { returnToSettings = false; view.postEvent(145, null); }
                 for (Core core : Core.all()) if (core != Core.pending && !core.name.equals(forget)) core.post(20, 1, null);
                 joined();
                 if (requested != null) { openSession(requested); requested = null; }
@@ -472,7 +484,7 @@ public final class Blud extends Activity {
         });
     }
 
-    private void joined() {
+    void joined() {
         Core one = Core.pending;
         if (!loaded || one == null || one.paired == null) return;
         Core.pending = null;
@@ -485,9 +497,11 @@ public final class Blud extends Activity {
                 JSONObject peer = new JSONObject().put("id", one.name).put("name", name)
                     .put("handle", new java.math.BigInteger(Long.toUnsignedString(Core.near(one.name))));
                 view.postEvent(134, Shell.bytes(new JSONArray().put(peer).toString()));
+                view.postEvent(137, Shell.bytes(one.joining + "\n" + one.name));
                 one.post(20, 1, null);
             }
         } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+        one.joining = 0;
         if (!Bell.asked(this)) alerts();
     }
 
@@ -510,49 +524,6 @@ public final class Blud extends Activity {
         choices.note(text, "OK", null);
     }
 
-    private void look(String key) { view.postEvent(112, Shell.bytes(key)); }
-
-    void menu() {
-        if (!restored) return;
-        Choices.Menu menu = choices.new Menu(false);
-        for (int i = 0; i < all.length(); i++) {
-            JSONObject item = all.optJSONObject(i);
-            if (item == null) continue;
-            String name = "c-" + item.optString("id");
-            menu.row("monitor", title(name), () -> manage(name));
-        }
-        menu.row("join", "Join a computer", this::join);
-        menu.row("palette", "Appearance", this::looks);
-        if (!room.isEmpty()) menu.row("bell", "Notifications", this::notifications);
-        if (updates.supported()) updates.add(menu);
-        menu.show();
-    }
-
-    private void looks() {
-        Choices.Menu menu = choices.new Menu(false);
-        menu.row("palette", "Theme", () -> look("theme"));
-        menu.row("text", "Font", family[face(false)], false, () -> look("font"));
-        menu.row("code", "Code font", family[face(true)], false, () -> look("code-font"));
-        SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-        menu.row("size", "Text size", (100 + 5 * prefs.getInt("steps", 0)) + "%", false, () -> look("text-size"));
-        menu.row("moon", "Retro mode", "", prefs.getBoolean("retro", false), () -> look("retro"));
-        menu.show();
-    }
-
-    private void notifications() {
-        Choices.Menu menu = choices.new Menu(false);
-        boolean may = Bell.may(this);
-        boolean names = Bell.prefs(this).getBoolean("names", true);
-        menu.row("bell", "Notifications", "", may, () -> {
-            if (may) Bell.choose(this, false, names); else alerts();
-        });
-        if (may) {
-            menu.row("shield", "Hide text on lock screen", "", !names, () -> Bell.choose(this, true, !names));
-            Tones.add(this, menu);
-            menu.row("test", "Test notification", () -> Bell.test(this));
-        }
-        menu.show();
-    }
 
     private static final String[] faces = { "inter", "geist-sans", "atkinson-next", "jetbrains", "geist", "atkinson", "own" };
     private static final String[] fonts = { "Inter", "Geist", "AtkinsonHyperlegibleNext", "JetBrainsMono", "GeistMono", "AtkinsonHyperlegibleMono", "OpenMonoKinky" };
@@ -580,8 +551,44 @@ public final class Blud extends Activity {
         prefs.edit().putString("theme", "desktop".equals(parts[0]) ? "auto" : parts[0])
             .putBoolean("retro", Boolean.parseBoolean(parts[1])).putString("font", font)
             .putString("code", code).putInt("steps", steps).putString("config", parts[5]).apply();
-        if (reload) recreate();
+        if (reload) { returnToSettings = true; recreate(); }
         else appearance();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("settings", returnToSettings);
+    }
+
+    void settings() {
+        if (!loaded) return;
+        try {
+            JSONObject data = new JSONObject().put("alerts", Bell.asked(this))
+                .put("hidden", !Bell.prefs(this).getBoolean("names", true))
+                .put("issue", Tones.problem(this));
+            for (String key : new String[] { "needs", "finished", "failed" }) data.put(key, Tones.choice(this, key));
+            updates.status(data);
+            view.postEvent(141, Shell.bytes(data.toString()));
+        } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+    }
+
+    void change(String action) {
+        String[] parts = action.split(" ", 2);
+        if (parts.length != 2) return;
+        boolean enable = parts[1].equals("on");
+        switch (parts[0]) {
+            case "alerts" -> {
+                if (enable) alerts();
+                else Bell.choose(this, false, Bell.prefs(this).getBoolean("names", true));
+            }
+            case "hidden" -> Bell.choose(this, true, !enable);
+            case "test" -> Bell.test(this);
+            case "fix" -> Tones.fix(this);
+            case "needs", "finished", "failed" -> Tones.choose(this, parts[0], parts[1]);
+            case "update" -> updates.check();
+            case "auto" -> { if (updates.supported()) Newer.looks(this, enable); }
+        }
+        settings();
     }
 
     private void appearance() {
@@ -610,51 +617,32 @@ public final class Blud extends Activity {
         decor.setSystemUiVisibility(dark ? decor.getSystemUiVisibility() & ~flag : decor.getSystemUiVisibility() | flag);
     }
 
-    void mark(String words) { edit("text", "", "Label", words); }
-
-    void field(String request) {
-        String[] parts = request.split("\n", 4);
-        if (parts.length == 4) edit(parts[0], parts[1], parts[2], parts[3]);
-    }
-
-    private void edit(String mode, String key, String hint, String words) {
+    void mark(String words) {
         String computer = room;
-        choices.form(hint, "", mode, words, "Done", (value, unused) -> {
-            if (!room.equals(computer)) return;
-            if (key.isEmpty()) view.postEvent(96, Shell.bytes(value));
-            else view.postEvent(100, Shell.bytes(key + "\n" + value));
-        }, null, null);
+        choices.form("Label", "", "text", words, "Done", value -> {
+            if (room.equals(computer)) view.postEvent(96, Shell.bytes(value));
+        }, null);
     }
 
-    private void manage(String key) {
-        Choices.Menu menu = choices.new Menu(false);
-        menu.row("refresh", "Reconnect", () -> {
-            Core core = Core.named(key);
-            if (core != null) core.post(22, 0, null);
-        });
-        menu.row("join", "Connect again", () -> join(key));
-        menu.row("rename", "Rename", () -> choices.form("Computer name", "", "text", title(key), "Save", (value, unused) -> {
-            JSONObject one = find(key);
-            String alias = value.replace('\n', ' ').trim();
-            if (alias.isEmpty() || one == null) return;
-            try { one.put("alias", alias); } catch (org.json.JSONException impossible) { return; }
-            keep();
-            view.postEvent(71, Shell.bytes(key + "\n" + title(key)));
-        }, null, null));
-        menu.row("forget", "Forget this computer", () -> forgetComputer(key));
-        menu.show();
+    void rename(String change) {
+        String[] parts = change.split("\n", 2);
+        if (parts.length != 2) return;
+        String key = parts[0].isEmpty() ? room : parts[0];
+        JSONObject one = find(key);
+        String alias = parts[1].replace('\n', ' ').trim();
+        if (alias.isEmpty() || one == null) return;
+        try { one.put("alias", alias); } catch (org.json.JSONException impossible) { return; }
+        keep();
+        view.postEvent(71, Shell.bytes(key + "\n" + title(key)));
     }
 
     void forgetComputer(String key) {
         if (find(key) == null) return;
-        choices.confirm("Forget " + title(key) + "?",
-            "Remove saved messages, drafts and unsent replies on this phone?", "Forget", () -> {
-                for (int i = all.length() - 1; i >= 0; i--) if (key.equals("c-" + all.optJSONObject(i).optString("id"))) all.remove(i);
-                String next = find(room) != null ? room : all.length() == 0 ? "" : "c-" + all.optJSONObject(0).optString("id");
-                forget = key;
-                select(next, "");
-                keep();
-            }, null);
+        for (int i = all.length() - 1; i >= 0; i--) if (key.equals("c-" + all.optJSONObject(i).optString("id"))) all.remove(i);
+        String next = find(room) != null ? room : all.length() == 0 ? "" : "c-" + all.optJSONObject(0).optString("id");
+        forget = key;
+        select(next, "");
+        keep();
     }
 
     private String attachRoom, attachChat;
@@ -665,15 +653,12 @@ public final class Blud extends Activity {
         android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
         android.content.ClipDescription description = clipboard.getPrimaryClipDescription();
         if (description != null && description.hasMimeType("image/*")) {
-            Choices.Menu menu = choices.new Menu(true);
-            menu.row("picture", "Paste picture", () -> {
+            choices.attachments(() -> {
                 android.content.ClipData data = clipboard.getPrimaryClip();
                 if (data == null || data.getItemCount() == 0) return;
                 android.net.Uri uri = data.getItemAt(0).getUri();
                 if (uri != null && "content".equals(uri.getScheme())) receive(where, chat, java.util.List.of(uri), "");
-            });
-            menu.row("file", "Choose a file", this::pick);
-            menu.show();
+            }, this::pick);
         } else pick();
     }
 
@@ -778,52 +763,50 @@ public final class Blud extends Activity {
         });
     }
 
-    private String scanningFor;
-
-    void join() { join(""); }
-
-    private void join(String key) {
-        choices.form("Join a computer", "", "join", "", "Join", (where, token) -> {
-            String address = where.trim();
-            String code = token.trim();
-            if (!address.contains("://")) address = "https://" + address;
-            pair(key, code.isEmpty() ? address : address.replaceFirst("/+$", "") + "/pair#token=" + android.net.Uri.encode(code));
-        }, () -> {
-            scanningFor = key;
-            scanning = true;
-            Scan.open(this, "Scan the pairing code\nType a code");
-        }, null);
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (scanning && event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP) Scan.cancel();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     void scanned(String value) {
         if (!scanning) return;
         scanning = false;
         Scan.close();
-        if (value.startsWith("=")) pair(scanningFor, value.substring(1));
-        else join(scanningFor);
+        view.postEvent(144, Shell.bytes(value));
     }
 
-    private void pair(String key, String invite) {
-        if (!Shell.valid(Shell.bytes(invite))) {
-            Shell.send(Shell.STORAGE, "Check the pairing address and code");
-            join(key);
+    void pair(long serial, String value) {
+        int at = value.indexOf('\n');
+        if (at < 0) { view.postEvent(131, Shell.bytes(Long.toString(serial))); return; }
+        String key = value.substring(0, at);
+        Core core = null;
+        if ("-".equals(key)) {
+            String id = "c-" + UUID.randomUUID();
+            if (Core.beginPairing() && Vault.inside(id).mkdir()) {
+                if (Core.near(id) == 0) Core.drop(id);
+                else core = Core.pending = Core.named(id);
+            }
+        } else {
+            if (key.isEmpty()) key = room;
+            if (find(key) != null) core = Core.named(key);
+        }
+        if (core == null) {
+            view.postEvent(131, Shell.bytes(Long.toString(serial)));
             return;
         }
-        if (!key.isEmpty()) {
-            Core core = Core.named(key);
-            if (core != null && find(key) != null) core.post(19, 0, Shell.bytes(invite));
-            return;
+        core.joining = serial;
+        core.post(19, serial, Shell.bytes(value.substring(at + 1)));
+    }
+
+    void stopPairing(long serial) {
+        for (Core core : Core.all()) if (core.joining == serial && core.paired == null) {
+            core.joining = 0;
+            if (core == Core.pending) Core.drop(core.name);
+            else core.post(27, serial, null);
         }
-        if (!Core.beginPairing()) { note("Already connecting a computer"); return; }
-        String id = UUID.randomUUID().toString();
-        if (!Vault.inside("c-" + id).mkdir()) {
-            Shell.send(Shell.STORAGE, "Cannot create storage for this computer");
-            return;
-        }
-        String room = "c-" + id;
-        if (Core.near(room) == 0) { Core.drop(room); note("Cannot connect this computer"); return; }
-        Core.pending = Core.named(room);
-        Core.pending.post(19, 0, Shell.bytes(invite));
     }
 
     void confirm(long n, String ways) {

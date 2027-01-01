@@ -1,11 +1,9 @@
 namespace front.show
 
 const MOST: f32 = 8.0
-const TURNS: f32 = 170.0
-const STEPS: f32 = 260.0
 const TOLD: u64 = 90_000_000
 const FREE: motion.Spring = motion.Spring { duration: 0.95, bounce: 0.0 }
-const BACK: motion.Spring = motion.Spring { duration: 0.42, bounce: 0.0 }
+const FINE: f32 = 0.0002
 const GIVES: f32 = 260.0
 
 @derive(Copy, Eq, Show)
@@ -17,7 +15,7 @@ pub struct Pose {
 
 pub enum Way {
     Rests(Pose)
-    Zooms { from: Pose, to: Pose, began: u64, ms: f32 }
+    Zooms { from: Pose, to: Pose, ln: ui.motion.Track }
     Held { at: Pose, x: f32, y: f32, track: Vec<(u64, f32, f32)> }
     Glides { k: f32, x: ui.motion.Track, y: ui.motion.Track }
 }
@@ -28,6 +26,8 @@ pub struct Eye {
     pub nh: f32 = 0.0
     pub scale: f32 = 1.0
     pub fitted: bool = true
+    pub enlarge: bool = false
+    pub margin: Option<marks.Box> = .None
     pub way: Way = .Rests(Pose {})
 }
 
@@ -48,19 +48,34 @@ priv fn hard(at: f32, low: f32, high: f32) -> f32 {
     kept + (at - kept).signum() * GIVES * (1.0 / (1.0 - over) - 1.0) / 0.55
 }
 
+priv fn Eye.paper(e: Eye) -> marks.Box { e.margin ?? marks.Box { x0: 0.0, y0: 0.0, x1: e.nw, y1: e.nh } }
+
 pub fn Eye.fit(e: Eye) -> f32 {
     if e.nw <= 0.0 || e.nh <= 0.0 { return 1.0 }
-    std.num.max(std.num.min(std.num.min(e.room.w / e.nw, e.room.h / e.nh), std.num.max(e.scale, 1.0)), 0.001)
+    let b = e.paper()
+    let large = if e.enlarge { std.num.clamp(640.0 / std.num.max(e.nw, e.nh), 1.0, 4.0) } else { 1.0 }
+    std.num.max(std.num.min(std.num.min(e.room.w / b.w(), e.room.h / b.h()), std.num.max(e.scale, 1.0) * large), 0.001)
 }
 
 pub fn Eye.middle(e: Eye) -> Pose {
-    let k = e.fit()
-    Pose { k, x: whole(e.room.x + (e.room.w - e.nw * k) / 2.0, e.scale), y: whole(e.room.y + (e.room.h - e.nh * k) / 2.0, e.scale) }
+    let (b, k) = (e.paper(), e.fit())
+    let x = e.room.x + between((e.room.w - e.nw * k) * 0.5, -b.x0 * k, e.room.w - b.x1 * k)
+    let y = e.room.y + between((e.room.h - e.nh * k) * 0.5, -b.y0 * k, e.room.h - b.y1 * k)
+    Pose { k, x: whole(x, e.scale), y: whole(y, e.scale) }
 }
 
 priv fn Eye.edges(e: Eye, k: f32) -> ((f32, f32), (f32, f32)) {
-    let m = e.middle()
-    ((m.x + e.nw * (m.k - k), m.x), (m.y + e.nh * (m.k - k), m.y))
+    let (m, b) = (e.middle(), e.paper())
+    let d = m.k - k
+    ((m.x + b.x1 * d, m.x + b.x0 * d), (m.y + b.y1 * d, m.y + b.y0 * d))
+}
+
+pub fn Eye.include(mut e: Eye, sheet: marks.Box, now: u64) {
+    let original = marks.Box { x0: 0.0, y0: 0.0, x1: e.nw, y1: e.nh }
+    let b = original.join(sheet.times(1.0 / e.scale))
+    if b == e.paper() { return }
+    e.margin = if b == original { .None } else { .Some(b) }
+    if e.fitted && e.middle() != e.goal() { e.go(e.middle(), front.gait.NEAR, now) }
 }
 
 priv fn Eye.kept(e: Eye, p: Pose) -> Pose {
@@ -71,13 +86,11 @@ priv fn Eye.kept(e: Eye, p: Pose) -> Pose {
 pub fn Eye.at(e: Eye, now: u64) -> Pose {
     match e.way {
         .Rests(p) => p
-        .Zooms { from, to, began, ms } => {
-            let t = std.num.min(now.saturating_sub(began).to_f32() / 1.0e6 / ms, 1.0)
-            if t >= 1.0 { return to }
-            let s = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
-            let r = to.k / from.k
-            let part = if (r - 1.0).abs() < 0.001 { s } else { (std.f32.exp(std.f32.ln(r) * s) - 1.0) / (r - 1.0) }
-            Pose { k: from.k + (to.k - from.k) * part, x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part }
+        .Zooms { from, to, ln } => {
+            if !ln.is_active(now) { return to }
+            let k = std.f32.exp(ln.sample(now).x)
+            let part = (k - from.k) / (to.k - from.k)
+            Pose { k, x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part }
         }
         .Held { at, .. } => {
             let (x, y) = e.edges(at.k)
@@ -99,7 +112,7 @@ pub fn Eye.goal(e: Eye) -> Pose {
 pub fn Eye.moves(e: Eye, now: u64) -> bool {
     match e.way {
         .Rests(_) | .Held { .. } => false
-        .Zooms { began, ms, .. } => now.saturating_sub(began).to_f32() / 1.0e6 < ms
+        .Zooms { ln, .. } => ln.is_active(now)
         .Glides { x, y, .. } => x.is_active(now) || y.is_active(now)
     }
 }
@@ -116,6 +129,7 @@ pub fn Eye.sized(mut e: Eye, room: ui.Rect, nw: f32, nh: f32, scale: f32) {
     let was = e.goal()
     let (cx, cy) = (e.room.x + e.room.w / 2.0, e.room.y + e.room.h / 2.0)
     let same = e.nw == nw && e.nh == nh
+    if !same || scale != e.scale { e.margin = .None }
     e.room = room
     e.nw = nw
     e.nh = nh
@@ -124,32 +138,57 @@ pub fn Eye.sized(mut e: Eye, room: ui.Rect, nw: f32, nh: f32, scale: f32) {
     e.way = .Rests(if e.fitted { e.middle() } else { e.kept(Pose { k: was.k, x: was.x + room.x + room.w / 2.0 - cx, y: was.y + room.y + room.h / 2.0 - cy }) })
 }
 
-priv fn Eye.go(mut e: Eye, to: Pose, ms: f32, now: u64) {
+priv fn Eye.go(mut e: Eye, to: Pose, feel: motion.Spring, now: u64) {
     let from = e.at(now)
-    e.way = if from == to { .Rests(to) } else { .Zooms { from, to, began: now, ms } }
+    if (to.k / from.k - 1.0).abs() < 0.001 { return e.goes(to, feel, now) }
+    let ln = if e.way is .Zooms { ln: was, .. } { was.clone() } else { ui.motion.Track.rest(std.f32.ln(from.k)) }
+    ln.retarget(std.f32.ln(to.k), .Spring(feel), now, FINE)
+    e.way = .Zooms { from, to, ln }
+}
+
+priv fn Eye.goes(mut e: Eye, to: Pose, feel: motion.Spring, now: u64) {
+    let p = e.at(now)
+    let (x, y) = if e.way is .Glides { x: own_x, y: own_y, .. } { (own_x.clone(), own_y.clone()) } else { (ui.motion.Track.rest(p.x), ui.motion.Track.rest(p.y)) }
+    x.retarget(to.x, .Spring(feel), now, 0.3)
+    y.retarget(to.y, .Spring(feel), now, 0.3)
+    e.way = .Glides { k: to.k, x, y }
+}
+
+pub fn sideways(dx: f32, dy: f32, m: ui.Mods) -> Option<f32> { if dx.abs() > dy.abs() && (m.shift || !m.cmd) { .Some(dx) } else if m.shift { .Some(dy) } else { .None } }
+
+pub fn Eye.wheel(mut e: Eye, dx: f32, dy: f32, precise: bool, ev: ui.InputEvent, now: u64) -> bool {
+    let .Some(by) = sideways(dx, dy, ev.mods) else {
+        e.zoom(std.f32.exp(-0.006 * front.roll.stride(dy, precise)), ev.x, ev.y, now)
+        return true
+    }
+    if e.fitted { return false }
+    let p = if precise { e.at(now) } else { e.goal() }
+    let to = e.kept(Pose { k: p.k, x: p.x - front.roll.stride(by, precise), y: p.y })
+    if precise { e.way = .Rests(to) } else { e.goes(to, front.gait.NEAR, now) }
+    true
 }
 
 pub fn Eye.whole(mut e: Eye, now: u64) {
     e.fitted = true
-    e.go(e.middle(), STEPS, now)
+    e.go(e.middle(), front.gait.WIDE, now)
 }
 
-pub fn Eye.to(mut e: Eye, k: f32, x: f32, y: f32, ms: f32, now: u64) {
+pub fn Eye.to(mut e: Eye, k: f32, x: f32, y: f32, feel: motion.Spring, now: u64) {
     let most = std.num.max(MOST, e.fit())
     let next = std.num.min(k, most)
     if next <= e.fit() * 1.001 { return e.whole(now) }
     let was = e.at(now)
     e.fitted = false
-    e.go(e.kept(Pose { k: next, x: x - (x - was.x) * next / was.k, y: y - (y - was.y) * next / was.k }), ms, now)
+    e.go(e.kept(Pose { k: next, x: x - (x - was.x) * next / was.k, y: y - (y - was.y) * next / was.k }), feel, now)
 }
 
-pub fn Eye.zoom(mut e: Eye, by: f32, x: f32, y: f32, now: u64) { e.to(e.goal().k * by, x, y, TURNS, now) }
+pub fn Eye.zoom(mut e: Eye, by: f32, x: f32, y: f32, now: u64) { e.to(e.goal().k * by, x, y, front.gait.NEAR, now) }
 
-pub fn Eye.real(mut e: Eye, x: f32, y: f32, now: u64) { e.to(1.0, x, y, STEPS, now) }
+pub fn Eye.real(mut e: Eye, x: f32, y: f32, now: u64) { e.to(1.0, x, y, front.gait.WIDE, now) }
 
 pub fn Eye.twice(mut e: Eye, x: f32, y: f32, now: u64) {
     if !e.fitted { return e.whole(now) }
-    e.to(if e.fit() < 0.9 { 1.0 } else { e.fit() * 2.0 }, x, y, STEPS, now)
+    e.to(if e.fit() < 0.9 { 1.0 } else { e.fit() * 2.0 }, x, y, front.gait.WIDE, now)
 }
 
 pub fn Eye.grab(mut e: Eye, x: f32, y: f32, now: u64) {
@@ -176,10 +215,15 @@ pub fn speed(track: Vec<(u64, f32, f32)>, now: u64) -> (f32, f32) {
 }
 
 priv fn glide(from: f32, v: f32, low: f32, high: f32, scale: f32, now: u64) -> ui.motion.Track {
-    let far = from + v / motion.omega(FREE)
-    let to = whole(between(far, low, high), scale)
     let t = ui.motion.Track.rest(from)
-    t.start_from(motion.Pose { x: from, v }, to, .Spring(if far < low || far > high { BACK } else { FREE }), now, 0.3)
+    let over = (from - between(from, low, high)).abs() / GIVES
+    if over > 0.0 {
+        t.start_from(motion.Pose { x: from, v: v * 0.55 * (1.0 - over) * (1.0 - over) }, whole(between(from, low, high), scale), .Spring(front.gait.WIDE), now, 0.3)
+        return t
+    }
+    let to = whole(between(from + v / motion.omega(FREE), low, high), scale)
+    let pull = std.num.clamp(v.abs() / std.num.max((to - from).abs(), 0.5), motion.omega(FREE), motion.omega(front.gait.NEAR))
+    t.start_from(motion.Pose { x: from, v }, to, .Spring(motion.Spring { duration: 6.2831853 / pull, bounce: 0.0 }), now, 0.3)
     t
 }
 
@@ -198,4 +242,11 @@ pub fn mixed(a: ui.Rect, b: ui.Rect, k: f32) -> ui.Rect { ui.Rect { x: a.x + (b.
 pub fn meet(a: ui.Rect, b: ui.Rect) -> ui.Rect {
     let (x, y) = (std.num.max(a.x, b.x), std.num.max(a.y, b.y))
     ui.Rect { x, y, w: std.num.max(std.num.min(a.x + a.w, b.x + b.w) - x, 0.0), h: std.num.max(std.num.min(a.y + a.h, b.y + b.h) - y, 0.0) }
+}
+
+pub fn Eye.stop(mut e: Eye, now: u64) {
+    if !e.moves(now) { return }
+    let at = e.at(now)
+    e.fitted = at.k <= e.fit() * 1.001
+    e.way = .Rests(at)
 }

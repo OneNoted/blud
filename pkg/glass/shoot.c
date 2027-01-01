@@ -7,6 +7,8 @@
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 
+void blud_back_modes(const WGPUSurfaceCapabilities *caps);
+
 static WGPUSurface surface;
 static WGPUSurfaceConfiguration last;
 static WGPUTextureFormat views[4];
@@ -37,6 +39,7 @@ WGPUStatus wgpuSurfaceGetCapabilities(WGPUSurface s, WGPUAdapter adapter, WGPUSu
     static WGPUStatus (*real)(WGPUSurface, WGPUAdapter, WGPUSurfaceCapabilities *);
     if (!real) *(void **)&real = dlsym(RTLD_NEXT, "wgpuSurfaceGetCapabilities");
     WGPUStatus said = real(s, adapter, caps);
+    if (said == WGPUStatus_Success) blud_back_modes(caps);
     if (said == WGPUStatus_Success) able = (caps->usages & WGPUTextureUsage_CopySrc) != 0;
     return said;
 }

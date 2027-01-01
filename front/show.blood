@@ -11,7 +11,9 @@ const LINGER: u64 = 20_000_000_000
 const FORGET: u64 = 4_000_000_000
 const AGAIN: u64 = 2_000_000_000
 const A_FRAME: u64 = 6_000_000
-const COMES: f32 = 2.0e8
+const COMES: f32 = 9.0e7
+const KEPT: u64 = 33_554_432
+const SOON_THERE: u64 = 900_000_000
 
 @derive(Eq, Show)
 pub struct Frame {
@@ -50,7 +52,10 @@ pub struct Pic {
     pub after: u64 = 0
     pub tries: u64 = 0
     pub hung: u64 = 0
+    pub born: u64 = 0
 }
+
+pub struct Raw { pub id: u64, pub at: u64, pub bytes: Vec<u8> }
 
 @derive(Copy)
 pub struct Size {
@@ -99,11 +104,13 @@ pub struct Fresh {
 
 pub struct Shelf {
     pub hosts: Map<str, str> = Map.new()
+    pub twins: Map<u64, u64> = Map.new()
     pub pics: Vec<Pic> = []
     pub sizes: Map<u64, Size> = Map.new()
     pub made: Vec<Fresh> = []
     pub gone: Vec<ui.ImageId> = []
     pub jobs: Vec<Job> = []
+    pub raws: Vec<Raw> = []
 }
 
 pub fn id_of(session: str, thing: t3.show.Thing) -> u64 {
@@ -135,7 +142,7 @@ pub fn Shelf.want(mut s: Shelf, session: str, thing: t3.show.Thing, edge: f32, n
         s.pics[i].seen = now
         return
     }
-    s.pics.push(Pic { thing: thing.clone(), session: session.clone(), id, step, seen: now })
+    s.pics.push(Pic { thing: thing.clone(), session: session.clone(), id, step, seen: now, born: now })
 }
 
 pub fn Shelf.know(mut s: Shelf, session: str, thing: t3.show.Thing, w: u64, h: u64, bytes: u64) {
@@ -144,7 +151,17 @@ pub fn Shelf.know(mut s: Shelf, session: str, thing: t3.show.Thing, w: u64, h: u
     s.sizes.insert(id, Size { w: if w > 0 { w } else { old.w }, h: if h > 0 { h } else { old.h }, bytes: if bytes > 0 { bytes } else { old.bytes }, ground: old.ground })
 }
 
-pub fn Shelf.size(s: Shelf, session: str, thing: t3.show.Thing) -> Option<Size> { s.sizes.get_cloned(s.id(session, thing)) }
+pub fn Shelf.size(s: Shelf, session: str, thing: t3.show.Thing) -> Option<Size> {
+    let id = s.id(session, thing)
+    if s.sizes.get_cloned(id) is .Some(n) { .Some(n) } else { s.sizes.get_cloned(s.twin(id)) }
+}
+
+priv fn Shelf.twin(s: Shelf, id: u64) -> u64 { s.twins.get_cloned(id) ?? id }
+
+pub fn Shelf.stands_in(mut s: Shelf, session: str, was: t3.show.Thing, now: t3.show.Thing, of: str = "") {
+    let (from, to) = (s.id(if of.is_empty() { session } else { of }, was), s.id(session, now))
+    if from != to { s.twins.insert(to, s.twin(from)) }
+}
 
 pub struct Shown {
     pub image: ui.ImageId
@@ -161,6 +178,7 @@ pub struct Layers {
 
 pub fn Shelf.best(s: Shelf, session: str, thing: t3.show.Thing, edge: f32) -> Option<Shown> {
     let id = s.id(session, thing)
+    if !s.pics.any({ p => p.id == id && p.stage is .Hung(_) }) { id = s.twin(id) }
     let step = s.step_for(id, edge)
     let found: Option<Shown> = .None
     let had: u32 = 0
@@ -187,7 +205,7 @@ pub fn Shelf.layers(s: Shelf, session: str, thing: t3.show.Thing, edge: f32, now
     if out.light >= 1.0 { return out }
     let had: u32 = 0
     for p in s.pics {
-        if p.id != id || p.hung >= top.hung || std.num.max(p.w, p.h) <= had { continue }
+        if p.id != id && p.id != s.twin(id) || p.hung >= top.hung || std.num.max(p.w, p.h) <= had { continue }
         if p.stage is .Hung(image) {
             out.under = .Some(image)
             had = std.num.max(p.w, p.h)
@@ -203,6 +221,7 @@ pub fn Shelf.layers(s: Shelf, session: str, thing: t3.show.Thing, edge: f32, now
 pub fn Shelf.comes(s: Shelf, now: u64) -> bool { s.pics.any({ p => p.stage is .Hung(_) && now.saturating_sub(p.hung).to_f32() < COMES }) }
 
 pub fn Shelf.forget(mut s: Shelf, id: u64) {
+    s.raws.retain { r => r.id != id }
     let i = s.pics.len()
     while i > 0 {
         i -= 1
@@ -211,8 +230,31 @@ pub fn Shelf.forget(mut s: Shelf, id: u64) {
 }
 
 pub fn Shelf.holds(s: Shelf, image: ui.ImageId, id: u64) -> bool {
-    for p in s.pics { if p.id == id && p.stage is .Hung(own) && own == image { return true } }
+    for p in s.pics { if (p.id == id || p.id == s.twin(id)) && p.stage is .Hung(own) && own == image { return true } }
     false
+}
+
+pub fn Shelf.waits(s: Shelf, session: str, thing: t3.show.Thing) -> Option<u64> {
+    let id = s.id(session, thing)
+    if s.pics.find({ p => p.id == id && !(p.stage is .Hung(_) | .Lost(_)) }) is .Some(p) { .Some(p.born) } else { .None }
+}
+
+pub fn Shelf.raw(mut s: Shelf, id: u64, now: u64) -> Option<Vec<u8>> {
+    let k = s.raws.find_index({ r => r.id == id })?
+    s.raws[k].at = now
+    .Some(s.raws[k].bytes.clone())
+}
+
+priv fn Shelf.keeps(mut s: Shelf, id: u64, bytes: Vec<u8>, now: u64) {
+    s.raws.retain { r => r.id != id }
+    if bytes.len() > KEPT / 2 { return }
+    s.raws.push(Raw { id, at: now, bytes: bytes.clone() })
+    let sum: u64 = 0
+    for r in s.raws { sum += r.bytes.len() }
+    while sum > KEPT {
+        sum -= s.raws[0].bytes.len()
+        let _ = try s.raws.remove(0)
+    }
 }
 
 pub fn Shelf.lost(s: Shelf, session: str, thing: t3.show.Thing) -> Option<Why> {
@@ -233,6 +275,7 @@ priv fn Shelf.drop(mut s: Shelf, i: u64) {
 }
 
 pub fn Shelf.tidy(mut s: Shelf, now: u64) {
+    s.raws.retain { r => now.saturating_sub(r.at) < LINGER * 3 }
     let i = s.pics.len()
     while i > 0 {
         i -= 1
@@ -271,8 +314,13 @@ pub fn Shelf.asked(s: Shelf, ticket: u64) -> Option<u64> {
     }
 }
 
-pub fn Shelf.fail(mut s: Shelf, ticket: u64, why: Option<Why>, now: u64) {
+pub fn Shelf.fail(mut s: Shelf, ticket: u64, why: Option<Why>, now: u64, hopes: bool = false) {
     let .Some(i) = s.asked(ticket) else { return }
+    if hopes {
+        s.pics[i].stage = .Wanted
+        s.pics[i].after = now + SOON_THERE
+        return
+    }
     s.pics[i].tries += 1
     if why is .Some(w) { s.pics[i].stage = .Lost(w) } else if s.pics[i].tries >= TRIES { s.pics[i].stage = .Lost(.Missing) } else {
         s.pics[i].stage = .Wanted
@@ -280,8 +328,13 @@ pub fn Shelf.fail(mut s: Shelf, ticket: u64, why: Option<Why>, now: u64) {
     }
 }
 
-pub fn Shelf.arrived(mut s: Shelf, ticket: u64, move bytes: Vec<u8>) {
+pub fn Shelf.arrived(mut s: Shelf, ticket: u64, move bytes: Vec<u8>, now: u64) {
     let .Some(i) = s.asked(ticket) else { return }
+    s.keeps(s.pics[i].id, bytes, now)
+    s.makes(i, move bytes)
+}
+
+pub fn Shelf.makes(mut s: Shelf, i: u64, move bytes: Vec<u8>) {
     s.pics[i].stage = .Making
     if s.pics[i].thing.form() is .Drawing && !(s.pics[i].thing is .Mark { .. }) { return s.jobs.push(.Drawing { id: s.pics[i].id, step: s.pics[i].step, ending: t3.show.ending(s.pics[i].thing.name()), bytes: move bytes }) }
     s.jobs.push(.Picture { id: s.pics[i].id, step: s.pics[i].step, bytes: move bytes })

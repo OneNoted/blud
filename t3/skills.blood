@@ -1,0 +1,111 @@
+namespace t3.skills
+
+pub const WRITE: str = "projects.writeFile"
+pub const FILE: str = "SKILL.md"
+
+@derive(Eq, Show)
+pub enum From { Project, Own, Plugin(str), Built }
+
+@derive(Copy, Eq, Show)
+pub enum Calls { Both, Person, Agent }
+
+@derive(Eq, Show)
+pub struct Place {
+    pub path: str
+    pub makers: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Skill {
+    pub name: str
+    pub about: str = ""
+    pub from: From = .Own
+    pub calls: Calls = .Both
+    pub places: Vec<Place> = []
+}
+
+pub fn Skill.key(s: Skill) -> str {
+    match s.from {
+        .Project => "project ${s.name}"
+        .Own => "own ${s.name}"
+        .Plugin(p) => "plugin $p ${s.name}"
+        .Built => "built ${s.name}"
+    }
+}
+
+pub fn Skill.path(s: Skill) -> str { if s.places.is_empty() { "" } else { s.places[0].path.clone() } }
+
+pub fn Skill.folder(s: Skill) -> str { std.path.parent(s.path()) ?? "" }
+
+pub fn Skill.ours(s: Skill) -> bool { s.from is .Project | .Own }
+
+pub fn origin(name: str, path: str, scope: str, home: str, project: str) -> From {
+    let parts = path.split("/")
+    if scope is "system" | "admin" | "builtin" || parts.contains(".system") || path.starts_with("/etc/") { return .Built }
+    if parts.contains("synced") { return .Plugin("claude.ai") }
+    if parts.find_index({ p => p == "plugins" }) is .Some(i) && !(scope is "project" | "repo") {
+        if name.contains(":") { return .Plugin(name[..name.find(":") ?? 0].clone()) }
+        return .Plugin(if i + 3 < parts.len() && parts[i + 1] == "cache" { parts[i + 3].clone() } else if i + 1 < parts.len() { parts[i + 1].clone() } else { "" })
+    }
+    if scope is "project" | "repo" || !project.is_empty() && path.starts_with("$project/") { return .Project }
+    if scope == "user" || !home.is_empty() && path.starts_with("$home/") { .Own } else { .Built }
+}
+
+priv fn skills(c: std.json.Cursor, maker: str, home: str, project: str, mut out: Vec<Skill>) fails { std.json.Bad } {
+    t3.read.each(c, "skills") { s =>
+        let (name, path) = (t3.read.text(s, "name")?, t3.read.text(s, "path")?)
+        if name.is_empty() || !path.starts_with("/") { return }
+        let calls: Calls = if t3.read.yes(s, "userInvocationOnly")? { .Person } else if s.opt_field("userInvocable")? is .Some(v) && v.kind()? is .Bool && !v.as_bool()? { .Agent } else { .Both }
+        out.push(Skill { from: origin(name, path, t3.read.text(s, "scope")?, home, project), name, about: t3.read.text(s, "description")?, calls, places: [Place { path, makers: [maker.clone()] }] })
+    }?
+}
+
+pub fn read(answer: str, maker: str, folder: str, home: str, project: str) -> Vec<Skill> {
+    let out: Vec<Skill> = []
+    let _ = try t3.read.each(std.json.Cursor.new(answer), "providers") { p =>
+        if t3.read.text(p, "instanceId")? != maker { return }
+        let here = false
+        t3.read.each(p, "workspaceSnapshots") { s => if t3.read.text(s, "cwd")? == folder {
+            here = true
+            skills(s, maker, home, project, mut out)?
+        } }?
+        if !here { skills(p, maker, home, project, mut out)? }
+    }
+    out
+}
+
+pub fn gather(mut all: Vec<Skill>, move more: Vec<Skill>) {
+    for one in move more {
+        let key = one.key()
+        let .Some(i) = all.find_index({ x => x.key() == key }) else {
+            all.push(move one)
+            continue
+        }
+        for p in one.places { if all[i].places.find_index({ x => x.path == p.path }) is .Some(k) { for m in p.makers { if !all[i].places[k].makers.contains(m) { all[i].places[k].makers.push(m.clone()) } } } else { all[i].places.push(p.clone()) } }
+        if all[i].about.is_empty() { all[i].about = one.about.clone() }
+    }
+}
+
+pub fn body(text: str) -> str {
+    if !text.starts_with("---\n") && !text.starts_with("---\r\n") { return text.clone() }
+    let end = text.find_from("\n---", 3) ?? return text.clone()
+    let line = text.find_from("\n", end + 1) ?? return ""
+    text[line + 1..].trim()
+}
+
+pub fn revision(text: str) -> str { "${t3.read.units(text)}:${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))}" }
+
+pub fn write(folder: str, text: str, was: str) -> str {
+    let w = std.json.Writer.with_capacity(text.len() + 256)
+    w.object { mut w =>
+        w.field_str("cwd", folder)
+        w.field_str("relativePath", FILE)
+        w.field_str("contents", text)
+        w.field_array("ifRevisions") { mut w => w.str(revision(was)) }
+    }
+    w.finish()
+}
+
+pub fn why(exit: str) -> str { if exit.contains("\"changed_on_disk\"") { "The file was changed somewhere else. Your words are kept, look at it again before you save" } else { t3.settings.why(exit) } }
+
+pub fn changes(tag: str) -> bool { tag == WRITE }

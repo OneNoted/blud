@@ -1,14 +1,14 @@
 package io.github.onenoted.blud;
 
 import java.util.ArrayList;
-import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import org.json.JSONArray;
 
 final class Choices {
     private final Blud on;
     private final ArrayList<Runnable> actions = new ArrayList<>();
-    private BiConsumer<String, String> submit;
-    private Runnable alternate, cancel, pressed;
+    private Consumer<String> submit;
+    private Runnable cancel, pressed;
     private int turn, notice;
 
     Choices(Blud on) { this.on = on; }
@@ -16,46 +16,29 @@ final class Choices {
     private void reset() {
         Runnable abandon = cancel;
         submit = null;
-        alternate = cancel = null;
+        cancel = null;
         actions.clear();
         turn++;
         if (abandon != null) abandon.run();
     }
 
-    final class Menu {
-        private final JSONArray rows = new JSONArray();
-        private final boolean right;
-
-        Menu(boolean right) {
-            reset();
-            this.right = right;
-        }
-
-        void row(String icon, String name, Runnable action) {
-            row(icon, name, "", false, action);
-        }
-
-        void row(String icon, String name, String hint, boolean checked, Runnable action) {
-            rows.put(new JSONArray().put(icon).put(name).put(hint).put(checked ? "on" : ""));
-            actions.add(action);
-        }
-
-        void show() {
-            on.view.postEvent(110, Shell.bytes(turn + "\n" + (right ? "right" : "left") + "\n" + rows));
-        }
+    void attachments(Runnable paste, Runnable file) {
+        reset();
+        actions.add(paste);
+        actions.add(file);
+        on.view.postEvent(110, Shell.bytes(Integer.toString(turn)));
     }
 
-    void form(String title, String detail, String mode, String value, String yes, BiConsumer<String, String> save, Runnable scan, Runnable abandon) {
+    void form(String title, String detail, String mode, String value, String yes, Consumer<String> save, Runnable abandon) {
         reset();
         submit = save;
-        alternate = scan;
         cancel = abandon;
         JSONArray prompt = new JSONArray().put(title).put(detail).put(mode).put(value).put(yes);
         on.view.postEvent(111, Shell.bytes(turn + "\n" + prompt));
     }
 
     void confirm(String title, String detail, String yes, Runnable action, Runnable abandon) {
-        form(title, detail, "", "", yes, (a, b) -> action.run(), null, abandon);
+        form(title, detail, "", "", yes, value -> action.run(), abandon);
     }
 
     void answer(String result) {
@@ -63,12 +46,9 @@ final class Choices {
         if (parts.length < 2 || !Integer.toString(turn).equals(parts[0])) return;
         Runnable action = null;
         if ("yes".equals(parts[1]) && submit != null && parts.length == 3) {
-            JSONArray values;
-            try { values = new JSONArray(parts[2]); } catch (org.json.JSONException bad) { return; }
-            BiConsumer<String, String> save = submit;
-            action = () -> save.accept(values.optString(0), values.optString(1));
-        } else if ("scan".equals(parts[1])) action = alternate;
-        else if ("row".equals(parts[1]) && parts.length == 3) {
+            Consumer<String> save = submit;
+            action = () -> save.accept(parts[2]);
+        } else if ("row".equals(parts[1]) && parts.length == 3) {
             int index = Integer.parseInt(parts[2]);
             if (index >= 0 && index < actions.size()) action = actions.get(index);
         }

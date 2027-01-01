@@ -1,7 +1,5 @@
 namespace front
 
-pub fn State.open_large(mut s: State, session: str, thing: t3.show.Thing) { s.open_thing(session, thing) }
-
 priv fn State.want_plates(mut s: State, c: u64) needs { front.look.Skin } {
     let now = s.time.ns
     let from = s.chats[c].scroll + s.chats[c].shift
@@ -30,7 +28,7 @@ priv fn State.want_plates(mut s: State, c: u64) needs { front.look.Skin } {
 
 pub fn State.settle_plates(mut s: State) needs { front.look.Skin } {
     let now = s.time.ns
-    if s.rack.skin != .Some(s.palette) {
+    if s.rack.skin != .Some(s.palette) && s.closet.dye is .None {
         s.rack.skin = .Some(s.palette)
         s.rack.colours = std.hash.fnv1a(front.plate.theme().mark)
     }
@@ -47,7 +45,7 @@ pub fn State.settle_plates(mut s: State) needs { front.look.Skin } {
     while s.rack.next(now) is .Some(i) {
         let ticket = s.show_ticket(front.show.ADDRESS)
         let session = s.rack.held[i].session.clone()
-        let payload = t3.show.ask_address(session, s.rack.held[i].print.thing)
+        let payload = t3.show.ask_address(session, s.source_of(s.rack.held[i].print.thing))
         s.rack.held[i].stage = .Asked(ticket)
         s.order_near(session, .Ask { ticket, tag: t3.show.ADDRESS, payload, repeat: true })
     }
@@ -66,6 +64,7 @@ pub fn State.told_plate(mut s: State, move made: front.plate.Made) needs { front
 }
 
 priv fn State.told_print(mut s: State, move made: front.plate.Made) {
+    if made is .Known { id, facts } && facts.w > 0 && s.rack.held.find({ h => h.print.id == id && h.print.sort is .Film }) is .Some(h) { s.learns(h.session.clone(), h.print.thing.clone(), facts.w.to_u64(), facts.h.to_u64()) }
     let .Some(i) = s.rack.hear(move made) else { return }
     let .Kept { id, .. } = s.rack.held[i].print.thing else { return }
     let key = front.plate.grown_key(id, s.rack.held[i].print.w.to_f32())
@@ -79,21 +78,25 @@ priv fn State.told_print(mut s: State, move made: front.plate.Made) {
 pub fn State.on_plate(mut s: State, chat: str, act: front.plate.Act) needs { front.look.Skin } {
     s.keys = .Room
     match act {
-        .Large(thing) => if front.plate.sort_of(thing) is .Some(sort) && s.rack.tools.can(sort) { s.open_large(chat, thing) } else { s.outside(chat, thing) }
+        .Large(thing) => if front.plate.sort_of(thing) is .Some(sort) && s.rack.tools.can(sort) { s.inspect(chat, thing) } else { s.outside(chat, thing) }
         .Outside(thing) => s.outside(chat, thing)
         .Draw { plate, out } => s.draw_still(chat, plate, out)
         .Toggle(p) => {
             let was = s.rack.plays(chat, p)
             if was is .Some(r) && r.going { s.rack.pause() } else { s.play(chat, p, if was is .Some(r) { r.at } else { s.played_to(chat, p.thing) }) }
         }
-        .Seek { plate, k } => {
+        .Seek { plate, k, ends } => {
             let ms = if s.rack.facts(chat, plate, s.scale) is .Some(f) { f.ms } else { return }
-            s.play(chat, plate, (std.num.clamp(k, 0.0, 1.0).to_f64() * ms.to_f64()).to_u64())
+            let at = (std.num.clamp(k, 0.0, 1.0).to_f64() * ms.to_f64()).to_u64()
+            s.rack.scrub = !ends
+            if ends { return s.play(chat, plate, at) }
+            let (id, scale, now) = (s.fresh_leaf(), s.scale, s.time.ns)
+            s.rack.scrubs(id, chat, plate, at, scale, now)
         }
     }
 }
 
-priv fn State.play(mut s: State, chat: str, p: front.plate.Plate, from: u64) {
+fn State.play(mut s: State, chat: str, p: front.plate.Plate, from: u64) {
     if !s.rack.tools.can(p.sort) { return s.outside(chat, p.thing) }
     let id = s.fresh_leaf()
     let (scale, now) = (s.scale, s.time.ns)
@@ -107,7 +110,7 @@ priv fn State.stands_film(mut s: State, session: str, p: front.plate.Plate) {
 
 priv fn State.settle_reel(mut s: State) {
     let .Some(r) = s.rack.reel else { return }
-    let shown = s.panes.any({ p => p.leaf.tab() == front.room.Tab.Talk(r.session.clone()) || p.leaf.tab() == front.room.Tab.View { session: r.session.clone(), thing: r.thing.clone() } })
+    let shown = s.panes.any({ p => p.leaf.tab() == front.room.Tab.Talk(r.session.clone()) || p.leaf.tab() == front.room.Tab.View { session: r.session.clone(), thing: r.thing.clone() } }) || s.viewer is .Some(x) && x.open() && x.session == r.session && x.thing() == r.thing
     if !shown { return s.rack.drop_reel() }
     if !s.fingers && r.sort is .Film && s.time.ns.saturating_sub(r.seen) > OUT { s.rack.pause() }
 }
@@ -147,10 +150,11 @@ pub fn State.settle_shows(mut s: State, i: u64, w: f32, h: f32) -> bool {
     let .Some(sort) = front.plate.sort_of(thing) else { return false }
     if sort is .Web || !s.rack.tools.can(sort) { return false }
     let session = s.sights[i].session.clone()
+    let air: f32 = if s.sights[i].leaf == POPPED { 0.0 } else { 48.0 }
     let (pw, ph): (f32, f32) = match sort {
-        .Sound => (std.num.min(w - 48.0, 560.0), front.plate.SOUND)
+        .Sound => (std.num.min(w - air, 560.0), front.plate.SOUND)
         .Paper => (std.num.min(w - 48.0, 760.0), h - 48.0)
-        _ => (w - 48.0, h - 48.0)
+        _ => (w - air, h - air)
     }
     let p = front.plate.Plate { x: std.f32.round((w - pw) / 2.0), y: std.f32.round((h - ph) / 2.0), w: std.f32.floor(std.num.max(pw, 120.0)), h: std.f32.floor(std.num.max(ph, 60.0)), title: thing.name(), thing, sort }
     let (scale, now) = (s.scale, s.time.ns)

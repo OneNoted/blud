@@ -43,6 +43,7 @@ final class Core {
     static Context on;
     static Core pending;
     String paired;
+    long joining;
     static volatile boolean seen;
     private static volatile boolean rings;
     private static volatile String visible = "";

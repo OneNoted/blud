@@ -33,12 +33,12 @@ tag=$(git rev-parse -q --verify "refs/tags/v$version" || true)
 [ -z "$tag" ] || [ "$tag" = "$head" ] || stop "v$version belongs to another commit"
 latest=$(gh release view -R "$repo" --json tagName -q .tagName)
 curl -fsSL "https://github.com/$repo/releases/download/$latest/latest.json" -o "$here/before.json"
-build=$(python3 - "$here/before.json" "$version" <<'PY'
+build=$(python3 - "$here/before.json" "$version" "${BLUD_BUILD:-0}" <<'PY'
 import json, sys
 last = json.load(open(sys.argv[1]))
 if list(map(int, sys.argv[2].split("."))) <= list(map(int, last["version"].split("."))):
     sys.exit("version must be newer than the latest release")
-print(last["code"] + 1)
+print(max(last["code"] + 1, int(sys.argv[3])))
 PY
 )
 ready=$PWD/dist/release/$version

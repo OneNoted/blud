@@ -3,6 +3,8 @@ namespace front.pen
 pub const SIZE: front.sheet.Size = front.sheet.Size { pt: 14.0, pitch: 20.0 }
 const MOST: u64 = 9
 const EDGE: f32 = 5.0
+const LONG: f32 = 100_000.0
+const DOT: f32 = 9.0
 
 @derive(Copy, Eq, Show)
 pub struct Atom {
@@ -20,7 +22,21 @@ pub struct Then {
 
 const STEPS: u64 = 400
 
+@derive(Copy, Eq, Show)
+pub struct Hold {
+    pub a: u64
+    pub b: u64
+    pub clicks: u32
+}
+
 pub struct Pen {
+    pub pt: f32 = 14.0
+    pub hides: bool = false
+    pub caret: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub slid: f32 = 0.0
+    pub marked: Vec<front.sheet.Slab> = []
+    pub held: Option<Hold> = .None
+    half: Option<(u64, u64)> = .None
     doc: ui.doc.Document = ui.doc.Document.new("", ui.doc.HistoryLimit {})
     pub at: u64 = 0
     pub from: u64 = 0
@@ -63,7 +79,7 @@ priv fn Pen.read_atoms(mut p: Pen) -> front.ink.Para {
         out.push(text[done..m.at].clone(), front.ink.Span { end: 0, tone: .Strong })
         let from = out.text.len()
         let link = (p.atoms.len() + 1).to_u32()
-        out.push(sign_for(m.name).mark(), front.ink.Span { end: 0, face: .Sign, tone: .Quiet, chip: true, link })
+        out.push((if m.mark.is_empty() { sign_for(m.name) } else { front.show.sign_of(m.path) }).mark(), front.ink.Span { end: 0, face: .Sign, tone: .Quiet, chip: true, link })
         out.push(m.name.replace(" ", "\u{a0}"), front.ink.Span { end: 0, tone: .Strong, chip: true, link })
         p.atoms.push(Atom { at: m.at, end: m.end, from, to: out.text.len() })
         done = m.end
@@ -143,10 +159,52 @@ pub fn Pen.rests(mut p: Pen, at: u64, from: u64) {
 
 pub fn Pen.view_of(p: Pen) -> view str { p.doc.text() }
 
-pub fn Pen.put(mut p: Pen, text: str) {
+priv fn Pen.after_mark(p: Pen, at: u64, text: str) -> bool {
+    if text.is_empty() || at == 0 || p.doc.text().byte(at - 1) != ')' { return false }
+    let c = text.byte(0)
+    (c >= 128 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') && t3.say.refs(p.doc.text()[..at].clone()).any({ r => r.end == at && r.holds() })
+}
+
+pub fn Pen.mark(mut p: Pen, link: str) {
     let (a, b) = p.range()
+    let before = a > 0 && !space(p.doc.text().byte(a - 1))
+    let after = b < p.doc.len() && !space(p.doc.text().byte(b))
+    p.put("${if before { " " } else { "" }}$link${if after { " " } else { "" }}")
+}
+
+pub fn Pen.unmark(mut p: Pen, key: str) {
+    while t3.find.mentions(p.doc.to_str()).find({ m => m.mark == key }) is .Some(m) {
+        let text = p.doc.text()
+        let end = if m.end < text.len() && text.byte(m.end) == ' ' && (m.at == 0 || space(text.byte(m.at - 1))) { m.end + 1 } else { m.end }
+        p.swap(m.at, end, "")
+    }
+}
+
+pub fn Pen.mark_at(p: Pen, x: f32, line: u64) -> str {
+    for r in p.lines.runs { if r.line == line && r.span.chip && x >= r.x - EDGE && x < r.x + r.w + EDGE && p.atoms.find_index({ a => r.at >= a.from && r.end <= a.to }) is .Some(k) {
+        let all = t3.find.mentions(p.doc.to_str())
+        return if k < all.len() { all[k].mark.clone() } else { "" }
+    } }
+    ""
+}
+
+pub fn Pen.lit(p: Pen, key: str) -> Vec<front.sheet.Slab> {
+    let out: Vec<front.sheet.Slab> = []
+    let all = t3.find.mentions(p.doc.to_str())
+    for k in 0..std.num.min(all.len(), p.atoms.len()) { if all[k].mark == key { for r in p.lines.runs { if r.at >= p.atoms[k].from && r.end <= p.atoms[k].to { out.push(front.sheet.Slab { x: r.x - EDGE, y: r.line.to_f32() * SIZE.pitch, w: r.w + 2.0 * EDGE, h: SIZE.pitch, fill: .Mark, round: 5.0 }) } } } }
+    out
+}
+
+pub fn Pen.put(mut p: Pen, words: str) {
+    let half = std.mem.take(mut p.half)
+    if half is .Some((a, b)) {
+        p.from = a
+        p.at = b
+    }
+    let (a, b) = p.range()
+    let text = if a == b && p.after_mark(a, words) { " $words" } else { words.clone() }
     if a == b && text.is_empty() { return }
-    p.steps(a, b, text)
+    if half is .None { p.steps(a, b, text) }
     let edit = ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: a, caret: b }, text: text.clone() }
     if p.doc.apply(p.doc.rev(), edit) is .Some(_) {
         p.stale = true
@@ -163,6 +221,8 @@ pub fn Pen.take(mut p: Pen) -> str {
     p.past.clear()
     p.ahead.clear()
     p.runs = .None
+    p.half = .None
+    p.held = .None
     p.land(0, false)
     all
 }
@@ -241,6 +301,7 @@ pub fn Pen.undo(mut p: Pen, forward: bool) -> bool {
     p.doc = ui.doc.Document.new(to.text.clone(), ui.doc.HistoryLimit {})
     p.stale = true
     p.runs = .None
+    p.half = .None
     p.goal = .None
     p.land(to.at, false)
     true
@@ -258,15 +319,68 @@ pub fn Pen.key(mut p: Pen, key: ui.KeyIn, m: ui.Mods, tall: bool = false) -> Str
         .Delete => p.rub(if m.cmd { .WordRight } else { .Right })
         .Left => p.go(if m.cmd { .WordLeft } else { .Left }, m.shift)
         .Right => p.go(if m.cmd { .WordRight } else { .Right }, m.shift)
-        .Home => p.go(.Home, m.shift)
-        .End => p.go(.End, m.shift)
+        .Home => p.go(if m.cmd { .Top } else { .Home }, m.shift)
+        .End => p.go(if m.cmd { .Bottom } else { .End }, m.shift)
         .Char { ch } if m.cmd && ch == 'a' => p.all()
-        .Char { ch } if m.cmd && ch == 'z' => { let _ = p.undo(m.shift) }
+        .Char { ch } if m.cmd && (ch == 'z' || ch == 'y') => { let _ = p.undo(m.shift || ch == 'y') }
         .Char { ch } if m.cmd && ch == 'v' => return .Paste
         .Char { ch } if m.cmd && (ch == 'c' || ch == 'x') => {
             let some = p.selected()
-            if ch == 'x' && !some.is_empty() { p.put("") }
-            if !some.is_empty() { return .Copy(some) }
+            if some.is_empty() { return .Pass }
+            if p.hides { return .Took }
+            if ch == 'x' { p.put("") }
+            return .Copy(some)
+        }
+        _ => return .Pass
+    }
+    .Took
+}
+
+priv fn Pen.around(mut p: Pen, x: f32, y: f32, clicks: u32) -> (u64, u64) needs { front.ink.Letters } {
+    p.settle(p.width)
+    let at = p.hit(x + p.slid, std.num.min((std.num.max(y, 0.0) / SIZE.pitch).to_u64(), std.num.max(p.lines.count, 1) - 1))
+    if clicks < 2 { return (at, at) }
+    if p.hides { return (0, p.doc.len()) }
+    let (a, b) = if clicks == 2 { front.word.around(p.doc.text(), at) } else { front.word.line(p.doc.text(), at) }
+    (p.whole(a, false), p.whole(b, true))
+}
+
+pub fn Pen.hears(mut p: Pen, ev: ui.InputEvent, x: f32 = 0.0, y: f32 = 0.0, many: bool = false) -> Stroke needs { front.ink.Letters } {
+    match ev.kind {
+        .Key { key, .. } => return p.key(key, ev.mods, many)
+        .Text { text } => {
+            if text.is_empty() && p.half is .None || ev.mods.opt && !ev.mods.cmd { return .Pass }
+            p.put(if many { text.replace("\r\n", "\n") } else if text.contains("\n") { front.word.first_line(text) } else { text })
+        }
+        .Composing { text, caret } => {
+            let first = p.half is .None
+            if first && text.is_empty() { return .Took }
+            p.put(text)
+            let a = p.at - text.len()
+            p.half = if text.is_empty() { .None } else { .Some((a, p.at)) }
+            p.runs = .None
+            p.at = std.num.min(a + caret, p.at)
+            p.from = p.at
+        }
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            p.half = .None
+            p.goal = .None
+            p.runs = .None
+            let (a, b) = p.around(ev.x - x, ev.y - y, clicks)
+            if !ev.mods.shift || clicks > 1 { p.from = a }
+            p.at = b
+            p.held = .Some(Hold { a: p.from, b: if clicks > 1 { b } else { p.from }, clicks })
+        }
+        .Move => {
+            let .Some(h) = p.held else { return .Pass }
+            let (a, b) = p.around(ev.x - x, ev.y - y, h.clicks)
+            p.from = if a < h.a { h.b } else { h.a }
+            p.at = if a < h.a { a } else { std.num.max(b, h.b) }
+        }
+        .Up { .. } | .Cancel => {
+            if p.held is .None { return .Pass }
+            p.held = .None
         }
         _ => return .Pass
     }
@@ -282,20 +396,44 @@ pub fn Pen.settle(mut p: Pen, width: f32) needs { front.ink.Letters } {
     if !p.stale && p.width == width { return }
     p.width = width
     p.stale = false
+    if p.dots() {
+        p.laid = p.doc.to_str()
+        p.lines = front.ink.Lines { count: 1 }
+        let at: u64 = 0
+        while at < p.laid.len() {
+            let end = ui.doc.boundary(p.laid, at + 1, .After)
+            p.lines.runs.push(front.ink.Run { at, end, x: p.lines.w, line: 0, w: DOT, span: front.ink.Span { end } })
+            p.lines.w += DOT
+            at = end
+        }
+        return
+    }
     let para = p.read_atoms()
-    p.lines = front.ink.lay(para, SIZE.pt, width)
+    p.lines = front.ink.lay(para, p.pt, width)
     if width < 3_000.0 { p.lines.leans(width) }
     p.laid = move para.text
     p.at = p.whole(p.at, true)
     p.from = p.whole(p.from, false)
 }
 
-priv fn wide(r: front.ink.Run, text: view str) -> f32 needs { front.ink.Letters } { front.ink.Letters.width(text, r.span.face, if r.span.chip { SIZE.pt * front.ink.CHIP_SIZE } else { SIZE.pt }) }
+pub fn Pen.dots(p: Pen) -> bool { p.hides && p.width >= LONG }
+
+pub fn Pen.lays(mut p: Pen, room: f32, many: bool = false) needs { front.ink.Letters } {
+    p.settle(if many { room } else { LONG })
+    let (x, line) = p.spot(p.at)
+    p.caret = ui.Rect { x, y: line.to_f32() * SIZE.pitch, w: 1.5, h: SIZE.pitch }
+    let most = std.num.max(p.lines.w + 3.0 - room, 0.0)
+    p.slid = if many { 0.0 } else { std.num.min(std.num.clamp(p.slid, std.num.max(x + 3.0 - room, 0.0), std.num.max(x, 0.0)), std.num.max(most, x + 3.0 - room)) }
+    p.marked = p.marks()
+}
+
+priv fn Pen.wide(p: Pen, r: front.ink.Run, text: view str) -> f32 needs { front.ink.Letters } { front.ink.Letters.width(text, r.span.face, if r.span.chip { p.pt * front.ink.CHIP_SIZE } else { p.pt }) }
 
 priv fn Pen.x_at(p: Pen, r: front.ink.Run, stop: u64) -> f32 needs { front.ink.Letters } {
+    if p.dots() { return if stop <= r.at { r.x } else { r.x + r.w } }
     if !r.span.chip {
         let part: view str = p.laid[r.at..stop]
-        return r.x + front.ink.lies(p.laid[r.at..r.end], r.w, wide(r, part), 0.0)
+        return r.x + front.ink.lies(p.laid[r.at..r.end], r.w, p.wide(r, part), 0.0)
     }
     if stop <= r.at { r.x - EDGE } else { r.x + r.w + EDGE }
 }
@@ -338,6 +476,10 @@ priv fn Pen.nearest(p: Pen, x: f32, line: u64) -> Option<u64> {
 
 pub fn Pen.hit(mut p: Pen, x: f32, line: u64) -> u64 needs { front.ink.Letters } {
     p.settle(p.width)
+    if p.dots() {
+        for r in p.lines.runs { if x < r.x + r.w / 2.0 { return r.at } }
+        return p.doc.len()
+    }
     let best: Option<u64> = .None
     let only: Option<u64> = if front.ink.turned(p.laid) { p.nearest(x, line) } else { .None }
     for r in p.lines.runs {
@@ -357,7 +499,7 @@ pub fn Pen.hit(mut p: Pen, x: f32, line: u64) -> u64 needs { front.ink.Letters }
         while at < r.end {
             let next = ui.doc.boundary(p.laid, at + 1, .After)
             let part: view str = p.laid[r.at..next]
-            let right = r.x + wide(r, part)
+            let right = r.x + p.wide(r, part)
             if x < (left + right) / 2.0 { return p.meant_at(at) }
             left = right
             at = next
@@ -407,7 +549,7 @@ pub fn Pen.veils(mut p: Pen) -> Vec<front.sheet.Slab> needs { front.ink.Letters 
 
 pub fn Pen.marks(mut p: Pen) -> Vec<front.sheet.Slab> needs { front.ink.Letters } {
     let out: Vec<front.sheet.Slab> = []
-    let (a, b) = p.wide ?? p.range()
+    let (a, b) = p.half ?? p.wide ?? p.range()
     if a == b { return out }
     p.settle(p.width)
     let (from, to) = (p.shown_at(a), p.shown_at(b))
@@ -417,14 +559,14 @@ pub fn Pen.marks(mut p: Pen) -> Vec<front.sheet.Slab> needs { front.ink.Letters 
         if lo >= hi { continue }
         let (a, b) = if r.span.chip { (r.x - EDGE, r.x + r.w + EDGE) } else { (p.x_at(r, lo), p.x_at(r, hi)) }
         let (left, right) = (std.num.min(a, b), std.num.max(a, b))
-        out.push(front.sheet.Slab { x: left, y: r.line.to_f32() * SIZE.pitch, w: right - left, h: SIZE.pitch, fill: .Mark })
+        out.push(front.sheet.Slab { x: left, y: r.line.to_f32() * SIZE.pitch + (if p.half is .Some(_) { SIZE.pitch - 2.0 } else { 0.0 }), w: right - left, h: if p.half is .Some(_) { 1.0 } else { SIZE.pitch }, fill: if p.half is .Some(_) { .Strong } else { .Mark } })
     }
     out
 }
 
 pub fn Pen.sheet(p: Pen, up: f32) -> front.sheet.Sheet {
     let out = front.sheet.Sheet {}
-    let from = std.f32.round(std.num.max(up, 0.0)).to_u64() / SIZE.pitch.to_u64()
+    let from = std.f32.round(std.num.max(up - SIZE.pitch / 2.0, 0.0)).to_u64() / SIZE.pitch.to_u64()
     let to = from + MOST + 2
     let seen = front.ink.Lines { runs: [r for r in p.lines.runs if r.line >= from && r.line < to], count: p.lines.count }
     out.write(front.ink.Para { text: p.laid.clone() }, seen, 0.0, 0.0, SIZE)

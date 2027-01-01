@@ -4,12 +4,15 @@ pub const CODES: [u64; 6] = [80, 90, 95, 100, 110, 120]
 pub const SOUND: str = "sound@"
 const WIDE: f32 = 960.0
 const FULL: f32 = 100_000.0
+pub const LEAST: u64 = 480
+pub const MOST: u64 = 1600
 
 pub struct Ways {
     pub full: bool = false
     pub waits: bool = false
     pub agent: bool = false
     pub model: bool = false
+    pub looks: str = "line"
     pub tones: Map<str, str> = Map.new()
 }
 
@@ -21,7 +24,9 @@ pub fn rules() -> Vec<front.config.Rule> {
         front.config.Rule { name: "code-size", part: "Look", words: "Size of code", about: "Beside the text around it", kind: .Open }
         of("text-width", "Look", "Width of a conversation", "How far its lines run in a wide pane", [("comfortable", "Comfortable"), ("wide", "Wide"), ("full", "Full")])
         of("steps", "Conversations", "Steps", "Compact folds them once the answer is there", [("compact", "Compact"), ("full", "Full")])
+        of("looked-at", "Conversations", "Pictures an agent looked at", "Small, beside the step that looked at them", [("line", "On the line"), ("below", "Below it"), ("off", "Off")])
         of("enter", "Conversations", "Enter while an agent works", "Ctrl Enter does the other one", [("joins", "Joins the turn"), ("waits", "Waits its turn")])
+        of("list-by", "Conversations", "Sessions in the list", "", [("project", "By project"), ("time", "By time")])
         of("list-agent", "Conversations", "The agent in the list", "", [])
         of("list-model", "Conversations", "The model in the list", "", [])
     ]
@@ -32,7 +37,7 @@ pub fn said(name: str, value: str) -> str {
     if name != "text-width" { return value.clone() }
     let wide: Option<u64> = try std.num.parse_u64(value.replace("px", "").trim())
     let .Some(n) = wide else { return value.clone() }
-    if n == 0 || n > 1200 { "full" } else if n > 800 { "wide" } else { "comfortable" }
+    if n == 0 || n > MOST { "full" } else { "${std.num.max(n, LEAST)}" }
 }
 
 pub fn sounds() -> Vec<str> {
@@ -49,16 +54,61 @@ fn State.ways_wide(s: State) -> f32 {
     match s.closet.wear.width {
         "wide" => front.ways.WIDE
         "full" => front.ways.FULL
-        _ => front.flow.WIDEST
+        "comfortable" => front.flow.WIDEST
+        _ => (std.num.parse_u64(s.closet.wear.width) ?? front.flow.WIDEST.to_u64()).to_f32()
+    }
+}
+
+fn State.hears_lane(mut s: State, chat: str, ev: ui.InputEvent) {
+    let .Some(i) = s.chat(chat) else { return }
+    let x = ev.rect.x + ev.x
+    match ev.kind {
+        .Down { clicks, .. } => {
+            if clicks == 2 {
+                s.lane_from = .None
+                let _ = s.puts_config("text-width", "comfortable")
+                return
+            }
+            s.lane_from = .Some((x, s.chats[i].column()))
+        }
+        .Move => {
+            s.cursor = .ResizeEW
+            let .Some((from, wide)) = s.lane_from else { return }
+            let n = std.num.clamp(wide + 2.0 * (x - from), front.ways.LEAST.to_f32(), std.num.min(s.chats[i].across() - 2.0 * s.chats[i].brim, front.ways.MOST.to_f32()))
+            s.closet.wear.width = if (n - front.flow.WIDEST).abs() < 10.0 { "comfortable" } else { "${std.f32.round(n).to_u64()}" }
+        }
+        .Up { .. } | .Cancel => {
+            s.cursor = .Default
+            s.keys = .Room
+            let wide = s.closet.wear.width.clone()
+            if std.mem.take(mut s.lane_from) is .Some(_) { let _ = s.puts_config("text-width", wide) }
+        }
+        .Leave => { if s.lane_from is .None { s.cursor = .Default } }
+        _ => {}
+    }
+}
+
+fn draw_lane_grip(s: State, c: front.chat.Chat, room: f32, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    if s.fingers || c.across() < front.ways.LEAST.to_f32() + 2.0 * c.brim { return }
+    let held = s.lane_from is .Some(_)
+    let tall = std.num.max(room - c.low(), 0.0)
+    let bar = v.style(touches(ui.Style { radius: 1.5, bg: .Some(front.look.ink(.Quiet)), opacity: if held { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0) }))
+    v.col("lane", away(c.margin() + c.column() + 4.0, 0.0, 12.0, tall)) { mut v =>
+        v.col("grip", ui.Box { w: .Fixed(12.0), h: .Fixed(tall), align: .Center, justify: .Center }) { mut v => v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(44.0), style: bar }) }
+        v.on_input { move ev => match ev.kind {
+            .Down { .. } | .Move | .Up { .. } | .Cancel | .Leave => ui.Reply.Send(Msg.Lane { chat: c.id.clone(), event: move ev })
+            _ => .Pass
+        } }
     }
 }
 
 fn State.settle_ways(mut s: State) {
     let wide = s.ways_wide()
     for c in mut s.chats {
-        if c.widest == wide && c.folds.full == s.habits.full { continue }
+        if c.widest == wide && c.folds.full == s.habits.full && c.folds.looks_at == s.habits.looks { continue }
         c.widest = wide
         c.folds.full = s.habits.full
+        c.folds.looks_at = s.habits.looks.clone()
         c.due = true
         c.still = true
     }
@@ -75,7 +125,9 @@ fn State.ways_now(s: State, name: str) -> str {
         "code-size" => "${s.closet.wear.code}"
         "text-width" => s.closet.wear.width.clone()
         "steps" => if s.habits.full { "full" } else { "compact" }
+        "looked-at" => s.habits.looks.clone()
         "enter" => if s.habits.waits { "waits" } else { "joins" }
+        "list-by" => if s.by_project { "project" } else { "time" }
         "list-agent" => word(s.habits.agent)
         "list-model" => word(s.habits.model)
         _ => ""
@@ -89,7 +141,9 @@ fn State.takes_way(mut s: State, name: str, value: str, on: bool) -> bool {
         "code-size" => s.wears(Wear { code: std.num.parse_u64(value.replace("%", "").trim()) ?? 100, ..w })
         "text-width" => s.wears(Wear { width: value.clone(), ..w })
         "steps" => s.habits.full = value == "full"
+        "looked-at" => s.habits.looks = value.clone()
         "enter" => s.habits.waits = value == "waits"
+        "list-by" => s.by_project = value != "time"
         "list-agent" => s.habits.agent = on
         "list-model" => s.habits.model = on
         _ => return false
@@ -125,7 +179,7 @@ fn State.chose_sound(mut s: State, id: str, to: str) {
         return
     }
     let _ = s.puts_config(name, to)
-    if to != "off" { s.bell.out.push(.Play(to.clone())) }
+    s.bell.out.push(.Play(to.clone()))
 }
 
 fn State.sizes_text(mut s: State, by: i64) {

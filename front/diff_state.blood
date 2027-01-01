@@ -2,6 +2,7 @@ namespace front
 
 const LARGE: u64 = 800
 const AHEAD: u64 = 12
+const AT_FIRST: u64 = 400
 const OPENING: u64 = 2_500_000_000
 
 pub struct Changed {
@@ -26,6 +27,8 @@ pub struct Changed {
     pub rev: u64 = 0
     pub used: u64 = 0
     pub stamp: u64 = 0
+    pub raw: Option<front.diff.Roll> = .None
+    pub based: bool = false
 }
 
 fn State.last_turn(s: State, session: str) -> Option<u64> {
@@ -59,6 +62,14 @@ fn State.want_changes(mut s: State, session: str, turn: u64) -> Option<u64> {
     }
     s.files.sets[k].used = s.time.ns
     s.fresh_stance(k)
+    if s.files.sets[k].raw is .Some(_) {
+        s.sift(k)
+        return .Some(k)
+    }
+    if turn == 0 && s.files.sets[k].rev > 0 && !s.files.sets[k].based && s.branched(session) {
+        s.files.sets[k].based = true
+        s.files.sets[k].last = 0
+    }
     let kept = if turn == 0 { last > 0 } else { s.turn_kept(session, turn) }
     if !kept {
         s.own_changes(k)
@@ -70,8 +81,89 @@ fn State.want_changes(mut s: State, session: str, turn: u64) -> Option<u64> {
     let ticket = s.quest(.Change, tag, payload)
     s.files.sets[k].last = if turn > 0 { turn } else { last }
     s.files.sets[k].asks = .Some(ticket)
-    if turn == 0 && s.files.sets[k].rev > 0 { s.refresh_folders(s.folder(session)) }
+    let root = s.folder(session)
+    if s.files.sets[k].rev > 0 || !s.files.navs.any({ n => n.shows && n.root == root }) { s.refresh_folders(root) }
     .Some(k)
+}
+
+priv fn State.branched(s: State, session: str) -> bool { s.tree(session) is .Some(t) && t.near is .Some(n) && n.repository && !n.main }
+
+priv fn State.sift(mut s: State, k: u64) {
+    let .Some(raw) = std.mem.take(mut s.files.sets[k].raw) else { return }
+    let .Some(fates) = s.fates(k, raw.files) else {
+        s.files.sets[k].raw = .Some(move raw)
+        return
+    }
+    s.take_change(k, if fates.any({ f => !(f is .Keeps) }) { front.diff.sift(raw, fates) } else { move raw })
+}
+
+priv fn State.fates(mut s: State, k: u64, files: Vec<t3.diff.File>) -> Option<Vec<front.diff.Fate>> {
+    let session = s.files.sets[k].session.clone()
+    let root = s.folder(session)
+    if s.gits.trees.get_view(root) is .Some(t) && t.hold > 0 && t.near is .None { return .None }
+    let base: Map<str, (u64, u64)> = Map.new()
+    if s.files.sets[k].turn == 0 && s.branched(session) {
+        s.files.sets[k].based = true
+        if s.want_review(session, .Since("")) is .Some(b) && s.files.sets[b].lost is .None {
+            if s.files.sets[b].asks is .Some(_) || s.files.sets[b].rev == 0 { return .None }
+            for r in s.files.sets[b].rolls { for f in r.files { base.insert(f.path.clone(), (f.added, f.gone)) } }
+        }
+    }
+    let asks: Set<str> = Set.new()
+    let waits = false
+    let fates: Vec<front.diff.Fate> = []
+    let t = s.files.trees.find_index({ t => t.root == root })
+    for f in files {
+        let (hides, folder): (Option<bool>, str) = if root.is_empty() || f.path.starts_with("/") || !(f.touch is .Made | .Removed) { (.Some(false), "") } else if t is .Some(at) { s.files.trees[at].hides(f.path) } else { (.None, "") }
+        if hides is .None {
+            waits = true
+            let _ = asks.insert(folder)
+        }
+        fates.push(if hides == .Some(true) { .Goes } else if base.get_cloned(f.path) is .Some((added, gone)) && added + gone < f.added + f.gone { .Holds(added, gone) } else { .Keeps })
+    }
+    if !waits { return .Some(fates) }
+    s.ask_folders(root, asks)
+    .None
+}
+
+fn State.alone(s: State, session: str, turn: u64) -> bool {
+    let folder = s.folder(session)
+    let .Some(one) = s.sessions.get_view(session) else { return true }
+    let (from, to) = (one.made, if one.state is .Working { s.time.now } else { one.ended })
+    if turn > 0 && s.chat(session) is .Some(c) { for r in s.chats[c].talk.runs {
+        if r.turn + 1 == turn { from = r.ended }
+        if r.turn == turn && r.ended > 0 { to = r.ended }
+    } }
+    !s.sessions.values_view().any({ o => o.id != session && s.folder(o.id) == folder && s.eldest(o.id) != s.eldest(session) && o.made < to && (o.state is .Working || o.ended > from) })
+}
+
+priv fn State.eldest(s: State, session: str) -> str {
+    let id = session.clone()
+    for _ in 0..8u64 { if s.sessions.get_view(id) is .Some(one) && !one.root() { id = if one.parent.is_empty() { one.beside.clone() } else { one.parent.clone() } } else { break } }
+    id
+}
+
+pub fn State.counts(s: State, session: str, thing: t3.show.Thing) -> Option<(u64, u64)> {
+    if thing is .Patch(url) {
+        if s.patched(url) is .Some(k) && s.files.sets[k].rev > 0 && s.files.sets[k].next.is_empty() && s.files.sets[k].lost is .None { return front.diff.sum(s.files.sets[k].rolls) }
+        let p = s.numbers_of(url)?
+        return .Some((p.added, p.gone))
+    }
+    if thing is .Changes(0) && s.stance(session).sum is .Some((run, added, gone)) && s.sessions.get_view(session) is .Some(one) && one.run == run { return .Some((added, gone)) }
+    let k = s.compared(session, thing)?
+    if s.files.sets[k].rev == 0 || s.files.sets[k].lost is .Some(_) || thing is .Changes(turn) && turn != t3.show.LOOSE && !s.alone(session, turn) { return .None }
+    front.diff.sum(s.files.sets[k].rolls)
+}
+
+fn State.sum_of(s: State, session: str) -> Option<(u64, u64)> {
+    let (added, gone) = s.counts(session, s.stance(session).thing ?? .Changes(0))?
+    if added + gone == 0 { .None } else { .Some((added, gone)) }
+}
+
+fn State.wants_sum(mut s: State, session: str) {
+    if s.folder(session).is_empty() || (s.last_turn(session) ?? 0) == 0 { return }
+    let thing = s.stance(session).thing ?? .Changes(0)
+    if thing is .Changes(0) { if s.counts(session, thing) is .None { let _ = s.want_changes(session, 0) } } else { let _ = s.want_review(session, thing) }
 }
 
 priv fn patch_of(root: str, f: t3.session.File, diff: str) -> str {
@@ -124,6 +216,18 @@ priv fn State.take_change(mut s: State, k: u64, move roll: front.diff.Roll) {
     s.files.sets[k].marks = Map.new()
     for f in roll.files { s.files.sets[k].marks.insert(f.path.clone(), f.touch) }
     s.files.sets[k].rolls = [move roll]
+    s.keeps_sum(k)
+}
+
+priv fn State.keeps_sum(mut s: State, k: u64) {
+    let c = s.files.sets[k]
+    if c.turn > 0 || !c.url.is_empty() || !c.of.is_empty() || c.last == 0 { return }
+    let session = c.session.clone()
+    let .Some(one) = s.sessions.get_view(session) else { return }
+    if one.state is .Working { return }
+    let run = one.run.clone()
+    let sum: Option<(u64, u64)> = if s.alone(session, 0) { front.diff.sum(c.rolls) } else { .None }
+    s.keep_sum(session, if sum is .Some((added, gone)) && !run.is_empty() { .Some((run, added, gone)) } else { .None })
 }
 
 fn State.told_change(mut s: State, k: u64, move said: Said) {
@@ -134,7 +238,8 @@ fn State.told_change(mut s: State, k: u64, move said: Said) {
                 s.own_changes(k)
                 if s.files.sets[k].rev > 0 { return }
             }
-            s.take_change(k, move roll)
+            s.files.sets[k].raw = .Some(move roll)
+            s.sift(k)
         }
         .Review { roll, ground } => {
             s.files.sets[k].ground = move ground
@@ -211,12 +316,6 @@ fn State.want_patch(mut s: State, session: str, url: str, onward: bool) -> Optio
     .Some(k)
 }
 
-pub fn State.open_numbers(mut s: State, session: str) {
-    if session.is_empty() { return }
-    let thing: t3.show.Thing = if s.sessions.get_view(session) is .Some(one) && one.pull is .Some(p) && p.added + p.gone > 0 { front.box.numbered(one.page) } else { .Changes(0) }
-    s.open_thing(session, thing)
-}
-
 pub fn State.open_patch(mut s: State, session: str, url: str, path: str = "", line: u64 = 0) {
     let thing = t3.show.Thing.Patch(url.clone())
     s.aside(.View { session: session.clone(), thing: thing.clone() })
@@ -276,7 +375,7 @@ const POINTS: f32 = 900.0
 pub fn Sight.pointed(x: Sight, line: u64, now: u64) -> f32 {
     let .Some((at, from)) = x.points else { return 0.0 }
     if at != line { return 0.0 }
-    let k = front.flow.part(from, now, POINTS)
+    let k = front.gait.part(from, now, POINTS)
     1.0 - k * k
 }
 
@@ -296,7 +395,10 @@ fn State.jump_line(mut s: State, i: u64, line: u64) {
 fn State.lay_changes(mut s: State, i: u64, turn: u64) {
     let session = s.sights[i].session.clone()
     if turn == t3.show.LOOSE { return s.lay_against(i, .Changes(turn)) }
-    if s.want_changes(session, turn) is .Some(k) { s.take_rolls(i, k) }
+    if s.want_changes(session, turn) is .Some(k) {
+        s.take_rolls(i, k)
+        s.load_near(i)
+    }
 }
 
 fn State.lay_patch(mut s: State, i: u64, url: str) {
@@ -397,7 +499,23 @@ fn State.load_single(mut s: State, i: u64, line: u64) {
 fn State.told_single(mut s: State, i: u64, move said: Said) {
     let .Some((_, of)) = std.mem.take(mut s.sights[i].loads) else { return }
     let .Some(line) = s.sights[i].paper.kins.find_index({ k => k.of == of && k.sort is .Note }) else { return }
-    let lost = said is .Refused(.Unanswered)
+    let path = s.sights[i].heads[of.to_u64()].path.clone()
+    if said is .Text(t) && !t.body.is_empty() {
+        s.sights[i].loads = .Some((if t.cut { 1 } else { 0 }, of))
+        return s.shelf.jobs.push(.Text { id: text_id(s.sights[i], path), language: t3.show.ending(path), bytes: std.bytes.of_str(t.body) })
+    }
+    if said is .Text(_) | .Refused(.Binary) {
+        s.sights[i].heads[of.to_u64()].bare = if said is .Text(_) { .Empty } else { .Binary }
+        s.sights[i].paper.due = true
+        return s.meets_lines(i, of)
+    }
+    let why: (str, front.diff.Way) = match said {
+        .Refused(.Unanswered) => ("T3 Code did not answer", .Load)
+        .Refused(.Missing) => ("It is not there any more", .None)
+        .Refused(.Closed) => ("T3 Code may not read it", .Open)
+        .Refused(.Folder) => ("It is a folder", .Open)
+        _ => ("T3 Code did not say what changed in it", .Open)
+    }
     let came: Option<front.diff.Roll> = match move said {
         .Page { roll, .. } | .Review { roll, .. } => .Some(move roll)
         _ => .None
@@ -406,6 +524,10 @@ fn State.told_single(mut s: State, i: u64, move said: Said) {
         let had = s.sights[i].heads[of.to_u64()].clone()
         let one = [k for k in 0..roll.files.len() if roll.files[k].path == had.path]
         let only = if one.is_empty() { move roll } else { front.diff.only(roll, one[0].to_u32()) }
+        if had.added + had.gone == 0 {
+            s.sights[i].heads[of.to_u64()].added = only.files[0].added
+            s.sights[i].heads[of.to_u64()].gone = only.files[0].gone
+        }
         s.sights[i].heads[of.to_u64()].bare = .Unknown
         let u = front.diff.put_in(s.sights[i].paper.code, s.sights[i].paper.kins[..], line, only)
         return s.opens_lines(i, line, move u, front.show.NOTE)
@@ -414,8 +536,34 @@ fn State.told_single(mut s: State, i: u64, move said: Said) {
         s.sights[i].paper.due = true
         return
     } }
-    s.sights[i].aged.insert(of, if lost { ("Its lines did not come", .Load) } else { ("Its lines are not given out", .Open) })
+    s.sights[i].aged.insert(of, why)
     s.sights[i].paper.due = true
+}
+
+priv fn State.meets_lines(mut s: State, i: u64, of: u32) {
+    let f = s.sights[i].heads[of.to_u64()].clone()
+    let .Some(k) = s.compared(s.sights[i].session, s.sights[i].thing) else { return }
+    for r in mut s.files.sets[k].rolls { for own in mut r.files { if own.path == f.path {
+        own.bare = f.bare
+        own.added = f.added
+        own.gone = f.gone
+    } } }
+    s.keeps_sum(k)
+}
+
+priv fn State.puts_text(mut s: State, i: u64, move code: front.show.Code) {
+    let .Some((cut, of)) = std.mem.take(mut s.sights[i].loads) else { return }
+    let .Some(line) = s.sights[i].paper.kins.find_index({ k => k.of == of && k.sort is .Note }) else { return }
+    let lines = code.count()
+    if lines > 0 && code.line(lines - 1).0 == code.line(lines - 1).1 { lines -= 1 }
+    if cut == 0 {
+        s.sights[i].heads[of.to_u64()].added = lines
+        s.meets_lines(i, of)
+    }
+    let more = lines > AT_FIRST
+    if more { s.sights[i].wholes.insert(of, code.clone()) }
+    let u = front.diff.put_in(s.sights[i].paper.code, s.sights[i].paper.kins[..], line, front.diff.added(move code, std.num.min(lines, AT_FIRST)), more)
+    s.opens_lines(i, line, move u, front.show.NOTE)
 }
 
 fn State.unfold(mut s: State, i: u64, line: u64) {
@@ -462,6 +610,7 @@ fn State.told_lines(mut s: State, i: u64, ticket: u64, move said: Said) {
 }
 
 fn State.told_text(mut s: State, id: u64, move code: front.show.Code) {
+    if s.sights.find_index({ x => x.loads is .Some((_, of)) && of.to_u64() < x.heads.len() && text_id(x, x.heads[of.to_u64()].path) == id }) is .Some(i) { return s.puts_text(i, move code) }
     let .Some(i) = s.sights.find_index({ x => x.gap is .Some(line) && line < x.paper.kins.len() && text_id(x, x.heads[x.paper.kins[line].of.to_u64()].path) == id }) else { return }
     let .Some(line) = s.sights[i].gap else { return }
     let of = s.sights[i].paper.kins[line].of

@@ -30,27 +30,33 @@ final class Shell {
 
     static void ui(int code, long n, String value) {
         main.post(() -> {
-            if ((code == 69 || code == 131) && Core.pending != null && Core.pending == which(n)) {
-                if (code == 131) Core.drop(Core.pending.name);
-                else {
-                    String[] parts = value.split("\n", 2);
-                    if (parts[0].endsWith("Live")) Core.pending.paired = parts.length == 2 ? parts[1] : "";
-                }
-            }
             Blud on = active;
+            if (code == 131 || code == 136 || code == 137) {
+                Core core = which(n);
+                String[] parts = value.split("\n", 2);
+                if (core == null || core.joining == 0 || !parts[0].equals(Long.toString(core.joining))) return;
+                if (code == 137 && core == Core.pending) {
+                    core.paired = parts.length > 1 ? parts[1] : "";
+                    if (on != null && !on.isFinishing()) on.joined();
+                    return;
+                }
+                if (code != 136) core.joining = 0;
+                if (code == 131 && core == Core.pending) Core.drop(core.name);
+                if (on != null && !on.isFinishing()) on.view.postEvent(code, bytes(code == 137 ? parts[0] + "\n" + (core.name.equals(on.room) ? "" : core.name) : value));
+                return;
+            }
             if (on == null || on.isFinishing()) return;
             switch (code) {
-                case NEWER -> on.updates.change(value);
+                case NEWER -> { on.updates.change(value); on.settings(); }
+                case 141 -> on.change(value);
                 case SCANNED -> on.scanned(value);
                 case STORAGE, 62 -> on.note(value);
                 case 132 -> on.damaged(value);
-                case 131 -> on.note("Check the pairing code");
                 case 67 -> on.confirm(n, value);
                 case 69 -> on.named(n, value);
                 case 70 -> on.restore(value);
                 case 87 -> on.icons(n != 0);
                 case 88 -> Meter.start(value);
-                case 71 -> on.menu();
                 case 72 -> Core.visible((which(n) == null ? on.room : which(n).name) + "\n" + value);
                 case 73 -> on.view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                 case 74 -> on.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("blud", value));
@@ -62,7 +68,11 @@ final class Shell {
                     }
                 }
 
-                case 77 -> on.join();
+                case 77 -> on.pair(n, value);
+                case 138 -> on.stopPairing(n);
+                case 140 -> main.postDelayed(() -> { if (active == on) on.view.postEvent(140, null); }, n);
+                case 142 -> { on.scanning = true; Scan.open(on, value); }
+                case 143 -> on.rename(value);
                 case 79 -> {
                     if (on.forget != null && !on.forget.equals(on.room) && !on.forget.equals(value)) {
                         Core.forget(on.forget);
@@ -82,13 +92,12 @@ final class Shell {
                 case 113 -> on.choices.dismiss(n == 1);
                 case 114 -> on.media.screen(value);
                 case 121, 122, 123, 124 -> on.media.apps.receive(code, Long.toUnsignedString(n), value);
-                case 125 -> on.forgetComputer(value);
+                case 125 -> on.forgetComputer(value.isEmpty() ? on.room : value);
                 case 117 -> on.chooseWebFile(value);
                 case 116 -> on.carry();
                 case 115 -> on.media.control(n, value);
                 case 104 -> Downloads.show(on, value);
                 case 102 -> on.share(n, value);
-                case 100 -> { if (which(n) != null) on.field(value); }
                 case 96 -> { if (which(n) != null) on.mark(value); }
                 case 94 -> { if (which(n) != null) on.choices.confirm("Open this PDF in another app?", "The app you choose will be able to read it.", "Open", () -> SharedFiles.open(on, value), null); }
                 case 93 -> { if (which(n) != null) on.media.stop(); }

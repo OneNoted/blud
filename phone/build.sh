@@ -28,8 +28,8 @@ case "$id" in
 esac
 out=${TMPDIR:?}/blud-phone
 mkdir -p "$out"
-exec 9< "$out"
-flock 9
+exec 8< "$out"
+flock 8
 blood --frozen check phone
 locked() {
     hash=$(awk -v name="\"$1\"" '$1 == "name:" { keep = $2 == name } keep && $1 == "hash:" { split($2, a, /[:"]/); print a[3]; exit }' package.lock)

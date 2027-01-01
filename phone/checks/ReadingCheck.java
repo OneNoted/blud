@@ -40,7 +40,33 @@ final class ReadingCheck {
         if (!text.equals(got)) throw new AssertionError(what + ": read " + (got == null ? "nothing" : "something else"));
     }
 
+    private static void generated() throws Exception {
+        String link = "blud://pair?id=tree&name=Tree&to=https%3A%2F%2Ftree.example#token=sample";
+        var matrix = com.google.zxing.qrcode.encoder.Encoder.encode(link, com.google.zxing.qrcode.decoder.ErrorCorrectionLevel.M).getMatrix();
+        List<String> rows = new java.util.ArrayList<>();
+        for (int y = 0; y < matrix.getHeight(); y++) {
+            StringBuilder row = new StringBuilder();
+            for (int x = 0; x < matrix.getWidth(); x++) row.append(matrix.get(x, y) == 1 ? '#' : '.');
+            rows.add(row.toString());
+        }
+        for (boolean inverted : new boolean[] {false, true}) {
+            sees("distant", link, seen(rows, 120, 0.13, 0, 0, inverted, 3));
+            sees("tilted", link, seen(rows, 390, 1.1, 0.5, 1, inverted, 5));
+            sees("blurred", link, seen(rows, 510, 0.6, -0.15, 2, inverted, 10));
+            byte[] bright = seen(rows, 320, -0.1, 0.2, 1, inverted, 5);
+            for (int i = 0; i < bright.length; i++) bright[i] = (byte)(162 + (bright[i] & 255) / 3);
+            sees("bright display", link, bright);
+            byte[] small = seen(rows, 144, 0, 0, 0, inverted, 0);
+            for (int y = 0; y < TALL; y++) {
+                System.arraycopy(small, y * STRIDE + 482, small, y * STRIDE, WIDE - 482);
+                java.util.Arrays.fill(small, y * STRIDE + WIDE - 482, y * STRIDE + WIDE, (byte)60);
+            }
+            sees("off centre", link, small);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        generated();
         int seen = 0;
         try (java.util.stream.Stream<Path> all = Files.list(Path.of(args[0]))) {
             for (Path one : all.sorted().toList()) {

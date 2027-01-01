@@ -3,12 +3,21 @@
 #include <stdint.h>
 #include <webgpu/webgpu.h>
 
-static bool wanted, ready;
+static bool ready;
 static uint64_t drawn;
 
 uint64_t blud_glass_drawn(void) { return drawn; }
 
-uint64_t blud_glass_ask(uint64_t on) { wanted = on != 0; return ready; }
+void blud_back_shows(bool on);
+
+bool blud_back_can(void);
+
+void blud_back_tell(void);
+
+uint64_t blud_glass_ask(uint64_t on) {
+    blud_back_shows(on != 0);
+    return ready;
+}
 
 uint64_t blud_glass_bare(void) { ready = true; return ready; }
 
@@ -18,10 +27,11 @@ void wgpuSurfaceConfigure(WGPUSurface surface, const WGPUSurfaceConfiguration *c
     static void (*real)(WGPUSurface, const WGPUSurfaceConfiguration *);
     if (!real) *(void **)&real = dlsym(RTLD_NEXT, "wgpuSurfaceConfigure");
     WGPUSurfaceConfiguration own = *config;
-    ready = wanted;
-    if (wanted) own.alphaMode = WGPUCompositeAlphaMode_Premultiplied;
+    ready = blud_back_can();
+    if (ready) own.alphaMode = WGPUCompositeAlphaMode_Premultiplied;
     real(surface, &own);
     blud_shoot_configured(surface, &own);
+    blud_back_tell();
 }
 
 WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder encoder, const WGPURenderPassDescriptor *pass) {

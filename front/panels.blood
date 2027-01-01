@@ -1,0 +1,102 @@
+namespace front
+
+pub enum Closed { None, Keys(front.which.Which), Menu(front.menu.Menu), Find(front.pick.Pick), Line(front.colon.Colon), Help(Help), Sure(front.sure.Sure), Connect }
+
+pub struct Panels {
+    pub out: Closed = .None
+    pub light: f32 = 0.0
+    pub on: bool = false
+    pub from: f32 = 0.0
+    pub at: u64 = 0
+}
+
+fn State.settle_panels(mut s: State) {
+    let now = s.time.ns
+    let on = s.menu is .Some(_) || s.sure is .Some(_) || !s.fingers && (s.vim.which is .Some(_) || s.pick is .Some(_) || s.colon is .Some(_) || s.help is .Some(_) || s.connect.card is .Some(_))
+    if on != s.panels.on || on && !(s.panels.out is .None) {
+        s.panels.from = if on && s.panels.on { std.num.min(s.panels.light, front.gait.COVER) } else { s.panels.light }
+        s.panels.at = now
+        s.panels.on = on
+    }
+    let k = if s.fingers && on { arrives(now, s.panels.at) } else { front.gait.coming(s.panels.at, now) }
+    s.panels.light = if on { std.num.max(s.panels.from + (1.0 - s.panels.from) * k, 0.02) } else { s.panels.from * (1.0 - k) }
+    if on || s.panels.light <= 0.0 || s.viewer is .Some(x) && x.open() { s.panels.out = .None }
+}
+
+fn State.panels_move(s: State) -> bool {
+    (if s.panels.on { s.panels.light < 1.0 } else { s.panels.light > 0.0 }) || s.which_moves() || s.pick_moves() || s.menu is .Some(m) && m.side is .Some(p) && s.time.ns < p.since + LEAVES
+}
+
+fn draw_panels(s: State, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let light = s.panels.light
+    if s.sure is .Some(_) { return draw_sure(s, mut v) }
+    if s.connect.card is .Some(c) { return draw_connect_card(s, c, light, true, mut v) }
+    if s.help is .Some(h) { return draw_help_sheet(h, light, true, mut v) }
+    if s.pick is .Some(p) { return draw_finder(s, p, light, true, mut v) }
+    if s.colon is .Some(c) { return draw_line_in(s, c, light, true, mut v) }
+    if s.vim.which is .Some(w) { return draw_which(w, light, mut v) }
+    if s.menu is .Some(_) { return draw_menu_layer(s, false, mut v) { mut _ => } }
+    match s.panels.out {
+        .None => {}
+        .Keys(w) => draw_which(w, light, mut v)
+        .Find(p) => draw_finder(s, p, light, false, mut v)
+        .Line(c) => draw_line_in(s, c, light, false, mut v)
+        .Help(h) => draw_help_sheet(h, light, false, mut v)
+        .Menu(_) => draw_menu_layer(s, false, mut v) { mut _ => }
+        .Sure(_) => draw_sure(s, mut v)
+        .Connect => { if s.connect.gone is .Some((c, _)) { draw_connect_card(s, c, light, false, mut v) } }
+    }
+}
+
+priv fn panel_back(tone: front.look.Tone, live: bool = true) -> ui.Style needs { front.look.Skin } {
+    let glass = tone is .Menu
+    let radius = if glass || tone is .Card { 12.0f32 } else { 7.0 }
+    ui.Style {
+        radius, border_w: if tone is .Pill { 0.0 } else { 1.0 }, border: .Some(front.look.ink(.Edge))
+        bg: if glass { .None } else { .Some(front.look.ink(tone).with_alpha(1.0)) }
+        gradient: if glass { .Some(ui.Gradient { from: front.look.ink(.Menu), to: front.look.ink(.Menu2), vertical: true, rim_alpha: 0.35 }) } else { .None }
+        shadow_blur: if radius < 10.0 { 20.0 } else { 44.0 }, shadow_dy: if radius < 10.0 { 6.0 } else { 16.0 }, shadow_alpha: if tone is .Pill { 0.0 } else { 0.6 }
+        clip_children: true, overlay: true, blocks_input: live, transition: .Snap
+    }
+}
+
+fn sheet_ink(mut v: ui.View<Msg>, w: f32, h: f32, light: f32, live: bool, tone: front.look.Tone = .Menu) -> ui.StyleId needs { front.look.Skin } {
+    let (cover, ink) = front.gait.panel(light)
+    let back = panel_back(tone, live)
+    v.rect("ground", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { opacity: cover, blocks_input: false, ..back }) })
+    v.style(ui.Style { radius: back.radius, clip_children: true, overlay: true, blocks_input: live, opacity: ink, group_opacity: ink < 1.0, transition: .Snap })
+}
+
+@derive(Copy)
+priv enum SheetKeys { None, Keys, Help, Sure }
+
+priv fn sheet_at(mut v: ui.View<Msg>, name: str, r: ui.Rect, light: f32, keys: SheetKeys, tone: front.look.Tone, body: (mut ui.View<Msg>) -> ()) needs { front.look.Skin } {
+    v.stack(name, at_rect(r)) { mut v =>
+        let style = sheet_ink(mut v, r.w, r.h, light, !(keys is .None), tone)
+        v.stack("sheet", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style }) { mut v => body(mut v) }
+        if !(keys is .None) { v.on_input { move ev => match ev.kind {
+            .Key { .. } if keys is .Sure => ui.Reply.Send(Msg.Sure(move ev))
+            .Text { .. } if keys is .Sure => .Take
+            .Key { .. } | .Text { .. } => .Send(Msg.Keys(move ev))
+            .Up { .. } if keys is .Help => .Send(Msg.HelpAway)
+            .Down { .. } | .Up { .. } | .Move => .Take
+            _ => .Pass
+        } } }
+    }
+}
+
+priv fn draw_dim(s: State, live: bool, move shut: Msg, mut v: ui.View<Msg>) {
+    v.rect("dim", ui.Box { w: .Fixed(s.w), h: .Fixed(s.h), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.28 * s.panels.light)), overlay: true, blocks_input: live, transition: .Snap }) })
+    if live { v.on_input { move ev => match ev.kind {
+        .Down { .. } => ui.Reply.Send(shut.clone())
+        .Up { .. } | .Move | .Wheel { .. } => .Take
+        _ => .Pass
+    } } }
+}
+
+priv fn find_bar(mut v: ui.View<Msg>, name: str, wide: f32, right: f32, bottom: f32, h: f32, body: (mut ui.View<Msg>) -> ()) needs { front.look.Skin } {
+    v.stack(name, at_rect(ui.Rect { x: right - wide, y: bottom - h, w: wide, h })) { mut v =>
+        let style = sheet_ink(mut v, wide, h, 1.0, true, .Card)
+        v.row("box", ui.Box { w: .Fixed(wide), h: .Fixed(h), align: .Center, gap: 1.0, pad: ui.Insets { left: 0.0, top: 0.0, right: h - 30.0, bottom: 0.0 }, style }) { mut v => body(mut v) }
+    }
+}

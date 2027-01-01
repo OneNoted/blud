@@ -1,0 +1,108 @@
+namespace front.roll
+
+const STEP: f32 = 0.6
+const FEEL: motion.WheelCurve = .Spring(front.gait.NEAR)
+const FLIES: motion.WheelCurve = .Spring(front.gait.WIDE)
+const LONG: f32 = 600.0
+const HOLDS: u64 = 400_000_000
+const STRAY: f32 = 24.0
+const FAR: f32 = 1.0e7
+const NEVER: u64 = 1 << 62
+
+@derive(Copy, Eq, Show)
+pub struct Turn { pub x: f32, pub y: f32, pub by: f32, pub precise: bool }
+
+@derive(Eq, Show)
+pub struct Wheel {
+    pub turns: Vec<Turn> = []
+    on: ui.Id = ui.Id.none()
+    at: u64 = 0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    beaten: u64 = 0
+}
+
+pub fn stride(by: f32, precise: bool) -> f32 { if precise { by } else { by * STEP } }
+
+@derive(Copy, Eq, Show)
+pub enum Go { By(f32), To(f32), At(f32) }
+
+pub fn go<M>(mut scene: ui.Scene<M>, id: ui.Id, g: Go, most: f32) -> bool {
+    match g {
+        .By(d) => glide(mut scene, id, d, most, FEEL)
+        .To(y) => glide(mut scene, id, y - scene.scroll_of(id), most, if (y - scene.eph.scroll_at(id, scene.now_ns).x).abs() > LONG { FLIES } else { FEEL })
+        .At(y) => scene.eph.scroll_by(id, y - scene.eph.scroll_at(id, scene.now_ns).x, most, scene.now_ns)
+    }
+}
+
+pub fn glides<M>(scene: ui.Scene<M>, id: ui.Id) -> bool { scene.eph.scroll.any({ e => e.id == id && e.wheel is .Some(_) }) }
+
+priv fn glide<M>(mut scene: ui.Scene<M>, id: ui.Id, by: f32, most: f32, feel: motion.WheelCurve) -> bool {
+    let now = scene.now_ns
+    let at = scene.eph.scroll_at(id, now).x.to_f64()
+    let was: Option<motion.WheelEase> = if scene.eph.scroll.find({ e => e.id == id }) is .Some(e) { e.wheel } else { .None }
+    if !scene.eph.scroll_wheel_notch(id, by, most, now) { return false }
+    let .Some(k) = scene.eph.scroll.find_index({ e => e.id == id }) else { return true }
+    let .Some(to) = scene.eph.scroll[k].wheel else { return true }
+    let ease = was ?? motion.WheelEase.still(at, feel)
+    ease.follow(at)
+    let _ = ease.retarget_with(to.target(), scene.eph.pixel_scale.to_f64(), feel)
+    ease.aimed_at_end(to.ends_at_end())
+    if was is .None { ease.advance(0.006, false) }
+    scene.eph.scroll[k].wheel = .Some(ease)
+    scene.eph.scroll[k].wheel_last_ns = NEVER
+    true
+}
+
+pub fn Wheel.beat<M>(mut w: Wheel, mut scene: ui.Scene<M>, now: u64) -> f32 {
+    let dt = std.num.min(now.saturating_sub(w.beaten).to_f32() / 1.0e9, 0.05)
+    w.beaten = now
+    for e in mut scene.eph.scroll { if e.wheel is .Some(was) {
+        let ease = was
+        ease.advance(dt.to_f64(), false)
+        e.wheel = .Some(ease)
+        e.wheel_last_ns = NEVER
+    } }
+    dt
+}
+
+pub fn shift<M>(mut scene: ui.Scene<M>, id: ui.Id, by: f32) -> bool {
+    let now = scene.now_ns
+    let to = std.num.max(scene.eph.scroll_at(id, now).x + by, 0.0)
+    if scene.eph.scroll.find_index({ e => e.id == id }) is .Some(k) && scene.eph.scroll[k].wheel is .Some(w) {
+        let ease = w
+        ease.follow(to.to_f64())
+        scene.eph.scroll[k].y = ui.engine.Sprung.rest(to)
+        scene.eph.scroll[k].wheel = .Some(ease)
+        scene.eph.scroll[k].wheel_most += std.num.max(by, 0.0)
+        return true
+    }
+    scene.eph.scroll_by(id, by, FAR, now)
+}
+
+priv fn Wheel.meets<M>(mut w: Wheel, scene: ui.Scene<M>, t: Turn) {
+    let held = scene.now_ns.saturating_sub(w.at) < HOLDS && (t.x - w.x).abs() + (t.y - w.y).abs() < STRAY
+    w.at = scene.now_ns
+    if held && scene.scroll_range_of(w.on) is .Some(_) { return }
+    w.on = ui.Id.none()
+    w.x = t.x
+    w.y = t.y
+    let below = scene.pointer_routes_len()
+    while scene.scroll_range_below(t.x, t.y, below) is .Some((range, next)) {
+        let id = ui.Id { bits: range.key }
+        let to = scene.scroll_of(id)
+        if t.by > 0.0 && to < range.most || t.by < 0.0 && to > 0.0 { w.on = id; return }
+        below = next
+    }
+}
+
+pub fn Wheel.turn<M>(mut w: Wheel, mut scene: ui.Scene<M>) -> bool {
+    let moved = false
+    for t in std.mem.take(mut w.turns) {
+        w.meets(scene, t)
+        let .Some(range) = scene.scroll_range_of(w.on) else { continue }
+        let by = stride(t.by, t.precise)
+        moved = (if t.precise { go(mut scene, w.on, .At(scene.eph.scroll_at(w.on, scene.now_ns).x + by), range.most) } else { go(mut scene, w.on, .By(by), range.most) }) || moved
+    }
+    moved
+}
