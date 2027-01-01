@@ -182,7 +182,7 @@ main() {
     family=$(distro)
     case $family in
         alpine) stop "it needs glibc, which Alpine does not have" ;;
-        nixos) stop "NixOS keeps libraries elsewhere. Run this inside steam-run: steam-run sh get.sh" ;;
+        nixos) stop "on NixOS, use the flake instead: nix run github:OneNoted/blud" ;;
         arch) if [ -z "$quiet" ] && [ -z "${PREFIX:-}" ] && [ -t 1 ] && [ "$(id -u)" != 0 ] && has makepkg; then prefix=/usr app=/usr/lib/blud; fi ;;
     esac
     [ "$prefix" != /usr ] || [ "$family" = arch ] || stop "update it the way it was installed"
