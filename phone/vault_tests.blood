@@ -1,0 +1,257 @@
+namespace phone
+
+test "attachments stay until the last command referencing them leaves the outbox" {
+    let (b, _) = line.outbox.Box.open([])
+    let payload = "{\"type\":\"queued-run.edit\",\"threadId\":\"lake\",\"commandId\":\"edit\",\"files\":[{\"path\":\"file-sending@c-1/map.png\"}]}"
+    assert b.write(line.outbox.Item.of(t3.say.DISPATCH, payload)?, 1, 0)
+    let owners = Attachments {}
+    assert owners.waiting(b.whole())
+    assert owners.used.contains("file-sending@c-1")
+    assert !owners.used.contains("file-send")
+    let next = Attachments {}
+    assert next.waiting([]) && next.used.is_empty()
+    let future: Vec<u8> = []
+    line.disk.push(mut future, .Outbox, 2, [])
+    assert !next.waiting(future) && !next.waiting([1, 2, 3])
+}
+
+test "sealed records reject short nonces, truncated tags and impossible lengths" {
+    let raw: Vec<u8> = Vec.zeroed_u8(32)
+    raw.put_u32_be(0, 16)
+    assert record_end(raw, 0) == .Some(32)
+    for i in 0..raw.len() { assert record_end(raw[..i], 0).is_none() }
+    raw.put_u32_be(0, 15)
+    assert record_end(raw, 0).is_none()
+    raw.put_u32_be(0, 0xffff_ffff)
+    assert record_end(raw, 0).is_none()
+}
+
+priv layer Samples(locked: bool): Records needs { std.sys.Fs } {
+    fn fresh(dir: str) -> bool {
+        if locked { return false }
+        (try std.sys.Fs.write_durable("$dir/key", [42], .Stable)) is .Ok(_)
+    }
+    fn seal(name: str, index: u64, body: [u8]) -> Vec<u8> fails { Unavailable } {
+        if locked { fail .Locked }
+        let bytes = Vec.zeroed_u8(IV + AUTH)
+        bytes.put_u32_be(0, index.to_u32())
+        bytes.push_bytes(body)
+        bytes
+    }
+    fn open(name: str, index: u64, raw: [u8]) -> Option<Vec<u8>> fails { Unavailable } {
+        if locked { fail .Locked }
+        if raw.len() < IV + AUTH || std.bytes.load_u32_be(raw, 0) != index.to_u32() { return .None }
+        .Some(raw[IV + AUTH..].to_vec())
+    }
+}
+
+test "a locked key never invites repair and a later read releases the write guard" {
+    provide { std.sys.MemFs, Samples(false) } {
+        let c = Cabinet { home: "/" }
+        assert c.open("desk") is .Missing
+        c.replace("desk", b"letters")?
+        let before = std.sys.Fs.read("/desk")?
+        provide { Samples(true) } {
+            assert c.open("desk") is .Unavailable
+            assert !c.protected.contains("desk")
+        }
+        let save: Option<()> = try c.replace("desk", [])
+        assert save.is_none()
+        assert c.open("desk") is .Content(bytes) && bytes == b"letters"
+        assert std.sys.Fs.read("/desk")? == before
+        c.replace("desk", [])?
+        assert c.open("desk") is .Content(empty) && empty.is_empty()
+    }
+}
+
+test "a cut through any record in an append keeps all complete records and a copy of the tail" {
+    provide { std.sys.MemFs, Samples(false) } {
+        let c = Cabinet { home: "/" }
+        c.replace("box", [1])?
+        let start = std.sys.Fs.read("/box")?.len()
+        c.append("box", [[2], [3], [4]])?
+        let raw = std.sys.Fs.read("/box")?
+        let size = (raw.len() - start) / 3
+        let copies: u64 = 0
+        for end in start..raw.len() {
+            std.sys.Fs.write("/box", raw[..end].to_vec())?
+            let count = (end - start) / size + 1
+            let expected: Vec<u8> = [1, 2, 3, 4]
+            assert c.open("box") is .Content(first) && first == expected[..count]
+            if (end - start) % size != 0 {
+                copies += 1
+                assert std.sys.Fs.read("/box.interrupted-$copies")? == raw[..end]
+            }
+            c.append("box", [[9]])?
+            assert c.open("box") is .Content(next) && next.len() == count + 1 && next[count] == 9
+        }
+    }
+}
+
+test "an intact following record stops repair but a torn following record permits it" {
+    provide { std.sys.MemFs, Samples(false) } {
+        let c = Cabinet { home: "/" }
+        c.replace("box", [1])?
+        let first = std.sys.Fs.read("/box")?.len()
+        c.append("box", [[2], [3]])?
+        let raw = std.sys.Fs.read("/box")?
+        raw[first + 4] = 9
+        std.sys.Fs.write("/box", raw.clone())?
+        assert c.open("box") is .Damaged
+        assert std.sys.Fs.read("/box")? == raw
+        c.protected.insert("box")
+        c.aside("box")?
+        assert !std.sys.Fs.exists("/box")? && std.sys.Fs.read("/box.interrupted-1")? == raw
+        std.sys.Fs.write("/box", raw[..raw.len() - 1].to_vec())?
+        assert c.open("box") is .Content(bytes) && bytes == [1u8]
+        assert std.sys.Fs.read("/box.interrupted-2")? == raw[..raw.len() - 1]
+    }
+}
+
+test "pruning waits for every outbox and keeps the names of files referenced from other desks" {
+    provide { std.sys.MemFs, Samples(false) } {
+        let c = Cabinet { home: "/" }
+        std.sys.Fs.make_dir_all("/c-a")?
+        std.sys.Fs.make_dir_all("/c-b")?
+        for leaf in ["file-old", "file-kept", "file-kept.name"] { c.replace("c-a/$leaf", [7])? }
+        c.replace("c-b/outbox", [1, 2, 3])?
+        let links: Map<str, str> = Map.new()
+        links.insert("c-a", "")
+        links.insert("c-b", "{}\n{\"files\":[\"file-kept/Lake.png\"]}")
+        let desks = std.json.encode(links)
+        c.prune(desks, std.i64.MAX)
+        assert std.sys.Fs.exists("/c-a/file-old")?
+        c.replace("c-b/outbox", [])?
+        c.prune(desks, std.i64.MAX)
+        assert !std.sys.Fs.exists("/c-a/file-old")?
+        assert std.sys.Fs.exists("/c-a/file-kept")? && std.sys.Fs.exists("/c-a/file-kept.name")?
+    }
+}
+
+test "a full disk leaves the source and no partial set-aside copy" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Samples(false) } {
+        let c = Cabinet { home: "/" }
+        c.replace("box", [1])?
+        c.protected.insert("box")
+        let raw = std.sys.Fs.read("/box")?
+        std.sim.Disk.faults(std.sim.SimFsFaults { space: 1, eio_at: 0 })
+        let done: Option<()> = try c.aside("box")
+        assert done.is_none() && c.protected.contains("box")
+        assert std.sys.Fs.read("/box")? == raw && !std.sys.Fs.exists("/box.interrupted-1")?
+    }
+}
+
+test "only sibling staging files are removed after an interrupted replacement" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/c-x")?
+        for name in ["/.key.blood-tmp-33-45", "/c-x/.desk.blood-tmp-22-99", "/c-x/.desk.blood-tmp-22-other", "/c-x/desk.interrupted-1"] {
+            std.sys.Fs.write(name, [])?
+        }
+        clean_writes("/", true)
+        assert !std.sys.Fs.exists("/.key.blood-tmp-33-45")? && !std.sys.Fs.exists("/c-x/.desk.blood-tmp-22-99")?
+        assert std.sys.Fs.exists("/c-x/.desk.blood-tmp-22-other")? && std.sys.Fs.exists("/c-x/desk.interrupted-1")?
+    }
+}
+
+test "only a damaged journal can start with sending blocked" {
+    assert journal(.Ok([]))? is .Some(bytes) && bytes.is_empty()
+    assert journal(.Err(.Damaged))? is .None
+    assert (try journal(.Err(.Storage))) is .Err(.Storage)
+    assert (try journal(.Err(.Key))) is .Err(.Key)
+}
+
+test "only rebuildable files are set aside automatically and damaged replies carry a warning" {
+    provide { std.sys.MemFs, Samples(false) } {
+        std.sys.Fs.make_dir_all("/c-a")?
+        let c = Cabinet { home: "/" }
+        for leaf in ["bell", "replies", "list", "s-weekend"] {
+            let name = "c-a/$leaf"
+            std.sys.Fs.write("/$name", [1, 2])?
+            assert c.open(name) is .Rebuilt(warn) && warn == (leaf == "replies")
+            c.replace(name, [42])?
+            assert c.open(name) is .Content(now) && now == [42u8]
+            assert std.sys.Fs.read("/$name.interrupted-1")? == [1u8, 2]
+        }
+        for name in ["places.json", "c-a/desk", "c-a/computer", "c-a/outbox", "c-a/sheets", "c-a/file-4"] {
+            std.sys.Fs.write("/$name", [1, 2])?
+            assert c.open(name) is .Damaged
+            assert std.sys.Fs.read("/$name")? == [1u8, 2] && !std.sys.Fs.exists("/$name.interrupted-1")?
+        }
+    }
+}
+
+test "an unavailable cache record is left in place until the key is available" {
+    provide { std.sys.MemFs, Samples(false) } {
+        let c = Cabinet { home: "/" }
+        c.replace("replies", [5])?
+        provide { Samples(true) } { assert c.open("replies") is .Unavailable }
+        assert c.open("replies") is .Content(data) && data == [5u8]
+        assert !std.sys.Fs.exists("/replies.interrupted-1")?
+    }
+}
+
+test "the key state separates temporary failures from confirmed key loss" {
+    assert (try key_state(0)) is .Err(.Locked)
+    assert (try key_state(2)) is .Err(.KeyGone)
+    assert (try key_state(12)) is .Err(.Locked)
+    key_state(1)?
+    assert Startup.FileKey.delay(1) == 0
+}
+
+test "a newer sealed format stays intact for an upgrade" {
+    provide { std.sys.MemFs, Samples(false) } {
+        let c = Cabinet { home: "/" }
+        let bytes = HEADER[..].to_vec()
+        bytes[5] += 1
+        std.sys.Fs.write("/replies", bytes.clone())?
+        assert c.open("replies") is .Newer
+        assert std.sys.Fs.read("/replies")? == bytes && !std.sys.Fs.exists("/replies.interrupted-1")?
+    }
+}
+
+test "starting over exchanges the whole cabinet only after the new key is saved" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Samples(false) } {
+        let c = Cabinet { home: "/files" }
+        std.sys.Fs.make_dir_all("/files/c-a")?
+        std.sys.Fs.write("/files/key", [7])?
+        std.sys.Fs.write("/files/c-a/desk", [9])?
+        provide { Samples(true) } {
+            let failed: Option<()> = try c.restart()
+            assert failed.is_none() && !std.sys.Fs.exists("/files.unreadable-1")?
+            assert std.sys.Fs.read("/files/key")? == [7u8] && std.sys.Fs.read("/files/c-a/desk")? == [9u8]
+        }
+        c.restart()?
+        assert std.sys.Fs.read("/files/key")? == [42u8] && !std.sys.Fs.exists("/files/c-a")?
+        assert std.sys.Fs.read("/files.unreadable-1/key")? == [7u8]
+        assert std.sys.Fs.read("/files.unreadable-1/c-a/desk")? == [9u8]
+        c.replace("desk", [1])?
+        assert c.open("desk") is .Content(now) && now == [1u8]
+    }
+}
+
+test "a write before the first read cannot replace the key of a sealed room" {
+    provide { std.sys.MemFs, Samples(false) } {
+        let c = Cabinet { home: "/files" }
+        std.sys.Fs.make_dir_all("/files/c-a")?
+        std.sys.Fs.write("/files/places.json", std.bytes.of_str("{\"all\":[]}"))?
+        assert !has_records("/files", true)?
+        c.replace("c-a/desk", [1, 2])?
+        assert has_records("/files", true)?
+    }
+}
+
+test "the storage screen remains actionable before the view opens and after cancellation or failure" {
+    let state = Storage.Opening.next("away")
+    assert !state.view().message.is_empty() && state.next("open").view().title.is_empty()
+    assert !state.next("newer").view().message.is_empty()
+    state = state.next("lost")
+    assert !state.view().action.is_empty() && state.next("open") == state && !state.view().reset
+    assert state.next("accept").next("cancel") == .KeyGone
+    state = state.next("accept")
+    assert !state.view().cancel.is_empty() && state.next("lost") == .Confirm
+    state = state.next("accept")
+    assert state.view().reset && state.next("open") == .Replacing
+    state = state.next("failed")
+    assert !state.view().reset && !state.view().action.is_empty() && state.next("accept") == .Confirm
+    assert std.json.decode<StorageView>(std.json.encode(state.view()))?.state == .Failed
+}

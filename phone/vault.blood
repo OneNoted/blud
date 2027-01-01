@@ -1,0 +1,537 @@
+namespace phone
+
+const HEADER: [u8; 8] = [1, 'b', 'l', 'u', 'd', 1, 0, 0]
+const IV: u64 = 12
+const AUTH: u64 = 16
+
+struct Tail { index: u64, length: u64 }
+
+struct Cabinet {
+    home: str
+    tails: Map<str, Tail> = Map.new()
+    blocked: Set<str> = Set.new()
+    protected: Set<str> = Set.new()
+}
+
+enum Damaged { Name, Blocked, Record, Changed, Unsupported }
+
+fn Cabinet.path(c: Cabinet, name: str) -> str fails { Damaged } {
+    if name.is_empty() || name.contains("..") || name.starts_with("/") || name.contains("\0") { fail .Name }
+    std.path.join(c.home, name)
+}
+
+fn record_end(raw: [u8], at: u64) -> Option<u64> {
+    if at > raw.len() || raw.len() - at < 4 + IV + AUTH { return .None }
+    let size = std.bytes.load_u32_be(raw, at).to_u64()
+    if size < AUTH || size > raw.len() - at - 4 - IV { return .None }
+    .Some(at + 4 + IV + size)
+}
+
+service Records {
+    fn fresh(dir: str) -> bool
+    fn seal(name: str, index: u64, body: [u8]) -> Vec<u8> fails { Unavailable }
+    fn open(name: str, index: u64, raw: [u8]) -> Option<Vec<u8>> fails { Unavailable }
+}
+
+enum Unavailable { Locked, KeyGone }
+
+fn key_state(code: u64) fails { Unavailable } {
+    if code == 2 { fail .KeyGone }
+    if code != 1 { fail .Locked }
+}
+
+layer DeviceRecords: Records needs { Java } {
+    fn fresh(dir: str) -> bool {
+        let path = string(dir)
+        if path == 0 { return false }
+        defer Java.drop(path)
+        (invoke(.FreshKey, 0, [path]) ?? 0) == 1
+    }
+    fn seal(name: str, index: u64, body: [u8]) -> Vec<u8> fails { Unavailable } {
+        key_state(invoke(.OpenKey, 0, [1]) ?? 0)?
+        (cipher(.Seal, name, index, body) ?? fail .Locked) ?? fail .Locked
+    }
+    fn open(name: str, index: u64, raw: [u8]) -> Option<Vec<u8>> fails { Unavailable } {
+        key_state(invoke(.OpenKey, 0, [0]) ?? 0)?
+        cipher(.Unseal, name, index, raw) ?? fail .Locked
+    }
+}
+
+priv fn cipher(method: Method, name: str, index: u64, data: [u8]) -> Option<Vec<u8>> needs { Java } fails { AndroidError } {
+    let identity = Java.bytes(std.bytes.of_str("$name $index"))
+    if identity == 0 { fail .Transfer }
+    defer Java.drop(identity)
+    let input = Java.bytes(data)
+    if input == 0 { fail .Transfer }
+    defer Java.drop(input)
+    let output = invoke(method, 0, [identity, input])?
+    if output == 0 { return .None }
+    defer Java.drop(output)
+    .Some(array(output)?)
+}
+
+priv fn append_sealed(mut raw: Vec<u8>, name: str, index: u64, body: [u8]) needs { Records } fails { Unavailable } {
+    let box = Records.seal(name, index, body)?
+    if box.len() != IV + AUTH + body.len() { fail .Locked }
+    raw.push_u32_be((box.len() - IV).to_u32())
+    raw.push_bytes(box)
+}
+
+priv fn preserve(path: str, raw: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    loop {
+        n += 1
+        let copy = "$path.interrupted-$n"
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(copy), .CreateNew, 0o600) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue
+            e => fail e
+        }
+        errdefer { let _ = try std.sys.Fs.remove(copy) }
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, raw)?
+        std.sys.Fs.sync(file, .Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+        return
+    }
+}
+
+fn Cabinet.read(mut c: Cabinet, name: str) -> Option<Vec<u8>> needs { Records, std.sys.Fs } fails { std.sys.IoError, Unavailable, Damaged } {
+    let path = c.path(name)?
+    let _ = c.tails.remove(name)
+    c.blocked.insert(name.clone())
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { let _ = c.blocked.remove(name); return .None }
+        e => fail e
+    }
+    if raw.len() >= HEADER.len() && raw[..5] == HEADER[..5] && raw[5] > HEADER[5] { fail .Unsupported }
+    if raw.is_empty() || raw[0] != HEADER[0] {
+        if raw.len() >= HEADER.len() && raw[1..HEADER.len()] == HEADER[1..] { fail .Record }
+        let _ = c.blocked.remove(name)
+        return .Some(move raw)
+    }
+    if raw.len() <= HEADER.len() || raw[..HEADER.len()] != HEADER[..] { fail .Record }
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let at = HEADER.len()
+    let index: u64 = 0
+    while at < raw.len() {
+        let end = record_end(raw, at)
+        if end is .Some(stop) {
+            if Records.open(name, index, raw[at + 4..stop])? is .Some(plain) {
+                out.push_bytes(plain)
+                at = stop
+                index += 1
+                continue
+            }
+            if record_end(raw, stop) is .Some(next) && Records.open(name, index + 1, raw[stop + 4..next])?.is_some() { fail .Record }
+        }
+        if index == 0 { fail .Record }
+        preserve(path, raw)?
+        std.sys.Fs.write_durable(path, raw[..at], .Stable)?
+        break
+    }
+    c.tails.insert(name.clone(), Tail { index, length: at })
+    let _ = c.blocked.remove(name)
+    .Some(move out)
+}
+
+fn Cabinet.replace(mut c: Cabinet, name: str, data: [u8]) needs { Records, std.sys.Fs } fails { std.sys.IoError, Unavailable, Damaged } {
+    if c.blocked.contains(name) || c.protected.contains(name) { fail .Blocked }
+    let path = c.path(name)?
+    let raw: Vec<u8> = Vec.with_capacity(HEADER.len() + 4 + IV + AUTH + data.len())
+    raw.push_bytes(HEADER)
+    append_sealed(mut raw, name, 0, data)?
+    let _ = c.tails.remove(name)
+    std.sys.Fs.write_durable(path, raw, .Stable)?
+    c.tails.insert(name.clone(), Tail { index: 1, length: raw.len() })
+}
+
+fn Cabinet.append(mut c: Cabinet, name: str, items: [Vec<u8>]) needs { Records, std.sys.Fs } fails { std.sys.IoError, Unavailable, Damaged } {
+    if c.protected.contains(name) { fail .Blocked }
+    let path = c.path(name)?
+    if !(c.tails.get_view(name) is .Some(known) && (try std.sys.Fs.stat(path)) is .Ok(st) && st.len == known.length) {
+        let old = c.read(name)?
+        if !c.tails.contains(name) { c.replace(name, old ?? [])? }
+    }
+    let tail = c.tails.remove(name) ?? fail .Changed
+    let data: Vec<u8> = []
+    for i in 0..items.len() { append_sealed(mut data, name, tail.index + i, items[i])? }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? != tail.length { fail .Changed }
+    try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { e => {
+        std.sys.Fs.truncate(fd, tail.length)?
+        std.sys.Fs.sync(fd, .Stable)?
+        fail e
+    } }
+    c.tails.insert(name.clone(), Tail { index: tail.index + items.len(), length: tail.length + data.len() })
+}
+
+fn Cabinet.aside(mut c: Cabinet, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    if !c.protected.contains(name) { fail .Blocked }
+    let path = c.path(name)?
+    preserve(path, std.sys.Fs.read(path)?)?
+    std.sys.Fs.remove(path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+    c.forget(name)
+}
+
+fn Cabinet.forget(mut c: Cabinet, name: str) {
+    let _ = c.tails.remove(name)
+    let _ = c.protected.remove(name)
+    let _ = c.blocked.remove(name)
+}
+
+fn has_records(dir: str, root: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        let st = std.sys.Fs.lstat(path)?
+        if root && entry.name.starts_with("c-") && st.kind is .Dir {
+            if has_records(path, false)? { return true }
+        }
+        if !(st.kind is .File) || st.len < HEADER.len() { continue }
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let mark = std.bytes.Bytes.with_capacity(HEADER.len())
+        if std.sys.Fs.read_at(file, 0, HEADER.len(), mut mark)? != HEADER.len() { fail std.sys.io(.UnexpectedEof, path) }
+        if mark.view_of()[..5] == HEADER[..5] { return true }
+    }
+    false
+}
+
+@export("Java_io_github_onenoted_blud_Vault_records")
+pub fn sealed_records(_env: u64, _class: u64, home: u64) -> i32 {
+    provide { Java, std.sys.Host } {
+        let dir = words(home) ?? return -1
+        if has_records(dir, true) ?? return -1 { 1 } else { 0 }
+    }
+}
+
+fn clean_writes(dir: str, root: bool) needs { std.sys.Fs } {
+    for entry in (std.sys.Fs.list(dir) ?? return) {
+        let name = entry.name.clone()
+        let path = std.path.join(dir, name)
+        if root && name.starts_with("c-") && (std.sys.Fs.lstat(path) ?? continue).kind is .Dir {
+            clean_writes(path, false)
+            continue
+        }
+        if !name.starts_with(".") { continue }
+        let at = name.find(".blood-tmp-") ?? continue
+        let parts = name[at + ".blood-tmp-".len()..].clone().split("-")
+        if at <= 1 || parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { continue }
+        let _ = std.num.parse_u64(parts[0]) ?? continue
+        let _ = std.num.parse_u64(parts[1]) ?? continue
+        if (std.sys.Fs.lstat(path) ?? continue).kind is .File {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+}
+
+enum RecordOwner { Person, Cache, Replies }
+
+fn record_owner(name: str) -> RecordOwner {
+    let leaf = std.path.file_name(name) ?? return .Person
+    if leaf == "replies" { return .Replies }
+    if leaf == "bell" || leaf == "list" || leaf.starts_with("s-") || leaf.starts_with("media-") || leaf.starts_with("poster-") || leaf.starts_with("read-") { return .Cache }
+    .Person
+}
+
+fn Cabinet.damaged(mut c: Cabinet, name: str) -> Opened needs { std.sys.Fs } {
+    let owner = record_owner(name)
+    if owner is .Person { return .Damaged }
+    c.protected.insert(name.clone())
+    c.aside(name) ?? return .Unavailable
+    .Rebuilt(owner is .Replies)
+}
+
+enum Opened { Missing, Content(Vec<u8>), Damaged, Rebuilt(bool), Unavailable, KeyGone, Newer }
+
+fn Cabinet.open(mut c: Cabinet, name: str) -> Opened needs { std.sys.Fs, Records } {
+    let result = c.read(name) catch {
+        Damaged.Record => return c.damaged(name)
+        Damaged.Unsupported => return .Newer
+        Unavailable.KeyGone => return .KeyGone
+        Unavailable.Locked => return .Unavailable
+        Damaged.Name | Damaged.Blocked | Damaged.Changed => return .Unavailable
+        std.sys.IoError { .. } => return .Unavailable
+    }
+    match move result { .None => .Missing, .Some(bytes) => .Content(move bytes) }
+}
+
+fn Cabinet.restart(mut c: Cabinet) needs { std.sys.Fs, Records } fails { std.sys.IoError, Unavailable } {
+    let n: u64 = 0
+    loop {
+        n += 1
+        let saved = "${c.home}.unreadable-$n"
+        std.sys.Fs.create_dir_mode(saved, 0o700) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue
+            e => fail e
+        }
+        errdefer { let _ = try std.sys.Fs.remove_tree(saved) }
+        if !Records.fresh(saved) { fail Unavailable.Locked }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(saved))?
+        std.sys.Fs.exchange(saved, c.home)?
+        break
+    }
+    c.tails.clear()
+    c.protected.clear()
+    c.blocked.clear()
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(c.home) ?? "."))
+}
+
+@export("Java_io_github_onenoted_blud_Vault_restart")
+pub fn restart_cabinet(_env: u64, _class: u64, handle: u64) -> bool {
+    provide { Java, std.sys.Host, DeviceRecords } {
+        std.hot.with_box_mut<Cabinet, bool>(handle) { mut c =>
+            let done: Option<()> = try c.restart()
+            done.is_some()
+        }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_create")
+pub fn open_cabinet(_env: u64, _class: u64, root: u64) -> u64 {
+    provide { Java, std.sys.Host } {
+        let path = words(root) ?? return 0
+        clean_writes(path, true)
+        std.hot.try_box_new_shared(Cabinet { home: path }).ok() ?? 0
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_read")
+pub fn read_entry(_env: u64, _class: u64, handle: u64, key: u64, status: bool) -> u64 {
+    provide { std.sys.Host, Java, DeviceRecords } {
+        let name = words(key) ?? return 0
+        std.hot.with_box_mut<Cabinet, u64>(handle) { mut c =>
+            match move c.open(name) {
+                .Unavailable => 0
+                .KeyGone => if status { Java.bytes([3u8]) } else { 0 }
+                .Newer => if status { Java.bytes([4u8]) } else { 0 }
+                .Damaged => Java.bytes([])
+                .Rebuilt(replies) => {
+                    let _ = try invoke(.Recovered, 0, [if replies { 1 } else { 0 }])
+                    if status { Java.bytes([1u8]) } else { Java.bytes([]) }
+                }
+                .Missing => if status { Java.bytes([1u8]) } else { Java.bytes([]) }
+                .Content(data) => if status {
+                    let result: Vec<u8> = Vec.with_capacity(data.len() + 1)
+                    result.push_byte(2)
+                    result.push_bytes(data)
+                    Java.bytes(result)
+                } else { Java.bytes(data) }
+            }
+        }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_replace")
+pub fn save_entry(_env: u64, _class: u64, handle: u64, key: u64, data: u64) -> bool {
+    provide { std.sys.Host, Java, DeviceRecords } {
+        let name = words(key) ?? return false
+        let bytes = array(data) ?? return false
+        std.hot.with_box_mut<Cabinet, bool>(handle) { mut c => let done: Option<()> = try c.replace(name, bytes); done.is_some() }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_append")
+pub fn add_entries(_env: u64, _class: u64, handle: u64, key: u64, items: u64) -> bool {
+    provide { std.sys.Host, Java, DeviceRecords } {
+        let name = words(key) ?? return false
+        let count = invoke(.ListSize, items, []) ?? return false
+        let parts: Vec<Vec<u8>> = Vec.with_capacity(count)
+        for i in 0..count {
+            let item = invoke(.ListItem, items, [i]) ?? return false
+            defer Java.drop(item)
+            parts.push(array(item) ?? return false)
+        }
+        std.hot.with_box_mut<Cabinet, bool>(handle) { mut c => let done: Option<()> = try c.append(name, parts); done.is_some() }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_guard")
+pub fn guard_entry(_env: u64, _class: u64, handle: u64, key: u64, guard: bool) needs { Java } {
+    let name = words(key) ?? return
+    std.hot.with_box_mut<Cabinet, ()>(handle) { mut c =>
+        if guard { let _ = c.tails.remove(name); let _ = c.protected.insert(name.clone()) }
+        else { let _ = c.protected.remove(name) }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_repair")
+pub fn repair_entry(_env: u64, _class: u64, handle: u64, key: u64) -> bool {
+    provide { std.sys.Host, Java } {
+        let name = words(key) ?? return false
+        std.hot.with_box_mut<Cabinet, bool>(handle) { mut c => let done: Option<()> = try c.aside(name); done.is_some() }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_store")
+pub fn save_key(_env: u64, _class: u64, path: u64, blob: u64) -> bool {
+    provide { std.sys.Host, Java } {
+        let file = words(path) ?? return false
+        let sealed = array(blob) ?? return false
+        (try std.sys.Fs.write_durable(file, sealed, .Stable)) is .Ok(_)
+    }
+}
+
+struct Attachments { used: Set<str> = Set.new() }
+
+fn Attachments.keep(mut a: Attachments, json: std.json.Cursor, depth: u64 = 0) -> bool {
+    if depth > 64 { return false }
+    match json.kind() ?? return false {
+        .Str => {
+            let path = json.as_str() ?? return false
+            if path.starts_with("file-") { a.used.insert(path[..path.find("/") ?? path.len()].clone()) }
+        }
+        .Object => {
+            let fields = json
+            while (fields.next_field() ?? return false) is .Some(field) {
+                if !a.keep(field.value, depth + 1) { return false }
+            }
+        }
+        .Array => {
+            let items = json
+            while (items.next_elem() ?? return false) is .Some(v) {
+                if !a.keep(v, depth + 1) { return false }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn Attachments.waiting(mut a: Attachments, bytes: [u8]) -> bool {
+    let (b, shape) = line.outbox.Box.open(bytes)
+    if !(shape is .Whole) || b.from_newer() != 0 { return false }
+    for item in b.items { if !a.keep(std.json.Cursor.new(item.payload)) { return false } }
+    true
+}
+
+fn Cabinet.prune(mut c: Cabinet, desks: str, before: i64) needs { std.sys.Fs, Records } {
+    let fields = std.json.Cursor.new(desks)
+    let owners = Attachments {}
+    let unused: Vec<(str, str)> = []
+    let rooms: Vec<str> = []
+    while (fields.next_field() ?? return) is .Some(f) {
+        let room = f.key_str() ?? return
+        if c.protected.contains("$room/desk") || c.protected.contains("$room/outbox") { return }
+        let desk = f.value.as_str() ?? return
+        if !desk.is_empty() {
+            let at = desk.find("\n") ?? return
+            let meta = std.json.Cursor.new(desk[..at])
+            if (meta.opt_field("before") ?? return).is_some() || !owners.keep(meta) { return }
+            if !owners.keep(std.json.Cursor.new(desk[at + 1..])) { return }
+        }
+        let dir = c.path(room) ?? return
+        for file in (std.sys.Fs.list(dir) ?? return) {
+            if !file.name.starts_with("file-") || file.name.contains(".interrupted-") { continue }
+            let name = "$room/${file.name}"
+            let st = std.sys.Fs.lstat(c.path(name) ?? return) ?? return
+            if st.kind is .File && st.modified.ns / 1_000_000 < before {
+                let key = file.name.strip_suffix(".name") ?? file.name.clone()
+                unused.push((name, key))
+            }
+        }
+        rooms.push(room.clone())
+    }
+    if unused.is_empty() { return }
+    for room in rooms { if !owners.waiting((c.read("$room/outbox") ?? return) ?? []) { return } }
+    for pair in unused {
+        if owners.used.contains(pair.1) { continue }
+        if (try std.sys.Fs.remove(c.path(pair.0) ?? return)) is .Ok(_) { c.forget(pair.0) }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_prune")
+pub fn prune_entries(_env: u64, _class: u64, handle: u64, desks: u64, before: i64) {
+    provide { std.sys.Host, Java, DeviceRecords } {
+        let json = words(desks) ?? return
+        std.hot.with_box_mut<Cabinet, ()>(handle) { mut c => c.prune(json, before) }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_drop")
+pub fn delete_room(_env: u64, _class: u64, handle: u64, key: u64) {
+    provide { std.sys.Host, Java } {
+        let room = words(key) ?? return
+        if !room.starts_with("c-") || room.contains("/") { return }
+        std.hot.with_box_mut<Cabinet, ()>(handle) { mut c =>
+            let path = c.path(room) ?? return
+            let files = std.sys.Fs.list(path) ?? return
+            std.sys.Fs.remove_tree(path) ?? return
+            for file in files { c.forget("$room/${file.name}") }
+        }
+    }
+}
+
+enum Shelf { Sessions, Media }
+
+fn Cabinet.limit(mut c: Cabinet, room: str, shelf: Shelf) needs { std.sys.Fs } {
+    let files = std.sys.Fs.list(c.path(room) ?? return) ?? return
+    let times: Vec<(str, i64, u64)> = []
+    for file in files {
+        let keep = match shelf {
+            .Sessions => file.name.starts_with("s-")
+            .Media => file.name.starts_with("read-") || file.name.starts_with("poster-") || file.name.starts_with("media-")
+        }
+        if !keep || file.name.contains(".interrupted-") { continue }
+        let name = "$room/${file.name}"
+        let st = std.sys.Fs.lstat(c.path(name) ?? return) ?? continue
+        times.push((name, st.modified.ns, st.len))
+    }
+    std.slice.sort_by(mut times, { a, b => b.1.cmp(a.1) })
+    let used: u64 = 0
+    for i in 0..times.len() {
+        used += times[i].2
+        if match shelf { .Sessions => i < 40, .Media => i < 256 && used <= 96 * 1024 * 1024 } { continue }
+        let name = times[i].0
+        if (try std.sys.Fs.remove(c.path(name) ?? return)) is .Ok(_) { c.forget(name) }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Vault_trim")
+pub fn trim_storage(_env: u64, _class: u64, handle: u64, key: u64, sessions: bool) {
+    provide { std.sys.Host, Java } {
+        let room = words(key) ?? return
+        std.hot.with_box_mut<Cabinet, ()>(handle) { mut c => c.limit(room, if sessions { .Sessions } else { .Media }) }
+    }
+}
+
+fn stored(path: str) -> Vec<u8> needs { Java, std.sys.Fs } fails { Startup } {
+    if !Java.monitor(.Cabinet, true) { fail .Storage }
+    defer { let _ = Java.monitor(.Cabinet, false) }
+    let handle = invoke(.Cabinet, 0, []) ?? fail .Storage
+    let .Some(c) = std.hot.try_box_take<Cabinet>(handle) else { fail .Storage }
+    defer { let _ = std.hot.try_box_put(handle, move c) }
+    provide { DeviceRecords } {
+        match move c.open(path) {
+            .Content(data) => move data
+            .Missing => []
+            .Rebuilt(replies) => {
+                let _ = try invoke(.Recovered, 0, [if replies { 1 } else { 0 }])
+                []
+            }
+            .Damaged => fail Startup.Damaged
+            .Unavailable => fail Startup.Storage
+            .KeyGone => fail Startup.FileKey
+            .Newer => fail Startup.Newer
+        }
+    }
+}
+
+fn load_file(path: str) -> Vec<u8> needs { Java, std.sys.Fs } { stored(path) ?? [] }
+
+fn cache(path: str, bytes: [u8]) -> bool needs { Java, std.sys.Fs } {
+    if !Java.monitor(.Cabinet, true) { return false }
+    defer { let _ = Java.monitor(.Cabinet, false) }
+    let handle = invoke(.Cabinet, 0, []) ?? return false
+    let .Some(c) = std.hot.try_box_take<Cabinet>(handle) else { return false }
+    defer { let _ = std.hot.try_box_put(handle, move c) }
+    provide { DeviceRecords } { c.replace(path, bytes) ?? return false }
+    if (path.contains("/media-") || path.contains("/poster-")) && (try path.find("/")) is .Ok(i) {
+        c.limit(path[..i], .Media)
+    }
+    true
+}

@@ -1,0 +1,111 @@
+namespace phone
+
+enum FetchError { Network, Interrupted, Size, Digest, Disk }
+
+priv fn stream(name: str, offset: u64, sink: (bool, [u8]) -> bool) needs { Java } fails { AndroidError, FetchError } {
+    let source = string(name)
+    if source == 0 { fail AndroidError.Transfer }
+    defer Java.drop(source)
+    let link = invoke(.Source, 0, [source, offset])?
+    if link == 0 { fail FetchError.Network }
+    defer Java.drop(link)
+    defer { let _ = try invoke(.Disconnect, link, []) }
+    let status = invoke(.Response, link, [])?
+    let resumed = offset != 0 && status == 206
+    if !resumed && status != 200 { fail FetchError.Network }
+    let input = invoke(.Input, link, [])?
+    if input == 0 { fail FetchError.Network }
+    defer Java.drop(input)
+    defer { let _ = try invoke(.CloseInput, input, []) }
+    let buffer = Vec.zeroed_u8(65_536)
+    let bytes = Java.bytes(buffer)
+    if bytes == 0 { fail AndroidError.Transfer }
+    defer Java.drop(bytes)
+    loop {
+        let n = invoke(.Read, input, [bytes])?
+        if n == 0xffff_ffff { break }
+        if n == 0 || n > buffer.len() || !Java.read(bytes, mut buffer[..n]) { fail AndroidError.Transfer }
+        if !sink(resumed, buffer[..n]) { fail FetchError.Interrupted }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Newer_news")
+pub fn release_news(_env: u64, _class: u64) -> u64 needs { Java } {
+    let body: Vec<u8> = []
+    stream("latest.json", 0) { _, chunk =>
+        if body.len() + chunk.len() > 65_536 { return false }
+        body.push_bytes(chunk)
+        true
+    } ?? return 0
+    string(std.bytes.to_str(body) ?? return 0)
+}
+
+priv fn Package.verify(apk: Package, file: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return false
+    if !(st.kind is .File) || st.len != apk.size { return false }
+    let hash = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < st.len {
+        let data = std.sys.Fs.read_exact_at(fd, at, std.num.min(st.len - at, 65_536)) ?? return false
+        hash.update(data)
+        at += data.len()
+    }
+    std.enc.hex_str(hash.finish()) == apk.sha256
+}
+
+priv fn Package.save(apk: Package, part: str, had: u64) needs { Java, std.sys.Fs } fails { std.sys.IoError, AndroidError, FetchError } {
+    let file = std.sys.Fs.open(part, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    let first = true
+    let told: u64 = 0
+    let size = had
+    stream(apk.file, had) { resumed, chunk =>
+        if first && !resumed {
+            std.sys.Fs.truncate(file, 0) ?? return false
+            size = 0
+        }
+        first = false
+        if chunk.len() > apk.size - size { return false }
+        std.sys.Fs.write_all(file, chunk) ?? return false
+        size += chunk.len()
+        let percent = size * 100 / apk.size
+        if percent > told {
+            let _ = invoke(.PostProgress, 0, [percent]) ?? return false
+            told = percent
+        }
+        true
+    }?
+    if size != apk.size { fail FetchError.Size }
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+priv fn Package.stage(apk: Package, dir: str) -> str needs { Java, std.sys.Fs } fails { std.sys.IoError, AndroidError, FetchError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let name = apk.sha256
+    for old in std.sys.Fs.list(dir)? {
+        if old.name != "$name.apk" && old.name != "$name.part" { let _ = try std.sys.Fs.remove(std.path.join(dir, old.name)) }
+    }
+    let final = std.path.join(dir, "$name.apk")
+    if apk.verify(final) { return final }
+    let part = std.path.join(dir, "$name.part")
+    let at = if (try std.sys.Fs.stat(part)) is .Ok(st) && st.len < apk.size { st.len } else { 0 }
+    apk.save(part, at)?
+    if !apk.verify(part) {
+        std.sys.Fs.remove(part)?
+        fail FetchError.Digest
+    }
+    std.sys.Fs.rename(part, final)?
+    final
+}
+
+@export("Java_io_github_onenoted_blud_Newer_stage")
+pub fn stage_release(_env: u64, _class: u64, handle: u64, folder: u64) -> u64 {
+    provide { std.sys.Host, Java } {
+        let .Some(apk) = std.hot.try_box_into_inner<Package>(handle) else { return 0 }
+        let dir = words(folder) ?? return 0
+        let path = apk.stage(dir) ?? return 0
+        string(path)
+    }
+}

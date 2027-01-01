@@ -118,7 +118,7 @@ final class Media {
     }
 
     File copy(String key) throws IOException {
-        byte[] source = Vault.load(key, false);
+        byte[] source = Vault.cached(key);
         if (source.length == 0) throw new IOException();
         File file = File.createTempFile("playing-", ".bin", on.getCacheDir());
         try { Files.write(file.toPath(), source); return file; }

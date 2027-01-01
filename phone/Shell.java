@@ -16,10 +16,12 @@ final class Report {
 }
 
 final class Shell {
-    static final int CORE_OWES=39, CORE_DIAL=40, CORE_WRITE=41, CORE_CLOSE=42, CORE_KEEP=43, CORE_ADD=44, CORE_SIGN=45, CORE_STIR=48, CORE_BELL=49;
-    static final int SCANNED=51, STORAGE=53, NEWER=54;
+    static final int CORE_OWES=39, CORE_DIAL=40, CORE_WRITE=41, CORE_CLOSE=42, CORE_KEEP=43, CORE_ADD=44, CORE_SIGN=45, CORE_STIR=48;
+    static final int SCANNED=51, STORAGE=53;
     private static final Handler main = new Handler(Looper.getMainLooper());
     static volatile Blud active;
+
+    static void fault(String call, Throwable error) { android.util.Log.w("Pocket", call + " failed with " + error.getClass().getName()); }
 
     static byte[] bytes(String text) { return text.getBytes(StandardCharsets.UTF_8); }
     static String text(byte[] data) { return data == null ? "" : new String(data, StandardCharsets.UTF_8); }
@@ -31,7 +33,7 @@ final class Shell {
     static void ui(int code, long n, String value) {
         main.post(() -> {
             Blud on = active;
-            if (code == 131 || code == 136 || code == 137) {
+            if (code == 131 || code == 136 || code == 137 || code == 148) {
                 Core core = which(n);
                 String[] parts = value.split("\n", 2);
                 if (core == null || core.joining == 0 || !parts[0].equals(Long.toString(core.joining))) return;
@@ -40,18 +42,19 @@ final class Shell {
                     if (on != null && !on.isFinishing()) on.joined();
                     return;
                 }
-                if (code != 136) core.joining = 0;
+                if (code == 131 || code == 137) core.joining = 0;
                 if (code == 131 && core == Core.pending) Core.drop(core.name);
                 if (on != null && !on.isFinishing()) on.view.postEvent(code, bytes(code == 137 ? parts[0] + "\n" + (core.name.equals(on.room) ? "" : core.name) : value));
                 return;
             }
             if (on == null || on.isFinishing()) return;
             switch (code) {
-                case NEWER -> { on.updates.change(value); on.settings(); }
                 case 141 -> on.change(value);
                 case SCANNED -> on.scanned(value);
                 case STORAGE, 62 -> on.note(value);
                 case 132 -> on.damaged(value);
+                case 146 -> on.storage("lost");
+                case 147 -> on.checkAnswers();
                 case 67 -> on.confirm(n, value);
                 case 69 -> on.named(n, value);
                 case 70 -> on.restore(value);
@@ -122,16 +125,6 @@ final class Shell {
         if (code == 14 && active != null) return bytes(PhoneLog.read(active, n));
         if (code == 13 && active != null) return bytes(active.family(n == 1));
         if (code == 12) return bytes(android.os.Build.MODEL);
-        if (code == 4) {
-            boolean kept = Core.put(data);
-            if (kept) {
-                int i = 0;
-                while (i < data.length && data[i] != '\n') i++;
-                String key = new String(data, 0, i, StandardCharsets.UTF_8);
-                if (key.contains("/media-") || key.contains("/poster-")) trim(key.substring(0, key.indexOf('/')));
-            }
-            return new byte[] { (byte)(kept ? 1 : 0) };
-        }
         if (code == 5 || code == 10 || code == 15) {
             Blud on = active;
             if (on != null) try (java.io.InputStream in = on.getAssets().open(code == 15 ? "fonts/lucide.txt" : code == 5 ? "fonts/Inter-Medium.ttf" : "fonts/Maths.ttf")) {
@@ -145,25 +138,11 @@ final class Shell {
         Blud current = active;
         if (code == 11) return current == null ? null : current.media.folio(text(data));
         if (code >= 6 && code <= 9 && current != null) return current.media.read(code, n, data);
-        return Core.ask(code, n, data);
-    }
-
-    static void trim(String room) {
-        synchronized (Vault.class) {
-            java.io.File[] files = Vault.inside(room).listFiles((dir, name) ->
-                name.startsWith("read-") || name.startsWith("poster-") || name.startsWith("media-"));
-            if (files == null) return;
-            java.util.Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
-            long used = 0;
-            for (int i = 0; i < files.length; i++) {
-                used += files[i].length();
-                if (i >= 256 || used > 96L * 1024 * 1024) files[i].delete();
-            }
-        }
+        return null;
     }
 
     static long tell(int code, long n, byte[] data) {
-        if (code >= 39 && code <= 49) return Core.tell(code, n, data) ? 1 : 0;
+        if (code >= 39 && code <= 48) return Core.tell(code, n, data) ? 1 : 0;
         if (code == 14) return android.os.Build.VERSION.SDK_INT;
         if (code == 118 && active != null) PhoneLog.add(active, text(data));
         else if ((code == 119 || code == 120) && active != null) PhoneLog.request(active, code, n, data);
@@ -177,10 +156,6 @@ final class Shell {
             Core one = which(n);
             if (one != null) main.post(() -> one.forgotten(text(data).equals("ended")));
         }
-        else if (code == 128) {
-            Core one = which(n);
-            return one != null && one.retryStorage() ? 1 : 0;
-        }
         else if (code == 129 || code == 130) {
             Core one = which(n);
             if (one != null) Core.desks.after(one.name + "/desk", () -> one.post(code == 129 ? 23 : 24, 0, data));
@@ -191,13 +166,13 @@ final class Shell {
         }
         else if (code == 60) art.execute(() -> {
             Core one = which(n);
-            if (one != null && Core.put(data)) trim(one.name);
+            if (one != null && Core.put(data)) Vault.thin(one.name, false);
         });
         else if (code == 95) {
             if (Measure.ENABLED) android.util.Log.i("BludFrame", "ticks=" + (n / 10 % 1000) + " reason=" + n % 10 + " events=" + n / 10000000 + " external=" + (n / 10000 % 1000));
         }
         else if (code == 59) art.execute(() -> draw(n));
-        else if (code == 50) Core.spawn(n, data);
+        else if (code == 50) Core.spawn(n);
         else if (code == 58) Vault.protect(text(data));
         else if (code == 9) {
             Blud on = active;

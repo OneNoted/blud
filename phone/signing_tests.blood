@@ -1,0 +1,251 @@
+namespace phone
+
+test "missing signatures are never sent as successful answers" {
+    assert signature(1, false, []) is .Unsigned { id: 1, gone: false }
+    assert signature(2, true, [1]) is .Unsigned { id: 2, gone: true }
+    assert signature(3, true, [0]) is .Unsigned { id: 3, gone: false }
+}
+
+priv fn test_response(bytes: [u8]) -> Vec<u8> {
+    let request = std.text.from_utf8_lossy(bytes)
+    if request.starts_with("GET /ws") {
+        let start = (request.find("Sec-WebSocket-Key: ") ?? return []) + "Sec-WebSocket-Key: ".len()
+        let end = request.find_from("\r\n", start) ?? return []
+        let accept = std.enc.base64_str(std.crypto.sha1("${request[start..end]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+        let reply = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+        for (id, value) in [("1", "{\"type\":\"snapshotUnchanged\"}"), ("2", "{\"kind\":\"synchronized\",\"throughSequence\":1}")] {
+            let frame = "{\"_tag\":\"Chunk\",\"requestId\":\"$id\",\"values\":[$value]}"
+            reply.push_bytes([0x81u8, frame.len().to_u8()])
+            reply.push_bytes(std.bytes.of_str(frame))
+        }
+        return move reply
+    }
+    let body = if request.starts_with("GET /.well-known/") {
+        "{\"environmentId\":\"sum-1\",\"label\":\"Summit\",\"serverVersion\":\"1.1\",\"orchestrationProtocolVersion\":2,\"capabilities\":{}}"
+    } else if request.starts_with("GET /api/orchestration/shell") {
+        "{\"schemaVersion\":1,\"snapshotSequence\":1,\"projects\":[],\"threads\":[],\"archivedThreads\":[]}"
+    } else if request.starts_with("POST /oauth/token") {
+        "{\"access_token\":\"lab-token\",\"token_type\":\"DPoP\",\"expires_in\":240}"
+    } else { return [] }
+    std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+}
+
+priv fn drive_test_line(mut l: line.Line, mut out: Vec<line.Out>, first: line.Now, fail_first: Option<bool>) -> (u64, bool) {
+    let now = first
+    let attempts: u64 = 0
+    let trying = false
+    for step in 1..900i64 {
+        now.mono = 100 * step
+        now.wall += 100
+        for event in move std.mem.take(mut out) {
+            match move event {
+                .Dial { pipe, .. } => l.step(now, .Opened(pipe), mut out)
+                .Sign { id, .. } => {
+                    attempts += 1
+                    let reply = if fail_first is .Some(gone) && (gone || attempts == 1) { signature(id, true, [if gone { 1 } else { 0 }]) } else { signature(id, false, [0x30, 6, 2, 1, 1, 2, 1, 2]) }
+                    l.step(now, move reply, mut out)
+                }
+                .Write { pipe, bytes } => {
+                    let reply = test_response(bytes)
+                    l.step(now, .Sent(pipe), mut out)
+                    if !reply.is_empty() { l.step(now, .Heard { pipe, bytes: move reply }, mut out) }
+                }
+                .Keep { ticket, .. } | .Append { ticket, .. } => l.step(now, .Kept(ticket), mut out)
+                _ => {}
+            }
+        }
+        l.step(now, .Tick, mut out)
+        if retrying(l.status()) is .Some(.Signing) { trying = true }
+        if l.status() is .Stuck(_) | .Live { break }
+    }
+    (attempts, trying)
+}
+
+test "only permanent key loss offers to pair again and a busy provider reconnects by itself" {
+    for gone in [false, true] {
+        let key = line.proof.Key { x: [1 for _ in 0..32u64], y: [2 for _ in 0..32u64] }
+        let client = line.pass.Client { label: "blud", kind: "mobile", system: "Android", rights: ["orchestration:read"] }
+        let invite = line.pairing.read("blud://pair?id=sum-1&name=Summit&to=https%3A%2F%2Ftunnel.example#token=first-code")?
+        let out: Vec<line.Out> = []
+        let l = line.Line.start(line.Setup { seed: std.crypto.sha256("test"), key, client, computer: line.Computer.invited(invite) }, mut out)
+        let now = line.Now { mono: 0, wall: 1_798_113_600_000 }
+        l.step(now, .Network(.Some(line.Network { id: 1, kind: .Local })), mut out)
+        l.step(now, .Presence(.Front), mut out)
+        let (attempts, trying) = drive_test_line(mut l, mut out, now, .Some(gone))
+        if gone {
+            assert attempts == 1 && l.status() is .Stuck(.NoKey)
+        } else {
+            assert trying
+            assert attempts >= 2
+            assert l.status() == line.Status.Live
+        }
+    }
+}
+
+priv layer MissingSignIn: SignIn needs { std.sys.Fs } {
+    fn record(path: str) -> Vec<u8> fails { Startup } { std.sys.Fs.read(path) ?? [] }
+    fn protect(path: str) { let _ = try std.sys.Fs.write("/blocked", std.bytes.of_str(path)) }
+    fn model() -> str { "Phone" }
+    fn seed() -> [u8; 32] fails { Startup } { std.crypto.sha256("second pairing") }
+    fn public_key(pairing: bool) -> Vec<u8> fails { Startup } {
+        let old = std.sys.Fs.read("/public") ?? []
+        if !old.is_empty() || !pairing { return old }
+        if (try std.sys.Fs.read("/locked")) is .Ok(_) { fail .Key }
+        if (try std.sys.Fs.read("/short")) is .Ok(_) { return [1] }
+        let fresh: Vec<u8> = [7 for _ in 0..64u64]
+        std.sys.Fs.write("new-sign-in", b"1") ?? fail .Key
+        std.sys.Fs.write("/public", fresh) ?? fail .Key
+        fresh
+    }
+    fn invitation(id: u64) -> Option<(u64, Vec<u8>)> fails { Startup } {
+        let body = std.sys.Fs.read("/pending-$id") ?? return .None
+        .Some((42, move body))
+    }
+}
+
+test "a saved computer whose key was lost can pair again without losing drafts or its outbox" {
+    provide { std.sys.MemFs, MissingSignIn } {
+        let room = "/summit"
+        std.sys.Fs.create_dir(room)?
+        let invite = line.pairing.read("blud://pair?id=sum-1&name=Summit&to=https%3A%2F%2Ftunnel.example#token=second-code")?
+        let computer = line.Computer { id: "sum-1", name: "Summit", routes: line.route.Routes {}, login: .Pass(line.pass.Pass { token: "old", bound: true, plain: false, renew_at: 1, until: 2, ends: 3 }) }
+        computer.routes.add(invite.addresses[0])
+        std.sys.Fs.write("$room/computer", computer.save())?
+        let (box, _) = line.outbox.Box.open([])
+        let payload = "{\"type\":\"queued-run.edit\",\"commandId\":\"map\",\"threadId\":\"lake\"}"
+        assert box.write(line.outbox.Item.of(t3.say.DISPATCH, payload)?, 1_798_113_600_000, 0)
+        let before = box.whole()
+        std.sys.Fs.write("$room/outbox", before)?
+        let draft = front.drafts.All { boxes: [front.drafts.Left { id: "lake", text: "Take the upper path" }] }
+        std.sys.Fs.write("$room/desk", std.bytes.of_str(std.json.encode(draft)))?
+        let second = "/lake"
+        std.sys.Fs.create_dir(second)?
+        let previous: Vec<u8> = [2 for _ in 0..64u64]
+        std.sys.Fs.write("/public", previous)?
+        let lake = computer.clone()
+        lake.name = "Lake"
+        lake.login = .Pass(line.pass.Pass { token: "lake", bound: true, plain: false, renew_at: 1_798_113_720_000, until: 1_798_113_840_000, ends: 1_798_114_000_000 })
+        std.sys.Fs.write("$second/computer", lake.save())?
+        std.sys.Fs.write("$second/desk", b"Keep the map")?
+        std.sys.Fs.write("$second/outbox", before)?
+        let pending: Vec<line.Out> = []
+        let (live, _, old) = start(second, 9, mut pending)?
+        assert old == previous && live.item("map").is_some()
+        std.sys.Fs.remove("/public")?
+        let out: Vec<line.Out> = []
+        let w = Wire { room: room.clone(), id: 8 << 48, notes: std.sync.Channel.unbounded(), orders: std.sync.Channel.unbounded() }
+        defer release(End { wire: std.sync.Shared.new(move w) })
+        assert (try start(room, 8, mut out)) is .Err(.LostKey)
+        w.key_lost()
+        assert w.read_news()[0] is .Word(.Status(.Stuck(.NoKey)))
+        w.detach()
+        assert w.read_news()[0] is .Word(.Status(.Stuck(.NoKey)))
+        std.sys.Fs.write("/pending-7", std.bytes.of_str(invitation(invite)))?
+        assert (try start(room, 8, mut out)) is .Err(.LostKey)
+        std.sys.Fs.write("/pending-8", b"{\"act\":\"reply\"}")?
+        assert (try start(room, 8, mut out)) is .Err(.Rejected { serial: 42, .. })
+        let other = line.pairing.read("blud://pair?id=other&name=Hill&to=https%3A%2F%2Fhill.example#token=other-code")?
+        std.sys.Fs.write("/pending-8", std.bytes.of_str(invitation(other)))?
+        assert (try start(room, 8, mut out)) is .Err(.Rejected { serial: 42, .. })
+        assert (try std.sys.Fs.read("/public")) is .Err(_)
+        let request = std.bytes.of_str(invitation(invite))
+        std.sys.Fs.write("/pending-8", request)?
+        let (l, _, key) = start(room, 8, mut out)?
+        assert std.sys.Fs.read("/public")?.len() == 64 && l.item("map").is_some()
+        let now = line.Now { mono: 0, wall: 1_798_113_600_000 }
+        l.step(now, .Network(.Some(line.Network { id: 1, kind: .Local })), mut out)
+        l.step(now, .Presence(.Front), mut out)
+        let .Some(join) = invited(request) else { assert false; return }
+        pairing_key(mut l, join, mut key)?
+        l.step(now, .Order(.Pair(join)), mut out)
+        let (attempts, _) = drive_test_line(mut l, mut out, now, .None)
+        assert attempts != 0
+        assert l.status() == line.Status.Live && l.computer.login is .Pass(pass) && pass.bound
+        let updated = bound_record(l.computer.save(), key)
+        std.sys.Fs.write("$room/computer", updated)?
+        std.sys.Fs.remove("/pending-8")?
+        let (again, _, recovered) = start(room, 8, mut out)?
+        assert recovered == key && again.computer.login is .Pass(pass) && pass.bound
+        let actual = std.sys.Fs.read("/public")?
+        let signed = sign_request(old, "attempt")
+        assert signed[..64] != actual[..] && signed[64..] == b"attempt"[..]
+        live.step(now, .Network(.Some(line.Network { id: 2, kind: .Local })), mut pending)
+        live.step(now, .Presence(.Front), mut pending)
+        let (calls, _) = drive_test_line(mut live, mut pending, now, .Some(signed[..64] != actual[..]))
+        assert calls > 0 && live.status() == .Stuck(.NoKey)
+        assert (try start(second, 9, mut pending)) is .Err(.LostKey)
+        std.sys.Fs.write("$second/computer", bound_record(lake.save(), old))?
+        assert (try start(second, 9, mut pending)) is .Err(.LostKey)
+        assert std.sys.Fs.read("$second/desk")? == b"Keep the map"[..] && std.sys.Fs.read("$second/outbox")? == before
+        assert l.item("map").is_some() && std.sys.Fs.read("$room/outbox")? == before
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("$room/desk")?) == std.json.encode(draft)
+    }
+}
+
+test "the first pairing answers the right request when Android cannot make a key or returns an incomplete one" {
+    provide { std.sys.MemFs, MissingSignIn } {
+        let invite = line.pairing.read("blud://pair?id=sum-1&name=Summit&to=https%3A%2F%2Ftunnel.example#token=first-code")?
+        std.sys.Fs.write("/pending-7", std.bytes.of_str(invitation(invite)))?
+        for blocked in ["/locked", "/short"] {
+            std.sys.Fs.write(blocked, b"1")?
+            let out: Vec<line.Out> = []
+            assert (try start("/summit", 7, mut out)) is .Err(.Rejected { serial: 42, message }) && message == front.far.KEY_FAILED
+            assert out.is_empty() && (try std.sys.Fs.read("/public")) is .Err(_)
+            std.sys.Fs.remove(blocked)?
+        }
+    }
+}
+
+priv fn drawn_phone(mut p: Page) -> str needs { front.ink.Letters, front.look.Skin } {
+    p.fit()
+    p.s.settle()
+    let w = ui.Scene.open<front.Msg>(4096, p.width, p.height)
+    let shell = ui.FakeShell {}
+    let _ = w.step(p, mut shell, ui.OutlineText {})
+    std.text.from_utf8_lossy(w.slab.v.decl.bytes)
+}
+
+test "a lost primary key replaces an empty phone list with the name and a way to pair again" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let p = Page { s: sample(), width: 360.0, height: 780.0 }
+        p.load("1\nfirst\nSummit\n\n{}\n\n\n[]")
+        p.read(.Word(.Status(.Stuck(.NoKey))))
+        let screen = drawn_phone(mut p)
+        assert screen.contains("This phone lost its key for Summit. Pair it again")
+        assert !screen.contains("OpenSSL")
+        p.read(.Word(.Status(.Live)))
+        assert !drawn_phone(mut p).contains("lost its key")
+    }
+}
+
+test "a lost key is named in an open session and on both computer screens for the first or another computer" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        for host in ["", "c-lake"] {
+            let p = Page { s: sample(), width: 360.0, height: 780.0, connected: 1 }
+            p.s.fingers = true
+            p.s.far.name = "Summit"
+            p.more("[{\"name\":\"Lake\",\"id\":\"c-lake\",\"handle\":2}]")
+            p.choose("route0")
+            if !host.is_empty() { p.s.far.whose.insert("route0", host.clone()) }
+            p.read(.Word(.Status(.Stuck(.NoKey))), host)
+            let name = if host.is_empty() { "Summit" } else { "Lake" }
+            let warning = "This phone lost its key for $name. Pair it again"
+            let screen = drawn_phone(mut p)
+            assert screen.contains(warning) && !screen.contains("OpenSSL")
+            assert p.s.pocket_page("computers")
+            let _ = drawn_phone(mut p)
+            let .Some(i) = p.s.stand(.Computers) else { assert false; return }
+            assert p.s.hub.stands[i].columns[0].blocks.any({ row => row.key == "pc-$host" && row.sheet.text.contains(warning) })
+            let from = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            p.s.does_hub(.Computers, .Around(.Machine(.See(host.clone()))), from)
+            let _ = drawn_phone(mut p)
+            let blocks = p.s.hub.stands[i].columns[0].blocks
+            assert blocks.any({ b => b.key == "top" && b.sheet.text.contains(warning) })
+            assert blocks.any({ b => b.key == "rejoin" && !b.off && b.act is .Around(.Machine(.Rejoin(id))) && id == host })
+            assert !blocks.any({ b => b.key == "again" })
+            p.s.does_hub(.Computers, .Around(.Machine(.Rejoin(host.clone()))), from)
+            let _ = drawn_phone(mut p)
+            assert p.s.pair_host("") == host && p.s.hub.stands[i].columns[0].blocks.any({ b => b.key == "scan" })
+        }
+    }
+}
