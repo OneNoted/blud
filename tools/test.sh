@@ -16,8 +16,8 @@ list() {
         long-6) long vim_rough ;;
         front-1) printf '%s\n' front/[a-m]*_tests.blood ;;
         front-2) printf '%s\n' front/[n-z]*_tests.blood ;;
-        phone) echo phone ;;
-        rest) printf '%s\n' t3 wire line next works tools/look/explore; find pkg -name '*_tests.blood' | cut -d/ -f1,2 | sort -u ;;
+        phone) printf '%s\n' phone tools/look/explore ;;
+        rest) printf '%s\n' t3 wire line next works; find pkg -name '*_tests.blood' | cut -d/ -f1,2 | sort -u ;;
         *) usage ;;
     esac
 }
@@ -32,6 +32,7 @@ trap 'rm -rf "$work"' EXIT
 for part in $parts; do list "$part"; done | tested | sort > "$work/held"
 find . \( -name vendor -o -name .blood -o -name dist \) -prune -o -name '*.blood' -exec grep -lE '^test "' {} + | sed 's|^\./||' | sort > "$work/all"
 cmp -s "$work/all" "$work/held" || { echo "every test file belongs in exactly one part:" >&2; diff "$work/all" "$work/held" >&2; exit 1; }
+[ "$(cat front/long/*.blood | grep -c '^test "')" -le 128 ] || { echo "front/long shares one program only up to 128 tests" >&2; exit 1; }
 for part in "$@"; do list "$part"; done > "$work/wanted"
 if [ -n "$only" ]; then cat "$work/wanted"; exit; fi
 
