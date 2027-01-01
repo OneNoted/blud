@@ -17,19 +17,17 @@ if ! cmp -s package.lock "$state/package.lock"; then
     cp package.lock "$state/package.lock"
 fi
 case $part in
-    android)
+    program)
+        sh tools/check-feel.sh
         ls "$ANDROID_HOME"/platforms/*/android.jar > /dev/null
         TMPDIR=$state sh phone/check.sh
-        ;;
-    phone)
-        sh tools/check-feel.sh
         blood check
-        tools/test.sh phone
         ;;
     rest)
         sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
         bwrap --ro-bind / / true
-        google-chrome --version
+        cat /opt/google/chrome/chrome > /dev/null &
+        command -v google-chrome
         ffmpeg -version > /dev/null
         ffprobe -version > /dev/null
         pdftoppm -v
@@ -37,6 +35,6 @@ case $part in
         ;;
     *) tools/test.sh "$part" ;;
 esac
-if [[ -n $fresh || $SECONDS -gt 90 ]]; then echo "renew=true" >> "$GITHUB_OUTPUT"; fi
+if [[ $part != long-[2-9] && ( -n $fresh || $SECONDS -gt 90 ) ]]; then echo "renew=true" >> "$GITHUB_OUTPUT"; fi
 mkdir -p ~/.cache/blud-passed
 date > ~/.cache/blud-passed/when

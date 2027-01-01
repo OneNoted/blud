@@ -2,19 +2,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 export LC_ALL=C
-parts="front-1 front-2 front-3 front-4 phone rest"
+parts="long-1 long-2 long-3 long-4 front phone rest"
 usage() { echo "usage: tools/test.sh [list] [PART...]   parts: $parts" >&2; exit 2; }
 
-front() {
-    printf 'front/%s_tests.blood\n' $1
-    grep -lE '^test "' front/$2*_tests.blood | grep -vE '/(carry_rough_.|rough|marks|rights|box|vim_rough)_tests'
-}
+long() { printf 'front/long/%s_tests.blood\n' "$@"; }
 list() {
     case $1 in
-        front-1) front "carry_rough_1 rough" "[p-s]" ;;
-        front-2) front "carry_rough_2 marks rights" "[a-d]" ;;
-        front-3) front "carry_rough_3 box" "[t-z]" ;;
-        front-4) front "carry_rough_4 vim_rough" "[e-o]" ;;
+        long-1) long carry_rough_1 rough viewer ;;
+        long-2) long carry_rough_2 marks vim_read ;;
+        long-3) long carry_rough_3 box rights ;;
+        long-4) long carry_rough_4 vim_rough vim ;;
+        front) printf '%s\n' front/*_tests.blood ;;
         phone) echo phone ;;
         rest) printf '%s\n' t3 wire line next works; find pkg -name '*_tests.blood' | cut -d/ -f1,2 | sort -u ;;
         *) usage ;;
