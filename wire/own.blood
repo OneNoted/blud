@@ -1,0 +1,111 @@
+namespace wire.own
+
+const PATIENCE: u64 = 30_000_000_000
+const ANSWERS: u64 = 10_000_000_000
+const USUAL_PORT: u16 = 3773
+
+@derive(Eq, Show)
+pub struct Home {
+    pub runtime: str
+    pub tool: str
+}
+
+pub struct Trouble { pub why: str }
+
+pub fn Home.of(home: str) -> Home { Home { runtime: std.path.join(home, ".t3/userdata/server-runtime.json"), tool: std.path.join(home, ".t3/bin/t3") } }
+
+pub fn Home.called(h: Home) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "").trim() }
+
+pub fn Home.port(h: Home) -> Option<u16> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(h.runtime) ?? return .None
+    let n = (try { std.json.Cursor.new(raw).field("port")?.as_u64()? } catch { std.json.Bad { .. } => 0 })
+    if n > 0 && n < 65_536 { .Some(n.to_u16()) } else { .None }
+}
+
+pub fn Home.id(h: Home) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(h.runtime) ?? return ""
+    (std.sys.Fs.read_text(std.path.join(dir, "environment-id")) ?? "").trim()
+}
+
+pub fn Home.seat(h: Home, d: wire.keep.Drawer, move shelf: wire.Shelf) -> (wire.Seat, u16, str) needs { std.sys.Fs } {
+    let token = (((try d.read("token")).ok() ?? .None) ?? "").trim()
+    let port = h.port() ?? USUAL_PORT
+    (wire.Seat { computer: wire.here(token, port), shelf }, port, token)
+}
+
+pub fn read_code(said: str) -> Option<str> {
+    for l in said.lines() { if l.starts_with("Token: ") { return .Some(l[7..].trim()) } }
+    .None
+}
+
+priv fn ask_code(program: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "pair")
+    for r in wire.RIGHTS {
+        if r == "relay:read" { continue }
+        std.sys.arg(mut cmd, "--scope")
+        std.sys.arg(mut cmd, r)
+    }
+    for a in ["--ttl", "5m", "--label", "blud"] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = PATIENCE
+    std.sys.Process.run_status(cmd)?
+}
+
+fn trade(code: str) -> str {
+    let i = line.pass.pairing(code, line.pass.Client { label: "blud", kind: "desktop", system: "linux", rights: [r.clone() for r in wire.RIGHTS if r != "relay:read"] })
+    i
+}
+
+priv fn post(port: u16, form: str) -> line.http.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let away = Trouble { why: "T3 Code does not answer on this computer" }
+    let fd = match move (std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port)) ?? fail away.clone()) {
+        .Connected { fd } => move fd
+        .InProgress { fd } => move fd
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open() ?? fail away.clone()
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable).with(.Writable)) ?? fail away.clone()
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(line.http.request("POST", "127.0.0.1:$port", line.pass.PATH, [("Content-Type", line.pass.FORM), ("Connection", "close")], std.bytes.of_str(form)) ?? fail away.clone())
+    let reader = line.http.Reader.new(131_072)
+    let sent: u64 = 0
+    let until = std.sys.Clock.now() + ANSWERS
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Clock.now() < until {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(200_000_000)) ?? fail away.clone()
+        for e in events {
+            if e.writable && sent < tx.len() {
+                if sent == 0 && !wire.gate.own_server(fd, line.route.Address { host: "127.0.0.1", port, tls: false }) { fail Trouble { why: "Another person on this computer answers in the place of T3 Code" } }
+                sent += std.sys.Net.send_from(fd, tx, sent) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => 0
+                    _ => fail away.clone()
+                }
+                if sent == tx.len() { std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail away.clone() }
+            }
+            if e.readable {
+                let got = std.bytes.Bytes.new()
+                let n = std.sys.Net.recv_upto(fd, mut got, 65_536) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => continue
+                    _ => fail away.clone()
+                }
+                if n == 0 { return reader.ended() ?? fail away.clone() }
+                reader.take(got)
+                if (reader.next() ?? fail away.clone()) is .Some(r) { return r.clone() }
+            }
+        }
+    }
+    fail away
+}
+
+pub fn pair(h: Home, d: wire.keep.Drawer) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let port = h.port() ?? fail Trouble { why: "T3 Code is not running on this computer" }
+    let said = try { ask_code("t3")? } catch { std.sys.IoError { .. } => ask_code(h.tool) ?? fail Trouble { why: "The command t3 was not found" } }
+    if said.timed_out { fail Trouble { why: "T3 Code took too long" } }
+    let code = read_code(said.stdout) ?? fail Trouble { why: "T3 Code did not give a pairing code" }
+    let reply = post(port, trade(code))?
+    if reply.status != 200 { fail Trouble { why: "T3 Code refused the pairing code" } }
+    let token = try { std.json.Cursor.new(reply.text()).field("access_token")?.as_str()? } catch { std.json.Bad { .. } => fail Trouble { why: "T3 Code answered in a way this version does not know" } }
+    if !line.pass.fits(token) || !d.write("token", token) { fail Trouble { why: "The sign-in could not be saved" } }
+}

@@ -2,8 +2,9 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$root/app/version.blood")
-[ -n "$version" ] || { echo "package: no version in app/version.blood" >&2; exit 1; }
+. "$root/tools/program.sh"
+version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$root/$version_file")
+[ -n "$version" ] || { echo "package: no version in $version_file" >&2; exit 1; }
 
 name="blud-$version-linux-$(uname -m)"
 stage=$(mktemp -d)
@@ -14,17 +15,32 @@ install -Dm755 "$root/vendor/wgpu/lib/libwgpu_native.so" "$stage/$name/lib/libwg
 strip --strip-unneeded "$stage/$name/blud" "$stage/$name/lib/libwgpu_native.so"
 patchelf --set-rpath "\$ORIGIN/lib" "$stage/$name/blud"
 patchelf --remove-rpath "$stage/$name/lib/libwgpu_native.so"
-install -Dm644 -t "$stage/$name/fonts" "$root"/assets/fonts/*.ttf
+install -Dm644 -t "$stage/$name/fonts" "$root"/assets/fonts/*.ttf "$root/assets/fonts/lucide.txt"
 install -Dm644 -t "$stage/$name/sounds" "$root"/assets/sounds/*.wav
-install -Dm644 -t "$stage/$name/plates" "$root/assets/plates/plates.js"
 install -Dm644 -t "$stage/$name" "$root/assets/blud.desktop" "$root/assets/icon.svg" "$root/LICENSE"
+if [ "$entry" = next.main ]; then
+    sed -i 's/^Exec=blud$/Exec=blud %u/' "$stage/$name/blud.desktop"
+    echo 'MimeType=x-scheme-handler/blud;' >> "$stage/$name/blud.desktop"
+fi
 install -Dm755 "$root/get.sh" "$stage/$name/install.sh"
-install -Dm644 -t "$stage/$name/licenses" "$root"/licenses/*.txt "$root"/assets/plates/*-LICENSE.txt
+install -Dm644 -t "$stage/$name/licenses" "$root"/licenses/*.txt "$root"/assets/fonts/*-LICENSE.txt "$root/assets/fonts/OFL.txt"
 
 if grep -aqF -e "$root" -e "$HOME/" "$stage/$name/blud" "$stage/$name/lib/libwgpu_native.so"; then
     echo "package: the program names a folder it was built in" >&2
     exit 1
 fi
+
+sh "$stage/$name/install.sh" --dependencies > "$stage/known"
+readelf -d "$stage/$name/blud" "$stage/$name/lib/libwgpu_native.so" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' | sort -u > "$stage/needed"
+awk -v known="$stage/known" '
+    BEGIN { while ((getline line < known) > 0) { split(line, part, " "); n = split(part[1], libs, "|"); for (i = 1; i <= n; i++) have[libs[i]] = 1 } }
+    !($1 in have) && $1 !~ /^(libc|libm|libdl|libpthread|librt|libgcc_s|libwgpu_native|ld-linux-x86-64)\.so/ { print; bad = 1 }
+    END { exit bad }
+' "$stage/needed" > "$stage/strange" || { echo "package: get.sh, .github/dependencies.sh, README.md and the AUR recipe do not know these libraries: $(tr '\n' ' ' < "$stage/strange")" >&2; exit 1; }
+awk -v needed="$stage/needed" '
+    BEGIN { while ((getline lib < needed) > 0) have[lib] = 1; have["libvulkan.so.1"] = have["libssl.so.3"] = 1 }
+    { split($1, libs, "|"); if (libs[1] in have) print }
+' "$stage/known" > "$stage/libs"
 
 mkdir -p "$root/dist"
 cd "$root/dist"
@@ -35,8 +51,7 @@ echo "dist/$name.tar.gz"
 if command -v nfpm >/dev/null 2>&1; then
     export BLUD_VERSION="$version"
     cd "$stage/$name"
-    sh ./install.sh --dependencies > "$stage/libs"
-    deb=$(awk '{ print $2 }' "$stage/libs" | paste -sd, - | sed 's/|/ | /g')
+    deb=$(awk '!seen[$2]++ { print $2 }' "$stage/libs" | paste -sd, - | sed 's/|/ | /g')
     rpm=$(awk '{
         lib = $1 "()(64bit)"
         if (sub(/[|]/, "()(64bit) or ", lib)) lib = "(" lib ")"

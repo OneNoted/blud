@@ -1,0 +1,112 @@
+namespace next
+
+pub enum Heard { From { computer: str, word: front.Word }, Fleet(line.fleet.Said), Rung { session: str, stamp: str, act: front.bell.Act }, Fresh(front.fresh.Said), Door(next.door.Heard) }
+
+pub struct Post {
+    pub words: std.sync.Channel<Heard>
+    pub mouth: std.sync.Sink<Heard>
+    pub ear: std.os.Fd
+    pub bell: std.os.Fd
+    pub gates: std.sync.Channel<wire.gate.In>
+    pub gatekeeper: std.sync.Sink<wire.gate.In>
+    pub gate_ear: std.os.Fd
+    pub gate_rope: std.os.Fd
+}
+
+pub fn Post.open() -> Post needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+    let .Ok((gate_ear, gate_rope)) = move try std.sys.Unix.pair_nonblocking() else {
+        std.sys.Net.close_quiet(move ear)
+        std.sys.Net.close_quiet(move bell)
+        fail std.sys.IoError { kind: .Other { code: 0 }, path: "" }
+    }
+    let words = std.sync.Channel.unbounded<Heard>()
+    let mouth = words.sink()
+    let gates = std.sync.Channel.unbounded<wire.gate.In>()
+    let gatekeeper = gates.sink()
+    Post { words, mouth, ear, bell, gates, gatekeeper, gate_ear, gate_rope }
+}
+
+pub fn mail(post: std.sync.Shared<Post>, move one: Heard) needs { std.sys.Net } {
+    let words = post.with { p => p.mouth.share() }
+    let _ = words.try_send(move one)
+    std.sync.Sink.release(move words)
+    post.with { p => let _ = try std.sys.Net.send(p.bell, [1]) }
+}
+
+pub fn gate(post: std.sync.Shared<Post>, move one: wire.gate.In) needs { std.sys.Net } {
+    let orders = post.with { p => p.gatekeeper.share() }
+    let _ = orders.try_send(move one)
+    std.sync.Sink.release(move orders)
+    post.with { p => let _ = try std.sys.Net.send(p.gate_rope, [1]) }
+}
+
+priv fn keep_gates(post: std.sync.Shared<Post>, turns: std.sync.Channel<wire.fleet.Turn>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    post.with { p => wire.gate.serve(p.gates, p.gate_ear) { move o => match move o {
+        .Send { computer, order } => { let _ = turns.try_send(.Want(.To { computer, order: .Order(move order) })) }
+        .Tell(told) => word(post, .Ports(.Gate(match told {
+            .Opened { gate: id, port } => .Opened { gate: id, port: port.to_u64() }
+            .Failed(id) => .Failed(id)
+            .Trouble { gate: id, code } => .Trouble { gate: id, code }
+            .Fine(id) => .Fine(id)
+        })))
+    } } }
+}
+
+fn serve_lines(post: std.sync.Shared<Post>, places: wire.fleet.Places, turns: std.sync.Channel<wire.fleet.Turn>)
+    needs { wire.fleet.Ear, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.ProcSys, seal.Native, std.tasks.Tasks } {
+    scope {
+        let keeper = fork { keep_gates(post, turns) }
+        wire.fleet.serve(places, turns)
+        post.with { p =>
+            p.gates.close()
+            let _ = try std.sys.Net.send(p.gate_rope, [1])
+        }
+        let _ = keeper.join()
+    }
+}
+
+priv fn to_gate(note: line.Note) -> Option<wire.gate.In> {
+    match note {
+        .Sight { id, bytes } if id >= wire.gate.FIRST => .Some(.Bytes { id, bytes: bytes.clone() })
+        .Drained(id) => .Some(.Drained(id))
+        .Dark { id, code } if id >= wire.gate.FIRST => .Some(.Dark { id, code })
+        _ => .None
+    }
+}
+
+pub fn word(post: std.sync.Shared<Post>, move one: front.Word) needs { std.sys.Net } { mail(post, .From { computer: "", word: move one }) }
+
+pub fn Post.close(move p: Post) needs { std.sys.Net } {
+    let Post { words, mouth, ear, bell, gates, gatekeeper, gate_ear, gate_rope } = move p
+    std.sync.Sink.release(move gatekeeper)
+    std.sync.Channel.release(move gates)
+    std.sys.Net.close_quiet(move gate_ear)
+    std.sys.Net.close_quiet(move gate_rope)
+    std.sync.Sink.release(move mouth)
+    std.sync.Channel.release(move words)
+    std.sys.Net.close_quiet(move ear)
+    std.sys.Net.close_quiet(move bell)
+}
+
+pub layer Ears(post: std.sync.Shared<Post>): wire.fleet.Ear needs { std.sys.Net } {
+    fn hear(move said: line.fleet.Said) {
+        let one: Option<Heard> = match move said {
+            .Note { note, .. } if to_gate(note) is .Some(_) => {
+                if to_gate(note) is .Some(g) { gate(post, move g) }
+                .None
+            }
+            .Note { computer, note } => {
+                let word = front.read(note)
+                front.connect.wipe(move note)
+                if move word is .Some(w) { .Some(.From { computer, word: move w }) } else { .None }
+            }
+            other => .Some(.Fleet(move other))
+        }
+        if move one is .Some(h) { mail(post, move h) }
+    }
+}
+
+pub layer Porch(post: std.sync.Shared<Post>): next.door.Porter needs { std.sys.Net } {
+    fn hear(move said: next.door.Heard) { mail(post, .Door(move said)) }
+}

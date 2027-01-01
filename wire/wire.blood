@@ -1,0 +1,352 @@
+namespace wire
+
+const CHUNK: u64 = 262_144
+const RECORD: u64 = 16_384
+const MILLI: u64 = 1_000_000
+const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
+const RIGHTS: [str; 15] = [
+    "orchestration:read", "orchestration:operate", "settings:write", "providers:manage", "environment:maintain",
+    "preview:operate", "diagnostics:read", "terminal:read", "terminal:operate", "source-control:write",
+    "filesystem:read", "filesystem:write", "access:read", "access:write", "relay:read",
+]
+
+pub struct Shelf {
+    pub list: str
+    pub outbox: str
+}
+
+pub struct Post {
+    pub orders: std.sync.Channel<line.In>
+    pub ear: std.os.Fd
+    pub bell: std.os.Fd
+    pub leaving: std.sync.Atomic<u32>
+    pub live: std.sync.Atomic<u32>
+}
+
+pub fn Post.open() -> Post needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+    Post { orders: std.sync.Channel.unbounded(), ear, bell, leaving: std.sync.Atomic.new(0), live: std.sync.Atomic.new(0) }
+}
+
+pub fn Post.ring(p: Post) needs { std.sys.Net } { let _ = try std.sys.Net.send(p.bell, [1]) }
+
+pub fn Post.end(p: Post) needs { std.sys.Net } {
+    p.orders.close()
+    p.ring()
+}
+
+pub fn Post.close(move p: Post) needs { std.sys.Net } {
+    let Post { orders, ear, bell, .. } = move p
+    std.sync.Channel.release(move orders)
+    std.sys.Net.close_quiet(move ear)
+    std.sys.Net.close_quiet(move bell)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage { Calling, Shaking, Open }
+
+priv linear struct Pipe {
+    n: u64
+    fd: std.os.Fd
+    to: line.route.Address
+    rest: Vec<std.sys.IpAddr>
+    stage: Stage
+    seal: u64
+    tx: std.bytes.Bytes
+    sent: u64
+    ssh: i32 = 0
+}
+
+pub fn now() -> line.Now needs { std.sys.Clock } {
+    line.Now { mono: (std.sys.Clock.now() / MILLI).to_i64(), wall: std.sys.Clock.wall().ns / MILLI.to_i64() }
+}
+
+pub fn here(token: str, port: u16) -> line.Computer {
+    let routes = line.route.Routes.of([line.route.Address { host: "127.0.0.1", port, tls: false }])
+    if token.trim().is_empty() { return line.Computer { routes } }
+    line.Computer { routes, login: .Pass(line.pass.Pass { token: token.trim(), bound: false, plain: true, renew_at: 0, until: 0, ends: 0 }) }
+}
+
+priv fn seed() -> [u8; 32] needs { std.sys.Random } {
+    let out: [u8; 32] = [0; 32]
+    let raw = std.sys.Random.bytes(32) ?? []
+    for i in 0..raw.len() { out[i] = raw[i] }
+    out
+}
+
+priv fn places(host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Process } {
+    let bare = host.replace("[", "").replace("]", "")
+    if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) { return [ip] }
+    let cmd = std.sys.command("getent")
+    for arg in ["ahosts", "--", bare] { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 1_500_000_000
+    let out: Vec<std.sys.IpAddr> = []
+    let said = std.sys.Process.run_status(cmd) ?? return out
+    for row in said.stdout.lines() { if (try std.sys.IpAddr.parse(row.split(" ")[0])) is .Ok(ip) && !out.contains(ip) { out.push(ip) } }
+    out
+}
+
+priv fn hang_up(mut poller: std.sys.Poller, move p: Pipe) needs { std.sys.Net, std.sys.Poll, std.sys.ProcSys, seal.Native } {
+    let Pipe { fd, seal: held, stage, ssh, .. } = move p
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    if held != 0 { seal.Native.close(held, stage is .Open) }
+    std.sys.Net.close_quiet(move fd)
+    reap(ssh)
+}
+
+priv fn turned(move all: Vec<std.sys.IpAddr>, by: u64) -> Vec<std.sys.IpAddr> {
+    let n = all.len()
+    [all[(i + by) % n] for i in 0..n]
+}
+
+priv fn dial(mut poller: std.sys.Poller, n: u64, to: line.route.Address, move all: Vec<std.sys.IpAddr>) -> Pipe needs { std.sys.Net, std.sys.Poll, std.sys.Fs, seal.Native } fails { std.sys.IoError } {
+    let ip = all.remove(0) ?? fail std.sys.IoError { kind: .NotFound, path: to.host.clone() }
+    let (fd, there) = match move try std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(ip, to.port)) {
+        .Ok(.Connected { fd }) => (move fd, true)
+        .Ok(.InProgress { fd }) => (move fd, false)
+        .Err(e) => if all.is_empty() { fail e } else { return dial(mut poller, n, to, move all)? }
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    if there && !wire.gate.own_server(fd, to) { fail torn() }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: n }, std.sys.Interest.of(.Readable).with(.Writable))?
+    Pipe { n, fd: move fd, to: to.clone(), rest: all, stage: if there && !to.tls { .Open } else { .Calling }, seal: 0, tx: std.bytes.Bytes.new(), sent: 0 }
+}
+
+priv fn torn() -> std.sys.IoError { std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+
+fn Pipe.shake(mut p: Pipe) needs { std.sys.Net, std.sys.Fs, seal.Native } fails { std.sys.IoError } {
+    if p.stage is .Calling {
+        std.sys.Net.connect_finish(p.fd)?
+        if !wire.gate.own_server(p.fd, p.to) { fail torn() }
+        if !p.to.tls {
+            p.stage = .Open
+            return
+        }
+        let name = p.to.host.replace("[", "").replace("]", "")
+        p.seal = seal.Native.open(p.fd.borrow().raw_fd(), name, (try std.sys.IpAddr.parse(name)).is_ok(), "") ?? fail torn()
+        p.stage = .Shaking
+    }
+    if p.stage is .Shaking && (seal.Native.shake(p.seal) ?? fail torn()) { p.stage = .Open }
+}
+
+fn Pipe.waits(p: Pipe) -> bool needs { seal.Native } {
+    match p.stage {
+        .Calling => true
+        .Shaking => seal.Native.wants_write(p.seal)
+        .Open => p.sent < p.tx.len() || p.seal != 0 && seal.Native.wants_write(p.seal)
+    }
+}
+
+priv fn listen(mut poller: std.sys.Poller, p: Pipe) needs { std.sys.Poll, seal.Native } fails { std.sys.IoError } {
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.modify_fd(mut poller, p.fd.borrow(), std.sys.Token { raw: p.n }, if p.waits() { read.with(.Writable) } else { read })?
+}
+
+fn Pipe.flush(mut p: Pipe) -> bool needs { std.sys.Net, seal.Native } fails { std.sys.IoError } {
+    if !(p.stage is .Open) || p.sent >= p.tx.len() { return false }
+    while p.sent < p.tx.len() {
+        let went = if p.seal != 0 { seal.Native.write(p.seal, p.tx.view_range(p.sent, p.tx.len())) ?? fail torn() } else {
+            std.sys.Net.send_from(p.fd, p.tx, p.sent) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0
+                _ => ?
+            }
+        }
+        if went == 0 { return false }
+        p.sent += went
+    }
+    p.tx.clear()
+    p.sent = 0
+    true
+}
+
+fn Pipe.drink(p: Pipe) -> std.bytes.Bytes needs { std.sys.Net, seal.Native } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.with_capacity(if p.seal == 0 { CHUNK } else { RECORD })
+    if p.seal != 0 {
+        let scrap: Vec<u8> = Vec.filled(RECORD, 0)
+        loop {
+            let n = seal.Native.read(p.seal, mut scrap) catch { seal.Torn {} => if got.is_empty() { fail torn() } else { 0 } }
+            if n == 0 { return got }
+            got.push_bytes(scrap[0..n])
+        }
+    }
+    let n = std.sys.Net.recv_upto(p.fd, mut got, CHUNK) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return got
+        _ => ?
+    }
+    if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+    got
+}
+
+fn save(shelf: Shelf, file: line.File, bytes: [u8], whole: bool) -> bool needs { std.sys.Fs } {
+    let path = match file {
+        .Computer => return true
+        .List => shelf.list.clone()
+        .Outbox => shelf.outbox.clone()
+    }
+    if path.is_empty() { return true }
+    try {
+        if whole {
+            let f = std.sys.AtomicFile.create(path, 0o600)?
+            let put = try f.write_all(bytes)
+            if put is .Err(_) {
+                f.abort()
+                return false
+            }
+            f.commit()?
+        } else {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn opened(bytes: [u8]) -> Option<line.Computer> {
+    let .Whole(body) = line.disk.open(.Computer, bytes) else { return .None }
+    (try line.Computer.load(body)).ok()
+}
+
+pub struct Seat {
+    pub computer: line.Computer
+    pub device: Option<wire.keep.Device> = .None
+    pub shelf: Shelf
+}
+
+@derive(Copy, Eq, Show)
+pub enum End { Closed, Moved }
+
+pub enum News { Note(line.Note), Keep(line.Computer), Broke }
+
+priv fn write_pipe(mut poller: std.sys.Poller, mut pipes: Vec<Pipe>, pipe: u64, bytes: [u8], mut todo: Vec<line.In>) needs { std.sys.Net, std.sys.Poll, std.sys.ProcSys, seal.Native } {
+    if pipes.find_index({ p => p.n == pipe }) is .Some(i) {
+        pipes[i].tx.push_bytes(bytes)
+        let done = try {
+            let all = pipes[i].flush()?
+            listen(mut poller, pipes[i])?
+            all
+        }
+        if done is .Err(_) {
+            if (try pipes.swap_remove(i)) is .Ok(p) { hang_up(mut poller, move p) }
+            todo.push(.Closed(pipe))
+        } else if done is .Ok(true) { todo.push(.Sent(pipe)) }
+    }
+}
+
+priv fn on_pipe(mut poller: std.sys.Poller, mut pipes: Vec<Pipe>, e: std.sys.PollEvent, mut todo: Vec<line.In>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, seal.Native } {
+    let Some(i) = pipes.find_index({ p => p.n == e.token.raw }) else { return }
+    let n = pipes[i].n
+    let was = pipes[i].stage
+    let fine = try {
+        if !(was is .Open) && (e.writable || was is .Shaking) {
+            pipes[i].shake()?
+            if pipes[i].stage is .Open { todo.push(.Opened(n)) }
+        }
+        if pipes[i].stage is .Open {
+            if e.writable && pipes[i].flush()? { todo.push(.Sent(n)) }
+            if e.readable {
+                let got = pipes[i].drink()?
+                if !got.is_empty() { todo.push(.Heard { pipe: n, bytes: std.bytes.Bytes.into_vec(move got) }) }
+            }
+        }
+        listen(mut poller, pipes[i])?
+        !e.error && !(e.hangup && !e.readable)
+    } catch { std.sys.IoError { .. } => false }
+    if fine { return }
+    let .Ok(p) = move try pipes.swap_remove(i) else { return }
+    let (to, rest, again) = (p.to.clone(), p.rest.clone(), p.stage is .Calling && !p.rest.is_empty())
+    hang_up(mut poller, move p)
+    if again { if (try dial(mut poller, n, to, move rest)) is .Ok(next) {
+        pipes.push_linear(move next)
+        return
+    } }
+    todo.push(.Closed(n))
+}
+
+pub fn run(move me: Seat, post: Post, tell: (move News) -> bool) -> End
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.ProcSys, seal.Native } fails { std.sys.IoError } {
+    let Seat { computer, device, shelf } = move me
+    let (ssh, remote) = (computer.ssh.clone(), computer.remote.clone())
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, post.ear.borrow(), WAKE, std.sys.Interest.of(.Readable))?
+    let heard = std.bytes.Bytes.new()
+    let out: Vec<line.Out> = []
+    let l = line.Line.start(line.Setup {
+        seed: seed()
+        key: if device is .Some(d) { d.key.clone() } else { line.proof.Key { x: [], y: [] } }
+        client: line.pass.Client { label: "blud", kind: "desktop", system: "linux", rights: [r.clone() for r in RIGHTS] }
+        computer: move computer
+        list: std.sys.Fs.read(shelf.list) ?? []
+        outbox: if shelf.outbox.is_empty() { [] } else { std.sys.Fs.read(shelf.outbox) ?? [] }
+    }, mut out)
+    let pipes = Vec.new_linear<Pipe>()
+    let turns: Map<str, u64> = Map.new()
+    let todo: Vec<line.In> = [.Network(.Some(line.Network { id: 1, kind: .Local })), .Presence(.Front)]
+    let alarm = line.NEVER
+    let events: Vec<std.sys.PollEvent> = []
+    let end: End = .Closed
+    loop {
+        let leaves = post.orders.is_closed()
+        while post.orders.try_recv() is .Ok(one) { todo.push(move one) }
+        if now().mono >= alarm {
+            alarm = line.NEVER
+            todo.push(.Tick)
+        }
+        let turn = std.mem.take(mut todo)
+        let broke = turn.any({ t => t is .Closed(_) })
+        for one in move turn { l.step(now(), move one, mut out) }
+        for one in move std.mem.take(mut out) {
+            match move one {
+                .Note(n) => { let _ = tell(.Note(move n)) }
+                .Alarm(at) => alarm = at
+                .Sign { id, text } => { if device is .Some(d) && seal.Native.signature(d.secret, std.crypto.sha256(text)) is .Some(der) { todo.push(.Signed { id, der }) } }
+                .Dial { .. } if leaves => {}
+                .Dial { pipe, address, .. } if !ssh.is_empty() && address.origin() == remote => match move try through(mut poller, pipe, address, ssh) {
+                    .Ok(p) => {
+                        todo.push(.Opened(pipe))
+                        pipes.push_linear(move p)
+                    }
+                    .Err(_) => todo.push(.Closed(pipe))
+                }
+                .Dial { pipe, address, .. } => match move try dial(mut poller, pipe, address, turned(places(address.host), turns.get_cloned(address.host) ?? 0)) {
+                    .Ok(p) => {
+                        if p.stage is .Open { todo.push(.Opened(pipe)) }
+                        pipes.push_linear(move p)
+                    }
+                    .Err(_) => todo.push(.Closed(pipe))
+                }
+                .Write { pipe, bytes } => write_pipe(mut poller, mut pipes, pipe, bytes, mut todo)
+                .Close(pipe) => { if pipes.find_index({ p => p.n == pipe }) is .Some(i) && (try pipes.swap_remove(i)) is .Ok(p) {
+                    if !(p.stage is .Open) { turns.insert(p.to.host.clone(), (turns.get_cloned(p.to.host) ?? 0) + 1) }
+                    hang_up(mut poller, move p)
+                } }
+                .Keep { ticket, file, bytes } => {
+                    let done = if file is .Computer { if opened(bytes) is .Some(c) { tell(.Keep(move c)) } else { true } } else { post.leaving.load(.SeqCst) != 0 || save(shelf, file, bytes, true) }
+                    todo.push(if done { .Kept(ticket) } else { .Unkept(ticket) })
+                }
+                .Append { ticket, file, bytes } => todo.push(if post.leaving.load(.SeqCst) != 0 || save(shelf, file, bytes, false) { .Kept(ticket) } else { .Unkept(ticket) })
+            }
+        }
+        if (broke || todo.any({ t => t is .Closed(_) })) && !tell(.Broke) {
+            end = .Moved
+            break
+        }
+        if !todo.is_empty() { continue }
+        if leaves { break }
+        let wait: Option<u64> = if alarm == line.NEVER { .None } else { .Some(std.num.max(alarm - now().mono, 0).to_u64() * MILLI) }
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poller, mut events, wait)
+        for e in events {
+            if e.token == WAKE {
+                heard.clear()
+                let _ = try std.sys.Net.recv_upto(post.ear, mut heard, 4096)
+                continue
+            }
+            on_pipe(mut poller, mut pipes, e, mut todo)
+        }
+    }
+    Vec.drain_with(move pipes) { move p => hang_up(mut poller, move p) }
+    end
+}

@@ -1,0 +1,309 @@
+namespace phone
+
+const FIRST_LOOK: u64 = 4_000_000_000_000_000
+
+@derive(std.Json)
+struct Choice { label: str, value: str }
+
+@derive(std.Json)
+struct Answers {
+    words: str = ""
+    buttons: bool = false
+    reply: bool = false
+    question: str = ""
+    options: Vec<Choice> = []
+}
+
+@derive(std.Json)
+struct Event {
+    key: str
+    session: str
+    kind: str
+    title: str
+    at: i64
+    says: str
+    request: str = ""
+    known: bool = false
+    read: bool = false
+    dismissed: bool = false
+    sending: bool = false
+    status: str = ""
+    answers: Answers = Answers {}
+}
+
+@derive(std.Json)
+struct Press { key: str, act: str, text: str, session: str = "" }
+
+@derive(std.Json)
+struct Reply { id: str, session: str, text: str, command: str = "", answer: bool = false }
+
+struct Bell {
+    replies: Vec<Reply> = []
+    saving: bool = false
+    save_after: i64 = 0
+    show: bool = false
+    events: Vec<Event> = []
+    working: Map<str, str> = Map.new()
+    seen: str = ""
+    since: i64 = 0
+    born: i64 = 0
+    changed: bool = true
+    written: bool = false
+    tickets: Map<u64, str> = Map.new()
+    next: u64 = FIRST_LOOK
+}
+
+fn Event.command(e: Event) -> str { "bell-${line.disk.name(e.key)}" }
+
+fn Event.press(e: Event, press: Press) -> Option<line.outbox.Item> {
+    if e.sending || e.dismissed || e.key != press.key { return .None }
+    let id = e.command()
+    let a = e.answers
+    let cmd = if e.kind == "finished" {
+        if press.act != "reply" || press.text.trim().is_empty() { return .None }
+        t3.say.message(t3.say.Ids { command: id, message: "word-$id" }, e.session, press.text.trim(), .Auto)
+    } else if e.kind == "needs" && !e.request.is_empty() && a.buttons && (press.act == "accept" || press.act == "decline") {
+        t3.say.decide(id, e.session, e.request, if press.act == "accept" { .Accept } else { .Decline })
+    } else if e.kind == "needs" && !e.request.is_empty() && !a.question.is_empty() {
+        let value = if press.act == "reply" && a.reply { press.text.trim() } else if press.act.starts_with("pick") {
+            let at = std.num.parse_u64(press.act[4..]) ?? return .None
+            if at >= a.options.len() { return .None }
+            a.options[at].value.clone()
+        } else { return .None }
+        if value.is_empty() { return .None }
+        t3.say.answers(id, e.session, e.request, [t3.say.Told { id: a.question.clone(), said: .One(value) }])
+    } else { return .None }
+    (try line.outbox.Item.of(t3.say.DISPATCH, cmd)).ok()
+}
+
+fn Bell.press(mut b: Bell, data: [u8]) -> Option<line.outbox.Item> {
+    let press = std.json.decode<Press>(std.text.from_utf8_lossy(data)) ?? return .None
+    let at = b.events.find_index({ e => e.key == press.key })
+    let item = if at is .Some(i) { b.events[i].press(press) } else { Option<line.outbox.Item>.None }
+    if press.act == "reply" && !press.text.trim().is_empty() {
+        let parts = press.key.split(" ")
+        let session = if at is .Some(i) { b.events[i].session.clone() } else if !press.session.is_empty() { press.session.clone() } else if parts.len() >= 2 { parts[1].clone() } else { return .None }
+        let id = "reply-${line.disk.name("${press.key}\n${press.text}")}"
+        if b.replies.any({ r => r.id == id }) { return .None }
+        let command = if item is .Some(o) { o.id.clone() } else { "" }
+        let answer = item is .Some(i) && i.kind is .Answer(_)
+        b.replies.push(Reply { id, session, text: press.text.clone(), command, answer })
+        b.saving = true
+        if item is .None { b.show = true }
+    }
+    if item is .Some(_) && at is .Some(i) {
+        b.events[i].sending = true
+        b.changed = true
+    }
+    move item
+}
+
+fn Bell.restore_reply(mut b: Bell, move r: Reply, item: Option<line.outbox.Item>) {
+    if !r.command.is_empty() {
+        if item is .Some(i) {
+            if !(i.kind is .Answer(_)) || i.state is .Done { b.saving = true; return }
+            r.answer = true
+            if !i.at_rest() { b.replies.push(move r); return }
+        }
+        b.unsaved(r.command)
+        r.command = ""
+        b.saving = true
+    }
+    b.replies.push(move r)
+}
+
+fn Bell.wrote_replies(mut b: Bell, ok: bool, now: i64) {
+    b.saving = !ok
+    b.save_after = if ok { 0 } else { now + 5_000 }
+}
+
+fn Bell.unsaved(mut b: Bell, id: str) {
+    for e in mut b.events { if e.command() == id { e.sending = false; b.changed = true; b.written = false } }
+    for r in mut b.replies { if r.command == id {
+        r.command = ""
+        b.show = true
+        b.saving = true
+    } }
+}
+
+fn Bell.received(mut b: Bell, id: str) {
+    let n = b.replies.len()
+    b.replies.retain { r => r.id != id && r.command != id }
+    if b.replies.len() != n { b.saving = true }
+}
+
+fn Bell.receipt(mut b: Bell, key: str, dismiss: bool) {
+    for e in mut b.events { if key == e.key {
+        if e.known && (!dismiss || e.dismissed) { return }
+        e.known = true
+        if dismiss { e.dismissed = true }
+        b.changed = true
+        b.written = false
+    } }
+}
+
+fn Bell.delivered(mut b: Bell, id: str, state: line.outbox.State) {
+    if !id.starts_with("bell-") { return }
+    if state is .Done || !b.replies.any({ r => r.command == id && r.answer }) { b.received(id) }
+    else if state is .Held(_) | .Refused(_) { b.unsaved(id) }
+    for e in mut b.events { if id == e.command() {
+        e.sending = !(state is .Done | .Held(_) | .Refused(_))
+        e.dismissed = state is .Done
+        if state is .Held(_) | .Refused(_) {
+            e.status = "Open this session to check your answer"
+            e.known = false
+        }
+        b.changed = true
+        b.written = false
+    } }
+}
+
+fn Bell.enable(mut b: Bell, since: i64) {
+    b.since = since
+    b.changed = true
+}
+
+fn Bell.visible(mut b: Bell, id: str) {
+    b.seen = id.clone()
+    if id.is_empty() { return }
+    for e in mut b.events { if e.session == id && !e.dismissed {
+        e.dismissed = true
+        b.changed = true
+        b.written = false
+    } }
+}
+
+priv fn Bell.remove(mut b: Bell, id: str) {
+    let _ = b.working.remove(id)
+    b.events.retain { e => e.session != id }
+}
+
+priv fn Bell.row(mut b: Bell, json: str, now: i64) {
+    let s = t3.list.session(json) ?? return
+    let _ = b.working.remove(s.id)
+    if s.settled { return b.remove(s.id) }
+    if s.state is .Working { b.working.insert(s.id.clone(), s.title.clone()) }
+    let request = ""
+    let at = s.ended
+    if s.state is .Waiting && (try std.json.Cursor.new(json).opt_field("pendingRuntimeRequest")) is .Ok(.Some(p)) {
+        request = p.str_or("id", "") ?? ""
+        at = t3.read.when(p, "createdAt") ?? 0
+        if at == 0 { at = now }
+    }
+    let kind = if !request.is_empty() { "needs" } else if s.state is .Broken { "failed" } else { "finished" }
+    let stamp = if request.is_empty() { "$at" } else { request.clone() }
+    let key = "$kind ${s.id} $stamp"
+    b.events.retain { e => e.session != s.id || e.key == key }
+    if b.events.any({ e => e.key == key }) || s.state is .Working { return }
+    if request.is_empty() && (at <= s.seen || at < b.since || at <= 0) { return }
+    if !request.is_empty() && at < b.since - 43_200_000 { return }
+    let label = if kind == "needs" { "Needs you" } else if kind == "failed" { "Failed" } else { "Finished" }
+    let last = if s.mine || kind == "needs" { "" } else { s.last.clone() }
+    let says = if last.is_empty() { label.clone() } else { "$label. $last" }
+    b.events.push(Event { key, kind: kind.clone(), title: s.title.clone(), session: s.id.clone(), request, at, says, read: kind != "needs", dismissed: b.seen == s.id })
+}
+
+fn Bell.rows(mut b: Bell, reset: bool, rows: Vec<line.list.Row>, now: i64) {
+    if reset {
+        b.working.clear()
+        let ids: Map<str, bool> = Map.new()
+        for row in rows { if row is .Session { id, .. } { ids.insert(id.clone(), true) } }
+        b.events.retain { e => ids.contains(e.session) }
+    }
+    for row in rows {
+        match row {
+            .Session { json, .. } => b.row(json, now)
+            .NoSession(id) => b.remove(id)
+            _ => {}
+        }
+    }
+    b.changed = true
+    b.written = false
+}
+
+fn Bell.read(mut b: Bell, id: str, items: Vec<t3.session.Item>) {
+    for e in mut b.events { if id == e.session && e.kind == "needs" && !e.dismissed {
+        for item in items {
+            let .Needs(a) = item.kind else { continue }
+            if a.request != e.request || !(a.end is .Open) { continue }
+            let answers = Answers { words: a.words() }
+            match a.what {
+                .Allow(g) => answers.buttons = !answers.words.is_empty() && g.offers.is_empty()
+                .Questions(q) if q.len() == 1 && !q[0].many => {
+                    answers.question = q[0].id.clone()
+                    answers.reply = q[0].own
+                    for c in q[0].choices { answers.options.push(Choice { label: c.label.clone(), value: c.value.clone() }) }
+                }
+                _ => {}
+            }
+            e.answers = move answers
+            e.read = true
+            b.changed = true
+            b.written = false
+        }
+    } }
+}
+
+fn Bell.look(mut b: Bell) -> Option<(u64, str)> {
+    if b.since == 0 || b.tickets.len() >= 3 { return .None }
+    let current = b.tickets.values()
+    for e in b.events {
+        if e.dismissed || e.read || e.sending || current.contains(e.key) { continue }
+        b.next += 1
+        b.tickets.insert(b.next, e.key.clone())
+        let id = std.json.encode(e.session)
+        return .Some((b.next, "{\"threadId\":$id,\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true,\"acceptDeferredWork\":true,\"acceptCompactTurnItems\":true}"))
+    }
+    .None
+}
+
+fn Bell.found(mut b: Bell, ticket: u64, values: str) {
+    let key = b.tickets.remove(ticket) ?? return
+    let i = b.events.find_index({ e => e.key == key }) ?? return
+    b.events[i].read = true
+    b.changed = true
+    b.written = false
+    let id = b.events[i].session.clone()
+    let each = std.json.Cursor.new(values)
+    while (try each.next_elem()) is .Ok(.Some(item)) {
+        let .Ok(raw) = try item.raw() else { break }
+        if (try t3.session.news(std.text.from_utf8_lossy(raw))) is .Ok(.Whole { items, .. }) { b.read(id, items) }
+    }
+}
+
+fn Bell.write(b: Bell, name: str, state: line.Status, unsent: u64) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("name", name)
+        w.field_bool("live", state is .Live)
+        w.field_bool("fresh", state is .Live)
+        w.field_bool("holds", !b.working.is_empty() || unsent != 0)
+        let gone = state is .Stuck(.SignedOut) | .Stuck(.CodeSpent) | .Stuck(.NoKey) | .Stuck(.Unreachable)
+        let trouble = match state {
+            .Stuck(.WrongClock) => "Check the clock on this phone"
+            .Stuck(.OtherVersion) => "Check the version on $name"
+            .Stuck(.WrongComputer) => "Check the address for $name"
+            .Stuck(_) => "Connect to $name again"
+            .NoNetwork => "No network"
+            .Pausing { .. } | .Trying(_) => "Cannot reach $name"
+            _ => ""
+        }
+        w.field_bool("gone", gone)
+        w.field_bool("quit", state is .Stuck(_))
+        w.field_str("trouble", trouble)
+        w.field_i64("since", b.born)
+        w.field_u64("unsent", unsent)
+        w.field_u64("working", b.working.len())
+        w.field_u64("looks", b.tickets.len())
+        w.field_str("titles", std.text.join(b.working.values(), ", "))
+        for group in ["needs", "done"] {
+            w.field_array(group) { mut w =>
+                for e in b.events {
+                    if b.since == 0 || e.dismissed || (group == "needs") != (e.kind == "needs") || (e.kind != "needs" && e.at < b.since) { continue }
+                    if (try w.raw(std.json.encode(e))) is .Err(_) { continue }
+                }
+            }
+        }
+    }
+    w.finish()
+}

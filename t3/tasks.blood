@@ -1,0 +1,296 @@
+namespace t3.tasks
+
+pub const LIST: str = "scheduledTasks.subscribe"
+pub const SAVE: str = "scheduledTasks.upsert"
+pub const TURN: str = "scheduledTasks.setEnabled"
+pub const DROP: str = "scheduledTasks.delete"
+pub const RUN: str = "scheduledTasks.runNow"
+pub const ANEW: str = "scheduledTasks.rotateWebhookToken"
+pub const CALLS: str = "scheduledTasks.listWebhookDeliveries"
+pub const REFS: str = "vcs.listRefs"
+pub const SHORTEST: i64 = 60_000
+
+@derive(Eq, Show)
+pub enum When { Every(i64), At { time: str, days: Vec<u64> }, Once(i64), Hook(str) }
+
+@derive(Copy, Eq, Show)
+pub enum Went { Never, Runs, Waits, Done, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { New, Goes, Fresh }
+
+@derive(Eq, Show)
+pub enum Place { Folder, Apart(str), Kept(str) }
+
+@derive(Eq, Show)
+pub struct Task {
+    pub id: str = ""
+    pub title: str = ""
+    pub prompt: str = ""
+    pub on: bool = true
+    pub when: When = .At { time: "09:00", days: [] }
+    pub project: str = ""
+    pub session: str = ""
+    pub mode: Mode = .New
+    pub place: Place = .Folder
+    pub pick: t3.pick.Pick = t3.pick.Pick {}
+    pub access: t3.pick.Access = .Full
+    pub plans: bool = false
+    pub from: str = ""
+    pub by: bool = false
+    pub next: i64 = 0
+    pub last: i64 = 0
+    pub went: Went = .Never
+    pub why: str = ""
+    pub runs: u64 = 0
+    pub gate: str = ""
+    pub held: str = ""
+    pub address: str = ""
+    pub joins: bool = false
+    pub secret: str = ""
+}
+
+pub fn Mode.word(m: Mode) -> str {
+    match m {
+        .New => "new_thread"
+        .Goes => "continue"
+        .Fresh => "fresh_session"
+    }
+}
+
+priv fn when(c: std.json.Cursor) -> When fails { std.json.Bad } {
+    match t3.read.text(c, "type")? {
+        "interval" => .Every(t3.read.count(c, "everyMs")?.to_i64())
+        "fixed_time" => {
+            let days: Vec<u64> = []
+            t3.read.each(c, "weekdays") { d => if d.kind()? is .Number { days.push(d.as_u64()?) } }?
+            if days.len() == 7 { days = [] }
+            .At { time: t3.read.text(c, "timeOfDay")?, days }
+        }
+        "once" => .Once(t3.read.when(c, "runAt")?)
+        _ => .Hook(std.text.from_utf8_lossy(c.raw()?))
+    }
+}
+
+priv fn task(c: std.json.Cursor) -> Task fails { std.json.Bad } {
+    let t = Task {
+        id: c.field("id")?.as_str()?
+        title: t3.read.text(c, "title")?
+        prompt: t3.read.text(c, "prompt")?
+        on: t3.read.yes(c, "enabled")?
+        when: when(c.field("schedule")?)?
+        project: t3.read.text(c, "projectId")?
+        session: t3.read.text(c, "threadId")?
+        pick: t3.pick.of(c, "modelSelection")?
+        access: t3.pick.access(t3.read.text(c, "runtimeMode")?) ?? .Full
+        plans: t3.read.text(c, "interactionMode")? == "plan"
+        by: t3.read.text(c, "createdBy")? == "agent"
+        next: t3.read.when(c, "nextRunAt")?
+        last: t3.read.when(c, "lastRunAt")?
+        why: t3.read.text(c, "lastRunError")?
+        runs: t3.read.count(c, "runCount")?
+        gate: t3.read.text(c, "gateScript")?
+        held: t3.read.text(c, "blockedByPolicy")?
+        joins: t3.read.text(c, "sendMode")? == "auto"
+    }
+    t.mode = match t3.read.text(c, "threadMode")? {
+        "continue" => .Goes
+        "fresh_session" => .Fresh
+        "new_thread" => .New
+        _ => if t.session.is_empty() { .New } else { .Goes }
+    }
+    if c.opt_field("workspaceStrategy")? is .Some(w) && w.kind()? is .Object {
+        let kind = t3.read.text(w, "type")?
+        let bare = w.opt_field("branch")? is .None && w.opt_field("repositories")? is .None
+        t.place = if kind == "root" && bare { .Folder } else if kind == "worktree" && bare { .Apart(t3.read.text(w, "baseRef")?) } else { .Kept(std.text.from_utf8_lossy(w.raw()?)) }
+    }
+    t.went = match t3.read.text(c, "lastRunStatus")? {
+        "running" => .Runs
+        "failed" => .Failed
+        "succeeded" => if t3.read.yes(c, "lastRunQueued")? { .Waits } else if t3.read.yes(c, "lastRunInProgress")? { .Runs } else { .Done }
+        _ => .Never
+    }
+    if c.opt_field("createdFrom")? is .Some(f) && f.kind()? is .Object { t.from = t3.read.text(f, "threadId")? }
+    if c.opt_field("webhook")? is .Some(h) && h.kind()? is .Object {
+        let url = t3.read.text(h, "url")?
+        t.address = if url.is_empty() { t3.read.text(h, "path")? } else { url }
+    }
+    t
+}
+
+pub fn read(json: str) -> Option<(Vec<Task>, str)> {
+    try {
+        let c = std.json.Cursor.new(json)
+        let _ = c.field("tasks")?
+        let out: Vec<Task> = []
+        t3.read.each(c, "tasks") { one => if (try task(one)) is .Ok(t) { out.push(t) } }?
+        .Some((out, t3.read.text(c, "timeZone")?))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn Task.ready(t: Task) -> bool { !t.title.trim().is_empty() && !t.prompt.trim().is_empty() && !t.project.is_empty() && !t.pick.is_empty() && !(t.when is .Hook(raw) && signs(raw) is .Some(x) && (x.header.is_empty() || t.id.is_empty() && t.secret.is_empty())) && !(t.when is .Every(ms) && ms < SHORTEST) && !(t.when is .Once(0)) }
+
+@derive(Eq, Show)
+pub struct Signs {
+    pub header: str
+    pub prefix: str = ""
+    pub hex: bool = true
+}
+
+pub const HOOK: str = "{\"type\":\"webhook\",\"signature\":null}"
+pub const GITHUB: str = "x-hub-signature-256"
+
+pub fn signs(raw: str) -> Option<Signs> {
+    try {
+        let .Some(one) = std.json.Cursor.new(raw).opt_field("signature")? else { return .None }
+        if !(one.kind()? is .Object) { return .None }
+        .Some(Signs { header: t3.read.text(one, "header")?, prefix: t3.read.text(one, "prefix")?, hex: t3.read.text(one, "encoding")? != "base64" })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn signed(raw: str, by: Option<Signs>, secret: str = "") -> str {
+    let w = std.json.Writer.with_capacity(raw.len() + 128)
+    w.object { mut w =>
+        let _ = try {
+            let all = std.json.Cursor.new(raw)
+            while all.next_field()? is .Some(one) { if one.key_str()? != "signature" { w.field_raw(one.key_str()?, std.text.from_utf8_lossy(one.value.raw()?))? } }
+        }
+        if by is .Some(s) { w.field_object("signature") { mut w =>
+            w.field_str("header", s.header)
+            w.field_str("encoding", if s.hex { "hex" } else { "base64" })
+            w.field_str("prefix", s.prefix)
+            if !secret.is_empty() { w.field_str("secret", secret) }
+        } } else { w.field_null("signature") }
+    }
+    w.finish()
+}
+
+@derive(Eq, Show)
+pub struct Call {
+    pub id: str
+    pub at: i64 = 0
+    pub went: str = ""
+    pub why: str = ""
+    pub missing: Vec<str> = []
+}
+
+pub fn ask_calls(id: str) -> str {
+    let w = std.json.Writer.with_capacity(80)
+    w.object { mut w =>
+        w.field_str("id", id)
+        w.field_bool("acceptAnyOutcome", true)
+    }
+    w.finish()
+}
+
+pub fn calls(json: str) -> Option<Vec<Call>> {
+    try {
+        let c = std.json.Cursor.new(json)
+        let _ = c.field("deliveries")?
+        let out: Vec<Call> = []
+        t3.read.each(c, "deliveries") { d =>
+            let one = Call { id: t3.read.text(d, "id")?, at: t3.read.when(d, "receivedAt")?, went: t3.read.text(d, "outcome")?, why: t3.read.text(d, "error")? }
+            t3.read.each(d, "missingFields") { f => if f.kind()? is .Str { one.missing.push(f.as_str()?) } }?
+            out.push(move one)
+        }?
+        .Some(out)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn made(json: str) -> str {
+    let out = ""
+    let _ = try { if std.json.Cursor.new(json).opt_field("task")? is .Some(t) { out = t3.read.text(t, "id")? } }
+    out
+}
+
+priv fn write_when(mut w: std.json.Writer, one: When, secret: str) {
+    if one is .Hook(raw) {
+        let _ = try w.field_raw("schedule", if secret.is_empty() { raw } else { signed(raw, signs(raw), secret) })
+        return
+    }
+    w.field_object("schedule") { mut w =>
+        match one {
+            .Every(ms) => {
+                w.field_str("type", "interval")
+                w.field_i64("everyMs", ms)
+            }
+            .At { time, days } => {
+                w.field_str("type", "fixed_time")
+                w.field_str("timeOfDay", time)
+                if !days.is_empty() { w.field_array("weekdays") { mut w => for d in days { w.u64(d) } } }
+            }
+            .Once(at) => {
+                w.field_str("type", "once")
+                w.field_str("runAt", std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000 }))
+            }
+            .Hook(_) => {}
+        }
+    }
+}
+
+pub fn save(t: Task, name: str, unbinds: bool = false, newest: bool = true) -> str {
+    let w = std.json.Writer.with_capacity(t.prompt.len() + 768)
+    w.object { mut w =>
+        if t.id.is_empty() { w.field_str("commandId", name) } else {
+            w.field_str("id", t.id)
+            w.field_bool("requireExisting", true)
+        }
+        w.field_str("title", t.title.trim())
+        w.field_str("prompt", t.prompt.trim())
+        w.field_bool("enabled", t.on)
+        write_when(mut w, t.when, t.secret)
+        w.field_str("projectId", t.project)
+        if t.session.is_empty() { w.field_null("threadId") } else { w.field_str("threadId", t.session) }
+        if unbinds { w.field_bool("unbindThread", true) }
+        w.field_str("threadMode", t.mode.word())
+        w.field_str("sendMode", if t.joins { "auto" } else { "queue" })
+        if t.gate.trim().is_empty() { if !t.id.is_empty() { w.field_null("gateScript") } } else { w.field_str("gateScript", t.gate.trim()) }
+        match t.place {
+            .Folder => w.field_object("workspaceStrategy") { mut w => w.field_str("type", "root") }
+            .Apart(base) => w.field_object("workspaceStrategy") { mut w =>
+                w.field_str("type", "worktree")
+                w.field_str("baseRef", if base.is_empty() { "main" } else { base })
+                w.field_bool("startFromOrigin", newest)
+            }
+            .Kept(raw) => { let _ = try w.field_raw("workspaceStrategy", raw) }
+        }
+        t3.pick.write(mut w, "modelSelection", t.pick)
+        w.field_str("runtimeMode", t.access.word())
+        w.field_str("interactionMode", if t.plans { "plan" } else { "default" })
+        if t.id.is_empty() && !t.from.is_empty() { w.field_object("createdFrom") { mut w => w.field_str("threadId", t.from) } }
+        w.field_str("creationSource", "web")
+    }
+    w.finish()
+}
+
+pub fn of(id: str) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.object { mut w => w.field_str("id", id) }
+    w.finish()
+}
+
+pub fn turn(id: str, on: bool) -> str {
+    let w = std.json.Writer.with_capacity(80)
+    w.object { mut w =>
+        w.field_str("id", id)
+        w.field_bool("enabled", on)
+    }
+    w.finish()
+}
+
+pub fn ask_base(folder: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w => w.field_str("cwd", folder) }
+    w.finish()
+}
+
+pub fn base(json: str) -> str {
+    let out = ""
+    let _ = try { t3.read.each(std.json.Cursor.new(json), "refs") { r =>
+        let name = t3.read.text(r, "name")?
+        if t3.read.yes(r, "isDefault")? || out.is_empty() && (name == "main" || name == "master") { out = name }
+    }? }
+    out
+}
+
+pub fn changes(tag: str) -> bool { tag == SAVE || tag == TURN || tag == DROP || tag == RUN || tag == ANEW }

@@ -1,0 +1,175 @@
+namespace t3.say
+
+pub const SECRET: str = "secrets.answerRequest"
+pub const LINK: str = "peerLinks.answerRequest"
+pub const LINKS: str = "peerLinks.list"
+pub const REPORT: str = "agentFeedback.answerRequest"
+pub const PLACES: str = "threadHandoff.options"
+pub const MOVE: str = "threadHandoff.start"
+pub const STAY: str = "threadHandoff.cancel"
+
+pub fn settles(tag: str) -> bool { tag == SECRET || tag == LINK || tag == REPORT || tag == MOVE || tag == STAY }
+
+@derive(Eq, Show)
+pub struct Told {
+    pub id: str
+    pub said: t3.ask.Said
+    pub kept: Vec<Kept> = []
+}
+
+priv fn write_said(mut w: std.json.Writer, id: str, said: t3.ask.Said) {
+    match said {
+        .Missing | .Skipped => {}
+        .One(text) => w.field_str(id, text)
+        .Several(all) => w.field_array(id) { mut w => for one in all { w.str(one) } }
+    }
+}
+
+pub fn answers(id: str, session: str, request: str, told: Vec<Told>) -> str {
+    command("runtime-request.respond", id, session) { mut w =>
+        w.field_str("requestId", request)
+        w.field_object("answers") { mut w => for t in told { write_said(mut w, t.id, t.said) } }
+        if !told.any({ t => !t.kept.is_empty() }) { return }
+        w.field_object("attachmentsByQuestionId") { mut w => for t in told { if !t.kept.is_empty() {
+            w.field_array(t.id) { mut w => for k in t.kept {
+                w.object { mut w =>
+                    w.field_str("type", if is_picture(k.kind) { "image" } else { "file" })
+                    w.field_str("id", k.id)
+                    w.field_str("name", k.name)
+                    w.field_str("mimeType", k.kind)
+                    w.field_u64("sizeBytes", k.bytes)
+                }
+            } }
+        } } }
+    }
+}
+
+pub fn decide(id: str, session: str, request: str, to: t3.ask.Decision, why: str = "") -> str {
+    command("runtime-request.respond", id, session) { mut w =>
+        w.field_str("requestId", request)
+        w.field_str("decision", to.word())
+        if to is .Decline && !why.trim().is_empty() { w.field_str("feedback", why.trim()) }
+    }
+}
+
+pub fn dismiss(id: str, session: str, request: str) -> str { command("thread.user-input.dismiss", id, session) { mut w => w.field_str("requestId", request) } }
+
+priv fn about(session: str, item: str, rest: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        w.field_str("turnItemId", item)
+        rest(mut w)
+    }
+    w.finish()
+}
+
+pub fn refuse(session: str, item: str) -> str { about(session, item) { mut w => w.field_object("answer") { mut w => w.field_str("type", "decline") } } }
+
+pub fn use_link(session: str, item: str, machine: str) -> str {
+    about(session, item) { mut w => w.field_object("answer") { mut w =>
+        w.field_str("type", "use-existing")
+        w.field_str("environmentId", machine)
+    } }
+}
+
+pub fn make_link(session: str, item: str, machine: str, url: str, access: str, code: str) -> str {
+    about(session, item) { mut w => w.field_object("answer") { mut w =>
+        w.field_str("type", "link")
+        if !machine.is_empty() { w.field_str("environmentId", machine) }
+        w.field_array("urls") { mut w => w.str(url) }
+        w.field_str("access", access)
+        w.field_str("pairingCode", code)
+    } }
+}
+
+pub fn report(session: str, item: str, sends: bool, talk: bool) -> str {
+    about(session, item) { mut w =>
+        w.field_str("answer", if sends { "send" } else { "decline" })
+        if sends && talk { w.field_bool("includeConversation", true) }
+    }
+}
+
+pub fn ask_places(session: str) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.object { mut w => w.field_str("threadId", session) }
+    w.finish()
+}
+
+pub fn move_to(session: str, item: str, machine: str, project: str) -> str {
+    about(session, item) { mut w =>
+        w.field_str("environmentId", machine)
+        if !project.is_empty() { w.field_str("projectId", project) }
+    }
+}
+
+pub fn stay(session: str, item: str) -> str { about(session, item) { mut _ => {} } }
+
+@derive(Eq, Show)
+pub struct Place {
+    pub id: str
+    pub label: str
+    pub why: str = ""
+    pub asks: bool = false
+    pub projects: Vec<(str, str)> = []
+}
+
+pub fn read_links(answer: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let read: Option<()> = try t3.read.each(std.json.Cursor.new(answer), "links") { l =>
+        let state = t3.read.text(l, "status")?
+        out.push(Place { id: t3.read.text(l, "environmentId")?, label: t3.read.text(l, "label")?, why: if state == "expired" { "The link has expired" } else if state == "unreachable" { "Cannot be reached now" } else { "" } })
+    }
+    if read is .None { [] } else { out }
+}
+
+pub fn read_places(answer: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let read: Option<()> = try t3.read.each(std.json.Cursor.new(answer), "options") { o =>
+        let p = Place { id: t3.read.text(o, "environmentId")?, label: t3.read.text(o, "label")?, why: t3.read.text(o, "reason")? }
+        if t3.read.yes(o, "projectSelectionRequired")? {
+            p.why = ""
+            p.asks = true
+            t3.read.each(o, "projectChoices") { c => p.projects.push((t3.read.text(c, "id")?, t3.read.text(c, "title")?)) }?
+        }
+        out.push(move p)
+    }
+    if read is .None { [] } else { out }
+}
+
+const FAULTS: [(str, str); 12] = [
+    ("already_answered", "It was already answered"), ("not_found", "It is no longer there"), ("agent_stopped", "The agent that asked has stopped"),
+    ("fields_mismatch", "It asks for other values than these"), ("store_failed", "T3 Code could not store it"), ("record_failed", "T3 Code could not note the answer"),
+    ("load_failed", "T3 Code could not load the request"), ("feedback_off", "Reports are turned off, so nothing was sent"), ("refused", "The other computer refused"),
+    ("project_required", "Choose a project first"), ("failed", "It did not work"), ("reference_unreadable", "The secret could not be read"),
+]
+
+pub fn read_fault(exit: str) -> str {
+    let reason = reason_in(std.json.Cursor.new(exit), 0) ?? ""
+    for f in FAULTS { if f.0 == reason { return f.1.clone() } }
+    "T3 Code did not take it"
+}
+
+priv fn reason_in(c: std.json.Cursor, deep: u64) -> str fails { std.json.Bad } {
+    if deep > 6 { return "" }
+    match c.kind()? {
+        .Object => {
+            if t3.read.text(c, "_tag")?.ends_with("Error") { return t3.read.text(c, "reason")? }
+            let all = c
+            while all.next_field()? is .Some(one) {
+                let found = reason_in(one.value, deep + 1)?
+                if !found.is_empty() { return found }
+            }
+            ""
+        }
+        .Array => {
+            let all = c
+            while all.next_elem()? is .Some(one) {
+                let found = reason_in(one, deep + 1)?
+                if !found.is_empty() { return found }
+            }
+            ""
+        }
+        _ => ""
+    }
+}

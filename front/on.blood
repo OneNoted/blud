@@ -1,0 +1,637 @@
+namespace front
+
+const BLINK: i64 = 530
+const THREAD: str = "t3-thread://"
+const STRETCH: f32 = 0.05
+
+fn State.show_caret(mut s: State) {
+    s.caret_on = true
+    s.blink_at = s.time.now + BLINK
+    s.typed_at = s.time.now
+}
+
+fn State.walk(mut s: State, side: front.room.Side) {
+    let .Some(n) = s.room else { return }
+    if front.room.near(n, s.hall(), s.focus, side) is .Some(to) { s.set_room(.Some(n.clone()), to) } else if side is .Left { s.to_list() }
+}
+
+fn State.carry_pane(mut s: State, side: front.room.Side) {
+    let .Some(n) = s.room else { return }
+    let .Some(l) = front.room.find(n, s.focus) else { return }
+    let all = front.room.leaves(n)
+    if all.len() == 1 && l.tabs.len() == 1 { return }
+    let id = if l.tabs.len() == 1 { l.id } else { s.fresh_leaf() }
+    let to: front.room.Spot = if front.room.near(n, s.hall(), s.focus, side) is .Some(other) { .Join { leaf: other, at: .None } } else if l.tabs.len() > 1 { .Dock { leaf: l.id, side } } else { .Edge(side) }
+    s.remember()
+    let next = front.room.put(.Some(n.clone()), l.tab(), to, id)
+    s.set_room(.Some(next), if to is .Join { leaf, .. } { leaf } else { id })
+}
+
+fn State.stretch(mut s: State, side: front.room.Side) {
+    let .Some(n) = s.room else { return }
+    let .Some(me) = s.panes.find_index({ p => p.leaf.id == s.focus }) else { return }
+    let r = s.panes[me].at
+    for c in front.room.cuts(n, s.hall()) {
+        if c.wide != side.wide() { continue }
+        let after = if c.wide { (c.at.x - r.x - r.w).abs() < 2.0 } else { (c.at.y - r.y - r.h).abs() < 2.0 }
+        let before = if c.wide { (r.x - c.at.x - c.at.w).abs() < 2.0 } else { (r.y - c.at.y - c.at.h).abs() < 2.0 }
+        if !after && !before { continue }
+        let focus = s.focus
+        return s.set_room(.Some(front.room.stretch(n, c, if side.first() { -STRETCH } else { STRETCH })), focus)
+    }
+}
+
+fn State.turn(mut s: State, by: i64) {
+    let .Some(n) = s.room else { return }
+    let .Some(l) = front.room.find(n, s.focus) else { return }
+    let all = l.tabs.len().to_i64()
+    let to = std.i64.rem_floor(l.on.to_i64() + by, all).to_u64()
+    s.show(l.id, l.tabs[to])
+}
+
+pub fn State.step(mut s: State, by: i64) {
+    let ids = [r.id.clone() for r in s.rows if !r.id.is_empty() && !r.kid]
+    let here = s.here()
+    let at = if ids.find_index({ id => id == here }) is .Some(i) { i.to_i64() + by } else { 0 }
+    if at >= 0 && at < ids.len().to_i64() { s.open(ids[at.to_u64()]) }
+}
+
+pub fn State.room_key(mut s: State, key: ui.KeyIn, m: ui.Mods) -> bool needs { front.ink.Letters, front.look.Skin } {
+    if s.bound_key(key, m) { return true }
+    if key is .Escape && s.full && !m.cmd {
+        let focus = s.focus
+        s.fill(focus)
+        return true
+    }
+    if !m.cmd { return false }
+    match key {
+        .Char { ch } => {
+            if ch < '1' || ch > '9' { return false }
+            let i = (ch - '1').to_u64()
+            if i >= s.panes.len() || s.room is .None { return false }
+            let to = s.panes[i].leaf.id
+            let room = s.room.clone()
+            s.set_room(room, to)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn State.key(mut s: State, id: str, key: ui.KeyIn, m: ui.Mods) needs { front.ink.Letters, front.look.Skin } {
+    if key is .Escape && s.carry is .Some(_) { return s.put_back() }
+    if key is .Escape && s.drop_lift() { return }
+    if s.box_key(id, key, m) || s.ask_key(id, key, m) || s.wait_key(id, key, m) || s.recall_key(id, key, m) || s.guess_key(id, key, m) || s.room_key(key, m) { return }
+    let .Some(i) = s.chat(id) else { return }
+    let word = m.cmd
+    match key {
+        .Enter => if m.shift { s.chats[i].pen.put("\n") } else if m.cmd || !s.ask_send(id) { s.send(id, m.cmd != s.habits.waits, true) }
+        .Space => s.chats[i].pen.put(" ")
+        .Backspace => s.chats[i].pen.rub(if word { .WordLeft } else { .Left })
+        .Delete => s.chats[i].pen.rub(if word { .WordRight } else { .Right })
+        .Left => s.chats[i].pen.go(if word { .WordLeft } else { .Left }, m.shift)
+        .Right => s.chats[i].pen.go(if word { .WordRight } else { .Right }, m.shift)
+        .Up => s.chats[i].pen.go(.Up, m.shift)
+        .Down => s.chats[i].pen.go(.Down, m.shift)
+        .Home => s.chats[i].pen.go(if word { .Top } else { .Home }, m.shift)
+        .End => s.chats[i].pen.go(if word { .Bottom } else { .End }, m.shift)
+        .Escape => {
+            if s.hunts(id) { return s.does_hunt(.Ends) }
+            let rests = s.chats[i].pick is .None && s.chats[i].pen.from == s.chats[i].pen.at
+            s.unpick()
+            s.chats[i].unpick()
+            if rests && s.mate_back(id) { return }
+            s.chats[i].pen.from = s.chats[i].pen.at
+        }
+        .Char { ch } if m.cmd => match ch {
+            'a' => s.chats[i].pen.all()
+            'z' => if s.chats[i].pen.is_empty() && !m.shift && s.can_undo() { s.undo_settle() } else if s.chats[i].pen.is_empty() && (m.shift || s.chats[i].pen.past.is_empty()) && (!m.shift || s.chats[i].pen.ahead.is_empty()) { s.travel(!m.shift) } else { let _ = s.chats[i].pen.undo(m.shift) }
+            'y' => { let _ = s.chats[i].pen.undo(true) }
+            'c' => s.copy_out(i)
+            'x' => {
+                s.copy_out(i)
+                if s.chats[i].pen.at != s.chats[i].pen.from { s.chats[i].pen.put("") }
+            }
+            'v' => s.errands.push(.Paste(id.clone()))
+            '.' => s.halt(id)
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+priv fn State.copy_out(mut s: State, i: u64) {
+    let own = s.chats[i].pen.selected()
+    let text = if own.is_empty() { s.chats[i].picked() } else { own }
+    if !text.is_empty() { s.errands.push(.Copy(text)) }
+}
+
+fn State.write(mut s: State, id: str, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
+    let .Some(i) = s.chat(id) else { return }
+    s.show_caret()
+    let line = std.num.max((ev.y - PEN_Y + s.chats[i].pen_up) / front.pen.SIZE.pitch, 0.0).to_u64()
+    match ev.kind {
+        .Key { key, repeat } => if !(repeat && key is .Enter && s.chats[i].asked() is .Some(_)) { s.key(id, key, ev.mods) }
+        .Text { text } => if ev.mods.opt && !ev.mods.cmd && text.len() == 1 { s.key(id, .Char { ch: text.byte(0).to_u32() }, ev.mods) } else if !text.is_empty() && !s.ask_text(id, text) {
+            s.lights(i, "")
+            s.chats[i].pen.put(text)
+        }
+        .Wheel { dy, .. } => s.chats[i].pen_up = std.f32.round(std.num.max(std.num.min(s.chats[i].pen_up - dy, s.chats[i].pen.whole_height() - s.chats[i].pen.height()), 0.0))
+        .Up { .. } | .Cancel => s.desk.drags = false
+        .Move => { if s.desk.drags {
+            let last = std.num.max(s.chats[i].pen.lines.count, 1) - 1
+            s.chats[i].pen.at = s.chats[i].pen.hit(ev.x - PEN_X, std.num.min(line, last))
+        } }
+        .Down { button, clicks } => if button is .Left {
+            s.focus_chat(id)
+            let zone = s.focus
+            s.vim.zones.insert(zone, .Box)
+            s.ask_blurs(id)
+            s.chats[i].unpick()
+            s.desk.drags = clicks == 1
+            let last = std.num.max(s.chats[i].pen.lines.count, 1) - 1
+            let at = s.chats[i].pen.hit(ev.x - PEN_X, std.num.min(line, last))
+            s.chats[i].pen.at = at
+            if !ev.mods.shift { s.chats[i].pen.from = at }
+            if clicks == 2 {
+                s.chats[i].pen.go(.WordLeft, false)
+                s.chats[i].pen.go(.WordRight, true)
+            }
+            if clicks > 2 { s.chats[i].pen.all() }
+        }
+        _ => {}
+    }
+}
+
+fn State.focus_chat(mut s: State, id: str) {
+    s.hunt_rests()
+    let .Some(n) = s.room else { return }
+    if front.room.holding(n, s.tab_of(id)) is .Some(l) && l.id != s.focus { s.set_room(.Some(n.clone()), l.id) }
+}
+
+priv fn State.follow_link(mut s: State, url: str) needs { front.ink.Letters, front.look.Skin } {
+    if front.links.read(url) is .Nowhere { return s.errands.push(.Browse(url.clone())) }
+    let why = s.visits(url)
+    if why.is_empty() { return }
+    if url.starts_with("https://") { s.errands.push(.Browse(url.clone())) } else { s.told_no(front.word.capital(why)) }
+}
+
+fn State.press_link(mut s: State, c: u64, row: u64, spot: u64, url: str) needs { front.ink.Letters, front.look.Skin } {
+    if !url.starts_with(front.flow.COPY) {
+        let id = s.chats[c].id.clone()
+        if !s.on_inner(id, .None, url) && !s.follow_thing(id, url) { s.follow_link(url) }
+        return
+    }
+    let text = s.chats[c].copies(url)
+    if text.is_empty() { return }
+    s.errands.push(.Copy(text))
+    s.chats[c].copied = .Some((row, spot, s.time.ns))
+}
+
+priv fn State.point(mut s: State, id: str, row: u64, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
+    let .Some(c) = s.chat(id) else { return }
+    let .Some(i) = s.chats[c].flow.find(row) else { return }
+    if !s.chats[c].flow.rows[i].line.is_empty() { return s.line_points(c, i, ev) }
+    let r = s.chats[c].flow.rows[i]
+    let within = r.window is .Some(_)
+    let top = r.y
+    let x = if within { ev.x } else { ev.x - MARGIN }
+    let y = if within { ev.y } else { ev.y - (ev.rect.h - r.seen) }
+    let link = r.sheet.link_at(x, y)
+    if ev.kind is .Down { button: .Right, .. } {
+        let here = if within { s.chats[c].spot_within(i, x, y) } else { s.chats[c].spot(top + y, x) }
+        let at: Option<u64> = if here is .Some(h) && h.row == row { .Some(h.at) } else { .None }
+        if s.topic_at(c, row, link, at) is .Some(t) { s.open_about(t, ui.Rect { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, w: 1.0, h: 1.0 }) }
+        return
+    }
+    if !within || link is .Some(_) || s.carry is .Some(_) { if s.drags(ev.rect.x + ev.x, ev.rect.y + ev.y, ev.kind) {
+        s.chats[c].unpick()
+        s.pressing = false
+        return
+    } }
+    let at = if within { s.chats[c].spot_within(i, x, y) } else { s.chats[c].spot(top + y, x) }
+    match ev.kind {
+        .Down { clicks, .. } => {
+            s.focus_chat(id)
+            s.pressing = true
+            if link is .Some(l) && s.grip_of(id, s.chats[c].flow.rows[i].sheet.links[l]) is .Some(grip) && s.chats[c].flow.rows[i].sheet.spots.find({ t => t.link == l && x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h }) is .Some(spot) {
+                s.press = .Some(Press { grip, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, from: ui.Rect { x: ev.rect.x + ev.x - x + spot.x, y: ev.rect.y + ev.y - y + spot.y, w: spot.w, h: spot.h } })
+            }
+            let .Some(from) = at else { return }
+            s.chats[c].pick = .Some(front.chat.Pick { from, to: from })
+            if clicks == 2 { s.chats[c].whole_word(from) }
+            if clicks > 2 {
+                let end = s.chats[c].flow.rows[i].sheet.text.len()
+                s.chats[c].pick = .Some(front.chat.Pick { from: front.chat.Spot { row, at: 0 }, to: front.chat.Spot { row, at: end } })
+            }
+            s.chats[c].mark()
+        }
+        .Move => {
+            s.chats[c].over = if link is .Some(l) { .Some((row, l)) } else { .None }
+            if !s.pressing {
+                s.cursor = if link is .Some(_) { .Pointer } else { .Text }
+                return
+            }
+            if s.chats[c].pick is .Some(p) && at is .Some(to) {
+                s.chats[c].pick = .Some(front.chat.Pick { from: p.from, to })
+                s.chats[c].mark()
+            }
+        }
+        .Up { .. } => {
+            s.pressing = false
+            s.offer_quote(ev.rect.x + ev.x, ev.rect.y + ev.y)
+            let act = s.chats[c].flow.rows[i].act.clone()
+            let still = s.chats[c].pick is .None || s.chats[c].pick is .Some(p) && p.from == p.to
+            if !still { return }
+            s.chats[c].pick = .None
+            if link is .None && act is .Nothing && at is .Some(to) { s.eye_click(.Talk(c), to.row, to.at) }
+            if link is .Some(l) { s.press_link(c, row, l, s.chats[c].flow.rows[i].sheet.links[l].clone()) } else if !within && !(act is .Nothing) { s.act(id, act) }
+        }
+        .Leave | .Cancel => {
+            s.chats[c].over = .None
+            s.pressing = s.pressing && ev.kind is .Leave
+            if !s.pressing { s.cursor = .Default }
+        }
+        _ => {}
+    }
+}
+
+pub fn State.fill(mut s: State, leaf: u64) {
+    s.full = !s.full
+    let room = s.room.clone()
+    s.set_room(room, leaf)
+}
+
+priv fn State.grab(mut s: State, what: Grip, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
+    let (x, y) = (ev.rect.x + ev.x, ev.rect.y + ev.y)
+    match ev.kind {
+        .Down { button, clicks } => {
+            if button is .Middle && what is .Tab { tab, .. } { return s.shut(tab) }
+            if button is .Right && what is .Thing { chat, thing, line, .. } { return s.open_about(.Thing { chat: chat.clone(), thing: thing.clone(), line }, ui.Rect { x, y, w: 1.0, h: 1.0 }) }
+            if button is .Right {
+                let id = if what is .Row(own) { own.clone() } else if what is .Tab { tab: .Talk(own), .. } { own.clone() } else if what is .Session { id: own, .. } { own.clone() } else { "" }
+                if id.is_empty() { return }
+                s.hush(id)
+                return s.row_menu(id, ui.Rect { x, y, w: 1.0, h: 1.0 })
+            }
+            if clicks == 2 && what is .Twig { leaf, .. } {
+                let _ = s.files.skims.remove(leaf)
+                s.room_due = true
+            }
+            if what is .Row(id) { s.hush(id) }
+            if button is .Left && what is .Row(id) { s.wake(id) }
+            if button is .Left { s.press = .Some(Press { grip: what.clone(), x, y, from: ev.rect }) }
+            if clicks == 2 && what is .Pane(leaf) && (s.full || s.panes.len() > 1) {
+                s.press = .None
+                s.fill(leaf)
+            }
+        }
+        .Up { .. } => {
+            let pressed = s.press is .Some(_)
+            if s.drags(x, y, ev.kind) || !pressed { return }
+            s.keys = .Room
+            match what {
+                .Row(id) => s.press_row(id, ev.mods)
+                .Tab { leaf, tab } => s.show(leaf, tab)
+                .Pane(leaf) => {
+                    let room = s.room.clone()
+                    s.set_room(room, leaf)
+                }
+                .Kept(.Talk(id)) | .Session { id, .. } => s.open(id)
+                .Kept(.View { session, thing }) => s.open_thing(session, thing)
+                .Thing { chat, thing, line, from } => s.open_thing(chat, thing, line, from)
+                .Kept(.Page(p)) => s.open_page(p)
+                .Kept(.Of { session, page }) => s.open_own(session, page)
+                .Kept(.Term { session, id }) => s.open_term(session, id)
+                .Kept(.Mirror { session, id }) => s.open_web(session, id)
+                .Kept(_) => {}
+                .Twig { leaf, session, path, .. } => { if s.nav(leaf) is .Some(k) && s.sights.find_index({ x => x.leaf == leaf && x.session == session && s.panes.any({ p => p.leaf.id == leaf && s.sight(p.leaf.tab()) is .Some(i) && s.sights[i].key == x.key }) }) is .Some(i) {
+                    s.focus_leaf(leaf)
+                    s.files.navs[k].keys = .Tree
+                    s.press_twig(k, i, path, false)
+                } }
+            }
+        }
+        .Leave => { if what is .Row(_) { s.off_rows() } }
+        .Key { key: .Escape, .. } => {
+            s.press = .None
+            s.keys = .Room
+            s.put_back()
+        }
+        .Move | .Cancel => {
+            if !s.drags(x, y, ev.kind) && s.press is .None && ev.kind is .Move && what is .Row(id) { s.over_row(id, ev.rect.y) }
+            if ev.kind is .Cancel { s.keys = .Room }
+        }
+        _ => {}
+    }
+}
+
+priv fn State.edge(mut s: State, ev: ui.InputEvent) {
+    match ev.kind {
+        .Down { clicks, .. } => {
+            s.edging = .Some(ev.rect.x + ev.x - s.wide)
+            if clicks == 2 { s.widen(SIDE) }
+        }
+        .Move => {
+            s.cursor = .ResizeEW
+            if s.edging is .Some(off) { s.widen(ev.rect.x + ev.x - off) }
+        }
+        .Up { .. } | .Cancel => {
+            s.edging = .None
+            s.cursor = .Default
+            s.keys = .Room
+        }
+        .Leave => { if s.edging is .None { s.cursor = .Default } }
+        _ => {}
+    }
+}
+
+fn State.search(mut s: State, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
+    s.show_caret()
+    let had = s.find.text()
+    match ev.kind {
+        .Focus | .Blur => {}
+        .Text { text } => if ev.mods.opt && !ev.mods.cmd && text.len() == 1 { let _ = s.room_key(.Char { ch: text.byte(0).to_u32() }, ev.mods) } else { s.find.put(text) }
+        .Down { .. } => {
+            s.keys = .Find
+            let at = s.find.hit(ev.x - 32.0, 0)
+            s.find.at = at
+            s.find.from = at
+        }
+        .Key { key, .. } => {
+            if s.room_key(key, ev.mods) { return }
+            let word = ev.mods.cmd
+            match key {
+                .Escape => {
+                    s.find.set("")
+                    s.keys = .Room
+                }
+                .Tab => { if s.find_hint is .Some(h) {
+                    let next = front.query.take(s.find.text(), h.0)
+                    s.find.set(next)
+                } }
+                .Enter => { if s.rows.find({ r => !r.id.is_empty() }) is .Some(r) {
+                    let id = r.id.clone()
+                    s.find.set("")
+                    s.keys = .Room
+                    s.enter(id)
+                } }
+                .Space => s.find.put(" ")
+                .Backspace => s.find.rub(if word { .WordLeft } else { .Left })
+                .Delete => s.find.rub(if word { .WordRight } else { .Right })
+                .Left => s.find.go(if word { .WordLeft } else { .Left }, ev.mods.shift)
+                .Right => s.find.go(if word { .WordRight } else { .Right }, ev.mods.shift)
+                .Home => s.find.go(.Home, ev.mods.shift)
+                .End => s.find.go(.End, ev.mods.shift)
+                .Char { ch } if word => if ch == 'a' { s.find.all() }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if s.find.text() != had { s.list_due = true }
+    s.hints_find()
+}
+
+priv fn State.cut(mut s: State, cut: front.room.Cut, ev: ui.InputEvent) {
+    let at = if cut.wide { ev.rect.x + ev.x } else { ev.rect.y + ev.y }
+    match ev.kind {
+        .Down { clicks, .. } => { if s.room is .Some(n) {
+            if clicks == 2 { return s.even(cut) }
+            s.remember()
+            s.cutting = .Some((cut, at, n.clone()))
+        } }
+        .Move => {
+            let .Some(c) = s.cutting else {
+                s.cursor = if cut.wide { .ResizeEW } else { .ResizeNS }
+                return
+            }
+            let focus = s.focus
+            let (room, caught) = front.room.slide(c.2, c.0, (at - c.1) / c.0.room)
+            s.caught = caught
+            s.set_room(.Some(room), focus)
+            s.rigid = true
+        }
+        .Up { .. } | .Cancel => {
+            s.cutting = .None
+            s.caught = false
+            s.cursor = .Default
+            s.keys = .Room
+        }
+        .Leave => { if s.cutting is .None { s.cursor = .Default } }
+        _ => {}
+    }
+}
+
+priv fn keys_in(msg: Msg) -> Option<ui.InputEvent> {
+    let ev: ui.InputEvent = match msg {
+        .Write { event, .. } | .Find(event) | .Keys(event) | .Menu(.Key(event)) | .Side(.Key(event)) | .Hub { does: .Key(event), .. } | .Hunt(.Keys(event)) | .See { act: .Paged(.Keys(event)), .. } | .See { act: .Look(event), .. } | .See { act: .Page(event), .. } | .See { act: .Live(event), .. } | .Gaze(.Hand(event)) => event.clone()
+        _ => return .None
+    }
+    if ev.kind is .Key { .. } | .Text { .. } { .Some(ev) } else { .None }
+}
+
+priv fn carries_key(msg: Msg) -> bool {
+    let ev: ui.InputEvent = match msg {
+        .Sure(event) | .Write { event, .. } | .Talk { event, .. } | .Find(event) | .Keys(event) | .Menu(.Key(event)) | .Side(.Key(event)) | .Gaze(.Hand(event)) | .Hunt(.Keys(event)) => event.clone()
+        .Hub { does: .Key(event), .. } | .Slip { act: .Pen(event), .. } | .App { act: .Touch(event), .. } | .Term { act: .Ear(event) | .Find(event), .. } => event.clone()
+        .Mirror { act: .Ear(event) | .Place(event) | .Reply(event) | .Name(event) | .Secret(event), .. } => event.clone()
+        .See { act: .Look(event) | .Page(event) | .Live(event) | .Folio(.Hear(event) | .Keys(event)) | .Paged(.Keys(event) | .Sheet(event) | .Sift(event) | .Aside(event) | .Spread(.Cells(event) | .Names(event))), .. } => event.clone()
+        _ => return false
+    }
+    ev.kind is .Key { .. } | .Text { .. }
+}
+
+fn State.hand_of(mut s: State, msg: Msg) -> str {
+    let .Some(t) = std.mem.take(mut s.helm.turn) else { return "" }
+    let key = carries_key(msg)
+    let own = !(msg is .Woke | .Tick) && (if key { t.keys > 0 } else { t.hands })
+    if key { t.keys = t.keys.saturating_sub(1) }
+    let who = if own { t.who.clone() } else { "" }
+    s.helm.turn = .Some(move t)
+    who
+}
+
+pub fn on(mut s: State, move msg: Msg) needs { front.ink.Letters, front.look.Skin } {
+    let hand = s.hand_of(msg)
+    let from = s.acts_as(hand)
+    provide { front.ink.Letters.Coded(s.code_pt()) } { heard_one(mut s, move msg) }
+    s.acted(from)
+}
+
+priv fn heard_one(mut s: State, move msg: Msg) needs { front.ink.Letters, front.look.Skin } {
+    if s.helm.who.is_empty() { s.person_acts(msg) }
+    s.handle_input(move msg)
+    if !s.asks.drafts.is_empty() {
+        for i in 0..s.chats.len() { if !s.chats[i].answers.is_empty() { s.save_answer(i) } }
+    }
+}
+
+priv fn State.handle_input(mut s: State, move msg: Msg) needs { front.ink.Letters, front.look.Skin } {
+    if keys_in(msg) is .Some(ev) {
+        s.asks.due = true
+        return s.typed(ev)
+    }
+    if s.menu is .Some(_) && leaves_menu(msg) { s.shut_menu() }
+    if msg is .Box { .. } | .Ask { .. } | .Send(_) | .Write { .. } | .Menu(_) { s.asks.due = true }
+    match move msg {
+        .Woke | .Tick | .Pocket(_) => {}
+        .Menu(said) => s.on_menu(said)
+        .Opens { use, from } => if use is .Timed(id) { s.opens_later(id, from) } else { s.opened_box(use, from) }
+        .Sure(event) => s.sure_key(event)
+        .Ask { item, press, .. } if item == front.sure.ITEM => s.on_sure(press)
+        .Ask { item, press, .. } if item == front.hello.ITEM => s.on_hello(press)
+        .Ask { chat, item, press } => {
+            if !(press is .Over(_)) { s.focus_chat(chat) }
+            s.on_ask(chat, item, press)
+            s.keys = .Room
+        }
+        .Box { chat, act } => s.on_box(chat, act)
+        .Grab { what, event } => s.grab(what, event)
+        .Do { chat, act } => {
+            s.focus_chat(chat)
+            s.act(chat, act)
+            s.keys = .Room
+        }
+        .Talk { chat, row, event } => {
+            s.point(chat, row, event)
+            if event.kind is .Up { .. } { s.keys = .Room }
+        }
+        .Write { chat, event } => {
+            if event.kind is .Key { .. } | .Text { .. } { s.hush(if s.over is .Some(o) { o.id.clone() } else if s.peek is .Some(p) { p.card.id.clone() } else { s.hushed.clone() }) }
+            if event.kind is .Down { .. } { s.keys = .Room }
+            s.write(chat, event)
+            s.look_up(chat)
+        }
+        .Send(id) => {
+            s.send(id)
+            s.keys = .Room
+        }
+        .Down(id) => { if s.chat(id) is .Some(i) { s.chats[i].follow = true } }
+        .Plus(leaf) => s.plus(leaf)
+        .Shut { tab, .. } => s.shut(tab)
+        .Full(leaf) => s.fill(leaf)
+        .Lost => s.put_back()
+        .Focus(leaf) => {
+            let room = s.room.clone()
+            s.set_room(room, leaf)
+        }
+        .Choose { leaf, tab, session } => s.choose(leaf, tab, session)
+        .Cut { cut, event } => s.cut(cut, event)
+        .Folds => s.fold_side()
+        .Side(does) => s.on_side(move does)
+        .Rich(key) => {
+            s.lane.hand = 0
+            let was = if s.rich.get_cloned(key) is .Some(set) { set } else { s.rows.find({ r => r.key == "part-$key" }) is .Some(r) && r.rich }
+            s.rich.insert(key.clone(), !was)
+            s.list_due = true
+        }
+        .Away(id) => s.put_away(id)
+        .Back => s.opens_past(s.find.text())
+        .ByProject => {
+            s.lane.hand = 0
+            s.lane.tip = .None
+            s.by_project = !s.by_project
+            s.list_due = true
+        }
+        .Find(event) => s.search(event)
+        .Keys(event) => { if event.kind is .Key { key, .. } { let _ = s.room_key(key, event.mods) } else if event.kind is .Text { text } && text.len() == 1 && event.mods.opt { let _ = s.room_key(.Char { ch: text.byte(0).to_u32() }, event.mods) } }
+        .Edge(event) => s.edge(event)
+        .Peek(event) => {
+            s.inside = event.kind is .Move
+            if !s.inside { s.away_at = s.time.ns } else { s.over = .None }
+        }
+        .Pin(id) => s.pin(id)
+        .Afar(act) => s.on_far(act)
+        .Fresh(act) => s.on_fresh(act)
+        .Go(id) => {
+            s.hush(id)
+            s.enter(id)
+        }
+        .Web(url) => s.errands.push(.Browse(url))
+        .Gaze(act) => s.gaze(act)
+        .Chart { chat, leaf, act } => {
+            s.on_chart(chat, leaf, act)
+            s.keys = .Room
+        }
+        .Clip { chat, thing } => {
+            s.copy_picture(chat, thing)
+            s.keys = .Room
+        }
+        .Save { chat, act } => {
+            s.on_save(chat, act)
+            s.keys = .Room
+        }
+        .Hop { chat, to } => {
+            s.hop_to(chat, to)
+            s.keys = .Room
+        }
+        .Show { chat, thing, from } => {
+            s.open_thing(chat, thing, 0, from)
+            s.keys = .Room
+        }
+        .See { leaf, act } => {
+            s.see(leaf, act)
+            if !act.rests() { s.keys = .Room }
+        }
+        .Plate { chat, act } => s.on_plate(chat, act)
+        .App { chat, item, act } => s.on_app(chat, item, act)
+        .Hub { leaf, does } => s.on_hub(leaf, move does)
+        .Hunt(act) => s.does_hunt(act)
+        .About { topic, from } => s.open_about(topic, from)
+        .Turn(page) => {
+            s.lane.tip = .None
+            s.turn_page(page)
+        }
+        .Under { chat, does, from } => {
+            s.focus_chat(chat)
+            s.keys = .Room
+            s.does_under(chat, does, from)
+        }
+        .Nods { id, n } => s.on_nod(id, n)
+        .Spent(id) => {
+            s.hush(id)
+            s.recount(id)
+            s.open_page(.Usage)
+            s.hub.last = id
+            s.hub_due()
+        }
+        .Search => s.do_key(.Search)
+        .Picked(act) => s.on_picked(act)
+        .QuoteThis => s.quote_here()
+        .HelpAway => s.shut_help()
+        .Term { leaf, act } => s.on_term(leaf, move act)
+        .Mirror { leaf, act } => s.on_mirror(leaf, move act)
+        .Slip { leaf, act } => s.on_slip(leaf, move act)
+        .Around { act, from } => s.on_around(act, from)
+        .Connect(act) => s.on_connect(act)
+        .Roll { chat, dy, precise } => { if s.chat(chat) is .Some(i) {
+            if dy == 0.0 && s.chats[i].wheel is .Some((who, _)) { s.chats[i].wheel = .Some((who, s.time.ns)) }
+            s.chats[i].roll += dy
+            s.chats[i].precise = precise
+        } }
+        .Bar { chat, row, event } => { if s.chat(chat) is .Some(i) {
+            if row == 0 { s.chats[i].bar.hear(event) } else if s.chats[i].flow.find(row) is .Some(k) && s.chats[i].flow.rows[k].window is .Some(w) {
+                let next = w.clone()
+                next.bar.hear(event)
+                s.chats[i].flow.rows[k].window = .Some(move next)
+            }
+            if event.kind is .Up { .. } { s.keys = .Room }
+        } }
+    }
+}
+
+priv fn leaves_menu(msg: Msg) -> bool {
+    match msg {
+        .Woke | .Tick | .Lost | .Sure(_) | .Menu(_) | .Opens { .. } | .Box { .. } | .Peek(_) | .Roll { .. } | .Ask { press: .Over(_), .. } => false
+        .Grab { event, .. } | .Talk { event, .. } | .Cut { event, .. } | .Edge(event) | .Find(event) | .Write { event, .. } => event.kind is .Down { .. }
+        .See { act, .. } => !act.rests()
+        .Side(does) => does.presses()
+        .Hub { does, .. } => !does.rests()
+        .Slip { act: .Pen(ev), .. } => ev.kind is .Down { .. }
+        .Slip { act: .Menu { .. }, .. } => false
+        .Term { act: .Ear(ev) | .Bar(ev) | .Find(ev), .. } => ev.kind is .Down { .. }
+        .Mirror { act: .Ear(ev) | .Place(ev) | .Reply(ev), .. } => ev.kind is .Down { .. }
+        _ => true
+    }
+}

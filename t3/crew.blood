@@ -1,0 +1,232 @@
+namespace t3.crew
+
+pub const RECORDS: str = "orchestration.getThreadProjection"
+pub const HALT: str = "orchestration.stopWorkflow"
+pub const FORCE: str = "orchestration.forceStopThread"
+const LISTENS: [str; 2] = ["claudeAgent", "githubCopilot"]
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Rests, Waits, Works, Done, Failed, Stopped }
+
+@derive(Copy, Eq, Show)
+pub enum Halt { No, Asked, Unheard, Answered }
+
+@derive(Eq, Show)
+pub struct Member {
+    pub index: u64
+    pub name: str = ""
+    pub child: str = ""
+    pub phase: str = ""
+    pub model: str = ""
+    pub stage: Stage = .Rests
+    pub began: i64 = 0
+    pub ended: i64 = 0
+    pub result: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Flow {
+    pub name: str = ""
+    pub phases: Vec<str> = []
+    pub members: Vec<Member> = []
+}
+
+@derive(Eq, Show)
+pub struct Agent {
+    pub id: str
+    pub run: str = ""
+    pub own: bool = false
+    pub driver: str = ""
+    pub maker: str = ""
+    pub child: str = ""
+    pub far: str = ""
+    pub known: bool = false
+    pub title: str = ""
+    pub prompt: str = ""
+    pub model: str = ""
+    pub stage: Stage = .Rests
+    pub doing: str = ""
+    pub result: str = ""
+    pub cut: bool = false
+    pub began: i64 = 0
+    pub ended: i64 = 0
+    pub at: i64 = 0
+    pub flow: Option<Flow> = .None
+}
+
+@derive(Eq, Show)
+pub enum Stop { None, Agent { run: str, agent: str }, Flow(str), Session(str) }
+
+@derive(Eq, Show)
+pub enum Forced { Stopped, Stopping, Shared(u64) }
+
+pub fn Stage.busy(s: Stage) -> bool { s is .Waits | .Works }
+
+priv fn stage(word: str, parked: bool) -> Stage {
+    match word {
+        "pending" | "running" => .Works
+        "waiting" => .Waits
+        "completed" => .Done
+        "failed" => .Failed
+        "cancelled" | "interrupted" => .Stopped
+        _ => if parked { .Waits } else { .Rests }
+    }
+}
+
+priv fn moment(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return 0 }
+    if v.kind()? is .Number { v.as_i64() ?? 0 } else { 0 }
+}
+
+priv fn member(c: std.json.Cursor) -> Member fails { std.json.Bad } {
+    let stopped = t3.read.yes(c, "stopped")?
+    Member {
+        index: t3.read.count(c, "index")?
+        name: t3.read.text(c, "label")?
+        child: t3.read.text(c, "childThreadId")?
+        phase: t3.read.text(c, "phaseTitle")?
+        model: t3.read.text(c, "model")?
+        stage: match t3.read.text(c, "state")? {
+            "running" => .Works
+            "completed" => .Done
+            "failed" => if stopped { .Stopped } else { .Failed }
+            _ => .Rests
+        }
+        began: moment(c, "startedAt")?
+        ended: moment(c, "completedAt")?
+        result: t3.read.text(c, "result")?
+    }
+}
+
+pub fn agent(c: std.json.Cursor) -> Agent fails { std.json.Bad } {
+    let a = Agent {
+        id: c.field("id")?.as_str()?
+        run: t3.read.text(c, "runId")?
+        own: t3.read.text(c, "origin")? == "app_owned"
+        driver: t3.read.text(c, "driver")?
+        maker: t3.read.text(c, "providerInstanceId")?
+        child: t3.read.text(c, "childThreadId")?
+        title: t3.read.text(c, "title")?
+        prompt: t3.read.text(c, "prompt")?
+        model: t3.read.text(c, "executedModel")?
+        stage: stage(t3.read.text(c, "status")?, t3.read.yes(c, "parked")?)
+        doing: t3.read.text(c, "progress")?
+        result: t3.read.text(c, "result")?
+        cut: t3.read.yes(c, "promptOmitted")? || t3.read.yes(c, "resultOmitted")?
+        began: t3.read.when(c, "startedAt")?
+        ended: t3.read.when(c, "completedAt")?
+        at: t3.read.when(c, "updatedAt")?
+    }
+    if a.model.is_empty() { a.model = t3.read.text(c, "model")? }
+    if c.opt_field("nativeTaskRef")? is .Some(n) && n.kind()? is .Object { a.known = t3.read.text(n, "strength")? == "strong" && !t3.read.text(n, "nativeId")?.is_empty() }
+    if c.opt_field("remoteChild")? is .Some(r) && r.kind()? is .Object { a.far = t3.read.text(r, "label")? }
+    if c.opt_field("workflow")? is .Some(w) && w.kind()? is .Object {
+        let f = Flow { name: t3.read.text(w, "name")? }
+        t3.read.each(w, "phases") { p => f.phases.push(t3.read.text(p, "title")?) }?
+        t3.read.each(w, "agents") { m => f.members.push(member(m)?) }?
+        a.flow = .Some(f)
+    }
+    a
+}
+
+pub fn agents(p: std.json.Cursor) -> Vec<Agent> fails { std.json.Bad } {
+    let all: Vec<Agent> = []
+    t3.read.each(p, "subagents") { a => all.push(agent(a)?) }?
+    all
+}
+
+pub fn answer(json: str) -> Option<Vec<Agent>> {
+    try {
+        let c = std.json.Cursor.new(json)
+        let _ = c.field("thread")?
+        .Some(agents(c)?)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn family(json: str) -> Option<Vec<t3.list.Session>> {
+    try {
+        let c = std.json.Cursor.new(json)
+        let _ = c.field("threads")?
+        let all: Vec<t3.list.Session> = []
+        t3.read.each(c, "threads") { t => all.push(t3.list.read(t)?) }?
+        .Some(all)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn keep(mut all: Vec<Agent>, move one: Agent) {
+    let .Some(i) = all.find_index({ a => a.id == one.id }) else { return all.push(move one) }
+    if one.at < all[i].at { return }
+    if one.cut {
+        if one.prompt.is_empty() { one.prompt = all[i].prompt.clone() }
+        if one.result.is_empty() && one.stage == all[i].stage { one.result = all[i].result.clone() }
+    }
+    all[i] = move one
+}
+
+pub fn Agent.stop(a: Agent) -> Stop {
+    if !a.stage.busy() { return .None }
+    if a.flow is .Some(_) { return if !a.own && a.driver == "claudeAgent" && a.known && a.stage is .Works { .Flow(a.id.clone()) } else { .None } }
+    if a.own { return if a.run.is_empty() { if a.child.is_empty() { .None } else { .Session(a.child.clone()) } } else { .Agent { run: a.run.clone(), agent: a.id.clone() } } }
+    let hears = false
+    for d in LISTENS { if d == a.driver { hears = true } }
+    if hears && a.known && !a.run.is_empty() { .Agent { run: a.run.clone(), agent: a.id.clone() } } else { .None }
+}
+
+pub fn ask(session: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        w.field_array("fields") { mut w => w.str("subagents") }
+    }
+    w.finish()
+}
+
+pub fn stop_agent(id: str, session: str, run: str, agent: str) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("type", "subagent.stop")
+        w.field_str("commandId", id)
+        w.field_str("threadId", session)
+        w.field_str("runId", run)
+        w.field_str("subagentId", agent)
+    }
+    w.finish()
+}
+
+pub fn stop_flow(session: str, agent: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        w.field_str("subagentId", agent)
+    }
+    w.finish()
+}
+
+pub fn force(session: str, run: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        if !run.is_empty() { w.field_str("runId", run) }
+    }
+    w.finish()
+}
+
+pub fn forced(answer: str) -> Forced {
+    try {
+        let c = std.json.Cursor.new(answer)
+        let shared: u64 = 0
+        t3.read.each(c, "sharedWithThreadIds") { _ => shared += 1 }?
+        match t3.read.text(c, "outcome")? {
+            "releasing" => .Stopping
+            "shared" => .Shared(shared)
+            _ => .Stopped
+        }
+    } catch { std.json.Bad { .. } => .Stopping }
+}
+
+pub fn why(exit: str) -> str {
+    for (word, said) in [("not-running", "It does not run any more"), ("unsupported", "This provider cannot stop a workflow"), ("unavailable", "T3 Code cannot reach it any more"), ("stop-failed", "The provider did not stop it"), ("superseded", "It has begun something new, so nothing was stopped")] { if exit.contains("\"$word\"") { return said.clone() } }
+    ""
+}
+
+pub fn changes(tag: str) -> bool { tag == HALT || tag == FORCE }

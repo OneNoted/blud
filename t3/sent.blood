@@ -1,0 +1,111 @@
+namespace t3.sent
+
+@derive(Eq, Show)
+pub struct Sent {
+    pub message: str
+    pub session: str
+    pub text: str
+    pub kept: Vec<t3.say.Kept> = []
+    pub first: Option<t3.say.Start> = .None
+    pub into: str = ""
+}
+
+priv fn lift(mut text: str, id: str) -> str {
+    let end = "/$id)"
+    let .Ok(at) = try text.find(end) else { return "" }
+    let .Ok(from) = try text[..at].rfind("[") else { return "" }
+    let to = at + end.len()
+    let link = text[from..to].clone()
+    let head = text[..if from > 0 && text.byte(from - 1) == '!' { from - 1 } else { from }].clone()
+    let tail = text[to..].clone()
+    if head.is_empty() && (tail.starts_with(" ") || tail.starts_with("\n")) { tail = tail[1..].clone() }
+    if head.ends_with(" ") || head.ends_with("\n") { head = head[..head.len() - 1].clone() }
+    text = "$head$tail"
+    link
+}
+
+priv fn attached(c: std.json.Cursor, mut text: str) -> Vec<t3.say.Kept> fails { std.json.Bad } {
+    let out: Vec<t3.say.Kept> = []
+    let .Some(held) = c.opt_field("context")? else { return out }
+    if !(held.kind()? is .Object) { return out }
+    t3.read.each(held, "records") { one =>
+        let id = t3.read.text(one, "contextId")?
+        let sort = t3.read.text(one, "kind")?
+        let link = lift(mut text, id)
+        if sort is "image" | "file" {
+            let key = if id.starts_with("${sort}_") { id[sort.len() + 1..].clone() } else { id }
+            out.push(t3.say.Kept { id: t3.read.text(one, "attachmentId")?, key, name: t3.read.text(one, "name")?, kind: t3.read.text(one, "mimeType")?, bytes: t3.read.count(one, "sizeBytes")? })
+            return
+        }
+        let more = t3.say.More { link, record: std.bytes.to_str(one.raw()?) ?? "", told: "" }
+        let last = out.len()
+        if sort is "review-comment" | "response" || last == 0 { out.push(t3.say.Kept { id: "", key: if id.starts_with("review-comment_") { id[15..].clone() } else { id }, name: t3.read.text(one, "label")?, kind: t3.say.QUOTE, bytes: 0, more: .Some(more) }) } else { out[last - 1].more = .Some(more) }
+    }?
+    out
+}
+
+pub fn parts(c: std.json.Cursor) -> (str, Vec<t3.say.Kept>) fails { std.json.Bad } {
+    let text = t3.read.text(c, "text")?
+    let kept = attached(c, mut text)?
+    (text, kept)
+}
+
+priv fn place(c: std.json.Cursor) -> t3.say.Where fails { std.json.Bad } {
+    let .Some(w) = c.opt_field("workspaceStrategy")? else { return .Folder }
+    if t3.read.text(w, "type")? == "worktree" { .Apart { from: t3.read.text(w, "baseRef")?, newest: t3.read.yes(w, "startFromOrigin")? } } else { .Folder }
+}
+
+pub fn read(payload: str) -> Option<Sent> {
+    try {
+        let c = std.json.Cursor.new(payload)
+        let session = t3.read.text(c, "threadId")?
+        let starts = c.opt_field("initialMessage")?
+        let m = starts ?? c
+        let text = t3.read.text(m, "text")?
+        let kept = attached(m, mut text)?
+        let first: Option<t3.say.Start> = if starts is .None { .None } else { .Some(t3.say.Start {
+            session: session.clone()
+            project: t3.read.text(c, "projectId")?
+            title: t3.read.text(c, "title")?
+            pick: t3.pick.of(c, "modelSelection")?
+            access: t3.pick.access(t3.read.text(c, "runtimeMode")?) ?? .Ask
+            plans: t3.read.text(c, "interactionMode")? == "plan"
+            place: place(c)?
+        }) }
+        Sent { message: t3.read.text(m, "messageId")?, session, text, kept, first, into: if kind(c) == EDITS { t3.read.text(c, "runId")? } else { "" } }
+    }
+}
+
+const EDITS: str = "queued-run.edit"
+
+fn kind(c: std.json.Cursor) -> str { t3.read.text(c, "type") ?? "" }
+
+pub fn goes_back(payload: str) -> bool { kind(std.json.Cursor.new(payload)) == "checkpoint.rollback" }
+
+pub fn founded(payload: str) -> Option<str> {
+    let c = std.json.Cursor.new(payload)
+    if kind(c) == "project.create" { .Some(t3.read.text(c, "projectId") ?? "") } else { .None }
+}
+
+pub fn answers(payload: str) -> bool { kind(std.json.Cursor.new(payload)) is "runtime-request.respond" | "thread.user-input.dismiss" }
+
+test "a message and a new session waiting in the outbox come back with their words, files, quotes and place" {
+    let kept: Vec<t3.say.Kept> = [
+        t3.say.quote("q1", t3.say.Cited { path: "src/pier.ts", first: 3, last: 5, from: 4, to: 6, body: "a\nb" })
+        t3.say.Kept { id: "up-1", key: "k1", name: "a [1].png", kind: "image/png", bytes: 7, more: .Some(t3.say.More { link: "[Marks](t3-context://v1/preview-annotation/note_k1)", record: "{\"contextId\":\"note_k1\",\"kind\":\"preview-annotation\"}", told: "" }) }
+        t3.say.Kept { id: "up-2", key: "k2", name: "b.pdf", kind: "application/pdf", bytes: 9 }
+    ]
+    for text in ["", "Look at [a.ts](src/a.ts)\nthen the rest"] {
+        let whole = t3.say.with_kept(text, kept)
+        let one = read(t3.say.message(t3.say.Ids { command: "c1", message: "m1" }, "s1", whole, .Steer, kept)) ?? return
+        assert one.message == "m1" && one.session == "s1" && one.text == text && one.first is .None && one.kept.len() == 3
+        assert t3.say.with_kept(one.text, one.kept) == whole
+        assert t3.say.message(t3.say.Ids { command: "c1", message: "m1" }, "s1", whole, .Steer, one.kept) == t3.say.message(t3.say.Ids { command: "c1", message: "m1" }, "s1", whole, .Steer, kept)
+        for place in [t3.say.Where.Folder, t3.say.Where.Apart { from: "main", newest: true }] {
+            let first = t3.say.Start { session: "s2", project: "p", title: "Look", pick: t3.pick.Pick { maker: "claude", model: "m" }, access: .Edits, plans: true, place: place.clone() }
+            let two = read(t3.say.launch(t3.say.Ids { command: "c2", message: "m2" }, first, whole, kept[..])) ?? return
+            assert two.first == .Some(first) && two.message == "m2" && two.text == text && two.kept == one.kept
+        }
+    }
+    assert read("nonsense") is .None && (read("{}") ?? return).message.is_empty()
+}

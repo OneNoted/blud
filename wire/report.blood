@@ -1,0 +1,60 @@
+namespace wire
+
+const PATIENCE: u64 = 15_000_000_000
+
+pub fn once(to: line.route.Address, method: str, path: str, headers: Vec<(str, str)>, body: [u8], patience: u64 = PATIENCE, most: u64 = 262_144) -> Option<line.http.Reply> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.ProcSys, seal.Native } {
+    let request: Option<Vec<u8>> = try line.http.request(method, to.authority(), path, headers, body)
+    let asks = request?
+    let poller = (try std.sys.Poll.open()).ok()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let until = std.sys.Clock.now() + patience
+    for ip in places(to.host) {
+        if std.sys.Clock.now() >= until { return .None }
+        let .Ok(p) = (move try dial(mut poller, 1, to, [ip])) else { continue }
+        let reply = talk(mut poller, mut p, asks, until, most)
+        hang_up(mut poller, move p)
+        if reply is .Some(_) { return reply }
+    }
+    .None
+}
+
+priv fn talk(mut poller: std.sys.Poller, mut p: Pipe, asks: [u8], until: u64, most: u64) -> Option<line.http.Reply> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, seal.Native } {
+    let out: Option<Option<line.http.Reply>> = try exchange(mut poller, mut p, asks, until, most)
+    out ?? .None
+}
+
+priv fn exchange(mut poller: std.sys.Poller, mut p: Pipe, asks: [u8], until: u64, most: u64) -> Option<line.http.Reply> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, seal.Native } fails { std.sys.IoError } {
+    p.tx.push_bytes(asks)
+    let reader = line.http.Reader.new(most)
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Clock.now() < until {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(200_000_000))?
+        for _ in events {
+            if !(p.stage is .Open) { p.shake()? }
+            if !(p.stage is .Open) { continue }
+            let _ = p.flush()?
+            let got = try p.drink()
+            if got is .Ok(bytes) { if !bytes.is_empty() { reader.take(bytes) } } else { return reader.ended() }
+            let said: Option<Option<line.http.Reply>> = try reader.next()
+            if said is .Some(one) { if one is .Some(reply) { return .Some(reply.clone()) } } else { return .None }
+        }
+        listen(mut poller, p)?
+    }
+    .None
+}
+
+pub fn report(address: str, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.ProcSys, seal.Native } {
+    let to: Option<line.route.Address> = try line.route.Address.read(address)
+    let there = to?
+    if !there.tls && !there.loopback() { return .None }
+    let reply = once(there, "POST", "/", [("Content-Type", "text/plain; charset=utf-8"), ("Connection", "close")], std.bytes.of_str(text)[..])?
+    code_of(reply.status, reply.text())
+}
+
+priv fn code_of(status: u64, body: str) -> Option<str> {
+    let code = body.trim()
+    if status != 201 || code.len() != 7 || code.byte(3) != '-' { return .None }
+    for i in 0..code.len() { if i != 3 && !std.text.is_ascii_alnum(code.byte(i)) { return .None } }
+    .Some(code)
+}

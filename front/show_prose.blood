@@ -1,0 +1,810 @@
+namespace front
+
+const TINT: front.sheet.Size = front.sheet.Size { pt: 12.5, pitch: 20.0 }
+const TALLY: front.sheet.Size = front.sheet.Size { pt: 13.0, pitch: 20.0 }
+
+@derive(Eq, Show)
+pub struct Crumb {
+    pub path: str
+    pub x: f32
+    pub w: f32
+    pub last: bool
+    pub sheet: front.sheet.Sheet
+}
+
+@derive(Eq, Show)
+pub struct Seat {
+    pub line: u64
+    pub sort: front.show.Sort
+    pub y: f32
+    pub h: f32
+    pub way: front.diff.Way
+    pub loads: bool
+    pub sheet: front.sheet.Sheet
+    pub viewed: Option<Glance> = .None
+}
+
+fn State.seat(mut s: State, i: u64, leaf: u64) {
+    if s.sights[i].leaf == leaf { return }
+    let had = s.sights[i].leaf != 0
+    s.sights[i].leaf = leaf
+    if !had { return }
+    let showing = s.fresh_leaf()
+    let at = s.sights[i].paper.at
+    s.sights[i].paper.reopen(showing, at)
+}
+
+fn State.keep_sight(mut s: State, i: u64) {
+    let tab = front.room.Tab.View { session: s.sights[i].session.clone(), thing: s.sights[i].thing.clone() }
+    s.keep_place(tab)
+}
+
+fn State.lay_crumbs(mut s: State, i: u64, room: f32) needs { front.ink.Letters } {
+    let session = s.sights[i].session.clone()
+    let parts: Vec<str> = [s.sights[i].thing.name()]
+    let short = if s.sights[i].thing is .Path(path) { s.short_of(session, path) } else { "" }
+    if !short.is_empty() { parts = [p.clone() for p in short.split("/") if !p.is_empty()] }
+    if s.sights[i].thing is .Pull(url) && t3.pull.of(url) is .Some(r) { parts = ["${r.repository} #${r.number}"] }
+    if s.sights[i].thing is .Pull(url) && s.issue_of(s.sights[i].session, url) is .Some(r) { parts = ["${r.scope} ${if s.board_known(url) is .Some(p) && p.issue is .Some(one) { if one.draft { "" } else { one.mark.clone() } } else { r.key.clone() }}".trim()] }
+    if s.sights[i].thing is .Files { parts = [s.thing_name(session, .Files)] }
+    let widths = [front.ink.Letters.width(p, .Text, 12.5) for p in parts]
+    let last = parts.len() - 1
+    let first = last
+    let sum = widths[last]
+    while first > 0 && sum + widths[first - 1] + 16.0 < room - 24.0 {
+        first -= 1
+        sum += widths[first] + 16.0
+    }
+    let out: Vec<Crumb> = []
+    let x: f32 = 0.0
+    for k in 0..parts.len() {
+        if k < first && !(k + 1 == first) { continue }
+        let text = if k < first { "…" } else if k == last { front.ink.clip(parts[k], .Text, 12.5, std.num.max(room - 20.0, 30.0)) } else { parts[k].clone() }
+        let sheet = front.sheet.Sheet {}
+        let end = sheet.line(text, 5.0, 2.0, TINT, .Text, if k == last { .Strong } else { .Quiet })
+        let w = std.f32.ceil(end + 5.0)
+        if k < last { let _ = sheet.line("/", w + 1.0, 2.0, TINT, .Text, .Faint) }
+        out.push(Crumb { path: std.text.join(parts.slice(0, k + 1), "/"), x, w, last: k == last, sheet })
+        x += w + (if k < last { 7.0 } else { 0.0 })
+    }
+    s.sights[i].crumbs = out
+    let path = front.sheet.Sheet {}
+    for c in s.sights[i].crumbs { path.paste(c.sheet.clone(), c.x + 2.0, 0.0) }
+    path.w = x + 4.0
+    s.sights[i].path = path
+}
+
+fn State.lay_page_view(mut s: State, i: u64, w: f32, h: f32) needs { front.ink.Letters } {
+    let now = s.time.ns
+    let leaf = s.sights[i].leaf
+    let session = s.sights[i].session.clone()
+    let k = s.nav_for(leaf, session)
+    s.remember_past(k, i)
+    let wide = s.lay_nav(k, i, w, h)
+    if s.sights[i].paper.wraps != s.files.wraps {
+        s.sights[i].paper.wraps = s.files.wraps
+        s.sights[i].paper.stale()
+    }
+    s.sights[i].paper.header = if s.fingers { 44.0 } else { front.show.HEAD }
+    s.sights[i].paper.sized(std.num.max(wide, 60.0), std.num.max(h - s.page_bar() - s.foot_low(leaf), 40.0))
+    let thing = s.sights[i].thing.clone()
+    s.fit_twin(i)
+    match thing {
+        .Changes(turn) => s.lay_changes(i, turn)
+        .Patch(url) => s.lay_patch(i, url)
+        .Since(_) | .Commit { .. } => s.lay_against(i, thing)
+        .Pull(url) => s.lay_pull(i, url)
+        .Files => { let _ = s.want_changes(session, 0) }
+        _ => {
+            s.load_paper(i)
+            s.touch_lines(i)
+        }
+    }
+    if s.sights[i].tabled() { s.settle_spread(i) } else { s.sights[i].paper.settle(now) }
+    if s.sights[i].paper.made != s.sights[i].made { s.lay_seats(i) }
+    s.settle_cites(i)
+    s.lay_seek(k, i)
+    s.lay_page_bar(i, w)
+    s.lay_page_note(i)
+}
+
+priv fn State.lay_page_note(mut s: State, i: u64) needs { front.ink.Letters } {
+    let words = ""
+    if s.sights[i].thing is .Files {
+        let session = s.sights[i].session.clone()
+        let n = s.marks_of(session).len()
+        s.sights[i].touch = if n > 0 { .Some(.Edited) } else { .None }
+        s.sights[i].note = noted_as(.Folder, s.thing_name(session, .Files), if n == 0 { front.ink.clip(s.folder(session), .Text, 13.0, 360.0) } else if n == 1 { "1 file changed in this session" } else { "$n files changed in this session" })
+        return
+    }
+    if s.sights[i].paper.load is .Lost(why) {
+        words = why_words(why)
+        if why is .Missing && s.sights[i].touch is .Some(.Removed) { words = "It was deleted in this session" }
+        if why is .Closed && s.sights[i].thing is .Pull(_) | .Patch(_) { words = "T3 Code cannot reach it" }
+        if why is .Unreadable && s.sights[i].thing.local() { words = "T3 Code could not compare the files" }
+        if why is .Unreadable && s.sights[i].thing is .Patch(_) { words = "T3 Code could not load the changes" }
+    } else if s.sights[i].thing.compares() && s.sights[i].heads.is_empty() {
+        let (session, thing) = (s.sights[i].session.clone(), s.sights[i].thing.clone())
+        if s.sights[i].rev > 0 || thing is .Changes(0) && s.last_turn(session) == .Some(0) { words = s.nothing_words(session, thing) }
+    }
+    s.lay_note(i, words)
+}
+
+fn State.lay_page_bar(mut s: State, i: u64, w: f32) needs { front.ink.Letters } {
+    let facts = front.sheet.Sheet {}
+    let x: f32 = 4.0
+    let p = s.sights[i].paper.load is .Ready
+    let prose = s.sights[i].paper.prose()
+    let thing = s.sights[i].thing.clone()
+    let choices: f32 = 0.0
+    let short = front.sheet.Sheet {}
+    if thing.compares() {
+        s.lay_choices(i, w - 40.0 - (if p { 52.0 } else { 0.0 }) - 52.0 - (if thing is .Patch(_) { 52.0 } else { 0.0 }))
+        choices = s.sights[i].wide_choices(thing)
+        let (added, gone): (u64, u64) = (0, 0)
+        for f in s.sights[i].heads {
+            added += f.added
+            gone += f.gone
+        }
+        let n = s.sights[i].heads.len()
+        let all = n
+        if thing is .Patch(url) && s.numbers_of(url) is .Some(one) && !s.sights[i].newer && s.patched(url) is .Some(k) && !s.files.sets[k].next.is_empty() {
+            added = one.added
+            gone = one.gone
+            all = std.num.max(one.files, n)
+        }
+        if p && n > 0 {
+            x = facts.line(if n < all { "$n of $all files" } else if n == 1 { "1 file" } else { "$n files" }, x, 2.0, TINT, .Text, .Quiet) + 9.0
+            short = facts.clone()
+            short.w = x
+            if added > 0 { x = facts.line("+$added", x, 2.0, TINT, .Text, .Done) + 5.0 }
+            if gone > 0 { x = facts.line("−$gone", x, 2.0, TINT, .Text, .Fail) + 9.0 }
+            if thing is .Patch(url) {
+                let seen = s.viewed_words(url, s.sights[i].heads[..])
+                if !seen.is_empty() { x = facts.line(seen, x, 2.0, TINT, .Text, .Quiet) + 9.0 }
+            }
+            if s.sights[i].cut { x = facts.line("the start only, the change is too large", x, 3.0, front.sheet.TINY, .Text, .Faint) + 8.0 }
+        }
+    } else {
+        if thing is .Path(_) && s.sights[i].touch is .Some(t) {
+            let (letter, tone) = front.diff.look(t)
+            x = facts.line(letter, x, 3.0, front.sheet.Size { pt: 11.0, pitch: 18.0 }, .Medium, tone) + 10.0
+        }
+        if p && s.sights[i].paper.cut { x = facts.line("the first ${weight(s.sights[i].paper.code.body.len())} of ${weight(s.sights[i].paper.bytes)}", x, 3.0, front.sheet.TINY, .Text, .Faint) + 8.0 }
+    }
+    facts.w = x
+    let slim = w < ROOMY
+    let left = (if thing is .Pull(_) { 0.0 } else { 26.0 }) + (if thing is .Path(_) && !slim { 52.0 } else { 0.0 })
+    let tools: f32 = 0.0
+    if p && s.sights[i].two_ways() { tools += 100.0 }
+    if thing.compares() { tools += choices + 52.0 }
+    if thing is .Patch(_) { tools += 52.0 }
+    if p { tools += 26.0 }
+    if p && !prose && !s.sights[i].tabled() { tools += 26.0 }
+    if thing is .Path(_) { tools += 78.0 } else if thing is .Pull(_) { tools += 52.0 }
+    s.sights[i].tools = tools
+    let room = w - left - tools - 20.0
+    if facts.w > room * 0.6 && !thing.compares() || facts.w > room { facts = if short.w <= room { move short } else { front.sheet.Sheet {} } }
+    s.sights[i].facts = facts
+    if thing.compares() { s.sights[i].crumbs.clear() } else { s.lay_crumbs(i, std.num.max(room - s.sights[i].facts.w, 40.0)) }
+}
+
+fn turned(s: State, session: str) -> Vec<u64> {
+    let .Some(c) = s.chat(session) else { return [] }
+    let out: Vec<u64> = []
+    for r in s.chats[c].talk.runs { if r.turn > 0 && (r.kept || r.stage is .Going) { out.push(r.turn) } }
+    out.sort()
+    out
+}
+
+fn head_sheet(f: t3.diff.File, shut: bool, w: f32) -> front.sheet.Sheet needs { front.ink.Letters } {
+    let s = front.sheet.Sheet {}
+    s.sign(if shut { .ChevronRight } else { .ChevronDown }, 10.0, 11.0, .Quiet, 14.0)
+    s.sign(front.show.sign_of(f.path), 29.0, 10.0, front.prose.hue(f.path))
+    let right = w - 44.0
+    let sums = (if f.added > 0 { front.ink.Letters.width("+${f.added}", .Text, 13.0) + 8.0 } else { 0.0 }) + (if f.gone > 0 { front.ink.Letters.width("−${f.gone}", .Text, 13.0) + 8.0 } else { 0.0 })
+    let word = match f.touch {
+        .Edited => ""
+        .Moved => "was ${f.was}"
+        _ => std.text.lower(front.diff.told(f.touch))
+    }
+    let room = right - 52.0 - sums
+    let folder = t3.files.folder(f.path)
+    let name = t3.files.name(f.path)
+    let long = front.ink.Letters.width(name, .Medium, 13.0)
+    let x: f32 = 52.0
+    if !folder.is_empty() && long + 24.0 < room {
+        let whole = "$folder/"
+        let wide = front.ink.Letters.width(whole, .Text, 13.0)
+        if wide + long <= room { x = s.line(whole, x, 8.0, TALLY, .Text, .Quiet) } else {
+            let from: u64 = 0
+            while from < folder.len() && front.ink.Letters.width("…/${folder[from..]}/", .Text, 13.0) + long > room { from = (folder.find_from("/", from) ?? folder.len()) + 1 }
+            x = s.line(if from < folder.len() { "…/${folder[from..]}/" } else { "…/" }, x, 8.0, TALLY, .Text, .Quiet)
+        }
+    }
+    x = s.line(front.ink.clip(name, .Medium, 13.0, std.num.max(room - x + 52.0, 40.0)), x, 8.0, TALLY, .Medium, .Strong) + 10.0
+    if f.added > 0 { x = s.line("+${f.added}", x, 8.0, TALLY, .Text, .Done) + 5.0 }
+    if f.gone > 0 { x = s.line("−${f.gone}", x, 8.0, TALLY, .Text, .Fail) + 8.0 }
+    if !word.is_empty() && right - x > 40.0 { let _ = s.line(front.ink.clip(word, .Text, 12.0, right - x), x + 2.0, 9.0, front.sheet.TINY, .Text, .Faint) }
+    s
+}
+
+priv fn say_way(mut s: front.sheet.Sheet, words: str, way: front.diff.Way, loads: str, y: f32) -> front.diff.Way needs { front.ink.Letters } {
+    let x = s.line(words, 44.0, y, front.sheet.TINY, .Text, .Faint)
+    if !(way is .None) { let _ = s.line(if way is .Load { loads } else { "Open the file" }, x + 12.0, y, front.sheet.TINY, .Medium, .Quiet) }
+    way
+}
+
+priv fn State.lay_seats(mut s: State, i: u64) needs { front.ink.Letters } {
+    s.sights[i].made = s.sights[i].paper.made
+    s.sights[i].seats.clear()
+    if s.sights[i].paper.kins.is_empty() { return }
+    let (from, to) = s.sights[i].paper.shown()
+    let w = s.sights[i].paper.w
+    let seats: Vec<Seat> = []
+    for line in from..to {
+        let kin = s.sights[i].paper.kins[line]
+        let h = s.sights[i].paper.tops[line + 1] - s.sights[i].paper.tops[line]
+        if !(kin.sort is .File | .Gap | .Note) || h < 1.0 { continue }
+        let sheet = front.sheet.Sheet {}
+        let way: front.diff.Way = .Load
+        let viewed: Option<Glance> = .None
+        let f = s.sights[i].heads[kin.of.to_u64()]
+        match kin.sort {
+            .File => {
+                viewed = s.viewed_at(s.sights[i], line)
+                sheet = head_sheet(f, s.sights[i].paper.shut.contains(kin.of), s.head_room(w, viewed is .Some(_)))
+            }
+            .Gap => {
+                let words = if front.diff.gap(s.sights[i].paper.kins[..], line) is .Some(g) { front.diff.words(g) } else { "" }
+                sheet.sign(.ChevronsUpDown, 16.0, 7.0, .Faint, 14.0)
+                if s.sights[i].aged.get_view(kin.of) is .Some(a) { way = say_way(mut sheet, a.0, if f.touch is .Removed { .None } else { a.1 }, "Try again", 5.0) } else { let _ = sheet.line(words, 44.0, 5.0, front.sheet.TINY, .Text, .Faint) }
+            }
+            _ => {
+                let told = s.sights[i].aged.get_view(kin.of)
+                let (words, to) = if against(s.sights[i].thing) is .Some(_) && waits_for_it(f) { ("${f.added + f.gone} lines", front.diff.Way.Load) } else { front.diff.note(f, s.sights[i].single) }
+                way = if told is .Some(a) { say_way(mut sheet, a.0, if f.touch is .Removed && a.1 is .Open { .None } else { a.1 }, "Try again", 6.0) } else { say_way(mut sheet, words, to, "Load them", 6.0) }
+            }
+        }
+        let loads = if s.sights[i].loads is .Some((_, of)) { of == kin.of && kin.sort is .Note } else { false }
+        seats.push(Seat { line, sort: kin.sort, y: s.sights[i].paper.tops[line], h, way, loads, sheet, viewed })
+    }
+    s.sights[i].seats = move seats
+    let head = from
+    while head > 0 && !(s.sights[i].paper.kins[head].sort is .File) { head -= 1 }
+    if head < s.sights[i].paper.kins.len() {
+        let of = s.sights[i].paper.kins[head].of
+        s.sights[i].lidded = .Some((head, head_sheet(s.sights[i].heads[of.to_u64()], s.sights[i].paper.shut.contains(of), s.head_room(w, s.viewed_at(s.sights[i], head) is .Some(_)))))
+    }
+}
+
+priv fn State.lay_seek(mut s: State, k: u64, i: u64) needs { front.ink.Letters } {
+    if s.files.navs[k].seek is .None { return }
+    let said = ""
+    let (n, nth) = if s.sights[i].tabled() { (s.sights[i].spread.hits.len(), s.sights[i].spread.hit) } else { (s.sights[i].paper.hits.len(), s.sights[i].paper.hit) }
+    if s.files.navs[k].seek is .Some(x) { said = if x.line { if s.sights[i].tabled() { "${s.sights[i].spread.count()} rows" } else { "${std.num.max(s.sights[i].paper.code.count(), 1)} lines" } } else if x.pen.is_empty() { "" } else { "${if n == 0 { 0 } else { nth + 1 }} of $n" } }
+    let .Some(x) = std.mem.take(mut s.files.navs[k].seek) else { return }
+    x.pen.settle(4000.0)
+    x.caret = x.pen.spot(x.pen.at).0
+    if x.said != said {
+        x.said = said.clone()
+        x.count = front.sheet.Sheet {}
+        let _ = x.count.line(said, 0.0, 8.0, front.sheet.TINY, .Text, .Faint)
+    }
+    s.files.navs[k].seek = .Some(move x)
+}
+
+fn State.seek_again(mut s: State, i: u64) {
+    let words = s.sights[i].finds.clone()
+    if s.nav(s.sights[i].leaf) is .Some(k) && s.files.navs[k].seek is .Some(x) && !x.line { words = x.pen.text() }
+    if s.sights[i].tabled() { return s.spread_seeks(i, words) }
+    if words.is_empty() && s.sights[i].paper.hits.is_empty() { return }
+    let was = s.sights[i].paper.hit
+    s.sights[i].paper.seek(words)
+    if was < s.sights[i].paper.hits.len() { s.sights[i].paper.hit = was }
+    if !s.sights[i].finds.is_empty() && s.sights[i].paper.line > 0 {
+        let line = (s.sights[i].paper.line - 1).to_u32()
+        if s.sights[i].paper.hits.find_index({ h => h.line == line }) is .Some(k) { s.sights[i].paper.hit = k }
+    }
+}
+
+priv fn State.open_seek(mut s: State, k: u64, i: u64, line: bool) {
+    if !(s.sights[i].paper.load is .Ready) { return }
+    if !line { s.open_all(i) }
+    let picked = s.sights[i].paper.picked()
+    s.files.navs[k].keys = .Seek
+    let had = std.mem.take(mut s.files.navs[k].seek)
+    let x = if had is .Some(h) && h.line == line { move had ?? Seek { line } } else { Seek { line } }
+    if !line && !picked.is_empty() && !picked.contains("\n") && picked.len() < 200 { x.pen.set(picked) }
+    x.pen.all()
+    s.files.navs[k].seek = .Some(move x)
+    s.show_caret()
+    s.seek_again(i)
+}
+
+fn State.shut_seek(mut s: State, k: u64, i: u64) {
+    s.sights[i].finds = ""
+    s.files.navs[k].seek = .None
+    s.files.navs[k].keys = .Page
+    s.spread_seeks(i, "")
+    s.sights[i].paper.seek("")
+}
+
+fn State.seek_typed(mut s: State, k: u64, i: u64) needs { front.ink.Letters } {
+    let (words, line) = if s.files.navs[k].seek is .Some(x) { (x.pen.text(), x.line) } else { ("", false) }
+    if !line && s.sights[i].tabled() { return s.spread_seeks(i, words) }
+    if !line {
+        s.sights[i].paper.seek(words)
+        s.sights[i].paper.reveal_hit()
+        return
+    }
+    let number = std.num.parse_u64(words.trim()) ?? return
+    s.go_line(i, number)
+}
+
+pub fn State.go_line(mut s: State, i: u64, number: u64) {
+    if s.sights[i].tabled() { return s.spread_goes(i, number) }
+    let of: u32 = if s.sights[i].paper.kins.is_empty() { 0 } else { s.sights[i].paper.kins[s.sights[i].paper.place().line].of }
+    let count = s.sights[i].paper.code.count()
+    let want = if s.sights[i].paper.kins.is_empty() { std.num.clamp(number, 1, std.num.max(count, 1)) } else { number }
+    if s.sights[i].paper.prose() { return }
+    let .Some(line) = s.sights[i].paper.line_of(of, want) else { return }
+    s.sights[i].paper.line = if s.sights[i].paper.kins.is_empty() { line + 1 } else { 0 }
+    s.sights[i].paper.due = true
+    s.sights[i].paper.bring(s.sights[i].paper.top(line), front.show.PITCH)
+}
+
+fn State.wraps(mut s: State) {
+    s.files.wraps = !s.files.wraps
+    for x in mut s.sights { x.paper.aside = 0.0 }
+}
+
+pub fn State.read_file(mut s: State, i: u64, line: u64) {
+    if line >= s.sights[i].paper.kins.len() { return }
+    let kin = s.sights[i].paper.kins[line]
+    let f = s.sights[i].heads[kin.of.to_u64()].clone()
+    if f.touch is .Removed { return }
+    let session = s.sights[i].session.clone()
+    let at = if kin.sort is .File | .Note { 0 } else { std.num.max(kin.new.to_u64(), 1) }
+    let whole = t3.show.Thing.Path(t3.show.whole(s.folder(session), f.path))
+    s.browse(s.sights[i].leaf, session, whole, true)
+    if at > 0 && s.sight(.View { session: session.clone(), thing: whole }) is .Some(j) {
+        s.sights[j].paper.line = at
+        s.sights[j].paper.reads = false
+        s.sights[j].paper.back = .Some(front.show.Place {})
+        s.sights[j].paper.stale()
+    }
+}
+
+fn State.see_changes(mut s: State, i: u64, line: u64) {
+    if s.sights[i].thing is .Files { return s.swap_thing(i, .Changes(0)) }
+    let .Path(path) = s.sights[i].thing.clone() else { return }
+    let session = s.sights[i].session.clone()
+    let leaf = s.sights[i].leaf
+    s.browse(leaf, session, .Changes(0), true)
+    if s.sight(.View { session: session.clone(), thing: .Changes(0) }) is .Some(j) {
+        s.sights[j].goal = .Some((s.short_of(session, path), line))
+        s.meet_goal(j)
+    }
+}
+
+fn State.swap_thing(mut s: State, i: u64, thing: t3.show.Thing) {
+    let .Some(n) = s.room else { return }
+    let session = s.sights[i].session.clone()
+    let old = front.room.Tab.View { session: session.clone(), thing: s.sights[i].thing.clone() }
+    let next = front.room.Tab.View { session: session.clone(), thing: thing.clone() }
+    let .Some(l) = front.room.holding(n, old) else { return }
+    s.keep_place(old)
+    s.sight_for(session, thing)
+    if front.room.holding(n, next) is .Some(other) { return s.show(other.id, next) }
+    let room = front.room.edit(n, l.id) { mut x => for k in 0..x.tabs.len() { if x.tabs[k] == old { x.tabs[k] = next.clone() } } }
+    s.set_room(.Some(room), l.id)
+}
+
+pub fn State.paged(mut s: State, i: u64, leaf: u64, move act: Paged) needs { front.ink.Letters, front.look.Skin } {
+    let session = s.sights[i].session.clone()
+    let k = s.nav_for(leaf, session)
+    let now = s.time.ns
+    match move act {
+        .Tree => {
+            s.files.navs[k].open = .Some(!s.files.navs[k].shows)
+            s.files.navs[k].keys = if s.files.navs[k].shows { .Page } else { .Tree }
+        }
+        .Walk(by) => {
+            let to = s.files.navs[k].nth.to_i64() + by
+            if to < 0 || to >= s.files.navs[k].past.len().to_i64() { return }
+            s.files.navs[k].nth = to.to_u64()
+            let thing = s.files.navs[k].past[to.to_u64()].clone()
+            s.browse(leaf, session, thing)
+        }
+        .Crumb(path) => {
+            s.files.navs[k].open = .Some(true)
+            s.files.navs[k].keys = .Tree
+            s.files.navs[k].pen.set("")
+            for d in front.tree.above(path) { if !d.is_empty() { let _ = s.files.navs[k].opened.insert(d.clone()) } }
+            let _ = s.files.navs[k].opened.insert(path.clone())
+            s.files.navs[k].at = path.clone()
+            s.files.navs[k].brings = path
+            s.files.navs[k].due = true
+        }
+        .Wraps => s.wraps()
+        .Seek(line) => s.open_seek(k, i, line)
+        .SeekEnds => s.shut_seek(k, i)
+        .Step(by) => if s.sights[i].tabled() { s.sights[i].spread.step(by, now) } else {
+            s.sights[i].paper.step(by)
+            s.sights[i].paper.reveal_hit()
+        }
+        .Inside => {
+            s.focus_leaf(leaf)
+            s.open_inside(s.files.navs[k].pen.text().trim())
+        }
+        .Sift(event) => { if event.kind is .Down { .. } {
+            s.focus_leaf(leaf)
+            s.files.navs[k].keys = .Tree
+            let at = s.files.navs[k].pen.hit(event.x - 24.0, 0)
+            s.files.navs[k].pen.at = at
+            s.files.navs[k].pen.from = at
+            s.show_caret()
+        } }
+        .Rim(event) => s.on_rim(k, event)
+        .Bar(event) => s.sights[i].paper.bar.hear(event)
+        .Sheet(event) => s.on_sheet(k, i, leaf, event)
+        .Spread(act) => s.on_spread(i, leaf, act)
+        .Keys(event) => s.on_page_key(k, i, leaf, event)
+        .Fold(line) => s.sights[i].paper.folds_file(line, now)
+        .Viewed(line) => s.turn_viewed(i, line)
+        .FoldAll => {
+            let all = s.sights[i].heads.len()
+            let shuts = s.sights[i].paper.shut.len() < all
+            let of: u32 = if s.sights[i].paper.kins.is_empty() { 0 } else { s.sights[i].paper.kins[s.sights[i].paper.place().line].of }
+            s.sights[i].paper.shut = Set.new()
+            if shuts { for f in 0..all { let _ = s.sights[i].paper.shut.insert(f.to_u32()) } }
+            let line = s.sights[i].paper.kins.find_index({ x => x.sort is .File && x.of == of }) ?? 0
+            let showing = s.fresh_leaf()
+            s.sights[i].paper.reopen(showing, 0.0)
+            s.sights[i].paper.back = .Some(front.show.Place { line })
+            s.sights[i].paper.stale()
+        }
+        .Unfold(line) => s.unfold(i, line)
+        .File(line) => s.read_file(i, line)
+        .Load(line) => s.load_single(i, line)
+        .Goes(thing) => s.goes_against(i, thing)
+        .Against(from) => s.opened_box(.Against(leaf), from)
+        .Twin => s.turn_twin(i)
+        .More(key) => s.open_more(i, key)
+        .Change => s.see_changes(i, 0)
+        .Again => {
+            if s.sights[i].thing is .Pull(url) && s.pulled(url) is .Some(p) { return s.ask_pull(p, true) }
+            s.sights[i].paper.load = .Wanted
+            s.sights[i].born = now
+            s.sights[i].rev = 0
+            if s.sights[i].thing.local() && s.compared(session, s.sights[i].thing) is .Some(c) {
+                s.files.sets[c].lost = .None
+                s.files.sets[c].rev = 0
+                s.files.sets[c].last = 0
+            }
+            if s.sights[i].thing.clone() is .Patch(url) && s.patched(url) is .Some(c) {
+                s.files.sets[c].lost = .None
+                s.files.sets[c].last = 0
+                s.files.sets[c].stamp = 0
+                let _ = s.board.heads.remove(url)
+                if s.pulled(url) is .Some(p) { s.ask_pull(p, true) }
+            }
+        }
+        .Named => {
+            s.files.navs[k].open = .Some(true)
+            s.files.navs[k].keys = .Tree
+            s.files.navs[k].pen.set(s.sights[i].thing.name())
+            s.sifted(k)
+            s.show_caret()
+        }
+        .Aside(event) => { if event.kind is .Wheel { dx, dy, precise } {
+            let by = if dx.abs() > 0.0 { dx } else { dy }
+            s.sights[i].paper.aside = std.num.clamp(s.sights[i].paper.aside - by * (if precise { 1.0 } else { 1.0 }), 0.0, s.sights[i].paper.most_aside())
+        } }
+    }
+}
+
+priv fn State.on_rim(mut s: State, k: u64, ev: ui.InputEvent) {
+    let x = ev.rect.x + ev.x
+    match ev.kind {
+        .Down { clicks, .. } => {
+            s.files.navs[k].rim = .Some(x - s.files.navs[k].wide)
+            if clicks == 2 { s.files.wide = front.tree.WIDE }
+        }
+        .Move => {
+            s.cursor = .ResizeEW
+            if s.files.navs[k].rim is .Some(off) { s.files.wide = std.num.max(std.f32.round(x - off), NARROWEST) }
+        }
+        .Up { .. } | .Cancel => {
+            s.files.navs[k].rim = .None
+            s.cursor = .Default
+            s.keys = .Room
+        }
+        .Leave => { if s.files.navs[k].rim is .None { s.cursor = .Default } }
+        _ => {}
+    }
+}
+
+priv fn State.on_sheet(mut s: State, k: u64, i: u64, leaf: u64, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
+    let gutter = if s.sights[i].paper.prose() { 0.0 } else { s.sights[i].paper.gutter() }
+    let side = s.sights[i].paper.half_at(ev.x)
+    let numbers = ev.x - (if side is .New { s.sights[i].paper.half() } else { 0.0 }) < gutter - 4.0
+    let diff = !s.sights[i].paper.kins.is_empty()
+    let link: Option<u64> = if s.sights[i].paper.prose() { s.sights[i].paper.sheet.link_at(ev.x - s.sights[i].paper.left, s.sights[i].paper.true_y(ev.y, s.time.ns) - s.sights[i].paper.from) } else { .None }
+    s.sights[i].mouse = if ev.kind is .Leave | .Cancel { .None } else { .Some((ev.x, ev.y - s.sights[i].paper.at)) }
+    match ev.kind {
+        .Down { button, clicks } => {
+            if !diff || clicks > 1 || !(button is .Left) { s.focus_leaf(leaf) }
+            s.files.navs[k].keys = .Page
+            if !(button is .Left) { return }
+            let at = s.sights[i].paper.point(ev.x, ev.y)
+            if !ev.mods.shift { s.sights[i].paper.side = side }
+            if numbers {
+                if ev.x < 9.0 && s.sights[i].paper.touched.contains(at.line) { return s.see_changes(i, at.line + 1) }
+                let from = if ev.mods.shift && s.sights[i].paper.pick is .Some((a, _)) { a.line } else { at.line }
+                s.sights[i].paper.whole_line(from, at.line)
+                s.sights[i].drags = .Some((-1.0, ev.y - s.sights[i].paper.at))
+                s.pressing = true
+                s.sights[i].paper.due = true
+                return
+            }
+            s.sights[i].paper.pick = if ev.mods.shift && s.sights[i].paper.pick is .Some((a, _)) { .Some((a, at)) } else { .Some((at, at)) }
+            if clicks == 2 {
+                s.takes_lines_back(i)
+                s.sights[i].paper.whole_word(at)
+            }
+            if clicks > 2 && !s.sights[i].paper.prose() { s.sights[i].paper.whole_line(at.line, at.line) }
+            s.sights[i].drags = if clicks > 1 { .None } else { .Some((ev.x, ev.y - s.sights[i].paper.at)) }
+            s.pressing = clicks == 1
+            s.sights[i].paper.line = 0
+            s.sights[i].paper.due = true
+        }
+        .Move => {
+            let hot = diff && !s.pressing && s.sights[i].hovers() is .Some(_) || numbers && !diff && (ev.x < 9.0 && s.sights[i].paper.touched.contains(s.sights[i].paper.line_at(ev.y)))
+            s.cursor = if link is .Some(_) || hot { .Pointer } else if numbers { .Default } else { .Text }
+            if !s.pressing || s.sights[i].drags is .None { return }
+            s.drag_to(i, ev.x, ev.y - s.sights[i].paper.at)
+        }
+        .Up { .. } => {
+            let rows = diff && s.sights[i].drags is .Some((a, _)) && a < 0.0
+            let held = s.sights[i].drags is .Some(_)
+            s.pressing = false
+            s.sights[i].drags = .None
+            s.keys = .Room
+            if rows && s.sights[i].paper.pick is .Some((a, b)) {
+                s.sights[i].paper.pick = .None
+                s.sights[i].paper.mark()
+                return s.press_line(i, ev.x, a.line, b.line, ev.mods)
+            }
+            s.offer_quote(ev.rect.x + ev.x, ev.rect.y + ev.y - s.sights[i].paper.at)
+            if s.sights[i].paper.ends() is .Some(_) { return s.focus_leaf(leaf) }
+            s.sights[i].paper.pick = .None
+            let here = s.sights[i].paper.point(ev.x, ev.y)
+            if link is .None && !numbers { s.eye_click(.Paper(i), here.line, here.at) }
+            if diff && held && s.sights[i].hovers() is .Some(line) { return s.press_line(i, ev.x, line, line, ev.mods) }
+            let .Some(l) = link else { return }
+            let url = s.sights[i].paper.sheet.links[l].clone()
+            if url.starts_with(front.board.LINK) && s.sights[i].thing.clone() is .Pull(page) { return s.board_link(s.sights[i].session.clone(), page, url[front.board.LINK.len()..].clone(), ui.Rect { x: ev.rect.x + ev.x - 8.0, y: ev.rect.y + ev.y - s.sights[i].paper.at - 10.0, w: 16.0, h: 20.0 }) }
+            if url.starts_with(front.pull.MORE) { return s.open_more(i, url[front.pull.MORE.len()..].clone()) }
+            let session = s.sights[i].session.clone()
+            let from = if s.sights[i].thing is .Path(path) { path.clone() } else { "" }
+            if !s.on_inner(session, .Some(i), url) && !s.follow_thing(session, url, from) { s.errands.push(.Browse(url)) }
+        }
+        .Leave | .Cancel => {
+            if ev.kind is .Cancel {
+                s.pressing = false
+                s.sights[i].drags = .None
+            }
+            if !s.pressing { s.cursor = .Default }
+        }
+        _ => {}
+    }
+}
+
+priv fn State.drag_to(mut s: State, i: u64, x: f32, y: f32) needs { front.ink.Letters } {
+    let .Some((from, _)) = s.sights[i].paper.pick else { return }
+    let numbers = s.sights[i].drags is .Some((a, _)) && a < 0.0
+    let at = s.sights[i].paper.point(s.sights[i].paper.kept_in(x), y + s.sights[i].paper.at)
+    if numbers { s.sights[i].paper.pick = .Some((from, front.show.Point { line: at.line, at: 1_000_000 })) } else { s.sights[i].paper.pick = .Some((from, at)) }
+    if s.sights[i].drags is .Some((a, _)) { s.sights[i].drags = .Some((if a < 0.0 { a } else { x }, y)) }
+    s.sights[i].paper.mark()
+}
+
+priv fn State.on_page_key(mut s: State, k: u64, i: u64, leaf: u64, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
+    let (key, letter): (ui.KeyIn, bool) = match ev.kind {
+        .Key { key, .. } => (key, false)
+        .Text { text } => {
+            if text.is_empty() { return }
+            (.Char { ch: text.byte(0).to_u32() }, true)
+        }
+        _ => return
+    }
+    if s.room_key(key, ev.mods) { return }
+    if letter && key is .Char { ch } && ch == 'c' && s.sights[i].paper.ends() is .Some((_, b)) && s.remark_on(i, b.line) { return }
+    if ev.mods.opt && key is .Char { ch } && ch == 'z' { return s.wraps() }
+    if ev.mods.cmd && key is .Char { ch } && (ch == 'f' || ch == 'g') { return s.open_seek(k, i, ch == 'g') }
+    if s.files.navs[k].keys is .Tree && s.files.navs[k].shows {
+        if letter {
+            if ev.kind is .Text { text } {
+                s.files.navs[k].pen.put(text)
+                s.sifted(k)
+                s.show_caret()
+            }
+            return
+        }
+        if s.sift_key(k, i, key, ev.mods) { return }
+    }
+    if s.files.navs[k].keys is .Seek && s.files.navs[k].seek is .Some(_) {
+        if letter {
+            if ev.kind is .Text { text } {
+                if std.mem.take(mut s.files.navs[k].seek) is .Some(x) {
+                    x.pen.put(text)
+                    s.files.navs[k].seek = .Some(move x)
+                }
+                s.seek_typed(k, i)
+                s.show_caret()
+            }
+            return
+        }
+        if s.seek_key(k, i, key, ev.mods) { return }
+    }
+    if s.sights[i].tabled() && !(key is .Escape && s.files.navs[k].seek is .Some(_)) && s.spread_key(i, key, ev.mods) { return }
+    s.page_key(k, i, leaf, key, ev.mods)
+}
+
+fn State.keys_to_page(mut s: State, leaf: u64) { if s.nav(leaf) is .Some(k) { s.files.navs[k].keys = .Page } }
+
+priv fn State.seek_key(mut s: State, k: u64, i: u64, key: ui.KeyIn, m: ui.Mods) -> bool needs { front.ink.Letters } {
+    let line = s.files.navs[k].seek is .Some(x) && x.line
+    match key {
+        .Escape => s.shut_seek(k, i)
+        .Enter if line => s.shut_seek(k, i)
+        .Enter | .Down | .Up if !line => if s.sights[i].tabled() { s.sights[i].spread.step(if m.shift || key is .Up { -1 } else { 1 }, s.time.ns) } else {
+            s.sights[i].paper.step(if m.shift || key is .Up { -1 } else { 1 })
+            s.sights[i].paper.reveal_hit()
+        }
+        .Tab => s.files.navs[k].keys = .Page
+        _ => {
+            let .Some(x) = std.mem.take(mut s.files.navs[k].seek) else { return false }
+            let had = x.pen.text()
+            let took = pen_key(mut x.pen, key, m)
+            let changed = x.pen.text() != had
+            s.files.navs[k].seek = .Some(move x)
+            if !took { return false }
+            s.show_caret()
+            if changed { s.seek_typed(k, i) }
+        }
+    }
+    true
+}
+
+fn State.next_change(mut s: State, i: u64, by: i64) { if s.sights[i].paper.next_file(by) is .Some(line) { s.jump_line(i, line) } }
+
+priv fn State.page_key(mut s: State, k: u64, i: u64, leaf: u64, key: ui.KeyIn, m: ui.Mods) needs { front.ink.Letters, front.look.Skin } {
+    let page = s.sights[i].paper.h * 0.86
+    let diff = !s.sights[i].paper.kins.is_empty()
+    let here = if diff { s.sights[i].paper.place().line } else { 0 }
+    match key {
+        .Escape => if s.files.navs[k].seek is .Some(_) { s.shut_seek(k, i) } else if !s.sights[i].finds.is_empty() {
+            s.sights[i].finds = ""
+            s.sights[i].paper.seek("")
+        } else if s.sights[i].paper.ends() is .Some(_) {
+            s.sights[i].paper.pick = .None
+            s.sights[i].paper.due = true
+        } else if s.full {
+            s.full = false
+            s.room_due = true
+        } else if s.files.navs[k].over && s.files.navs[k].shows { s.files.navs[k].open = .Some(false) } else { if s.room is .Some(n) && front.room.find(n, leaf) is .Some(l) { s.shut(l.tab()) } }
+        .Tab => {
+            s.files.navs[k].open = .Some(true)
+            s.files.navs[k].keys = .Tree
+        }
+        .Up => s.sights[i].paper.goes = .Some(.By(-60.0))
+        .Down => s.sights[i].paper.goes = .Some(.By(60.0))
+        .Left => s.sights[i].paper.aside = std.num.max(s.sights[i].paper.aside - 60.0, 0.0)
+        .Right => s.sights[i].paper.aside = std.num.min(s.sights[i].paper.aside + 60.0, s.sights[i].paper.most_aside())
+        .PageUp => s.sights[i].paper.goes = .Some(.By(0.0 - page))
+        .PageDown => s.sights[i].paper.goes = .Some(.By(page))
+        .Space => if diff && s.sights[i].paper.kins[here].sort is .File { s.sights[i].paper.folds_file(here, s.time.ns) } else { s.sights[i].paper.goes = .Some(.By(if m.shift { 0.0 - page } else { page })) }
+        .Home => s.go_end(i, false)
+        .End => s.go_end(i, true)
+        .Enter if diff => s.read_file(i, here)
+        .Char { ch } if m.cmd => match ch {
+            'c' => s.copy_page(i)
+            'a' => if !s.sights[i].paper.prose() && s.sights[i].paper.code.count() > 0 {
+                let last = s.sights[i].paper.code.count() - 1
+                s.sights[i].paper.whole_line(0, last)
+                s.sights[i].paper.due = true
+            } else {
+                s.sights[i].paper.pick = .Some((front.show.Point { line: 0, at: 0 }, front.show.Point { line: 0, at: s.sights[i].paper.sheet.text.len() }))
+                s.sights[i].paper.due = true
+            }
+            _ => {}
+        }
+        .Char { ch } if !m.opt => match ch {
+            'j' => s.sights[i].paper.goes = .Some(.By(60.0))
+            'k' => s.sights[i].paper.goes = .Some(.By(-60.0))
+            'g' => s.go_end(i, false)
+            'G' => s.go_end(i, true)
+            '/' => s.open_seek(k, i, false)
+            'n' | ']' if diff => s.next_change(i, 1)
+            'p' | 'N' | '[' if diff => s.next_change(i, -1)
+            '[' => s.paged(i, leaf, .Walk(-1))
+            ']' => s.paged(i, leaf, .Walk(1))
+            'o' if diff => s.read_file(i, here)
+            'e' => s.paged(i, leaf, .Tree)
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+priv fn State.go_end(mut s: State, i: u64, last: bool) {
+    let showing = s.fresh_leaf()
+    let to = if last { s.sights[i].paper.most() } else { 0.0 }
+    if (to - s.sights[i].paper.at).abs() < s.sights[i].paper.h * 2.0 { s.sights[i].paper.goes = .Some(.To(to)) } else { s.sights[i].paper.reopen(showing, to) }
+}
+
+priv fn State.copy_page(mut s: State, i: u64) {
+    let picked = s.sights[i].paper.picked()
+    if !picked.is_empty() { return s.errands.push(.Copy(picked)) }
+    if s.sights[i].thing is .Path(_) {
+        s.errands.push(.Copy(s.sights[i].paper.code.whole()))
+        s.sights[i].told = .Some((.Whole, s.time.ns))
+    }
+}
+
+fn State.follow_paper(mut s: State, i: u64, mut scene: ui.Scene<Msg>) -> bool {
+    let now = scene.now_ns
+    let stale = false
+    let id = page_id(s.sights[i].leaf, s.sights[i].paper.showing)
+    let most = s.sights[i].paper.most()
+    if s.sights[i].drags is .Some((_, y)) && s.pressing {
+        let over = if y < 0.0 { y } else if y > s.sights[i].paper.h { y - s.sights[i].paper.h } else { 0.0 }
+        if over != 0.0 { s.sights[i].paper.goes = .Some(.At(std.num.clamp(s.sights[i].paper.at + std.num.clamp(over * 0.25, -40.0, 40.0), 0.0, most))) }
+    }
+    if std.mem.take(mut s.sights[i].paper.goes) is .Some(g) {
+        let _ = match g {
+            .At(y) => scene.eph.scroll_by(id, y - scene.scroll_of(id), most, now)
+            .By(d) => scene.eph.scroll_wheel_notch(id, d, most, now)
+            .To(y) => scene.eph.scroll_wheel_notch(id, y - scene.scroll_of(id), most, now)
+        }
+        stale = true
+    }
+    stale = s.sights[i].paper.scrolled(scene.eph.scroll_at(id, now).x) || stale
+    stale = s.sights[i].paper.bar.follow(mut scene, id, std.num.max(s.sights[i].paper.h - 8.0, 0.0), now) || stale
+    if s.sights[i].paper.bar.wakes() { stale = true }
+    let lid = s.sights[i].paper.lid()
+    if lid != s.sights[i].lid {
+        s.sights[i].lid = lid
+        stale = true
+    }
+    stale
+}
+
+fn State.follow_navs(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let stale = false
+    let now = scene.now_ns
+    for k in 0..s.files.navs.len() {
+        if !s.files.navs[k].shows { continue }
+        let id = twigs_id(s.files.navs[k].leaf)
+        let most = std.num.max(s.files.navs[k].tall(s.time.ns) - s.files.navs[k].view, 0.0)
+        if std.mem.take(mut s.files.navs[k].goes) is .Some(g) {
+            let _ = match g {
+                .At(y) => scene.eph.scroll_by(id, y - scene.scroll_of(id), most, now)
+                .By(d) => scene.eph.scroll_wheel_notch(id, d, most, now)
+                .To(y) => scene.eph.scroll_wheel_notch(id, y - scene.scroll_of(id), most, now)
+            }
+            stale = true
+        }
+        s.files.navs[k].now = scene.eph.scroll_at(id, now).x
+        if (s.files.navs[k].now - s.files.navs[k].scroll).abs() > s.files.navs[k].view * 0.3 {
+            s.files.navs[k].scroll = s.files.navs[k].now
+            stale = true
+        }
+        stale = s.files.navs[k].bar.follow(mut scene, id, s.files.navs[k].view, now) || stale
+        if s.files.navs[k].bar.wakes() { stale = true }
+    }
+    stale
+}

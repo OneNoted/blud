@@ -1,0 +1,422 @@
+namespace phone
+
+pub shareable extern service Java {
+    fn init(vm: u64) -> i32 = "blud_shell_load"
+    fn tell(code: u32, n: u64, data: [u8]) -> u64 = "blud_shell_tell"
+    fn ask(code: u32, n: u64, data: [u8]) -> u64 = "blud_shell_ask"
+    fn take(mut out: [u8]) -> u64 = "blud_shell_take"
+}
+
+fn tell(code: u32, n: u64, text: str) needs { Java } { let _ = Java.tell(code, n, std.bytes.of_str(text)) }
+
+fn ask(code: u32, n: u64, data: [u8]) -> Vec<u8> needs { Java } {
+    let count = Java.ask(code, n, data)
+    if count == 0 { return [] }
+    let bytes = Vec.zeroed_u8(count)
+    if Java.take(mut bytes) != count { return [] }
+    bytes
+}
+
+enum Packet {
+    Returned(Reply)
+    Word(front.Word)
+    Waiting(Vec<line.fleet.Waits>)
+}
+
+struct Wire {
+    room: str
+    id: u64
+    notes: std.sync.Channel<Packet>
+    orders: std.sync.Channel<line.In>
+}
+
+struct End { wire: std.sync.Shared<Wire> }
+
+fn release(move n: End) {
+    std.sync.Shared.release_with(move n.wire) { move w =>
+        let Wire { notes, orders, id: _, room: _ } = move w
+        std.sync.Channel.release(move notes)
+        std.sync.Channel.release(move orders)
+    }
+}
+
+fn Wire.detach(w: Wire) {
+    let stale: Vec<Packet> = []
+    let _ = w.notes.drain(mut stale)
+}
+
+fn Wire.replay(w: Wire, id: str, b: Window) {
+    if !b.items.is_empty() { note(w, .Session { id: id.clone(), items: b.items.clone(), cursor: b.cursor, stamp: b.stamp.clone() }) }
+}
+
+fn Wire.attach(w: Wire, windows: Map<str, Window>, move pending: Vec<line.fleet.Waits>, move notes: Vec<line.Note>) {
+    w.detach()
+    let _ = w.notes.try_send(.Waiting(move pending))
+    for one in move notes { note(w, move one) }
+    windows.for_each { id, b => w.replay(id, b) }
+}
+
+fn news(handle: u64) -> Vec<Packet> {
+    if handle == 0 { return [] }
+    std.hot.with_box<End, Vec<Packet>>(handle) { e => std.sync.Shared.with(e.wire) { w =>
+        let got: Vec<Packet> = []
+        let _ = w.notes.drain(mut got)
+        got
+    } }
+}
+
+fn issue(handle: u64, parcels: Vec<front.parcel.Parcel>, mut orders: Vec<line.In>) needs { Java } {
+    if handle == 0 { orders.clear(); return }
+    if orders.is_empty() { return }
+    let id = std.hot.with_box<End, u64>(handle) { e => std.sync.Shared.with(e.wire) { w =>
+        for o in move std.mem.take(mut orders) {
+            if o is .Order(.Drop(command)) && front.parcel.waits_for_draft(parcels, command) { tell(129, w.id, command) }
+            else { let _ = w.orders.try_send(move o) }
+        }
+        w.id
+    } }
+    let _ = Java.tell(48, id, [])
+}
+
+@export("blud_core_begin")
+pub fn connect(id: u32, room: [u8]) -> u64 {
+    provide { Java } {
+        let w = Wire { room: std.text.from_utf8_lossy(room), id: id.to_u64() << 48, notes: std.sync.Channel.unbounded(), orders: std.sync.Channel.unbounded() }
+        let first = End { wire: std.sync.Shared.new(move w) }
+        let other = End { wire: first.wire.share() }
+        let raw = match move std.hot.try_box_new_shared<End>(move first) {
+            .Ok(n) => n
+            .Err(back) => { release(move back); release(move other); return 0 }
+        }
+        match move std.hot.try_box_new_shared<End>(move other) {
+            .Ok(far) => tell(50, far, "$id\n${std.text.from_utf8_lossy(room)}")
+            .Err(back) => { release(move back); release(std.hot.box_take<End>(raw)); return 0 }
+        }
+        raw
+    }
+}
+
+@export("blud_core_end")
+pub fn disconnect(handle: u64) -> i32 {
+    if handle != 0 { release(std.hot.box_take<End>(handle)) }
+    0
+}
+
+fn load_file(path: str) -> Vec<u8> needs { Java } { ask(2, 0, std.bytes.of_str(path)) }
+
+fn save(code: u32, n: u64, name: str, bytes: [u8]) needs { Java } {
+    let all: Vec<u8> = Vec.with_capacity(name.len() + 1 + bytes.len())
+    all.push_str("$name\n")
+    all.push_bytes(bytes)
+    let _ = Java.tell(code, n, all)
+}
+
+priv fn file(f: line.File) -> str { match f { .Computer => "computer", .Outbox => "outbox", .List => "list" } }
+
+priv fn stored(path: str) -> Option<Vec<u8>> needs { Java } {
+    let data = ask(2, 1, std.bytes.of_str(path))
+    if data.len() == 1 && data[0] == 1 { return .Some([]) }
+    if !data.is_empty() && data[0] == 2 { return .Some(data[1..].to_vec()) }
+    .None
+}
+
+priv fn start(room: str, mut out: Vec<line.Out>) -> Option<line.Line> needs { Java, std.sys.Random } {
+    let raw = stored("$room/computer")?
+    let computer = line.Computer { routes: line.route.Routes {} }
+    if !raw.is_empty() {
+        let .Whole(body) = line.disk.open(.Computer, raw) else { return .None }
+        computer = line.Computer.load(body) ?? return .None
+    }
+    let halves = ask(3, 0, [])
+    if halves.len() != 64 { return .None }
+    let key = line.proof.Key { x: halves[..32].to_vec(), y: halves[32..].to_vec() }
+    let model = std.text.from_utf8_lossy(ask(12, 0, [])).trim()
+    let client = line.pass.Client { label: if model.is_empty() { "Android" } else { model }, kind: "mobile", system: "Android", rights: ["orchestration:read", "orchestration:operate", "filesystem:read", "filesystem:write", "source-control:write", "access:write", "preview:operate", "relay:read", "settings:write", "providers:manage", "diagnostics:read", "terminal:read", "terminal:operate"] }
+    let seed: [u8; 32] = [0; 32]
+    let random = std.sys.Random.bytes(32) ?? return .None
+    for i in 0..32u64 { seed[i] = random[i] }
+    let old = stored("$room/outbox")
+    let failed = old.is_none()
+    let l = line.Line.start(line.Setup { seed, key, client, computer, list: load_file("$room/list"), outbox: old ?? [] }, mut out)
+    if failed { l.outbox_blocked = true }
+    if l.outbox_blocked { tell(58, 0, "$room/outbox") }
+    .Some(move l)
+}
+
+struct Window {
+    items: Vec<str> = []
+    stamp: line.Stamp = line.Stamp {}
+    cursor: u64 = 0
+    size: u64 = 0
+    due: i64 = line.NEVER
+    last: i64 = -30_000
+}
+
+fn Window.add(mut w: Window, items: Vec<str>, cursor: u64, stamp: line.Stamp, now: i64) {
+    for text in items {
+        if (std.json.Cursor.new(text).str_or("kind", "") ?? "") == "snapshot" { w.items.clear(); w.size = 0 }
+        if w.size + text.len() > 12_582_912 { w.items.clear(); w.size = 0; w.cursor = 0; w.due = line.NEVER; return }
+        if w.items.is_empty() && (std.json.Cursor.new(text).str_or("kind", "") ?? "") != "snapshot" { continue }
+        w.items.push(text.clone())
+        w.size += text.len()
+    }
+    if !w.items.is_empty() {
+        w.stamp = stamp.clone()
+        w.cursor = cursor
+        w.due = std.num.min(w.due, std.num.max(now + 2_000, w.last + 30_000))
+    }
+}
+
+fn Window.read(bytes: [u8]) -> Window {
+    let saved = line.shelf.Window.load(bytes)
+    let items = std.json.decode<Vec<str>>(saved.body) ?? return Window {}
+    Window { items, cursor: saved.cursor, stamp: saved.stamp.clone(), size: saved.body.len() }
+}
+
+fn Window.bytes(w: Window) -> Vec<u8> {
+    line.shelf.Window { stamp: w.stamp.clone(), cursor: w.cursor, body: std.json.encode(w.items) }.save()
+}
+
+fn Window.write_now(mut w: Window, now: i64, force: bool) -> bool {
+    if w.due == line.NEVER || !force && w.due > now { return false }
+    w.last = now
+    w.due = line.NEVER
+    true
+}
+
+priv fn hush(mut windows: Map<str, Window>, own: u64, now: i64, force: bool = false) -> i64 needs { Java } {
+    let next = line.NEVER
+    windows.for_each_mut { id, mut w =>
+        if w.write_now(now, force) {
+            save(43, own, "s-${line.disk.name(id)}", w.bytes())
+        }
+        next = std.num.min(next, w.due)
+    }
+    next
+}
+
+fn note(w: Wire, move n: line.Note) {
+    if front.read(n) is .Some(word) { let _ = w.notes.try_send(.Word(move word)) }
+}
+
+fn pairing_failed(mut pending: bool, status: line.Status) -> bool {
+    if !pending || !(status is .Live | .Stuck(_)) { return false }
+    pending = false
+    status is .Stuck(_)
+}
+
+fn retrying(status: line.Status) -> Option<line.Cause> {
+    match status {
+        .Pausing { cause, .. } | .Trying(cause) => .Some(cause)
+        _ => .None
+    }
+}
+
+const LEAVE: u64 = 4_100_000_000_000_000
+
+priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
+    let out: Vec<line.Out> = []
+    let first = start(room, mut out)
+    while first.is_none() {
+        if Java.tell(128, w.id, []) == 0 { return }
+        first = start(room, mut out)
+    }
+    let .Some(l) = move first else { return }
+    let now = line.Now { mono: 0, wall: 0 }
+    let alarm = line.NEVER
+    let active = false
+    let files = Book {}
+    let windows: Map<str, Window> = Map.new()
+    let waiting = line.NEVER.to_u64()
+    let previous = ""
+    let pairing = false
+    let retry: Option<line.Cause> = .None
+    let bell = Bell { events: std.json.decode<Vec<Event>>(std.text.from_utf8_lossy(load_file("$room/bell"))) ?? [] }
+    let replies = std.json.decode<Vec<Reply>>(std.text.from_utf8_lossy(load_file("$room/replies"))) ?? []
+    for r in move replies {
+        let item = l.item(r.command)
+        bell.restore_reply(move r, item)
+    }
+    loop {
+        let stir = false
+        for o in move std.mem.take(mut out) {
+            match move o {
+                .Dial { pipe, network, address } => tell(40, w.id | pipe, "$network ${address.host} ${address.port} ${if address.tls { "1" } else { "0" }}")
+                .Write { pipe, bytes } => { let _ = Java.tell(41, w.id | pipe, bytes) }
+                .Close(pipe) => { let _ = Java.tell(42, w.id | pipe, []) }
+                .Keep { ticket, file: f, bytes } => save(43, w.id | ticket, file(f), bytes)
+                .Append { ticket, file: f, bytes } => save(44, w.id | ticket, file(f), bytes)
+                .Sign { id, text } => tell(45, w.id | id, text)
+                .Alarm(at) => alarm = at
+                .Note(n) => {
+                    if n is .Fetched { ticket, .. } | .Unanswered(ticket) && ticket == LEAVE {
+                        let ended = n is .Fetched { status, body, .. } && status == 200 && (std.json.Cursor.new(std.text.from_utf8_lossy(body)).bool_or("revoked", false) ?? false)
+                        tell(133, w.id, if ended { "ended" } else { "" })
+                        continue
+                    }
+                    files.save(w, n)
+                    match n {
+                        .Session { id, items, cursor, stamp } => {
+                            let book = windows.remove(id) ?? Window {}
+                            book.add(items, cursor, stamp, now.mono)
+                            windows.insert(id.clone(), move book)
+                        }
+                        .Rows { reset, rows } => bell.rows(reset, rows, now.wall)
+                        .Held { id, items, .. } if bell.tickets.contains(id) => {
+                            bell.found(id, items)
+                            l.step(now, .Order(.Release(id)), mut out)
+                            continue
+                        }
+                        .Over { id, .. } if bell.tickets.contains(id) => { bell.found(id, "[]"); continue }
+                        .NewAddress(ways) => tell(67, w.id, std.text.join(ways, "\n"))
+                        .WrongInvite | .Unpaired(_) => { pairing = false; tell(131, w.id, "") }
+                        .Item { id, state, .. } => bell.delivered(id, state)
+                        .Unsaved(id) => {
+                            bell.unsaved(id)
+                            tell(62, w.id, "Could not save your reply")
+                        }
+                        _ => {}
+                    }
+                    if active && n is .Status(status) {
+                        let same = retrying(status)
+                        if same is .Some(_) && same == retry { continue }
+                        retry = same
+                    }
+                    if active { note(w, move n); stir = true }
+                }
+            }
+        }
+        let owed = l.waiting()
+        if owed != waiting { let _ = Java.tell(39, w.id | owed, []); waiting = owed; bell.changed = true }
+        let status = "${l.status()}\n${l.computer.name}"
+        if pairing_failed(mut pairing, l.status()) { tell(131, w.id, "") }
+        if status != previous { tell(69, w.id, status); previous = status; bell.changed = true }
+        if l.status() is .Live {
+            while bell.look() is .Some(job) { l.step(now, .Order(.Hold { id: job.0, tag: "orchestration.subscribeThread", payload: job.1, once: true }), mut out) }
+        }
+        if bell.saving && now.mono >= bell.save_after {
+            let ok = cache("$room/replies", std.bytes.of_str(std.json.encode(bell.replies)))
+            if !ok && bell.save_after == 0 { tell(62, w.id, "Could not save notification replies") }
+            bell.wrote_replies(ok, now.mono)
+        }
+        if active && std.mem.take(mut bell.show) {
+            for r in bell.replies { if r.command.is_empty() {
+                let _ = w.notes.try_send(.Returned(r.clone()))
+                stir = true
+            } }
+        }
+        if bell.changed {
+            bell.changed = false
+            if !bell.written {
+                let snapshot = std.json.encode(bell.events)
+                save(43, w.id, "bell", std.bytes.of_str(snapshot))
+                bell.written = true
+            }
+            tell(49, w.id, bell.write(l.computer.name, l.status(), owed))
+        }
+        if stir { let _ = Java.tell(9, w.id, []) }
+        if !out.is_empty() { continue }
+        let due = std.num.min(alarm, hush(mut windows, w.id, now.mono))
+        if bell.saving { due = std.num.min(due, bell.save_after) }
+        let at: Vec<u8> = []
+        at.push_u64_le(std.num.max(due, 0).to_u64())
+        let raw = ask(1, w.id >> 48, at)
+        if raw.len() < 25 || raw[0] == 14 { let _ = hush(mut windows, w.id, now.mono, true); break }
+        let kind = raw[0]
+        let n = std.bytes.load_u64_le(raw, 1)
+        now = line.Now { mono: std.bytes.load_i64_le(raw, 9), wall: std.bytes.load_i64_le(raw, 17) }
+        if bell.born == 0 { bell.born = now.wall }
+        let data = raw[25..].to_vec()
+        let input: line.In = match kind {
+            1 => .Opened(n)
+            2 => .Closed(n)
+            3 => .Sent(n)
+            4 => .Heard { pipe: n, bytes: data }
+            5 => .Kept(n)
+            6 => .Unkept(n)
+            7 => .Signed { id: n, der: data }
+            8 => .Network(if n == 0 { .None } else { .Some(line.Network { id: n, kind: if !data.is_empty() && data[0] == 1 { .Mobile } else { .Local } }) })
+            9 => {
+                if n != 0 { let _ = hush(mut windows, w.id, now.mono, true) }
+                .Presence(if n == 0 { .Front } else if n == 1 { .Behind } else { .Away })
+            }
+            12 => {
+                let item = bell.press(data)
+                if move item is .Some(one) {
+                    if bell.saving && !cache("$room/replies", std.bytes.of_str(std.json.encode(bell.replies))) {
+                        bell.unsaved(one.id)
+                        continue
+                    }
+                    bell.wrote_replies(true, now.mono)
+                    .Order(.Write(move one))
+                } else { .Tick }
+            }
+            15 => { l.listen(n != 0); bell.enable(n.to_i64()); .Tick }
+            17 => { bell.receipt(std.text.from_utf8_lossy(data), n != 0); .Tick }
+            18 => { bell.visible(std.text.from_utf8_lossy(data)); .Tick }
+            19 => {
+                let invite = line.pairing.read(std.text.from_utf8_lossy(data)) ?? { tell(62, w.id, "Check the pairing link"); continue }
+                pairing = true
+                .Order(.Pair(invite))
+            }
+            20 => {
+                active = n != 0
+                bell.show = active
+                retry = retrying(l.status())
+                if active {
+                    if l.outbox_blocked { tell(132, 0, "$room/outbox") }
+                    let notes: Vec<line.Note> = []
+                    l.recap(mut notes)
+                    w.attach(windows, l.pending(), move notes)
+                    let _ = Java.tell(9, w.id, [])
+                } else {
+                    w.detach()
+                    for id in windows.keys_view() { l.step(now, .Order(.Leave(id.clone())), mut out) }
+                    let _ = hush(mut windows, w.id, now.mono, true)
+                    windows.clear()
+                }
+                .Tick
+            }
+            21 => .Order(.Agree(n != 0))
+            22 => .Order(.Retry)
+            23 => .Order(.Drop(std.text.from_utf8_lossy(data)))
+            24 => { bell.received(std.text.from_utf8_lossy(data)); .Tick }
+            25 => .Order(.Fetch(l.revoke(LEAVE)))
+            26 => { l.outbox_blocked = false; .Tick }
+            _ => .Tick
+        }
+        l.step(now, move input, mut out)
+        loop {
+            let .Ok(order) = move w.orders.try_recv() else { break }
+            if files.read(w, order, l.status() is .Live) { continue }
+            if order is .Order(.Watch { session, .. }) && !windows.contains(session) {
+                let b = Window.read(load_file("$room/s-${line.disk.name(session)}"))
+                let cursor = b.cursor
+                let stamp = b.stamp.clone()
+                if active && !b.items.is_empty() {
+                    w.replay(session, b)
+                    let _ = Java.tell(9, w.id, [])
+                }
+                windows.insert(session.clone(), move b)
+                l.step(now, .Order(.Watch { session: session.clone(), cursor, stamp }), mut out)
+            } else {
+                if order is .Order(.Leave(session)) {
+                    let _ = hush(mut windows, w.id, now.mono, true)
+                    let _ = windows.remove(session)
+                }
+                l.step(now, move order, mut out)
+            }
+        }
+    }
+}
+
+@export("blud_core_run")
+pub fn worker(handle: u64, _id: u32, room: [u8]) -> i32 {
+    let w = std.hot.box_take<End>(handle)
+    provide { std.sys.Host, Java } { std.sync.Shared.with(w.wire) { wire => listen(wire, std.text.from_utf8_lossy(room)) } }
+    release(move w)
+    0
+}
+
+@export("blud_core_invite")
+pub fn valid(data: [u8]) -> i32 { if (try line.pairing.read(std.text.from_utf8_lossy(data))) is .Ok(_) { 1 } else { 0 } }

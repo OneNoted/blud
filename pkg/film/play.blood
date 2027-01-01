@@ -1,0 +1,106 @@
+namespace film
+
+pub struct Play {
+    pub id: u64
+    pub path: str
+    pub from: u64 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub film: bool = false
+    pub sound: bool = false
+    pub quiet: bool = false
+}
+
+pub enum Order { Play(Play), Stop }
+
+pub enum News {
+    Frame { id: u64, at: u64, w: u32, h: u32, pixels: Vec<u8> }
+    At { id: u64, at: u64 }
+    Ended(u64)
+    Lost(u64)
+}
+
+pub fn Kit.serve(k: Kit, orders: std.sync.Channel<Order>, tell: (move News) -> ()) needs { std.sys.Process, std.sys.Clock } {
+    let next: Option<Order> = .None
+    loop {
+        let one = if move std.mem.take(mut next) is .Some(o) { move o } else { orders.recv() catch { _ => return } }
+        let .Play(p) = one else { continue }
+        next = if p.film { k.shows(p, orders, tell) } else { k.hears(p, orders, tell) }
+    }
+}
+
+priv fn piped(cmd: std.sys.Command, out: std.sys.Stream) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = out.clone()
+    options.stderr = .Null
+    (try std.sys.spawn_io(cmd, options)).ok()
+}
+
+priv fn Kit.hears(k: Kit, p: Play, orders: std.sync.Channel<Order>, tell: (move News) -> ()) -> Option<Order> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(child) = piped(k.sounds(p.path, p.from, p.quiet), .Null) else {
+        tell(.Lost(p.id))
+        return .None
+    }
+    let began = std.sys.Clock.now()
+    let next: Option<Order> = .None
+    loop {
+        let heard = orders.recv_timeout(50_000_000)
+        if heard is .Err(.Closed) { break }
+        if move heard is .Ok(o) {
+            next = .Some(move o)
+            break
+        }
+        if !((try child.try_wait()) is .Ok(.None)) {
+            tell(.Ended(p.id))
+            break
+        }
+        tell(.At { id: p.id, at: p.from + (std.sys.Clock.now() - began) / 1_000_000 })
+    }
+    std.sys.IoChild.abort(move child)
+    next
+}
+
+priv fn Kit.shows(k: Kit, p: Play, orders: std.sync.Channel<Order>, tell: (move News) -> ()) -> Option<Order> needs { std.sys.Process, std.sys.Clock } {
+    let size = p.w.to_u64() * p.h.to_u64() * 4
+    let .Some(child) = piped(k.frames(p.path, p.from, p.w, p.h), .Capture) else {
+        tell(.Lost(p.id))
+        return .None
+    }
+    let voice = if p.sound { piped(k.sounds(p.path, p.from, p.quiet), .Null) } else { Option<std.sys.IoChild>.None }
+    let began: u64 = 0
+    let n: u64 = 0
+    let next: Option<Order> = .None
+    let held = std.bytes.Bytes.with_capacity(size + 262_144)
+    loop {
+        let heard = orders.try_recv()
+        if heard is .Err(.Closed) { break }
+        if move heard is .Ok(o) {
+            next = .Some(move o)
+            break
+        }
+        if held.len() < size {
+            if (child.read_stdout_within(mut held, WHOLE * 4) ?? 0) == 0 {
+                tell(if n == 0 { .Lost(p.id) } else { .Ended(p.id) })
+                break
+            }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if began == 0 { began = now }
+        let due = began + n * 1_000_000_000 / RATE
+        if now < due {
+            std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(due - now, 12_000_000).to_i64() })
+            continue
+        }
+        let all = held.view_of()
+        if now < due + 70_000_000 { tell(.Frame { id: p.id, at: p.from + n * 1000 / RATE, w: p.w, h: p.h, pixels: all[..size].to_vec() }) }
+        let rest = std.bytes.Bytes.with_capacity(size + 262_144)
+        rest.push_bytes(all[size..])
+        held = move rest
+        n += 1
+    }
+    std.sys.IoChild.abort(move child)
+    if move voice is .Some(v) { std.sys.IoChild.abort(move v) }
+    next
+}

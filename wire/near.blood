@@ -1,0 +1,70 @@
+namespace wire
+
+fn reap(pid: i32) needs { std.sys.ProcSys } {
+    if pid <= 0 { return }
+    let _ = std.sys.ProcSys.kill(pid, 15)
+    let status = std.sys.SpawnStatus { value: 0 }
+    while (try std.sys.ProcSys.wait(pid, mut status, 0)) is .Err(e) { if e.name() != "EINTR" { return } }
+}
+
+fn through(mut poller: std.sys.Poller, n: u64, to: line.route.Address, ssh: str) -> Pipe needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.ProcSys } fails { std.sys.IoError } {
+    let none = std.sys.IoError { kind: .NotFound, path: ssh.clone() }
+    let near = line.near.target(ssh) ?? line.near.Near { host: ssh.clone() }
+    let argv: Vec<str> = ["ssh"]
+    argv.append_cloned(line.near.args(near, .Some(to.clone())))
+    if argv.len() == 1 { fail none.clone() }
+    let (ours, theirs) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move theirs)
+    errdefer std.sys.Net.close_quiet(move ours)
+    std.sys.Net.set_nonblocking(ours, true)?
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 { fail none.clone() }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let end = theirs.borrow().raw_fd()
+    if std.sys.ProcSys.actions_dup(mut actions, end, 0) != 0 || std.sys.ProcSys.actions_dup(mut actions, end, 1) != 0 || std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", 1, 0) != 0 { fail none.clone() }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let _ = std.sys.ProcSys.spawn_attrs(mut pid, "ssh", .Some(actions), .None, argv, std.sys.inherited_env()) ?? fail none.clone()
+    if pid.value <= 0 { fail none.clone() }
+    errdefer reap(pid.value)
+    std.sys.Poll.register_fd(mut poller, ours.borrow(), std.sys.Token { raw: n }, std.sys.Interest.of(.Readable).with(.Writable))?
+    Pipe { n, fd: move ours, to: to.clone(), rest: [], stage: .Open, seal: 0, tx: std.bytes.Bytes.new(), sent: 0, ssh: pid.value }
+}
+
+namespace wire.near
+
+priv fn text(path: str, most: u64) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, most) ?? return ""
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn find(home: str, here: str) -> line.fleet.Said needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.join(home, ".ssh")
+    let config = text(std.path.join(dir, "config"), 524_288)
+    for name in line.near.includes(config) {
+        for f in std.sys.Fs.list(std.path.join(dir, "config.d")) ?? [] {
+            if !(f.kind is .File) || config.len() > 1_048_576 || f.name.starts_with(".") { continue }
+            if name == "config.d/${f.name}" || name == "config.d/*" || name == "config.d/*.conf" && f.name.ends_with(".conf") { config.push("\nMatch all\n${text(std.path.join(dir, "config.d/${f.name}"), 65_536)}") }
+        }
+    }
+    let cmd = std.sys.command("tailscale")
+    for one in ["status", "--json"] { std.sys.arg(mut cmd, one) }
+    cmd.timeout_ns = 2_500_000_000
+    let tailnet = match try std.sys.Process.run_status(cmd) {
+        .Ok(out) if out.status is .Code(0) => out.stdout.clone()
+        _ => ""
+    }
+    let (all, fine) = line.near.gather(line.near.Sources { config, known: text(std.path.join(dir, "known_hosts"), 2_097_152), tailnet, here: here.clone() })
+    .Nearby { all, why: if fine { "" } else { "Tailscale answered in a way blud does not know" } }
+}
+
+pub fn reach(to: line.near.Near) -> (line.pairing.Invite, str) needs { std.sys.Process } fails { line.pairing.Odd } {
+    let cmd = std.sys.command("ssh")
+    let args = line.near.args(to, .None)
+    if args.is_empty() { fail line.pairing.Odd { why: "This name cannot be used with SSH" } }
+    for one in args { std.sys.arg(mut cmd, one) }
+    cmd.timeout_ns = 15_000_000_000
+    let out = std.sys.Process.run_status(cmd) ?? fail line.pairing.Odd { why: "SSH is not installed on this computer" }
+    if out.timed_out { fail line.pairing.Odd { why: "No answer in time" } }
+    if out.status is .Code(0) { return line.near.answer(to, out.stdout)? }
+    fail line.pairing.Odd { why: line.near.explain(if out.status is .Code(n) { n.to_i64() } else { 255 }, out.stderr) }
+}

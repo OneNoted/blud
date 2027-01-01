@@ -1,0 +1,483 @@
+namespace front.tasks
+
+@derive(Eq, Show)
+pub enum Act {
+    List
+    Open(str)
+    New
+    Example(u64)
+    Turn { id: str, on: bool }
+    Kind(u64)
+    Day(u64)
+    Mode(t3.tasks.Mode)
+    Apart(bool)
+    Run(str)
+    Drop(str)
+    Make
+    Address(str)
+    Joins(bool)
+    Signs(u64)
+    Anew(str)
+}
+
+pub const TITLE: str = "task-title-"
+pub const PROMPT: str = "task-prompt-"
+pub const TIME: str = "task-time-"
+pub const EVERY: str = "task-every-"
+pub const ONCE: str = "task-once-"
+pub const WORDS: str = "task-words-"
+pub const GATE: str = "task-gate-"
+pub const HEADER: str = "task-header-"
+pub const SECRET: str = "task-secret-"
+pub const LINES: [str; 9] = [TITLE, PROMPT, TIME, EVERY, ONCE, WORDS, GATE, HEADER, SECRET]
+pub const PROJECT: str = "task project"
+pub const MODEL: str = "task model"
+pub const ACCESS: str = "task access"
+
+const DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+pub const WEEK: [u64; 7] = [1, 2, 3, 4, 5, 6, 0]
+
+pub fn day_word(d: u64) -> str { if d < 7 { DAYS[d].clone() } else { "" } }
+
+pub fn span(ms: i64) -> str {
+    let m = ms / 60_000
+    if m >= 1440 && m % 1440 == 0 { return if m == 1440 { "day" } else { "${m / 1440} days" } }
+    if m >= 60 && m % 60 == 0 { return if m == 60 { "hour" } else { "${m / 60} hours" } }
+    if m == 1 { "minute" } else { "$m minutes" }
+}
+
+pub fn moment(at: i64, zone: i64) -> str { if at == 0 { "" } else { "${front.spent.date(front.word.day(at, zone))} ${front.word.clock(at, zone)}" } }
+
+pub fn says(w: t3.tasks.When, zone: i64) -> str {
+    match w {
+        .Every(ms) => "Every ${span(ms)}"
+        .At { time, days } => {
+            let work = days.len() == 5 && !days.contains(0) && !days.contains(6)
+            let rest = days.len() == 2 && days.contains(0) && days.contains(6)
+            let when = if days.is_empty() || days.len() == 7 { "Every day" } else if work { "On weekdays" } else if rest { "On weekends" } else { std.text.join([day_word(d) for d in WEEK if days.contains(d)], ", ") }
+            "$when at $time"
+        }
+        .Once(at) => if at == 0 { "Once" } else { "Once, ${front.word.date(front.word.day(at, zone))} at ${front.word.clock(at, zone)}" }
+        .Hook(_) => "When its address is called"
+    }
+}
+
+pub fn until(at: i64, clock: front.flow.Clock) -> str {
+    let ms = at - clock.now
+    if at == 0 { return "" }
+    if ms <= 60_000 { return "now" }
+    if ms < 3_600_000 { return "in ${ms / 60_000} min" }
+    let day = front.word.day(at, clock.zone)
+    let ahead = day - front.word.day(clock.now, clock.zone)
+    let time = front.word.clock(at, clock.zone)
+    if ahead == 0 { "at $time" } else if ahead == 1 { "tomorrow at $time" } else if ahead < 7 { "${std.time.weekday_long(std.time.weekday(std.time.civil_from_days(day)))} at $time" } else { "${front.word.date(day)} at $time" }
+}
+
+pub fn lacks(t: t3.tasks.Task) -> str {
+    if t.title.trim().is_empty() { return "It needs a name" }
+    if t.prompt.trim().is_empty() { return "Write what the agent should do" }
+    if t.project.is_empty() { return "Choose a project" }
+    if t.pick.is_empty() { return "Choose a model" }
+    if !t.ready() { if t.when is .Hook(_) { "It needs the secret" } else { "Say when it should run" } } else { "" }
+}
+
+pub const EXAMPLES: [(str, str, str); 3] = [
+    ("Check the dependencies at night", "Update outdated dependencies and open a pull request if the tests pass.", "02:00"), ("Sort new issues", "Label and summarize the issues opened since yesterday.", "09:30"), ("Watch flaky tests", "Run the flaky tests again and report those that failed twice.", ""),
+]
+
+pub fn example(k: u64) -> t3.tasks.Task {
+    let e = EXAMPLES[k]
+    t3.tasks.Task { title: e.0.clone(), prompt: e.1.clone(), when: if e.2.is_empty() { .Every(21_600_000) } else { .At { time: e.2.clone(), days: if k == 1 { [1, 2, 3, 4, 5] } else { [] } } } }
+}
+
+namespace front
+
+pub struct Tasks {
+    pub all: Vec<t3.tasks.Task> = []
+    pub zone: str = ""
+    pub knows: bool = false
+    pub hold: u64 = 0
+    pub on: str = ""
+    pub draft: Option<t3.tasks.Task> = .None
+    pub hand: str = ""
+    pub first: str = ""
+    pub resumed: bool = false
+    pub asked: Map<u64, (str, str)> = Map.new()
+    pub was: Map<u64, t3.tasks.Task> = Map.new()
+    pub why: Map<str, str> = Map.new()
+    pub bases: Map<str, str> = Map.new()
+    pub ran: Map<str, i64> = Map.new()
+    pub calls: Map<str, Vec<t3.tasks.Call>> = Map.new()
+    pub heard: Map<str, u64> = Map.new()
+    pub lates: Vec<front.drafts.Late> = []
+    pub rests: u64 = 0
+    pub command: str = ""
+}
+
+fn State.keep_tasks(mut s: State) {
+    if s.hub.tasks.hold > 0 || !(s.status is .Live) || !s.warm { return }
+    s.hub.tasks.hold = s.show_ticket(STREAM)
+    let id = s.hub.tasks.hold
+    s.order(.Hold { id, tag: t3.tasks.LIST, payload: "{}" })
+}
+
+fn State.hear_tasks(mut s: State, items: str) {
+    let .Some((all, zone)) = t3.tasks.read(t3.setup.last(items)) else { return }
+    s.hub.tasks.all = move all
+    s.hub.tasks.zone = zone
+    s.hub.tasks.knows = true
+    s.lates_here()
+    if !s.hub.tasks.on.is_empty() && s.task(s.hub.tasks.on) is .None { s.hub.tasks.on = "" }
+    s.list_due = true
+    s.hub_due()
+}
+
+fn State.task(s: State, id: str) -> Option<t3.tasks.Task> {
+    if id.is_empty() { return s.hub.tasks.draft.clone() }
+    let i = s.hub.tasks.all.find_index({ t => t.id == id })?
+    .Some(s.hub.tasks.all[i].clone())
+}
+
+fn State.task_of(s: State, session: str) -> Option<t3.tasks.Task> {
+    if session.is_empty() { return .None }
+    if s.hub.tasks.all.find_index({ t => t.session == session }) is .Some(i) { return .Some(s.hub.tasks.all[i].clone()) }
+    let c = s.chat(session)?
+    let k = s.chats[c].talk.items.find_index({ i => !i.task.is_empty() })?
+    let id = s.chats[c].talk.items[k].task.clone()
+    s.task(id)
+}
+
+fn State.see_task(mut s: State, id: str) {
+    if !id.is_empty() { s.keep_task() }
+    s.hub.tasks.on = id.clone()
+    for k in s.hub.pens.keys() { if k.starts_with("task-") { let _ = s.hub.pens.remove(k) } }
+    if s.stand(.Tasks) is .Some(i) {
+        s.hub.stands[i].field = ""
+        s.hub.stands[i].spot = ""
+        for c in mut s.hub.stands[i].columns { c.to = .Some(0.0) }
+    }
+    s.hub_due()
+}
+
+fn State.tasks_back(mut s: State, i: u64) -> bool {
+    if !(s.hub.stands[i].page is .Tasks) || s.hub.tasks.on.is_empty() && s.hub.tasks.draft is .None { return false }
+    s.keep_task()
+    s.see_task("")
+    true
+}
+
+fn State.begin_task(mut s: State, move t: t3.tasks.Task) {
+    if t.project.is_empty() { t.project = if s.projects.contains(s.desk.near) { s.desk.near.clone() } else { s.last_project() } }
+    if t.pick.is_empty() {
+        t.pick = if s.projects.get_view(t.project) is .Some(p) && !p.pick.is_empty() { p.pick.clone() } else { s.desk.offer.first() }
+        t.access = s.home_access(t.project).0
+    }
+    s.keep_task()
+    s.hub.tasks.hand = if t.title.is_empty() && t.prompt.is_empty() { "" } else { s.helm.who.clone() }
+    let _ = s.hub.tasks.why.remove("")
+    s.see_task("")
+    s.hub.tasks.first = "${t.title}\n${t.prompt}"
+    if s.hub.tasks.first.trim().is_empty() && s.slips.drafts.get_cloned(TASK) is .Some(text) {
+        let end = text.find("\n") ?? text.len()
+        t.title = text[..end].clone()
+        t.prompt = text[std.num.min(end + 1, text.len())..].clone()
+        s.hub.tasks.resumed = true
+    }
+    s.hub.tasks.draft = .Some(move t)
+    s.hub.tasks.command = ""
+    s.open_page(.Tasks)
+    s.hub_due()
+}
+
+fn State.repeat_message(mut s: State, id: str, text: str) {
+    let .Some(one) = s.sessions.get_cloned(id) else { return }
+    let words = front.show.spoken(text)
+    s.begin_task(t3.tasks.Task { title: t3.say.title(words), prompt: words, project: one.project.clone(), pick: one.pick.clone(), access: one.access, plans: one.plans, from: id.clone(), when: .At { time: "${front.word.clock(s.time.now, s.time.zone)[..2]}:00", days: [] } })
+}
+
+fn State.task_out(mut s: State, id: str, what: str, tag: str, payload: str) -> u64 {
+    let _ = s.hub.tasks.why.remove(id)
+    let ticket = s.quiz(.Task, tag, payload, false)
+    s.hub.tasks.asked.insert(ticket, (id.clone(), what.clone()))
+    ticket
+}
+
+fn State.change_task(mut s: State, move t: t3.tasks.Task, unbinds: bool = false) {
+    let id = t.id.clone()
+    let _ = s.hub.tasks.why.remove(id)
+    if id.is_empty() {
+        if !s.helm.who.is_empty() && !(s.hub.tasks.draft is .Some(d) && d.title == t.title && d.prompt == t.prompt && d.gate == t.gate) { s.hub.tasks.hand = s.helm.who.clone() }
+        s.hub.tasks.draft = .Some(move t)
+        return s.hub_due()
+    }
+    let .Some(i) = s.hub.tasks.all.find_index({ x => x.id == id }) else { return }
+    if s.hub.tasks.all[i] == t { return }
+    let was = s.hub.tasks.all[i].clone()
+    if t.ready() {
+        let name = s.name()
+        let ticket = s.task_out(id, "save", t3.tasks.SAVE, t3.tasks.save(t, name, unbinds, s.desk.offer.newest))
+        s.hub.tasks.was.insert(ticket, was)
+        t.secret = ""
+    }
+    s.hub.tasks.all[i] = move t
+    s.hub_due()
+}
+
+fn State.told_task(mut s: State, ticket: u64, move said: Hubbed) {
+    let .Some((id, what)) = s.hub.tasks.asked.remove(ticket) else { return }
+    let was = s.hub.tasks.was.remove(ticket)
+    if what == "base" {
+        if said is .Sums(text) {
+            let base = t3.tasks.base(text)
+            s.hub.tasks.bases.insert(id.clone(), if base.is_empty() { "main" } else { base })
+            if s.hub.tasks.draft is .Some(d) && d.project == id && d.place is .Apart(b) && b.is_empty() { s.hub.tasks.draft = .Some(t3.tasks.Task { place: .Apart(s.hub.tasks.bases.get_cloned(id) ?? "main"), ..d.clone() }) }
+        }
+        return
+    }
+    if what == "calls" {
+        if said is .Sums(text) && t3.tasks.calls(text) is .Some(all) { s.hub.tasks.calls.insert(id.clone(), all) }
+        return s.hub_due()
+    }
+    let made = if said is .Sums(text) { t3.tasks.made(text) } else { "" }
+    let unsure = said is .Silent
+    let why = match move said {
+        .Refused(words) => words
+        .Silent => "T3 Code did not answer, so nothing may have changed"
+        .Bare => "This connection is not encrypted, so nothing was sent"
+        _ => ""
+    }
+    if what is "late" | "unlate" { return s.told_late(id, what, why, unsure) }
+    if why.is_empty() {
+        if what == "make" {
+            let hook = s.hub.tasks.draft is .Some(d) && d.when is .Hook(_)
+            if s.hub.tasks.resumed { let _ = s.slips.drafts.remove(TASK) }
+            s.hub.tasks.resumed = false
+            s.hub.tasks.draft = .None
+            s.hub.tasks.command = ""
+            s.saves_words = true
+            s.see_task(if hook { made } else { "" })
+        }
+        if what == "run" { s.hub.tasks.ran.insert(id, s.time.now) }
+        return
+    }
+    if was is .Some(t) { if s.hub.tasks.all.find_index({ x => x.id == t.id }) is .Some(i) { s.hub.tasks.all[i] = t.clone() } }
+    s.hub.tasks.why.insert(id, why)
+}
+
+fn State.wrote_task(mut s: State, key: str, text: str) needs { front.ink.Letters } {
+    let heads = [h.clone() for h in front.tasks.LINES if key.starts_with(h)]
+    if heads.is_empty() { return }
+    let head = heads[0].clone()
+    let id = key[head.len()..].clone()
+    let .Some(t) = s.task(id) else { return }
+    if head == front.tasks.TITLE {
+        if text.is_empty() && !id.is_empty() { return s.undo_task(key) }
+        t.title = text.clone()
+    } else if head == front.tasks.PROMPT {
+        if text.is_empty() && !id.is_empty() { return s.undo_task(key) }
+        t.prompt = text.clone()
+    } else if head == front.tasks.GATE { t.gate = text.clone() } else if head == front.tasks.HEADER || head == front.tasks.SECRET {
+        let .Hook(raw) = t.when.clone() else { return }
+        let .Some(one) = t3.tasks.signs(raw) else { return }
+        if text.is_empty() { return s.undo_task(key) }
+        if head == front.tasks.SECRET { t.secret = s.pen_text(key) } else { t.when = .Hook(t3.tasks.signed(raw, .Some(t3.tasks.Signs { header: std.text.lower(text), ..one }))) }
+    } else if text.is_empty() { return s.undo_task(key) } else {
+        let next: Option<t3.tasks.When> = if head == front.tasks.TIME { if front.when.minute(std.text.lower(text)) is .Some(m) && m < 1440 { .Some(.At { time: front.when.clocked(m), days: if t.when is .At { days, .. } { days.clone() } else { [] } }) } else { .None } } else if head == front.tasks.EVERY { if front.when.long(text) is .Some(ms) && ms >= t3.tasks.SHORTEST { .Some(.Every(ms)) } else { .None } } else { .None }
+        if next is .None { next = front.when.read(text, s.clock(), s.hub.turns) }
+        let .Some(when) = next else {
+            s.undo_task(key)
+            s.hub.tasks.why.insert(id, if head == front.tasks.TIME { "\"$text\" is no time. Write it like 09:30" } else if head == front.tasks.EVERY { "\"$text\" is no span. Write it like 90 minutes, 6 hours or 2 days" } else { "\"$text\" says no time that is still to come. Write it like tomorrow 9, every weekday at 7 or in 2 hours" })
+            return s.hub_due()
+        }
+        t.when = when
+    }
+    s.change_task(move t)
+    s.undo_task(key)
+}
+
+fn State.task_words(s: State, key: str) -> str {
+    for head in front.tasks.LINES { if key.starts_with(head) && s.task(key[head.len()..].clone()) is .Some(t) {
+        if head == front.tasks.TITLE { return t.title.clone() }
+        if head == front.tasks.PROMPT { return t.prompt.clone() }
+        if head == front.tasks.GATE { return t.gate.clone() }
+        if head == front.tasks.WORDS { return "" }
+        if head == front.tasks.SECRET { return t.secret.clone() }
+        if head == front.tasks.HEADER { return if t.when is .Hook(raw) && t3.tasks.signs(raw) is .Some(one) { one.header } else { "" } }
+        return match t.when {
+            .At { time, .. } => time.clone()
+            .Every(ms) => front.tasks.span(ms)
+            .Once(at) => front.tasks.moment(at, s.clock_at(at).zone)
+            .Hook(_) => ""
+        }
+    } }
+    ""
+}
+
+fn State.undo_task(mut s: State, key: str) needs { front.ink.Letters } {
+    s.set_pen(key, s.task_words(key))
+    let _ = s.hub.hands.remove(key)
+}
+
+fn State.need_base(mut s: State, project: str) {
+    if s.hub.tasks.bases.contains(project) || s.hub.tasks.asked.values_view().any({ a => a.0 == project && a.1 == "base" }) { return }
+    let .Some(p) = s.projects.get_cloned(project) else { return }
+    let ticket = s.quiz(.Refs, t3.tasks.REFS, t3.tasks.ask_base(p.folder))
+    s.hub.tasks.asked.insert(ticket, (project.clone(), "base"))
+}
+
+fn State.does_task(mut s: State, act: front.tasks.Act, from: ui.Rect) needs { front.ink.Letters } {
+    let id = s.hub.tasks.on.clone()
+    match act {
+        .List => {
+            s.keep_task()
+            s.see_task("")
+        }
+        .Open(to) => s.see_task(to)
+        .New => s.begin_task(t3.tasks.Task {})
+        .Example(k) => s.begin_task(front.tasks.example(k))
+        .Turn { id: which, on } => {
+            let .Some(i) = s.hub.tasks.all.find_index({ x => x.id == which }) else { return }
+            let was = s.hub.tasks.all[i].clone()
+            s.hub.tasks.all[i].on = on
+            let ticket = s.task_out(which, "turn", t3.tasks.TURN, t3.tasks.turn(which, on))
+            s.hub.tasks.was.insert(ticket, was)
+        }
+        .Kind(k) => {
+            if k == 3 && !s.may("address") { return }
+            let .Some(t) = s.task(id) else { return }
+            t.when = match k {
+                0 => .At { time: "09:00", days: [] }
+                1 => .Every(21_600_000)
+                3 => .Hook(t3.tasks.HOOK.clone())
+                _ => .Once((s.time.now / 3_600_000 + 25) * 3_600_000)
+            }
+            for key in s.hub.pens.keys() { if key.starts_with(front.tasks.TIME) || key.starts_with(front.tasks.EVERY) || key.starts_with(front.tasks.ONCE) { let _ = s.hub.pens.remove(key) } }
+            s.change_task(move t)
+        }
+        .Day(d) => {
+            let .Some(t) = s.task(id) else { return }
+            let .At { time, days } = t.when.clone() else { return }
+            let all: Vec<u64> = if days.is_empty() { [0, 1, 2, 3, 4, 5, 6] } else { days }
+            if all.contains(d) { all.retain { x => x != d } } else { all.push(d) }
+            if all.is_empty() { return }
+            all.sort()
+            t.when = .At { time, days: if all.len() == 7 { [] } else { all } }
+            s.change_task(move t)
+        }
+        .Mode(m) => {
+            let .Some(t) = s.task(id) else { return }
+            let unbinds = m is .New && !t.session.is_empty()
+            t.mode = m
+            if unbinds { t.session = "" }
+            s.change_task(move t, unbinds)
+        }
+        .Apart(yes) => {
+            let .Some(t) = s.task(id) else { return }
+            if yes { s.need_base(t.project) }
+            t.place = if yes { .Apart(s.hub.tasks.bases.get_cloned(t.project) ?? "") } else { .Folder }
+            s.change_task(move t)
+        }
+        .Run(which) => { let _ = s.task_out(which, "run", t3.tasks.RUN, t3.tasks.of(which)) }
+        .Drop(which) => { if s.task(which) is .Some(t) { s.ask_sure(.DropTask(which.clone()), "Delete ${t.title}?", "It never runs again. The sessions it started stay. This cannot be undone.", "Delete the task", from) } }
+        .Address(url) => s.errands.push(if url.starts_with("/") { .CopyOwn(url.clone()) } else { .Copy(url.clone()) })
+        .Joins(yes) => {
+            let .Some(t) = s.task(id) else { return }
+            t.joins = yes
+            s.change_task(move t)
+        }
+        .Signs(k) => {
+            let .Some(t) = s.task(id) else { return }
+            let .Hook(raw) = t.when.clone() else { return }
+            t.when = .Hook(t3.tasks.signed(raw, match k {
+                0 => .None
+                1 => .Some(t3.tasks.Signs { header: t3.tasks.GITHUB.clone(), prefix: "sha256=" })
+                _ => .Some(t3.tasks.Signs { header: "x-signature" })
+            }))
+            t.secret = ""
+            for key in s.hub.pens.keys() { if key.starts_with(front.tasks.HEADER) || key.starts_with(front.tasks.SECRET) { let _ = s.hub.pens.remove(key) } }
+            s.change_task(move t)
+        }
+        .Anew(which) => s.ask_sure(.NewAddress(which.clone()), "Make a new address?", "The old one stops at once. Whoever calls it has to be given the new one.", "Make a new one", from)
+        .Make => {
+            let .Some(t) = s.hub.tasks.draft.clone() else { return }
+            if !t.ready() || s.hub.tasks.asked.values_view().any({ a => a.1 == "make" }) { return }
+            if s.hub.tasks.command.is_empty() { s.hub.tasks.command = s.name() }
+            let name = s.hub.tasks.command.clone()
+            let payload = t3.tasks.save(t, name, false, s.desk.offer.newest)
+            let hand = if s.helm.who.is_empty() { std.mem.take(mut s.hub.tasks.hand) } else { "" }
+            if !hand.is_empty() {
+                s.helm.who = hand
+                let fine = s.lets("", .Ask { ticket: 0, tag: t3.tasks.SAVE, payload: payload.clone(), repeat: false })
+                s.helm.who = ""
+                s.helm.barred = ""
+                if !fine { return s.told_no(front.rights.MADE) }
+            }
+            let _ = s.task_out("", "make", t3.tasks.SAVE, payload)
+        }
+    }
+}
+
+fn State.clock_at(s: State, at: i64) -> front.flow.Clock { front.flow.Clock { now: s.time.now, zone: front.when.zone_at(at, s.time.zone, s.hub.turns) } }
+
+fn State.task_when(s: State, t: t3.tasks.Task) -> str { front.tasks.says(t.when, if t.when is .Once(at) { s.clock_at(at).zone } else { s.time.zone }) }
+
+fn State.hook_address(s: State, t: t3.tasks.Task) -> (str, bool) {
+    if !t.address.starts_with("/") { return (t.address.clone(), true) }
+    let best: Option<line.route.Address> = .None
+    for a in s.desk.offer.ways { if best is .None || a.tls && !(best is .Some(b) && b.tls) { best = .Some(a.clone()) } }
+    let .Some(a) = best else { return (t.address.clone(), false) }
+    let host = if a.host.contains(":") { "[${a.host}]" } else { a.host.clone() }
+    ("${if a.tls { "https" } else { "http" }}://$host${if a.port == (if a.tls { 443 } else { 80 }) { "" } else { ":${a.port}" }}${t.address}", false)
+}
+
+fn State.need_calls(mut s: State, t: t3.tasks.Task) {
+    if t.id.is_empty() || !(t.when is .Hook(_)) || !(s.status is .Live) || s.hub.tasks.heard.get_cloned(t.id) == .Some(t.runs) { return }
+    s.hub.tasks.heard.insert(t.id.clone(), t.runs)
+    let ticket = s.quiz(.Task, t3.tasks.CALLS, t3.tasks.ask_calls(t.id))
+    s.hub.tasks.asked.insert(ticket, (t.id.clone(), "calls"))
+}
+
+fn State.new_address(mut s: State, id: str) { let _ = s.task_out(id, "anew", t3.tasks.ANEW, t3.tasks.of(id)) }
+
+fn State.drop_task(mut s: State, id: str) {
+    let ticket = s.task_out(id, "drop", t3.tasks.DROP, t3.tasks.of(id))
+    if s.task(id) is .Some(t) { s.hub.tasks.was.insert(ticket, t) }
+    s.see_task("")
+}
+
+fn State.task_menu(s: State, key: str, from: ui.Rect) -> front.menu.Menu {
+    let items: Vec<front.menu.Item> = []
+    let now = s.task(s.hub.tasks.on) ?? t3.tasks.Task {}
+    if key == front.tasks.PROJECT {
+        for id in s.homes_order() { if s.projects.get_view(id) is .Some(p) && !p.away { items.push(front.menu.Item { id: id.clone(), text: p.name.clone(), mark: .Tile(front.list.tile(p.to_owned(), s.icons)), on: id == now.project }) } }
+    } else if key == front.tasks.MODEL { items = s.models_for(now.pick) } else {
+        for a in t3.pick.EVERY {
+            let (words, sign) = front.box.access_words(a)
+            items.push(front.menu.Item { id: a.word(), text: words, mark: .Sign(sign), on: a == now.access })
+        }
+    }
+    let m = front.menu.of("rule", from, move items)
+    if m.many() { m.asks = if key == front.tasks.MODEL { "Find a model" } else { "Find a project" } }
+    m.ends = true
+    m
+}
+
+fn State.chose_task(mut s: State, key: str, item: str) {
+    let .Some(t) = s.task(s.hub.tasks.on) else { return }
+    if key == front.tasks.PROJECT {
+        if t.project == item { return }
+        t.project = item.clone()
+        if t.place is .Apart(_) {
+            s.need_base(item)
+            t.place = .Apart(s.hub.tasks.bases.get_cloned(item) ?? "")
+        }
+        if t.place is .Kept(_) { t.place = .Folder }
+    } else if key == front.tasks.MODEL {
+        let cut = item.find(" ") ?? item.len()
+        t.pick = s.desk.offer.moved(t.pick, item[..cut].clone(), item[std.num.min(cut + 1, item.len())..].clone())
+    } else if t3.pick.access(item) is .Some(a) {
+        if s.widens(a) { return }
+        t.access = a
+    }
+    s.change_task(move t)
+}

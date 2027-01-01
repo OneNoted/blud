@@ -1,0 +1,131 @@
+namespace t3.clone
+
+pub const BEGIN: str = "projectClone.start"
+pub const HALT: str = "projectClone.cancel"
+pub const AGAIN: str = "projectClone.retry"
+pub const HEAR: str = "subscribeProjectClones"
+pub const LOOSE: str = "projects.ensureScratch"
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Runs, Done, Failed, Stopped }
+
+@derive(Eq, Show)
+pub struct Clone {
+    pub project: str
+    pub folder: str = ""
+    pub phase: Phase = .Runs
+    pub stage: str = ""
+    pub percent: Option<u64> = .None
+    pub stalled: bool = false
+    pub why: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Source {
+    pub name: str
+    pub url: str = ""
+    pub maker: str = ""
+    pub whole: str = ""
+}
+
+pub fn changes(tag: str) -> bool { tag == BEGIN || tag == HALT || tag == AGAIN || tag == LOOSE }
+
+priv fn last_part(path: str) -> str {
+    let flat = path.trim()
+    while flat.ends_with("/") { flat = flat[..flat.len() - 1].clone() }
+    if flat.ends_with(".git") { flat = flat[..flat.len() - 4].clone() }
+    let i = flat.len()
+    while i > 0 && flat.byte(i - 1) != '/' && flat.byte(i - 1) != ':' { i -= 1 }
+    flat[i..].clone()
+}
+
+priv fn plain(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.') { return false }
+    }
+    true
+}
+
+pub fn source(words: str) -> Option<Source> {
+    let text = words.trim()
+    if text.is_empty() || text.contains(" ") || text.contains("\n") { return .None }
+    let web = text.starts_with("https://") || text.starts_with("http://")
+    if web || text.starts_with("ssh://") || text.starts_with("git://") || text.starts_with("git@") {
+        let name = last_part(text)
+        let slashes: u64 = 0
+        for i in 0..text.len() { if text.byte(i) == '/' { slashes += 1 } }
+        if !plain(name) || web && slashes < 4 { return .None }
+        return .Some(Source { name, url: text })
+    }
+    let cut = text.find("/") ?? return .None
+    let (who, what) = (text[..cut].clone(), text[cut + 1..].clone())
+    if plain(who) && plain(what) { .Some(Source { name: what, maker: "github", whole: text }) } else { .None }
+}
+
+pub fn begin(project: str, from: Source, at: str, folder: str) -> str {
+    let w = std.json.Writer.with_capacity(320)
+    w.object { mut w =>
+        w.field_str("projectId", project)
+        w.field_str("title", from.name)
+        w.field_str("createdAt", at)
+        if from.url.is_empty() {
+            w.field_str("provider", from.maker)
+            w.field_str("repository", from.whole)
+        } else { w.field_str("remoteUrl", from.url) }
+        w.field_str("destinationPath", folder)
+    }
+    w.finish()
+}
+
+pub fn of(project: str) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.object { mut w => w.field_str("projectId", project) }
+    w.finish()
+}
+
+priv fn clone(c: std.json.Cursor) -> Clone fails { std.json.Bad } {
+    let phase: Phase = match t3.read.text(c, "phase")? {
+        "done" => .Done
+        "failed" => .Failed
+        "cancelled" => .Stopped
+        _ => .Runs
+    }
+    let percent: Option<u64> = if c.opt_field("percent")? is .Some(p) && p.kind()? is .Number { .Some(p.as_u64()?) } else { .None }
+    Clone { project: t3.read.text(c, "projectId")?, folder: t3.read.text(c, "destinationPath")?, phase, stage: t3.read.text(c, "stage")?, percent, stalled: t3.read.yes(c, "stalled")?, why: t3.read.text(c, "error")? }
+}
+
+pub fn read(items: str) -> Vec<Clone> {
+    let out: Vec<Clone> = []
+    let _ = try {
+        let all = std.json.Cursor.new(t3.setup.last(items))
+        while all.next_elem()? is .Some(one) { out.push(clone(one)?) }
+    }
+    out
+}
+
+pub fn Clone.words(c: Clone) -> str {
+    if c.stalled { return "No answer for a while" }
+    let what = match c.stage {
+        "connecting" => "Connecting"
+        "counting" => "Counting what there is"
+        "receiving" => "Fetching"
+        "resolving" => "Putting it together"
+        "checkout" => "Writing the files"
+        _ => "Fetching"
+    }
+    if c.percent is .Some(p) { "$what, $p%" } else { what }
+}
+
+test "an address is told from a name, and gives the folder its repository's name" {
+    assert source("https://example.org/tools/harbour.git") == .Some(Source { name: "harbour", url: "https://example.org/tools/harbour.git" })
+    assert source("git@example.org:tools/harbour.git") is .Some(s) && s.name == "harbour" && source("ssh://git@example.org/tools/harbour") is .Some(t) && t.name == "harbour"
+    assert source("tools/harbour") == .Some(Source { name: "harbour", maker: "github", whole: "tools/harbour" })
+    assert source("My new site") is .None && source("harbour") is .None && source("~/work") is .None && source("https://example.org") is .None && source("/home/you") is .None && source("../up") is .None
+}
+
+test "the state of a clone is read from the last thing T3 Code said" {
+    let all = read("[[{\"projectId\":\"p\",\"phase\":\"running\",\"stage\":\"receiving\",\"percent\":43,\"destinationPath\":\"/x\",\"error\":null}],[{\"projectId\":\"p\",\"phase\":\"failed\",\"stage\":\"receiving\",\"percent\":null,\"destinationPath\":\"/x\",\"error\":\"Repository not found\"}]]")
+    assert all.len() == 1 && all[0].phase is .Failed && all[0].why == "Repository not found" && Clone { project: "p", stage: "receiving", percent: .Some(43) }.words() == "Fetching, 43%"
+}

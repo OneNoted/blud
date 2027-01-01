@@ -1,0 +1,111 @@
+namespace eye
+
+const RATE: u64 = 3
+const TICK: u64 = 5_555_556
+const ARROW: [(f32, f32); 7] = [(0.0, 0.0), (0.0, 21.0), (4.9, 16.6), (8.2, 24.2), (11.6, 22.7), (8.3, 15.2), (14.6, 14.8)]
+const GLOW: f32 = 320.0
+
+pub struct Reel {
+    path: str
+    since: u64 = 0
+    count: u64 = 0
+    titles: str = ""
+}
+
+pub fn Eye.starts_reel<Msg: std.Storable>(mut e: Eye<Msg>, path: str) {
+    e.pace = TICK
+    e.reel = .Some(Reel { path: path.clone() })
+}
+
+pub fn Eye.ends_reel<Msg: std.Storable>(mut e: Eye<Msg>) needs { std.sys.Fs } {
+    let .Some(r) = e.reel else { return }
+    let _ = try std.sys.Fs.write_atomic("${r.path}.titles", std.bytes.of_str(r.titles)[..])
+    e.said.push("${r.count} pictures, ${r.count / 60} s\n")
+    e.reel = .None
+    e.pace = FRAME
+}
+
+pub fn Eye.titled<Msg: std.Storable>(mut e: Eye<Msg>, text: str) { if e.reel is .Some(r) { e.reel = .Some(Reel { titles: "${r.titles}${r.count}\t$text\n", path: r.path.clone(), since: r.since, count: r.count }) } }
+
+priv fn adds(path: str, bytes: [u8]) needs { std.sys.Fs } { try {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+} catch { std.sys.IoError { .. } => {} } }
+
+pub fn covers(x: f32, y: f32) -> (f32, f32) {
+    let (white, dark): (f32, f32) = (0.0, 0.0)
+    for i in 0..9u64 {
+        let (px, py) = (x + (i % 3).to_f32() / 3.0 + 0.17, y + (i / 3).to_f32() / 3.0 + 0.17)
+        let inside = false
+        let near: f32 = 1.0e9
+        for k in 0..ARROW.len {
+            let (ax, ay) = ARROW[k]
+            let (bx, by) = ARROW[(k + 1) % ARROW.len]
+            if (ay > py) != (by > py) && px < (bx - ax) * (py - ay) / (by - ay) + ax { inside = !inside }
+            let (dx, dy) = (bx - ax, by - ay)
+            let t = std.num.clamp(((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy), 0.0, 1.0)
+            let (ex, ey) = (px - ax - dx * t, py - ay - dy * t)
+            near = std.num.min(near, ex * ex + ey * ey)
+        }
+        if near < 1.4 { dark += 1.0 } else if inside { white += 1.0 }
+    }
+    (white / 9.0, dark / 9.0)
+}
+
+priv fn blend(mut out: Vec<u8>, i: u64, to: f32, k: f32) {
+    if k <= 0.0 { return }
+    for c in 0..3u64 { out[i + c] = (out[i + c].to_f32() * (1.0 - k) + to * k).to_u8() }
+}
+
+priv fn Eye.hand<Msg: std.Storable>(e: Eye<Msg>, mut out: Vec<u8>, x0: f32, y0: f32, w: u64, h: u64) {
+    let (px, py) = (e.hand_x - x0, e.hand_y - y0)
+    let glow = if e.pressed { 1.0 } else { 1.0 - std.num.min((e.now - e.let_go).to_f32() / 1.0e6 / GLOW, 1.0) }
+    for dy in 0..60u64 {
+        for dx in 0..60u64 {
+            let (x, y) = (px.floor() + dx.to_f32() - 28.0, py.floor() + dy.to_f32() - 28.0)
+            if x < 0.0 || y < 0.0 || x >= w.to_f32() || y >= h.to_f32() { continue }
+            let i = (y.to_u64() * w + x.to_u64()) * 3
+            let far = ((x - px) * (x - px) + (y - py) * (y - py)).sqrt()
+            let ring = std.num.max(1.0 - (far - 17.0).abs() / 1.8, 0.0) * 0.75 + (if far < 17.0 { 0.16 } else { 0.0 })
+            blend(mut out, i, 255.0, ring * glow)
+            let (white, dark) = covers(x - px, y - py)
+            blend(mut out, i, 20.0, dark)
+            blend(mut out, i, 255.0, white)
+        }
+    }
+}
+
+pub fn Eye.reels<Msg: std.Storable>(mut e: Eye<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(r) = e.reel else { return }
+    let path = r.path.clone()
+    let due = r.since + 1 >= RATE
+    e.reel = .Some(Reel { path: path.clone(), titles: r.titles.clone(), since: if due { 0 } else { r.since + 1 }, count: r.count + (if due { 1 } else { 0 }) })
+    if !due { return }
+    let _ = e.sh.flush_offscreen(e.session.scene.slab.v.decl.bytes.view_of(), .Rebuild { cause: .Msg }, false)
+    let size = e.sh.pixel_size()
+    let (w, h) = (size.w.to_u64(), size.h.to_u64())
+    let raw: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let _ = e.sh.read_pixels(mut raw[..])
+    let x0 = std.num.min(std.num.max(e.crop.x, 0.0).to_u64(), w - 1)
+    let y0 = std.num.min(std.num.max(e.crop.y, 0.0).to_u64(), h - 1)
+    let cw = std.num.min(e.crop.w.to_u64(), w - x0) / 2 * 2
+    let ch = std.num.min(e.crop.h.to_u64(), h - y0) / 2 * 2
+    let out: Vec<u8> = Vec.filled(cw * ch * 3, 0)
+    if e.wall is .Some(b) && b.w.to_u64() == w && b.h.to_u64() == h {
+        for y in 0..ch { for x in 0..cw {
+            let i = ((y0 + y) * w + x0 + x) * 4
+            let o = (y * cw + x) * 3
+            let left = 255 - raw[i + 3].to_u32()
+            for c in 0..3u64 { out[o + c] = std.num.min(raw[i + 2 - c].to_u32() + b.pixels[i + c].to_u32() * left / 255, 255).to_u8() }
+        } }
+    } else {
+        for y in 0..ch { for x in 0..cw {
+            let i = ((y0 + y) * w + x0 + x) * 4
+            let o = (y * cw + x) * 3
+            for c in 0..3u64 { out[o + c] = raw[i + 2 - c] }
+        } }
+    }
+    e.hand(mut out, x0.to_f32(), y0.to_f32(), cw, ch)
+    adds(path, out[..])
+}

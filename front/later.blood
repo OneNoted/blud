@@ -1,0 +1,191 @@
+namespace front
+
+const SOON_MS: i64 = 60_000
+const LATE_RESTS: u64 = 5_000_000_000
+
+fn State.later_of(s: State, chat: str) -> Vec<t3.tasks.Task> {
+    let out = [t.clone() for t in s.hub.tasks.all if t.on && !chat.is_empty() && t.session == chat && t.when is .Once(_) && t.next > s.time.now - SOON_MS]
+    for l in s.hub.tasks.lates { if l.chat == chat && l.start is .None && l.at > 0 && !out.any({ t => t.id == l.id }) { out.push(t3.tasks.Task { id: l.id.clone(), prompt: l.text.clone(), session: chat.clone(), when: .Once(l.at), next: l.at }) } }
+    out.sort_by_key({ t => t.next })
+    out
+}
+
+fn State.later_words(s: State, t: t3.tasks.Task) -> str {
+    let line = front.word.first_line(t.prompt)
+    let .Some(k) = s.late(t.id) else { return line }
+    if s.hub.tasks.lates[k].back { "$line\nIs being taken back" } else if s.hub.tasks.lates[k].makes.is_empty() { line } else { "$line\nT3 Code has not confirmed it yet" }
+}
+
+fn State.later_items(s: State, words: str) -> Vec<front.menu.Item> {
+    let out: Vec<front.menu.Item> = []
+    let said = words.trim()
+    if said.is_empty() {
+        for n in front.naps.times(s.clock()) { if n.id != "never" { out.push(front.menu.Item { id: "at ${n.until}", text: match n.id { "1h" => "In an hour", "3h" => "In three hours", "evening" => "This evening", "tomorrow" => "Tomorrow", _ => "Monday" }, hint: n.hint.clone(), mark: .Sign(.Clock) }) } }
+        out.push(front.menu.Item { id: "task", text: "Again and again, or when called", hint: "Makes a task", mark: .Sign(.RotateCw), rule: true })
+        return out
+    }
+    match front.when.read(said, s.clock(), s.hub.turns) {
+        .Some(.Once(at)) => out.push(front.menu.Item { id: "at $at", text: front.word.capital(front.tasks.until(at, s.clock_at(at))), mark: .Sign(.Clock) })
+        .Some(w) => out.push(front.menu.Item { id: "again $said", text: front.tasks.says(w, s.time.zone), hint: "Makes a task", mark: .Sign(.RotateCw) })
+        .None => {}
+    }
+    out
+}
+
+fn State.later_menu(s: State, from: ui.Rect) -> front.menu.Menu {
+    let m = front.menu.of("later", from, s.later_items(""))
+    m.asks = "tomorrow 9, monday at 14, in 2 hours"
+    m.none = "Write it like tomorrow 9 or in 2 hours"
+    m.ranked = true
+    m.ends = true
+    m.least = 300.0
+    m
+}
+
+const LONG: u64 = 420_000_000
+
+fn State.lets_send(mut s: State, id: str, inside: bool) needs { front.ink.Letters, front.look.Skin } {
+    if std.mem.take(mut s.desk.holds) is .None || !inside { return }
+    s.send(id)
+    s.keys = .Room
+}
+
+fn State.tend_hold(mut s: State) needs { front.ink.Letters, front.look.Skin } {
+    let .Some((id, at)) = s.desk.holds.clone() else { return }
+    if s.time.ns < at + LONG { return }
+    s.desk.holds = .None
+    s.opens_later(id, s.send_rect(id))
+}
+
+fn State.opens_later(mut s: State, id: str, from: ui.Rect) needs { front.ink.Letters, front.look.Skin } {
+    let .Some(i) = s.chat(id) else { return }
+    if !s.chats[i].box.chips.is_empty() { return s.told_no("Pictures and files cannot wait for a time, only words can. Take them out first, or press Ctrl+Enter to send all of it when the agent is done.") }
+    if s.chats[i].pen.text().trim().is_empty() { return }
+    s.opened_box(.Timed(id.clone()), from)
+}
+
+priv fn State.later_task(s: State, i: u64) -> t3.tasks.Task {
+    let id = s.chats[i].id.clone()
+    let words = s.chats[i].pen.text().trim()
+    let t = t3.tasks.Task { title: t3.say.title(t3.find.spoken(words)), prompt: words }
+    if s.chats[i].box.start is .Some(start) {
+        t.project = start.project.clone()
+        t.pick = start.pick.clone()
+        t.access = start.access
+        t.plans = start.plans
+        t.place = if start.apart { .Apart(start.branch()) } else { .Folder }
+        return t
+    }
+    let .Some(one) = s.sessions.get_cloned(id) else { return t }
+    t3.tasks.Task { project: one.project.clone(), session: id.clone(), mode: .Goes, pick: one.pick.clone(), access: one.access, plans: one.plans, from: id.clone(), ..t }
+}
+
+fn State.chose_later(mut s: State, id: str, what: str, rest: str) needs { front.ink.Letters } {
+    let .Some(i) = s.chat(id) else { return }
+    if s.chats[i].box.start is .None && !s.may("message.dispatch", id) { return }
+    let t = s.later_task(i)
+    if t.prompt.is_empty() || t.project.is_empty() || t.pick.is_empty() { return s.told_no(if t.pick.is_empty() { "Choose a model first" } else { "Choose a project first" }) }
+    match what {
+        "at" => t.when = .Once(std.num.parse_i64(rest) ?? 0)
+        "again" => { if front.when.read(rest, s.clock(), s.hub.turns) is .Some(w) { t.when = w } }
+        _ => return s.begin_task(move t)
+    }
+    if !t.ready() || s.widens(t.access) { return }
+    let (name, host) = (s.name(), s.host_of(id))
+    if !host.is_empty() { return s.told_no("Messages for later are kept by T3 Code on this computer, and this session runs on another one") }
+    let start: Option<front.drafts.Began> = if s.chats[i].box.start is .Some(b) { .Some(front.drafts.began(b)) } else { .None }
+    s.hub.tasks.lates.push(front.drafts.Late { id: "scheduled-task:$name", chat: id.clone(), text: t.prompt.clone(), makes: t3.tasks.save(t, name, false, s.desk.offer.newest), at: if t.when is .Once(at) { at } else { 0 }, start })
+    s.chats[i].pen.set("")
+    s.late_changed(id)
+    s.tend_lates()
+}
+
+fn State.late(s: State, id: str) -> Option<u64> { s.hub.tasks.lates.find_index({ l => l.id == id }) }
+
+priv fn State.late_changed(mut s: State, chat: str) {
+    s.saves_words = true
+    if s.chat(chat) is .Some(i) { s.chats[i].due = true }
+}
+
+fn State.tend_lates(mut s: State) {
+    if s.hub.tasks.lates.is_empty() || !(s.status is .Live) || !s.hub.tasks.knows || s.time.ns < s.hub.tasks.rests { return }
+    for l in s.hub.tasks.lates.clone() {
+        if s.hub.tasks.asked.values_view().any({ a => a.0 == l.id && a.1 is "late" | "unlate" }) { continue }
+        if l.back { let _ = s.task_out(l.id, "unlate", t3.tasks.DROP, t3.tasks.of(l.id)) } else if !l.makes.is_empty() { let _ = s.task_out(l.id, "late", t3.tasks.SAVE, l.makes) }
+    }
+}
+
+fn State.lates_here(mut s: State) {
+    for l in s.hub.tasks.lates.clone() {
+        if l.back || !l.makes.is_empty() && !s.hub.tasks.all.any({ t => t.id == l.id }) { continue }
+        s.hub.tasks.lates.retain { x => x.id != l.id }
+        s.late_changed(l.chat)
+        if l.start is .Some(_) && !l.tried {
+            s.see_task(l.id)
+            s.open_page(.Tasks)
+        }
+    }
+    s.tend_lates()
+}
+
+fn State.told_late(mut s: State, id: str, what: str, why: str, unsure: bool) {
+    let .Some(k) = s.late(id) else { return }
+    let l = s.hub.tasks.lates[k].clone()
+    s.late_changed(l.chat)
+    if unsure {
+        s.hub.tasks.lates[k].tried = true
+        s.hub.tasks.rests = s.time.ns + LATE_RESTS
+        return
+    }
+    if what == "late" && why.is_empty() {
+        s.hub.tasks.lates[k].makes = ""
+        return
+    }
+    if what == "unlate" && !why.is_empty() {
+        s.hub.tasks.lates[k].back = false
+        return s.told_no(why)
+    }
+    let _ = try s.hub.tasks.lates.remove(k)
+    let start: Option<front.box.Start> = if l.start is .Some(b) { .Some(b.start()) } else { .None }
+    s.write_again(front.parcel.Parcel { id: l.id.clone(), command: l.id.clone(), chat: if start is .Some(_) { l.id.clone() } else { l.chat.clone() }, text: l.text.clone(), start })
+    let may = l.at > 0 && l.at <= s.time.now && (l.tried || what == "unlate")
+    if may { return s.told_no("Its time had come in the meantime, so it may have gone out already. Look before you send it again.") }
+    if !why.is_empty() && !l.back { s.told_no(why) }
+}
+
+fn State.soon_menu(s: State, id: str, from: ui.Rect) -> front.menu.Menu {
+    let items: Vec<front.menu.Item> = []
+    for t in s.later_of(id) {
+        let part = front.word.first_line(t.prompt)
+        if s.late(t.id) is .Some(k) && s.hub.tasks.lates[k].back {
+            items.push(front.menu.Item { id: "", text: "Is being taken back", part, off: true })
+            continue
+        }
+        items.push(front.menu.Item { id: "back ${t.id}", text: "Write it again", hint: front.naps.wakes(t.next, s.clock_at(t.next)), part: part.clone(), mark: .Sign(.PenLine) })
+        items.push(front.menu.Item { id: "see ${t.id}", text: "Change when", part, mark: .Sign(.Clock), off: s.task(t.id) is .None })
+    }
+    let m = front.menu.of("soon", from, move items)
+    m.ends = true
+    m.least = 260.0
+    m
+}
+
+fn State.chose_soon(mut s: State, id: str, what: str, task: str) {
+    if what == "see" {
+        s.see_task(task)
+        return s.open_page(.Tasks)
+    }
+    if !s.may("message.dispatch", id) { return }
+    if s.late(task) is .Some(k) { s.hub.tasks.lates[k].back = true } else {
+        let .Some(t) = s.task(task) else { return }
+        s.hub.tasks.lates.push(front.drafts.Late { id: task.clone(), chat: id.clone(), text: t.prompt.clone(), at: t.next, back: true })
+    }
+    s.late_changed(id)
+    s.tend_lates()
+}
+
+fn State.send_rect(s: State, id: str) -> ui.Rect {
+    let r = s.part_rect(id, "add")
+    let .Some(i) = s.chat(id) else { return r }
+    ui.Rect { x: r.x + s.chats[i].box_wide() - 40.0, ..r }
+}

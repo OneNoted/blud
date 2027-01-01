@@ -1,0 +1,265 @@
+namespace front
+
+const BOARD_W: f32 = 900.0
+const BOARD_AGE: u64 = 30_000_000_000
+const BOARD_AGAIN: u64 = 180_000_000_000
+const GROUPS: [str; 8] = ["Ready to merge", "A check failed", "Clashes", "Changes are asked for", "Checks are running", "Waits for a review", "Drafts", "Merged"]
+
+pub struct Shown {
+    pub board: t3.board.Board
+    pub at: u64 = 0
+}
+
+pub struct Boards {
+    pub shelf: t3.board.Shelf = .Open
+    pub whose: t3.board.Whose = .Mine
+    pub kept: Map<str, Shown> = Map.new()
+    pub asked: Option<(u64, str)> = .None
+    pub sums: Option<(u64, str)> = .None
+    pub why: str = ""
+    pub leaf: u64 = 0
+}
+
+pub const STOCK: [str; 9] = ["usage", "ledger", "paces", "board-open-mine", "board-open-asked", "board-open-all", "board-merged-mine", "board-merged-asked", "board-merged-all"]
+
+priv fn Boards.key(b: Boards) -> str {
+    let whose = match b.whose {
+        .All => "all"
+        .Mine => "mine"
+        .Asked => "asked"
+    }
+    if b.shelf is .Open { "board-open-$whose" } else { "board-merged-$whose" }
+}
+
+pub fn State.stocked(mut s: State, name: str, text: str) {
+    match name {
+        "usage" => return s.recall_usage(text)
+        "ledger" => return s.hub.ledger.load(text)
+        "paces" => return s.hub.paces.load(text)
+        _ => {}
+    }
+    if s.hub.boards.kept.contains(name) { return }
+    if t3.board.read(text) is .Some(all) { s.hub.boards.kept.insert(name.clone(), Shown { board: all }) }
+}
+
+priv fn group_of(r: t3.board.Row) -> u64 {
+    if r.state is .Merged | .Closed { return 7 }
+    if r.state is .Draft { return 6 }
+    if r.went is .Failed { return 1 }
+    if r.clashes { return 2 }
+    if r.verdict == "changes-requested" { return 3 }
+    if r.went is .Runs { return 4 }
+    if r.verdict == "review-required" { return 5 }
+    0
+}
+
+fn State.keep_board(mut s: State, i: u64) {
+    if !(s.status is .Live) { return }
+    let now = s.time.ns
+    let opened = s.hub.boards.leaf != s.hub.stands[i].leaf
+    let at = if s.hub.boards.kept.get_view(s.hub.boards.key()) is .Some(k) { k.at } else { 0 }
+    s.hub.boards.leaf = s.hub.stands[i].leaf
+    if s.hub.boards.asked is .Some(_) || !s.hub.boards.why.is_empty() { return }
+    if at == 0 || opened && now > at + BOARD_AGE || s.seen && s.hub.boards.shelf is .Open && now > at + BOARD_AGAIN { s.ask_board(false) }
+}
+
+fn State.ask_board(mut s: State, by_hand: bool) {
+    if s.hub.boards.asked is .Some(_) { return }
+    let shelf = s.hub.boards.shelf
+    s.hub.boards.why = ""
+    if by_hand && s.sessions.is_empty() && !(s.status is .Live) { return }
+    let key = s.hub.boards.key()
+    let ask = t3.board.ask(shelf, s.hub.boards.whose)
+    s.hub.boards.asked = .Some((s.quiz(if shelf is .Open { .Open } else { .Merged }, t3.board.LIST, ask), key))
+}
+
+fn State.told_board(mut s: State, q: Quiz, ticket: u64, move said: Hubbed) {
+    if q is .Sums {
+        let .Some((mine, key)) = s.hub.boards.sums.clone() else { return }
+        if mine != ticket { return }
+        s.hub.boards.sums = .None
+        let .Sums(value) = said else { return }
+        let .Some(k) = s.hub.boards.kept.remove(key) else { return }
+        k.board.sum(value)
+        s.hub.boards.kept.insert(key, move k)
+        return
+    }
+    let .Some((mine, key)) = s.hub.boards.asked.clone() else { return }
+    if mine != ticket { return }
+    s.hub.boards.asked = .None
+    match move said {
+        .Board { all, text } => {
+            if s.hub.boards.kept.get_view(key) is .Some(old) { for r in mut all.rows { if r.added + r.gone == 0 && old.board.rows.find({ o => o.url == r.url }) is .Some(o) {
+                r.added = o.added
+                r.gone = o.gone
+            } } }
+            let bare = [r.clone() for r in all.rows if r.added + r.gone == 0]
+            s.hub.boards.kept.insert(key.clone(), Shown { board: move all, at: s.time.ns })
+            s.stock.push((key.clone(), text))
+            if !bare.is_empty() { s.hub.boards.sums = .Some((s.quiz(.Sums, t3.board.SUMS, t3.board.ask_sums(bare[..])), key)) }
+        }
+        .Refused(why) => if key == s.hub.boards.key() { s.hub.boards.why = why.clone() }
+        _ => if key == s.hub.boards.key() { s.hub.boards.why = "T3 Code did not answer" }
+    }
+}
+
+fn State.does_board(mut s: State, act: front.hub.Act) {
+    match act {
+        .Shelf(to) => {
+            s.hub.boards.shelf = to
+            s.hub.boards.why = ""
+            s.hub.boards.asked = .None
+        }
+        .Whose(who) => {
+            s.hub.boards.whose = who
+            s.hub.boards.why = ""
+            s.hub.boards.asked = .None
+        }
+        .Issues(on) => s.board.issues.on = on
+        .Trackers => s.board.issues.trackers = true
+        .Closed(on) => {
+            s.board.issues.trackers = false
+            s.board.issues.closed = on
+            s.board.issues.why = ""
+            s.board.issues.asked = .None
+        }
+        .Pull { project, url } => s.open_pull(s.session_for(project, url), url)
+        _ => {}
+    }
+}
+
+fn State.session_for(s: State, project: str, url: str) -> str {
+    let best = ""
+    let at: i64 = -1
+    s.sessions.for_each { _, one => if one.page == url && one.project == project && one.at > at {
+        best = one.id.clone()
+        at = one.at
+    } }
+    best
+}
+
+fn State.project_of(s: State, url: str) -> str {
+    for key in STOCK { if s.hub.boards.kept.get_view(key) is .Some(k) { for r in k.board.rows { if r.url == url { return r.project.clone() } } } }
+    let .Some(r) = t3.pull.of(url) else { return "" }
+    let found = ""
+    s.projects.for_each { _, p => if found.is_empty() && !p.repository.is_empty() && std.text.eq_ignore_ascii_case(p.repository, r.repository) && std.text.eq_ignore_ascii_case(p.host, r.host) { found = p.id.clone() } }
+    found
+}
+
+fn State.board_row(s: State, r: t3.board.Row, w: f32) -> front.hub.Block needs { front.ink.Letters } {
+    let b = front.hub.Block { key: "pull-${r.url}", at: ui.Rect { x: 0.0, y: 0.0, w, h: 46.0 }, look: .Row, act: .Pull { project: r.project.clone(), url: r.url.clone() } }
+    let known = s.projects.get_cloned(r.project)
+    b.marks.push(front.hub.Mark { tile: front.list.tile(known ?? t3.list.Project { id: "" }, s.icons), x: 10.0, y: 14.0 })
+    let (sign, tone): (front.sign.Sign, front.look.Tone) = match group_of(r) {
+        0 => (.GitPullRequest, .Done)
+        1 | 2 | 3 => (.GitPullRequest, .Fail)
+        4 => (.GitPullRequest, .Work)
+        7 => (.GitMerge, .Key)
+        _ => (.GitPullRequest, .Faint)
+    }
+    let right = b.sheet.line_end("${r.at.number}", w - 10.0, 4.0, front.sheet.TINY, .Text, .Quiet)
+    b.sheet.sign(sign, right - 17.0, 6.0, tone, 13.0)
+    let end = right - 24.0
+    if s.writes_about(r.url) {
+        b.sheet.sign(.PenLine, right - 36.0, 6.0, .Quiet, 13.0)
+        end -= 19.0
+    }
+    if r.added + r.gone > 0 {
+        let x = b.sheet.line_end("−${front.list.short(r.gone)}", w - 10.0, 23.0, front.sheet.TINY, .Text, .Fail)
+        end = std.num.min(end, b.sheet.line_end("+${front.list.short(r.added)}", x - 4.0, 23.0, front.sheet.TINY, .Text, .Done))
+    }
+    b.sheet.fade(r.title, 38.0, 3.0, front.sheet.SMALL, .Text, .Strong, end - 48.0)
+    let clock = s.clock()
+    let by = if r.by.is_empty() { "" } else if r.mine { "yours" } else { "by ${r.by}" }
+    let facts = std.text.join([one.clone() for one in [if known is .Some(p) { p.name.clone() } else { r.at.repository.clone() }, by, if r.moved > 0 { front.word.when(r.moved, clock.now, clock.zone) } else { "" }] if !one.is_empty()], ", ")
+    b.sheet.fade(facts, 38.0, 22.0, front.sheet.TINY, .Text, .Faint, end - 48.0)
+    if r.asked && !(r.state is .Merged | .Closed) { b.tip = "You are asked for a review" }
+    b
+}
+
+fn State.lay_board(mut s: State, i: u64) needs { front.ink.Letters } {
+    let now = s.time.ns
+    let w = s.hub.stands[i].w
+    let room = std.f32.floor(std.num.max(std.num.min(w - 24.0, BOARD_W), 160.0))
+    let p = front.hub.Pour { x: std.f32.floor((w - room) / 2.0), y: 12.0, w: room }
+    let b = s.hub.boards
+    let merged = b.shelf is .Merged
+    let left = p.x + 10.0
+    p.blocks.push(front.hub.Block.placed(s.board_kind(), left, p.y))
+    p.y += 38.0
+    let shelf = front.hub.segment("shelf", [("Open", front.hub.Act.Shelf(.Open), !merged), ("Merged", .Shelf(.Merged), merged)])
+    let whose = front.hub.segment("whose", [("Yours", front.hub.Act.Whose(.Mine), b.whose is .Mine), ("To review", .Whose(.Asked), b.whose is .Asked), ("All", .Whose(.All), b.whose is .All)])
+    let x = left + shelf.at.w + 10.0
+    p.blocks.push(front.hub.Block.placed(move shelf, left, p.y))
+    let two = x + whose.at.w + 40.0 > p.x + room
+    let whose_w = whose.at.w
+    p.blocks.push(front.hub.Block.placed(move whose, if two { left } else { x }, if two { p.y + 32.0 } else { p.y }))
+    let again = front.hub.button("again", "", .Again, .Bare, .Some(.RotateCw), 26.0)
+    again.tip = "Read again"
+    let busy = b.asked is .Some(_)
+    let had: Option<t3.board.Board> = if b.kept.get_view(b.key()) is .Some(k) { .Some(k.board.clone()) } else { .None }
+    if busy && had is .Some(_) {
+        again.sheet = front.sheet.Sheet {}
+        again.waits = true
+        again.act = .None
+        again.at.w = 30.0
+    }
+    let ax = p.x + room - again.at.w - 2.0
+    if s.status is .Live { p.blocks.push(front.hub.Block.placed(move again, ax, p.y)) }
+    let fx = x + whose_w + 14.0
+    let wide = !two && ax - fx > 190.0
+    s.need_pen("find-pulls")
+    let fw = if wide { std.num.min(ax - fx - 12.0, 300.0) } else { room - 20.0 }
+    p.y += if two { 64.0 } else { 32.0 }
+    let field = front.hub.Block { key: "field", at: ui.Rect { x: if wide { ax - fw - 8.0 } else { left }, y: if wide { p.y - 34.0 } else { p.y + 2.0 }, w: fw, h: 30.0 }, look: .Field, line: .Some(front.hub.Line { key: "find-pulls", asks: "Find a pull request" }) }
+    p.blocks.push(move field)
+    p.y += if wide { 12.0 } else { 46.0 }
+    let find = std.text.lower(s.pen_text("find-pulls").trim())
+    let inner = front.hub.Pour { x: p.x + 10.0, y: p.y, w: room - 20.0, blocks: move p.blocks }
+    if had is .Some(all) {
+        let rows = [r.clone() for r in all.rows if (find.is_empty() || std.text.lower("${r.title} ${r.at.repository} ${r.by} #${r.at.number}").contains(find))]
+        rows.sort_by_key({ r => (group_of(r), -r.moved) })
+        for g in 0..GROUPS.len() {
+            let mine = [r.clone() for r in rows if group_of(r) == g]
+            if mine.is_empty() { continue }
+            inner.y -= if g == group_of(rows[0]) { 20.0 } else { 0.0 }
+            inner.heading(GROUPS[g], mine.len())
+            for r in mine {
+                let row = s.board_row(r, room)
+                row.at.x = p.x
+                row.at.y = inner.y
+                inner.blocks.push(move row)
+                inner.y += 47.0
+            }
+        }
+        if rows.is_empty() {
+            inner.y += 4.0
+            inner.quiet("none", if !find.is_empty() { "No pull request has that name" } else if b.whose is .Mine { if merged { "None of yours was merged lately" } else { "None of yours is open" } } else if b.whose is .Asked { "Nobody waits for your review" } else if merged { "Nothing was merged yet" } else { "No pull request is open" })
+        }
+        if all.more { inner.quiet("rest", "There are more than these", .Faint) }
+        if !b.why.is_empty() { inner.quiet("why", "Not read again: ${b.why}", .Fail) }
+        if !all.faults.is_empty() && find.is_empty() {
+            inner.y += 14.0
+            for k in 0..std.num.min(all.faults.len(), 5) {
+                let (name, why) = all.faults[k].clone()
+                inner.quiet("fault-$k", if why.is_empty() { "$name could not be read" } else { "$name: $why" }, .Faint)
+                inner.y -= 6.0
+            }
+        }
+    } else if !b.why.is_empty() {
+        inner.y += 4.0
+        inner.quiet("why", "Not read: ${b.why}", .Fail)
+        let again = front.hub.button("retry", "Try again", .Again)
+        let y = inner.y
+        inner.blocks.push(front.hub.Block.placed(move again, inner.x, y))
+        inner.y += 36.0
+    } else {
+        inner.y += 4.0
+        let wait = front.hub.Block { key: "waits", at: ui.Rect { x: inner.x, y: inner.y, w: 260.0, h: 20.0 }, kids: [front.hub.Block { key: "turns", at: ui.Rect { x: 0.0, y: 0.0, w: 22.0, h: 20.0 }, waits: true }] }
+        let _ = wait.sheet.line(if s.status is .Live { "Reading pull requests" } else { "Waiting for T3 Code" }, 22.0, 0.0, front.sheet.SMALL, .Text, .Faint)
+        inner.blocks.push(move wait)
+    }
+    let tall = inner.y + 26.0
+    s.hub.stands[i].put("list", 0.0, w, 0.0, false, move inner.blocks, tall, now)
+    s.hub.stands[i].only(["list"])
+}

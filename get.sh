@@ -35,8 +35,8 @@ dependencies() {
 libwayland-client.so.0 libwayland-client0 libwayland-client libwayland-client0
 libxkbcommon.so.0 libxkbcommon0 libxkbcommon libxkbcommon0
 libxcb.so.1 libxcb1 libxcb libxcb1
+libxcb-randr.so.0 libxcb-randr0 libxcb libxcb-randr0
 libharfbuzz.so.0 libharfbuzz0b harfbuzz libharfbuzz0
-libcurl.so.4 libcurl4 libcurl libcurl4
 libfontconfig.so.1 libfontconfig1 fontconfig libfontconfig1
 libfreetype.so.6 libfreetype6 freetype libfreetype6
 libvulkan.so.1 libvulkan1 vulkan-loader libvulkan1
@@ -48,7 +48,7 @@ packages() {
     dependencies | awk -v family="$family" -v lacks="$lacks" '
         BEGIN { split(lacks, names); for (i in names) missing[names[i]] = 1 }
         { split($1, lib, /[|]/); split($2, deb, /[|]/) }
-        lib[1] in missing { print family == "debian" ? deb[1] : family == "suse" ? $4 : $3 }
+        lib[1] in missing { one = family == "debian" ? deb[1] : family == "suse" ? $4 : $3; if (!(one in said)) print one; said[one] = 1 }
         END {
             if ("wl-paste" in missing) print "wl-clipboard"
             if ("libvulkan.so.1" in missing) print family == "suse" ? "libvulkan_radeon libvulkan_intel libvulkan_lvp" : "mesa-vulkan-drivers"
@@ -95,7 +95,8 @@ place() {
     rm -rf "$app.old"
     ln -sfnT "$app/blud" "$prefix/bin/blud"
     cp "$app/icon.svg" "$prefix/share/icons/hicolor/scalable/apps/blud.svg"
-    sed "s#^Exec=.*#Exec=\"$app/blud\"#" "$app/blud.desktop" > "$prefix/share/applications/blud.desktop"
+    sed "s#^Exec=blud#Exec=\"$app/blud\"#" "$app/blud.desktop" > "$app/.desktop"
+    mv "$app/.desktop" "$prefix/share/applications/blud.desktop"
     if has update-desktop-database; then update-desktop-database -q "$prefix/share/applications" 2>/dev/null || true; fi
     if has gtk-update-icon-cache; then gtk-update-icon-cache -qtf "$prefix/share/icons/hicolor" 2>/dev/null || true; fi
 }
@@ -144,6 +145,14 @@ libraries() {
     fi
 }
 
+latest() {
+    has curl || has wget || stop "curl or wget is needed to look for a new version"
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    get "$files/latest.json" "$work/latest.json" || stop "github could not be reached"
+    cat "$work/latest.json"
+}
+
 welcome() {
     version=$1 had=$2
     if [ -n "$had" ]; then say "blud $version is here, it was $had"; else say "${bold}blud $version is installed${plain} in $app"; fi
@@ -161,10 +170,11 @@ main() {
     quiet=
     case ${1:-} in
         --dependencies) dependencies; return ;;
+        --latest) latest; return ;;
         --remove) remove; return ;;
         --quiet) quiet=1 ;;
         "") ;;
-        *) say "usage: get.sh [--quiet | --remove]"; return ;;
+        *) say "usage: get.sh [--quiet | --latest | --remove]"; return ;;
     esac
     [ "$(uname -s)" = Linux ] || stop "it runs on Linux. The Android app is at $home/releases/latest"
     [ "$(uname -m)" = x86_64 ] || stop "there is no build for $(uname -m) yet, only for x86_64"

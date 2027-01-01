@@ -1,0 +1,533 @@
+namespace front
+
+const RESTS: u64 = 4_000_000_000
+const LINGERS: u64 = 180_000_000
+const LASTS: u64 = 7_000_000_000
+const ARMS: u64 = 200_000_000
+const TWICE: u64 = 420_000_000
+const TIPS: u64 = 450_000_000
+const WATCHED: u64 = 6
+pub const FOOT: f32 = 46.0
+
+@derive(Copy, Eq, Show)
+pub enum Put { Settled, Archived, Snoozed }
+
+pub fn Put.word(p: Put) -> str {
+    match p {
+        .Settled => "Settled"
+        .Archived => "Archived"
+        .Snoozed => "Snoozed"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Undo {
+    pub ids: Vec<str>
+    pub name: str
+    pub room: Option<front.room.Node>
+    pub left: Option<front.room.Node>
+    pub focus: u64
+    pub at: u64
+    pub put: Put = .Settled
+}
+
+@derive(Eq, Show)
+pub enum Says { Nothing, Picked(u64), Settled { count: u64, name: str, put: Put = .Settled } }
+
+@derive(Eq, Show)
+pub struct Foot {
+    pub says: Says = .Nothing
+    pub life: front.life.Life = .Shuts(0)
+    pub over: bool = false
+}
+
+@derive(Eq)
+pub struct Tip {
+    pub text: str
+    pub at: ui.Rect
+    pub since: u64
+}
+
+pub struct Lane {
+    pub hand: u64 = 0
+    pub left: u64 = 0
+    pub held: bool = false
+    pub on: str = ""
+    pub since: u64 = 0
+    pub near: bool = false
+    pub news: bool = true
+    pub second: i64 = 0
+    pub find: str = ""
+    pub picked: Vec<str> = []
+    pub anchor: str = ""
+    pub spot: str = ""
+    pub swept: u64 = 0
+    pub undo: Option<Undo> = .None
+    pub foot: Foot = Foot {}
+    pub tip: Option<Tip> = .None
+    pub bar: front.bar.Bar = front.bar.Bar {}
+    pub read: Map<str, i64> = Map.new()
+    pub marked: str = ""
+    pub placed: str = ""
+}
+
+@derive(Eq)
+pub enum Does {
+    Settle(str)
+    Near { id: str, at: ui.Rect }
+    SettlePicked
+    PinPicked
+    Unpick
+    Undo
+    Archived
+    Heading { group: str, at: ui.Rect }
+    Tip { text: str, at: ui.Rect }
+    NoTip(str)
+    Foot(bool)
+    Bar(ui.InputEvent)
+    Key(ui.InputEvent)
+}
+
+pub fn Does.presses(d: Does) -> bool {
+    match d {
+        .Near { .. } | .Tip { .. } | .NoTip(_) | .Foot(_) | .Bar(_) | .Key(_) => false
+        _ => true
+    }
+}
+
+fn list_id() -> ui.Id { ui.key("root").child("side").child("keys").child("list") }
+
+fn keys_id() -> ui.Id { ui.key("root").child("side").child("keys") }
+
+pub fn State.on_side(mut s: State, move does: Does) needs { front.ink.Letters, front.look.Skin } {
+    if does.presses() { s.lane.tip = .None }
+    match move does {
+        .Settle(id) => s.press_settle(id)
+        .Near { id, at } => {
+            s.hand_on(id)
+            s.lane.near = true
+            s.over = .None
+            s.shut_peek()
+            s.tip("Settle", at)
+        }
+        .SettlePicked => {
+            let all = s.lane.picked.clone()
+            s.settle_all(all)
+        }
+        .PinPicked => s.pin_picked()
+        .Unpick => s.unpick()
+        .Undo => s.undo_settle()
+        .Archived => s.opens_past("", true)
+        .Heading { group, at } => s.opened_box(.Heading(group), at)
+        .Tip { text, at } => s.tip(text, at)
+        .NoTip(text) => {
+            s.lane.near = false
+            if s.lane.tip is .Some(t) && t.text == text { s.lane.tip = .None }
+        }
+        .Foot(over) => {
+            s.lane.foot.over = over
+            if !over && s.lane.undo is .Some(u) { s.lane.undo = .Some(Undo { at: std.num.max(u.at, s.time.ns.saturating_sub(LASTS / 2)), ..u.clone() }) }
+        }
+        .Bar(ev) => s.lane.bar.hear(ev)
+        .Key(ev) => s.list_event(ev)
+    }
+}
+
+pub fn State.hand_on(mut s: State, id: str) {
+    if s.lane.on != id || s.lane.left > 0 && s.time.ns > s.lane.left + 100_000_000 {
+        s.lane.on = id.clone()
+        s.lane.near = false
+        s.lane.since = s.time.ns
+    }
+    s.lane.hand = s.time.ns
+    s.lane.left = 0
+}
+
+pub fn State.hand_off(mut s: State) { s.lane.left = s.time.ns }
+
+priv fn State.tip(mut s: State, text: str, at: ui.Rect) { if !(s.lane.tip is .Some(t) && t.text == text && t.at == at) { s.lane.tip = .Some(Tip { text: text.clone(), at, since: s.time.ns }) } }
+
+priv fn State.free(mut s: State) {
+    s.lane.hand = 0
+    s.list_due = true
+}
+
+pub fn State.touched(s: State) -> bool {
+    let l = s.lane
+    l.hand > 0 && s.time.ns < l.hand + RESTS && (l.left == 0 || s.time.ns < l.left + LINGERS)
+}
+
+pub fn State.take_rows(mut s: State, move rows: Vec<front.list.Row>) needs { front.ink.Letters } {
+    let now = s.time.ns
+    if s.fingers { for r in mut rows { r.h = std.num.max(r.h, 44.0) } }
+    let was = move std.mem.take(mut s.rows)
+    let find = s.find.text()
+    let searches = find != s.lane.find
+    s.lane.find = find
+    s.lane.held = false
+    if searches { s.rows = move rows } else if s.touched() {
+        let here = s.here()
+        let (kept, held) = front.list.hold(was, rows, here)
+        s.lane.held = held
+        s.rows = front.list.arrange(was, move kept, now)
+    } else {
+        let hand = std.mem.replace(mut s.lane.placed, "")
+        s.rows = front.list.arrange(was, move rows, now, hand)
+    }
+    s.lane.news = true
+    s.spot_stays([r.id.clone() for r in was if !r.leaves()])
+}
+
+priv fn State.spot_stays(mut s: State, was: Vec<str>) {
+    let all = [(r.id.clone(), r.kid) for r in s.rows if !r.leaves() && s.sessions.get_view(r.id) is .Some(one) && !one.settled]
+    if s.lane.spot.is_empty() || all.any({ r => r.0 == s.lane.spot }) { return }
+    let at = was.find_index({ id => id == s.lane.spot }) ?? 0
+    let next = ""
+    for k in 0..at { if all.any({ r => r.0 == was[k] && !r.1 }) { next = was[k].clone() } }
+    for k in at..was.len() { if all.any({ r => r.0 == was[k] && !r.1 }) {
+        next = was[k].clone()
+        break
+    } }
+    s.lane.spot = next
+}
+
+fn State.followed(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.warm { for r in s.rows { if out.len() < WATCHED && r.live is .Some(_) && !r.id.is_empty() { out.push(r.id.clone()) } } }
+    for p in s.panes { if p.leaf.tab() is .Talk(id) && s.chat(id) is .Some(i) {
+        let all = s.chats[i].crew
+        for k in front.crew.first(all.len())..all.len() { if all[k].lamp is .Works && !all[k].child.is_empty() { out.push(all[k].child.clone()) } }
+    } }
+    out
+}
+
+pub fn State.step_of(s: State, id: str) -> front.step.Step {
+    let .Some(i) = s.chat(id) else { return front.step.thinks() }
+    let crew = s.at_work(id)
+    front.step.of(s.chats[i].talk, crew, s.time.now, s.chats[i].asks.any({ h => h.phase is .Going }))
+}
+
+pub fn State.tread(mut s: State) needs { front.ink.Letters } {
+    let now = s.time.ns
+    let second = s.time.now / 1000
+    let looks = s.lane.news || second != s.lane.second
+    s.lane.second = second
+    s.lane.news = false
+    if s.lane.held && !s.touched() { s.list_due = true }
+    if looks { s.read_here() }
+    let shown = if s.peek is .Some(p) { p.card.id.clone() } else { "" }
+    let (a, b) = front.list.span(s.rows, s.lane.bar.at - s.h, s.lane.bar.at + 2.0 * s.h)
+    for i in a..b {
+        let r = s.rows[i]
+        let .Some(l) = r.live else { continue }
+        if r.id.is_empty() || r.leaves() { continue }
+        let turns = l.pace.next is .Some(_) || l.pace.was is .Some(_)
+        if !looks && !turns { continue }
+        let next = front.list.Live { pace: l.pace.clone(), sheet: l.sheet.clone(), was: l.was.clone() }
+        if looks { next.pace.hear(s.step_of(r.id)) }
+        if next.pace.turn(now) {
+            next.was = move std.mem.replace(mut next.sheet, front.list.live(next.pace.shown, r.sheet.w))
+            if r.id == shown { s.peek_due = true }
+        }
+        s.rows[i].live = .Some(move next)
+    }
+    s.settle_notice()
+}
+
+priv fn State.read_here(mut s: State) {
+    if !s.focused { return }
+    let id = s.here()
+    let .Some(one) = s.sessions.get_cloned(id) else { return }
+    if s.lane.marked != id { s.lane.marked = "" } else { return }
+    if !one.unread() { return }
+    let ended = one.ended
+    s.sessions.insert(id.clone(), t3.list.Session { seen: std.num.max(s.time.now, ended), ..one })
+    s.list_due = true
+    s.room_due = true
+    if s.lane.read.get_cloned(id) == .Some(ended) { return }
+    s.lane.read.insert(id.clone(), ended)
+    let name = s.name()
+    s.command(t3.say.visit(name, id, std.time.format_rfc3339(std.time.Timestamp { ns: s.time.now * 1_000_000 })))
+}
+
+pub fn State.side_moves(s: State) -> bool {
+    let now = s.time.ns
+    if s.lane.tip is .Some(t) && now < t.since + TIPS + 200_000_000 { return true }
+    if s.lane.foot.life.light(now) < 1.0 && !(s.lane.foot.says is .Nothing) { return true }
+    if s.lane.bar.wakes() { return true }
+    if s.folded || !s.focused { return false }
+    let from = s.lane.bar.at
+    let (a, b) = front.list.span(s.rows, from, from + s.h)
+    for i in a..b {
+        let r = s.rows[i]
+        if r.live is .Some(_) && r.seen > 0.0 && r.y + r.seen > from && r.y < from + s.h { return true }
+    }
+    false
+}
+
+pub fn State.press_row(mut s: State, id: str, m: ui.Mods) {
+    if m.cmd { return s.toggle_pick(id) }
+    if m.shift { return s.pick_to(id) }
+    s.lane.picked.clear()
+    s.lane.anchor = id.clone()
+    s.enter(id)
+    let leaf = s.focus
+    let _ = s.vim.zones.remove(leaf)
+}
+
+priv fn State.toggle_pick(mut s: State, id: str) {
+    if s.lane.picked.find_index({ p => p == id }) is .Some(i) { let _ = try s.lane.picked.remove(i) } else { s.lane.picked.push(id.clone()) }
+    s.lane.anchor = id.clone()
+}
+
+priv fn State.pickable(s: State) -> Vec<str> { [r.id.clone() for r in s.rows if !r.id.is_empty() && !r.kid && !r.leaves()] }
+
+priv fn State.pick_to(mut s: State, id: str) {
+    let ids = s.pickable()
+    let from = if s.lane.anchor.is_empty() { s.here() } else { s.lane.anchor.clone() }
+    let .Some(b) = ids.find_index({ k => k == id }) else { return }
+    let a = ids.find_index({ k => k == from }) ?? b
+    s.lane.picked = [ids[k].clone() for k in std.num.min(a, b)..std.num.max(a, b) + 1]
+    if s.lane.anchor.is_empty() { s.lane.anchor = ids[a].clone() }
+}
+
+pub fn State.unpick(mut s: State) {
+    s.lane.picked.clear()
+    s.lane.anchor = ""
+}
+
+priv fn State.press_settle(mut s: State, id: str) {
+    let now = s.time.ns
+    s.lane.near = false
+    if now < s.lane.swept + TWICE { return }
+    if s.lane.on == id && now < s.lane.since + ARMS { return s.press_row(id, ui.Mods {}) }
+    s.put_away(id)
+}
+
+pub fn State.put_away(mut s: State, id: str) {
+    let all: Vec<str> = if s.lane.picked.contains(id) { s.lane.picked.clone() } else { [id.clone()] }
+    s.settle_all(all)
+}
+
+pub fn State.settle_all(mut s: State, ids: Vec<str>) {
+    let done: Vec<str> = []
+    let name = ""
+    for id in ids {
+        let .Some(one) = s.sessions.get_cloned(id) else { continue }
+        if one.settled || one.state is .Working { continue }
+        name = one.title.clone()
+        s.sessions.insert(id.clone(), t3.list.Session { settled: true, shelved: true, put_at: s.time.now, ..one })
+        s.recounts(id, 1)
+        let word = s.name()
+        s.command(t3.say.settle(word, id))
+        done.push(id.clone())
+    }
+    s.swept_off(done, name, .Settled)
+}
+
+fn State.swept_off(mut s: State, done: Vec<str>, name: str, put: Put) {
+    let now = s.time.ns
+    if done.is_empty() { return }
+    for r in mut s.rows { if done.contains(r.id) || done.contains(r.of) { r.swept = now } }
+    let (room, focus) = (s.room.clone(), s.focus)
+    s.lane.picked.retain { p => !done.contains(p) }
+    s.lane.anchor = ""
+    s.lane.swept = now
+    s.leave_room(done)
+    s.lane.undo = .Some(Undo { ids: done.clone(), name: name.clone(), room, left: s.room.clone(), focus, at: now, put })
+    s.free()
+    s.shut_peek()
+}
+
+fn State.leave_room(mut s: State, ids: Vec<str>) {
+    let rest = s.room.clone()
+    for id in ids { if rest is .Some(n) { rest = front.room.without(n, .Talk(id.clone())) } }
+    if rest == s.room { return }
+    let (keys, focus) = (s.keys, s.focus)
+    s.remember()
+    if rest is .None {
+        let leaf = s.fresh_leaf()
+        let blank = front.room.Tab.Blank(s.fresh_leaf())
+        s.set_room(.Some(.Leaf(front.room.Leaf { id: leaf, tabs: [blank] })), leaf)
+    } else { s.set_room(rest, focus) }
+    s.keys = keys
+}
+
+pub fn State.undo_settle(mut s: State) {
+    let .Some(u) = move std.mem.take(mut s.lane.undo) else { return }
+    for id in u.ids {
+        let word = s.name()
+        if u.put is .Snoozed {
+            s.wakes(id)
+            continue
+        }
+        if s.sessions.get_cloned(id) is .Some(one) { s.sessions.insert(id.clone(), t3.list.Session { settled: one.archived && one.shelved, shelved: one.archived && one.shelved, archived: false, ..one }) }
+        s.recounts(id, if u.put is .Settled { -1 } else { 0 })
+        s.command(if u.put is .Archived { t3.say.unarchive(word, id) } else { t3.say.unsettle(word, id) })
+    }
+    if s.room == u.left && u.left != u.room {
+        let _ = try s.past.pop()
+        s.set_room(u.room, u.focus)
+    }
+    s.free()
+}
+
+pub fn State.can_undo(s: State) -> bool { s.lane.undo is .Some(_) }
+
+pub fn State.settle_here(mut s: State) {
+    let id = s.here()
+    if !id.is_empty() { s.settle_all([id]) }
+}
+
+priv fn State.pin_picked(mut s: State) {
+    let all = s.lane.picked.clone()
+    let on = all.any({ id => s.sessions.get_view(id) is .Some(one) && one.pinned == 0 })
+    for id in all { if s.sessions.get_view(id) is .Some(one) && (one.pinned == 0) == on { s.pin(id) } }
+    s.unpick()
+}
+
+priv fn State.settle_notice(mut s: State) {
+    let now = s.time.ns
+    if s.lane.undo is .Some(u) && now >= u.at + LASTS && !s.lane.foot.over { s.lane.undo = .None }
+    let want: Says = if !s.lane.picked.is_empty() { .Picked(s.lane.picked.len()) } else if s.lane.undo is .Some(u) { .Settled { count: u.ids.len(), name: u.name.clone(), put: u.put } } else { .Nothing }
+    let f = s.lane.foot.clone()
+    if want is .Nothing {
+        if f.says is .Nothing { return }
+        f.life = f.life.shuts(now)
+        f.over = false
+        if f.life.room(now) <= 0.0 { f.says = .Nothing }
+    } else {
+        f.life = if f.says is .Nothing { .Opens(now) } else { f.life.opens(now) }
+        if f.life is .Opens(_) && f.life.light(now) >= 1.0 { f.life = .Still }
+        f.says = move want
+    }
+    s.lane.foot = move f
+}
+
+pub fn State.to_list(mut s: State) {
+    if s.folded { s.fold_side() }
+    let here = s.here()
+    let all = [r.id.clone() for r in s.rows if !r.id.is_empty() && !r.leaves()]
+    if all.is_empty() { return }
+    s.keys = .List
+    if !all.contains(s.lane.spot) || all.contains(here) { s.lane.spot = if all.contains(here) { here } else { all[0].clone() } }
+    s.show_spot()
+}
+
+priv fn State.spot_at(s: State) -> Option<(f32, f32)> {
+    let y: f32 = 4.0
+    for r in s.rows {
+        if r.id == s.lane.spot && !r.id.is_empty() { return .Some((y, r.h)) }
+        y += r.seen
+    }
+    .None
+}
+
+priv fn State.show_spot(mut s: State) {
+    let .Some((y, h)) = s.spot_at() else { return }
+    let b = s.lane.bar
+    let to = if y - 34.0 < b.at { y - 34.0 } else if y + h + 20.0 > b.at + b.view { y + h + 20.0 - b.view } else { return }
+    s.lane.bar.to = .Some(std.num.max(std.num.min(to, b.most), 0.0))
+    s.lane.bar.glides = true
+}
+
+fn State.hop(mut s: State, by: i64, picks: bool) {
+    let all = [r.id.clone() for r in s.rows if !r.id.is_empty() && !r.leaves()]
+    if all.is_empty() { return }
+    let at = (all.find_index({ id => id == s.lane.spot }) ?? 0).to_i64()
+    let to = std.num.min(std.num.max(at + by, 0), all.len().to_i64() - 1)
+    if picks && s.lane.anchor.is_empty() { s.lane.anchor = s.lane.spot.clone() }
+    s.lane.spot = all[to.to_u64()].clone()
+    if picks {
+        let spot = s.lane.spot.clone()
+        s.pick_to(spot)
+    }
+    if s.peek is .Some(p) && p.gone == 0 { s.peek_spot() }
+    s.show_spot()
+}
+
+priv fn State.peek_spot(mut s: State) {
+    let .Some((y, _)) = s.spot_at() else { return }
+    s.hushed = ""
+    s.away_at = 0
+    s.over = .Some(Over { id: s.lane.spot.clone(), y: y - s.lane.bar.at + 46.0, since: 0 })
+}
+
+fn State.settle_spot(mut s: State) {
+    let gone: Vec<str> = if s.lane.picked.is_empty() { [s.lane.spot.clone()] } else { s.lane.picked.clone() }
+    s.settle_all(gone)
+    s.spot_stays([r.id.clone() for r in s.rows if !r.leaves()])
+}
+
+fn State.list_event(mut s: State, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
+    match ev.kind {
+        .Key { key, .. } => { if !s.list_key(key, ev.mods) { let _ = s.room_key(key, ev.mods) } }
+        .Text { text } if text.len() == 1 => {
+            let key: ui.KeyIn = .Char { ch: text.byte(0).to_u32() }
+            if !s.list_key(key, ev.mods) && ev.mods.opt { let _ = s.room_key(key, ev.mods) }
+        }
+        _ => {}
+    }
+}
+
+priv fn State.list_key(mut s: State, key: ui.KeyIn, m: ui.Mods) -> bool {
+    if m.opt && key is .Right {
+        s.keys = .Room
+        s.shut_peek()
+        return true
+    }
+    if m.opt || m.cmd && !(key is .Char { ch } && ch == 'z') { return false }
+    let spot = s.lane.spot.clone()
+    match key {
+        .Up => s.hop(-1, m.shift)
+        .Down => s.hop(1, m.shift)
+        .Home => s.hop(-10_000, m.shift)
+        .End => s.hop(10_000, m.shift)
+        .Enter => {
+            s.keys = .Room
+            s.shut_peek()
+            s.press_row(spot, ui.Mods {})
+        }
+        .Right => s.peek_spot()
+        .Left => {
+            s.over = .None
+            s.shut_peek()
+        }
+        .Space => s.toggle_pick(spot)
+        .Backspace | .Delete => s.settle_spot()
+        .Escape => {
+            if s.peek is .Some(p) && p.gone == 0 {
+                s.over = .None
+                return s.shut_and_say()
+            }
+            if s.lane.picked.is_empty() { s.keys = .Room } else { s.unpick() }
+        }
+        .Char { ch } => match ch {
+            'j' => s.hop(1, m.shift)
+            'k' => s.hop(-1, m.shift)
+            'l' => s.peek_spot()
+            'h' => {
+                s.over = .None
+                s.shut_peek()
+            }
+            'p' => if s.lane.picked.is_empty() { s.pin(spot) } else { s.pin_picked() }
+            'z' | 'u' => s.undo_settle()
+            _ => return false
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn State.shut_and_say(mut s: State) -> bool {
+    s.shut_peek()
+    true
+}
+
+pub fn State.follow_list(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if s.folded { return false }
+    let (at, view_) = (s.lane.bar.at, s.lane.bar.view)
+    s.lane.bar.follow(mut scene, list_id(), std.num.max(s.h - 46.0 - 8.0 - s.foot_room() - std.f32.round(s.foot.sample(s.time.ns).x), 0.0), s.time.ns) || (s.lane.bar.at - at).abs() > 0.01 || s.lane.bar.view != view_
+}
+
+fn State.foot_room(s: State) -> f32 { if s.lane.foot.says is .Nothing { 0.0 } else { std.f32.round(FOOT * s.lane.foot.life.room(s.time.ns)) } }

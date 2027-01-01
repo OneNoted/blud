@@ -1,0 +1,82 @@
+namespace t3.hub_tests
+
+const SUMMARY: str = "{\"contractVersion\":6,\"readAt\":\"2026-12-31T12:00:00Z\",\"timeZone\":\"Europe/Stockholm\",\"sinceDay\":\"2026-12-25\",\"untilDay\":\"2026-12-31\",\"revision\":\"r7\",\"buckets\":[{\"day\":\"2026-12-30\",\"provider\":\"claude\",\"model\":\"opus\",\"totals\":{\"uncachedInputTokens\":10,\"cachedInputTokens\":80,\"cacheCreationTokens\":5,\"outputTokens\":5,\"reasoningTokens\":3},\"costUsd\":1.5,\"cacheSavingsUsd\":0,\"costSource\":\"modelPriced\",\"records\":4,\"unpricedRecords\":1,\"sessions\":2},{\"day\":\"2026-12-31\",\"provider\":\"codex\",\"model\":\"astra\",\"totals\":{\"uncachedInputTokens\":1,\"cachedInputTokens\":0,\"cacheCreationTokens\":0,\"outputTokens\":1,\"reasoningTokens\":0},\"costUsd\":0.25,\"cacheSavingsUsd\":0,\"costSource\":\"unpriced\",\"records\":0,\"unpricedRecords\":0,\"sessions\":1}],\"sources\":[{\"fingerprint\":{},\"status\":\"ok\",\"distinctSessions\":3,\"refreshing\":true},{\"fingerprint\":{},\"status\":\"failed\",\"distinctSessions\":0}],\"pricing\":{\"status\":\"cached\",\"source\":\"x\",\"fetchedAt\":null,\"knownModels\":3},\"scanDurationMs\":3,\"accessRequests\":[{\"instanceId\":\"cursor\",\"driver\":\"cursor\",\"provider\":\"cursor\",\"paths\":[]}]}"
+
+test "the usage of a day is summed with every kind of token, and what has no price is told apart" {
+    let .Some(s) = t3.usage.read(SUMMARY) else { return assert false }
+    assert s.parts.len() == 2 && s.parts[0].count.tokens() == 100 && s.parts[0].count.unpriced == 25 && s.parts[1].count.unpriced == 0
+    assert s.sessions == 3 && s.reading && s.missed == 1 && s.locked == ["cursor"] && s.mark == "r7" && s.priced
+    let sum = t3.usage.Count {}
+    for p in s.parts { sum.add(p.count) }
+    assert sum.cost == 1.75 && sum.tokens() == 102
+    assert t3.usage.read("{\"nothing\":1}") is .None && t3.usage.read("") is .None
+}
+
+test "usage is asked first for what is at hand and never makes the server scan twice within a minute" {
+    let quick = std.json.Cursor.new(t3.usage.ask("2026-12-18", "2026-12-31", "Europe/Stockholm", .Quick))
+    assert quick.field("provisional")?.as_bool()? && quick.opt_field("maxStaleMs")? is .None && quick.field("timeZone")?.as_str()? == "Europe/Stockholm"
+    let waits = std.json.Cursor.new(t3.usage.ask("2026-12-18", "2026-12-31", "UTC", .Waits, "r7"))
+    assert waits.field("awaitRefresh")?.as_bool()? && waits.field("maxStaleMs")?.as_u64()? == 60_000 && waits.field("ifRevision")?.as_str()? == "r7"
+    let limits = std.json.Cursor.new(t3.usage.ask_limits(false))
+    assert limits.field("limitsOnly")?.as_bool()? && limits.opt_field("fresh")? is .None
+}
+
+test "limits come from the providers and from a hub, with the account, its plan and what went wrong" {
+    let config = "{\"providers\":[{\"instanceId\":\"claudeAgent\",\"driver\":\"claudeAgent\",\"displayName\":\"Claude\",\"enabled\":true,\"installed\":true,\"status\":\"ready\",\"auth\":{\"status\":\"authenticated\",\"label\":\"Max\"},\"models\":[],\"usageLimits\":{\"checkedAt\":\"2026-12-31T12:00:00Z\",\"windows\":[{\"id\":\"s\",\"kind\":\"session\",\"label\":\"Session\",\"usedPercent\":38.4,\"resetsAt\":\"2026-12-31T14:00:00Z\",\"windowDurationMins\":300,\"overageAllowed\":true}],\"resetCredits\":{\"availableCount\":2}}},{\"instanceId\":\"codex\",\"driver\":\"codex\",\"models\":[],\"usageLimits\":{\"checkedAt\":\"2026-12-31T12:00:00Z\",\"windows\":[],\"unavailable\":{\"reason\":\"probeFailed\",\"message\":\"Sign in again\"}}}]}"
+    let o = t3.offer.read(config)?
+    let one = o.makers[0].limits
+    assert one.plan == "Max" && one.resets == 2 && one.windows[0].minutes == 300 && one.windows[0].over && o.makers[0].windows == one.windows
+    assert o.makers[1].limits.why == "Sign in again"
+    let .Some(news) = t3.offer.news("{\"version\":1,\"type\":\"usageLimitSourcesUpdated\",\"payload\":{\"sources\":[{\"id\":\"hub\",\"kind\":\"cliproxy\",\"label\":\"Proxy\",\"checkedAt\":\"2026-12-31T12:00:00Z\",\"accounts\":[{\"id\":\"a\",\"driver\":\"claudeAgent\",\"email\":\"one@example.com\",\"plan\":\"Max\",\"usageLimits\":{\"checkedAt\":\"2026-12-31T12:00:00Z\",\"windows\":[{\"id\":\"w\",\"kind\":\"weekly\",\"label\":\"Week\",\"usedPercent\":71}]}}]},{\"id\":\"off\",\"kind\":\"http\",\"label\":\"Other\",\"checkedAt\":\"2026-12-31T12:00:00Z\",\"accounts\":[],\"error\":\"No answer\"}]}}") else { return assert false }
+    o.hear(move news)
+    assert o.hubs.len() == 2 && o.hubs[0].name == "one@example.com" && o.hubs[0].from == "Proxy" && o.hubs[0].windows[0].used == 71.0 && o.hubs[1].why == "No answer"
+    o.hear(.Whole(t3.offer.read(config)?))
+    assert o.hubs.len() == 2
+}
+
+test "a list of pull requests says whose each is, by the account that read it, and names what could not be read" {
+    let said = "{\"viewers\":{\"github.com\":\"me\"},\"providers\":[{\"host\":\"gitlab.com\",\"kind\":\"gitlab\",\"searchesOnHost\":true,\"projectCount\":1,\"configured\":false,\"detail\":\"Sign in to GitLab\"}],\"entries\":[{\"provider\":\"github\",\"host\":\"github.com\",\"projectId\":\"p\",\"projectTitle\":\"Lantern\",\"repository\":\"o/r\",\"number\":214,\"title\":\"Fix login\",\"url\":\"https://github.com/o/r/pull/214\",\"author\":{\"login\":\"Me\",\"name\":null,\"avatarUrl\":null},\"headBranch\":\"a\",\"baseBranch\":\"main\",\"state\":\"open\",\"isDraft\":false,\"mergeability\":\"conflicting\",\"additions\":0,\"deletions\":0,\"createdAt\":\"2026-12-31T12:00:00Z\",\"updatedAt\":\"2026-12-31T12:00:00Z\",\"viewerReviewRequested\":false,\"labels\":[],\"checksState\":\"failing\"},{\"number\":\"broken\"},{\"provider\":\"github\",\"viewer\":\"work\",\"host\":\"github.com\",\"projectId\":\"p\",\"projectTitle\":\"Lantern\",\"repository\":\"o/r\",\"number\":7,\"title\":\"Draft\",\"url\":\"https://github.com/o/r/pull/7\",\"author\":{\"login\":\"me\",\"name\":null,\"avatarUrl\":null},\"headBranch\":\"a\",\"baseBranch\":\"main\",\"state\":\"open\",\"isDraft\":true,\"mergeability\":\"unknown\",\"additions\":0,\"deletions\":0,\"createdAt\":\"2026-12-31T12:00:00Z\",\"updatedAt\":\"2026-12-31T12:00:00Z\",\"viewerReviewRequested\":true,\"labels\":[]}],\"errors\":[{\"projectId\":\"q\",\"projectTitle\":\"Other\",\"message\":\"Not found\"}],\"truncated\":true,\"nextCursors\":{}}"
+    let .Some(b) = t3.board.read(said) else { return assert false }
+    assert b.rows.len() == 2 && b.more && b.faults == [("Other", "Not found"), ("gitlab.com", "Sign in to GitLab")]
+    assert b.rows[0].mine && b.rows[0].went is .Failed && b.rows[0].clashes && !b.rows[1].mine && b.rows[1].asked && b.rows[1].state is .Draft && b.rows[1].went is .Unknown
+    let asks = std.json.Cursor.new(t3.board.ask_sums(b.rows[..]))
+    assert asks.field("refs")?.index(0)?.field("number")?.as_u64()? == 214
+    b.sum("{\"stats\":[{\"projectId\":\"p\",\"repository\":\"o/r\",\"number\":214,\"additions\":15,\"deletions\":1}]}")
+    assert b.rows[0].added == 15 && b.rows[0].gone == 1 && b.rows[1].added == 0
+    assert t3.board.read("{}") is .None
+}
+
+test "a changed setting is one patch, and a refusal is told in words" {
+    let one = std.json.Cursor.new(t3.settings.ask("sidebarAutoSettleAfterDays", .None))
+    assert one.field("patch")?.field("sidebarAutoSettleAfterDays")?.kind()? is .Null
+    let two = std.json.Cursor.new(t3.settings.ask("agentFeedback", .Word("off")))
+    assert two.field("patch")?.field("agentFeedback")?.field("mode")?.as_str()? == "off"
+    assert t3.settings.why("{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"ServerSettingsError\",\"settingsPath\":\"/x\",\"operation\":\"write-managed-setting\",\"managedBy\":\"Acme\"}}]}") == "Kept by Acme, so it cannot be changed here"
+    assert t3.settings.why("{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"ProjectMutationError\",\"commandId\":\"c\",\"message\":\"The project has work going on.\"}}]}") == "The project has work going on"
+    assert t3.settings.why("") == "T3 Code did not take it"
+    let b = t3.settings.read(std.json.Cursor.new("{\"sidebarAutoSettleAfterDays\":7,\"sidebarAutoSettleOnMerge\":true,\"defaultModelSelection\":{\"instanceId\":\"codex\",\"model\":\"astra\"},\"agentFeedback\":{\"mode\":\"auto\"},\"pullRequestMergeMethod\":null}"))?
+    assert b.get("sidebarAutoSettleAfterDays") == .Count(7) && b.get("agentFeedback") == .Word("auto") && b.get("pullRequestMergeMethod") is .None && b.get("defaultModelSelection") is .Pick(_)
+}
+
+test "keys are read as the server keeps them, and a changed one replaces exactly the old rule" {
+    let .Some(all) = t3.keys.read("{\"keybindings\":[{\"command\":\"usage.open\",\"shortcut\":{\"key\":\"u\",\"metaKey\":false,\"ctrlKey\":false,\"shiftKey\":false,\"altKey\":false,\"modKey\":true},\"whenAst\":{\"type\":\"not\",\"node\":{\"type\":\"identifier\",\"name\":\"terminalFocus\"}}},{\"command\":\"thread.stop\",\"shortcut\":{\"key\":\"escape\",\"metaKey\":false,\"ctrlKey\":false,\"shiftKey\":false,\"altKey\":false,\"modKey\":false},\"whenAst\":{\"type\":\"and\",\"left\":{\"type\":\"identifier\",\"name\":\"a\"},\"right\":{\"type\":\"or\",\"left\":{\"type\":\"identifier\",\"name\":\"b\"},\"right\":{\"type\":\"not\",\"node\":{\"type\":\"identifier\",\"name\":\"c\"}}}}}]}") else { return assert false }
+    assert all.len() == 2 && all[0].written == "mod+u" && all[0].when == "!terminalFocus" && all[0].chord.ctrl && all[1].when == "a && (b || !c)"
+    let to = t3.keys.Chord { key: "y", ctrl: true, shift: true }
+    let c = std.json.Cursor.new(t3.keys.set("usage.open", to, .Some(all[0].clone())))
+    assert c.field("key")?.as_str()? == "mod+shift+y" && c.field("when")?.as_str()? == "!terminalFocus" && c.field("replace")?.field("key")?.as_str()? == "mod+u"
+    assert to.words() == ["Ctrl", "Shift", "Y"]
+    assert t3.keys.holds("!terminalFocus", []) && !t3.keys.holds("previewFocus", []) && t3.keys.holds("a && !b", ["a"])
+}
+
+test "a project keeps every part of its commands when one of them changes" {
+    let p = t3.list.project("{\"id\":\"p\",\"title\":\"Lantern\",\"workspaceRoot\":\"/w\",\"autoPull\":true,\"archivedAt\":null,\"deletedAt\":null,\"repositoryIdentity\":{\"canonicalKey\":\"github.com/o/r\",\"locator\":{}},\"scripts\":[{\"id\":\"dev\",\"name\":\"Run\",\"command\":\"npm run dev\",\"icon\":\"play\",\"runOnWorktreeCreate\":false,\"async\":true,\"previewUrl\":\"http://localhost:3000\"}]}")?
+    assert p.pulls && !p.away && p.repository == "o/r" && p.host == "github.com" && p.scripts.len() == 1
+    let all = p.scripts.clone()
+    all[0].copies = true
+    all.push(t3.homes.Script { id: t3.homes.script_id("Set up!", all[..]), name: "Set up!", command: "npm install" })
+    let c = std.json.Cursor.new(t3.homes.commands("c", "p", all[..]))
+    let first = c.field("scripts")?.index(0)?
+    assert first.field("runOnWorktreeCreate")?.as_bool()? && first.field("async")?.as_bool()? && first.field("previewUrl")?.as_str()? == "http://localhost:3000" && first.opt_field("runOnSettle")? is .None
+    assert c.field("scripts")?.index(1)?.field("id")?.as_str()? == "set-up" && t3.homes.script_id("Run", [t3.homes.Script { id: "run", name: "", command: "" }]) == "run-2"
+    assert std.json.Cursor.new(t3.homes.place("c", "p", .None)).field("defaultThreadEnvMode")?.kind()? is .Null
+}

@@ -1,0 +1,326 @@
+namespace front.chart
+
+const PAD: f32 = 14.0
+const TALLEST: f32 = 560.0
+const WAITS: f32 = 112.0
+const MARK: f32 = 0.001_953_125
+const G: f32 = 0.000_977
+const B: f32 = 0.002_931
+const SLICES: [front.look.Tone; 8] = [.Work, .Done, .Makes, .Runs, .Muses, .Teal, .Gold, .Fail]
+pub const ROLES: [front.look.Tone; 10] = [.Strong, .Quiet, .Clear, .Edge, .Card, .Faint, .Quiet, .Veil, .Rim, .Clear]
+pub const LARGE: str = "/diagrams/"
+
+@derive(Copy, Eq, Show)
+pub enum Ink { Tone(front.look.Tone), Own { r: f32, g: f32, b: f32, a: f32 } }
+
+@derive(Copy, Eq, Show)
+pub struct Slab {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub round: f32
+    pub ink: Ink
+    pub layer: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct Tri {
+    pub at: [f32; 6]
+    pub sharp: u32
+    pub ink: Ink
+    pub layer: u8
+}
+
+@derive(Copy, Eq, Show)
+pub enum Way { Line, Bend, Arc }
+
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub at: [f32; 6]
+    pub way: Way
+    pub wide: f32
+    pub dash: f32 = 0.0
+    pub duty: f32 = 1.0
+    pub round: bool = true
+    pub ink: Ink
+}
+
+@derive(Eq, Show)
+pub struct Label {
+    pub text: str
+    pub x: f32
+    pub base: f32
+    pub w: f32
+    pub size: f32
+    pub face: front.ink.Face
+    pub ink: Ink
+}
+
+@derive(Eq, Show)
+pub struct Chart {
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub k: f32 = 1.0
+    pub slabs: Vec<Slab> = []
+    pub tris: Vec<Tri> = []
+    pub lines: Vec<Line> = []
+    pub labels: Vec<Label> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shows { Drawn, Coded, Waits }
+
+@derive(Eq, Show)
+pub struct Plate {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub at: u64
+    pub key: u64
+    pub source: str
+    pub shows: Shows = .Drawn
+    pub chart: Chart = Chart {}
+}
+
+@derive(Eq, Show)
+pub enum Act { Large { source: str, from: ui.Id }, Turn(u64), Picture(str), Save(str) }
+
+priv struct Ruler { wide: Map<u32, (f32, f32)> }
+
+impl mermaid.TextMeasure for Ruler {
+    fn measure_line(m: Ruler, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        let w: f32 = 0.0
+        for c in text.chars() {
+            let code: u32 = c
+            let own = m.wide.get_cloned(code) ?? (0.62, 0.66)
+            w += if font.weight >= 600 { own.1 } else { own.0 }
+        }
+        mermaid.TextBox { w: w * font.size_pt, h: font.size_pt * 1.36 }
+    }
+    fn measure_wrap(m: Ruler, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox {
+        let one = m.measure_line(text, font)
+        if one.w <= max_w { return one }
+        mermaid.TextBox { w: max_w, h: one.h * std.f32.ceil(one.w / std.num.max(max_w, 1.0)), wrapped: true }
+    }
+}
+
+priv fn ruler(text: str) -> Ruler needs { front.ink.Letters } {
+    let out = Ruler { wide: Map.new() }
+    for c in "$text 0123456789%()".chars() {
+        let code: u32 = c
+        if out.wide.contains(code) { continue }
+        let one = ""
+        one.push_char(c)
+        out.wide.insert(code, (front.ink.Letters.width(one, .Text, 100.0) / 100.0, front.ink.Letters.width(one, .Bold, 100.0) / 100.0))
+    }
+    out
+}
+
+priv fn role(i: u64) -> color.Rgba { color.Rgba { r: (i + 1).to_f32() * MARK, g: G, b: B, a: 1.0 } }
+
+priv fn ink(c: color.Rgba, slices: Vec<(f32, f32, f32)>) -> Ink {
+    if (c.g - G).abs() < 0.000_01 && (c.b - B).abs() < 0.000_01 {
+        let i = std.f32.round(c.r / MARK).to_u64()
+        if i >= 1 && i <= 10 { return .Tone(ROLES[i - 1]) }
+    }
+    if slices.find_index({ s => s == (c.r, c.g, c.b) }) is .Some(i) { return .Tone(SLICES[i % 8]) }
+    .Own { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+pub fn kind(source: str) -> str {
+    for l in source.lines() {
+        let words = front.word.first_word(l.trim())
+        if words.is_empty() || words.starts_with("%%") || words.starts_with("---") || words.ends_with(":") { continue }
+        return words
+    }
+    ""
+}
+
+pub fn name(source: str) -> str {
+    match std.text.lower(kind(source)) {
+        "flowchart" | "graph" => "Drawing a flowchart"
+        "sequencediagram" => "Drawing a sequence"
+        "statediagram" | "statediagram-v2" => "Drawing states"
+        "classdiagram" | "classdiagram-v2" => "Drawing classes"
+        "erdiagram" => "Drawing entities"
+        "pie" => "Drawing a pie"
+        _ => "Drawing a diagram"
+    }
+}
+
+pub fn path_of(source: str) -> str { "$LARGE${std.hash.fnv1a(source)}/Diagram.svg" }
+
+pub fn dress(mut s: mermaid.Scene, inks: Vec<color.Rgba>) {
+    let own = [f.clone() for f in s.fills]
+    s.fills = [match f {
+        .Rect { x, y, w, h, radius, corners, color: c, layer } => mermaid.Fill.Rect { x, y, w, h, radius, corners, color: worn(c, inks), layer }
+        .Tris { from, len, color: c, layer } => mermaid.Fill.Tris { from, len, color: worn(c, inks), layer }
+    } for f in own]
+    let cut: Vec<mermaid.Stroke> = []
+    for l in s.strokes {
+        let one = mermaid.Stroke { color: worn(l.color, inks), ..l }
+        if one.dash_period <= 0.05 || one.kind is .Arc { cut.push(one) } else { dashed(one, mut cut) }
+    }
+    s.strokes = move cut
+    for l in mut s.labels { l.color = worn(l.color, inks) }
+}
+
+priv fn along(l: mermaid.Stroke, t: f32) -> mermaid.Pt {
+    if l.kind is .Line { return mermaid.Pt.new(l.p0.x + (l.p1.x - l.p0.x) * t, l.p0.y + (l.p1.y - l.p0.y) * t) }
+    let u = 1.0 - t
+    mermaid.Pt.new(l.p0.x * u * u + 2.0 * l.ctrl.x * u * t + l.p1.x * t * t, l.p0.y * u * u + 2.0 * l.ctrl.y * u * t + l.p1.y * t * t)
+}
+
+priv fn dashed(l: mermaid.Stroke, mut out: Vec<mermaid.Stroke>) {
+    let long = ((l.p1.x - l.p0.x) * (l.p1.x - l.p0.x) + (l.p1.y - l.p0.y) * (l.p1.y - l.p0.y)).sqrt()
+    let n = std.num.clamp((long / l.dash_period).to_u64(), 1, 400)
+    for i in 0..n {
+        let from = i.to_f32() / n.to_f32()
+        out.push(mermaid.Stroke { p0: along(l, from), p1: along(l, from + l.dash_duty / n.to_f32()), kind: .Line, dash_period: 0.0, round_cap: false, ..l })
+    }
+}
+
+priv fn worn(c: color.Rgba, inks: Vec<color.Rgba>) -> color.Rgba {
+    if (c.g - G).abs() > 0.000_01 || (c.b - B).abs() > 0.000_01 { return c }
+    let i = std.f32.round(c.r / MARK).to_u64()
+    if i >= 1 && i <= inks.len() { inks[i - 1] } else { c }
+}
+
+priv fn mate(sign: str) -> str {
+    match sign {
+        "||" => "1"
+        "|o" | "o|" => "0..1"
+        "}|" | "|{" => "1..n"
+        _ => "0..n"
+    }
+}
+
+pub fn as_classes(source: str) -> str {
+    let out = "classDiagram\n"
+    let inside = false
+    for l in source.lines() {
+        let line = l.trim()
+        if line.is_empty() || line.starts_with("%%") || std.text.lower(line) == "erdiagram" || line.starts_with("---") { continue }
+        if inside {
+            inside = line != "}"
+            if inside { out.push("  ${line.replace("\"", "")}\n") } else { out.push("}\n") }
+            continue
+        }
+        if line.ends_with("{") {
+            inside = true
+            let name = line[..line.len() - 1].trim()
+            out.push("class ${named(name)} {\n")
+            continue
+        }
+        let cut = line.find(":") ?? line.len()
+        let words = [w.clone() for w in line[..cut].clone().split(" ") if !w.is_empty()]
+        let what = if cut < line.len() { line[cut + 1..].trim().replace("\"", "") } else { "" }
+        if words.len() == 3 && words[1].len() == 6 && words[1].is_char_boundary(2) && words[1].is_char_boundary(4) {
+            let way = if words[1][2..4] == ".." { ".." } else { "--" }
+            out.push("${named(words[0])} \"${mate(words[1][..2].clone())}\" $way \"${mate(words[1][4..].clone())}\" ${named(words[2])}${if what.is_empty() { "" } else { " : $what" }}\n")
+        } else if words.len() == 1 { out.push("class ${named(words[0])}\n") }
+    }
+    out
+}
+
+priv fn named(name: str) -> str {
+    let out = ""
+    for c in name.chars() { if c == '-' || c == '"' || c == ' ' || c == '[' || c == ']' { out.push("_") } else { out.push_char(c) } }
+    out
+}
+
+priv fn light(c: color.Rgba) -> f32 { c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722 }
+
+priv fn readable(mut s: mermaid.Scene) {
+    for n in s.nodes {
+        let .Some(c) = n.style.fill else { continue }
+        if n.style.text_color is .Some(_) || (c.g - G).abs() < 0.000_01 { continue }
+        let ink = if light(c) > 0.3 { color.Rgba { r: 0.006, g: 0.006, b: 0.006, a: 1.0 } } else { color.Rgba { r: 0.93, g: 0.93, b: 0.93, a: 1.0 } }
+        for l in mut s.labels {
+            let (x, y) = (l.x + l.w / 2.0, l.y + l.h / 2.0)
+            if !l.is_edge_label && x > n.rect.x && x < n.rect.x + n.rect.w && y > n.rect.y && y < n.rect.y + n.rect.h { l.color = ink }
+        }
+    }
+}
+
+pub fn scene(source: str, width: f32) -> Option<mermaid.Scene> needs { front.ink.Letters } {
+    let words = if std.text.lower(kind(source)) == "erdiagram" { as_classes(source) } else { source.clone() }
+    let style = mermaid.Style { text: role(0), muted: role(1), surface: role(2), surface_border: role(3), node_fill: role(4), node_border: role(5), line: role(6), cluster_fill: role(7), cluster_border: role(8), label_bg: role(9), font_pt: 13.0, edge_font_pt: 12.0, max_width: width, padding: 6.0, min_scale: 0.7 }
+    let made: Option<mermaid.Scene> = try { mermaid.layout_with(mermaid.parse(words)?, style, ruler(words))? }
+    let .Some(s) = made else { return .None }
+    let own = s.clone()
+    readable(mut own)
+    .Some(own)
+}
+
+pub fn draw(source: str, width: f32, tallest: f32 = TALLEST) -> Option<Chart> needs { front.ink.Letters } {
+    let s = scene(source, width)?
+    if s.width <= 0.0 || s.height <= 0.0 { return .None }
+    let k = std.num.min(std.num.min(width / s.width, tallest / s.height), 1.0)
+    let slices: Vec<(f32, f32, f32)> = []
+    if s.kind is .Pie { for f in s.fills { if f is .Tris { color: c, .. } && !slices.contains((c.r, c.g, c.b)) { slices.push((c.r, c.g, c.b)) } } }
+    let out = Chart { w: s.width * k, h: s.height * k, k }
+    for f in s.fills { match f {
+        .Rect { x, y, w, h, radius, corners, color: c, layer } => {
+            let least = std.num.min(w, h)
+            let round: f32 = match corners {
+                .Sharp => 0.0
+                .Capsule | .Circle => least / 2.0
+                .Rounded => std.num.min(radius, least / 2.0)
+            }
+            out.slabs.push(Slab { x: x * k, y: y * k, w: w * k, h: h * k, round: round * k, ink: ink(c, slices), layer })
+        }
+        .Tris { from, len, color: c, layer } => { for i in from.to_u64()..from.to_u64() + len.to_u64() {
+            let t = s.tris[i]
+            out.tris.push(Tri { at: [t.a.x * k, t.a.y * k, t.b.x * k, t.b.y * k, t.c.x * k, t.c.y * k], sharp: t.sharp_bits, ink: ink(c, slices), layer })
+        } }
+    } }
+    for l in s.strokes {
+        let at: [f32; 6] = if l.kind is .Arc { [l.p0.x * k, l.p0.y * k, l.ctrl.x, l.ctrl.y, l.p1.x * k, 0.0] } else { [l.p0.x * k, l.p0.y * k, l.ctrl.x * k, l.ctrl.y * k, l.p1.x * k, l.p1.y * k] }
+        out.lines.push(Line { at, way: match l.kind {
+            .Line => .Line
+            .QuadBezier => .Bend
+            .Arc => .Arc
+        }, wide: if s.kind is .Pie { 2.2 } else { std.num.max(l.width * k, 0.9) }, dash: l.dash_period * k, duty: l.dash_duty, round: l.round_cap, ink: if s.kind is .Pie { .Tone(.Page) } else { ink(l.color, slices) } })
+    }
+    for l in s.labels {
+        if l.text.is_empty() { continue }
+        let size = l.font.size_pt * k
+        let face: front.ink.Face = if l.font.mono { .Code } else if l.font.weight >= 600 { .Bold } else if l.font.italic { .Slant } else { .Text }
+        let w = front.ink.Letters.width(l.text, face, size)
+        let left = match l.align {
+            .Left => l.x * k
+            .Center => l.x * k + (l.w * k - w) / 2.0
+            .Right => (l.x + l.w) * k - w
+        }
+        let own = ink(l.color, slices)
+        if s.kind is .Pie && own is .Own { .. } { own = .Tone(.Night) }
+        out.labels.push(Label { text: l.text.clone(), x: left, base: (l.y + l.h / 2.0) * k + size * 0.36, w, size, face, ink: own })
+    }
+    .Some(out)
+}
+
+pub fn put(mut s: front.sheet.Sheet, source: str, x: f32, y: f32, w: f32, coded: Set<u64>, waits: bool, code: (mut front.sheet.Sheet, f32) -> f32) -> f32 needs { front.ink.Letters } {
+    let key = std.hash.fnv1a(source)
+    let at = s.text.len()
+    if waits {
+        s.charts.push(Plate { x, y, w, h: WAITS, at, key, source: source.clone(), shows: .Waits })
+        s.text.push("\n")
+        s.h = std.num.max(s.h, y + WAITS)
+        return y + WAITS
+    }
+    let drawn = if coded.contains(key) { Option<Chart>.None } else { draw(source, w - 2.0 * PAD) }
+    let .Some(chart) = drawn else {
+        let end = code(mut s, y)
+        if coded.contains(key) { s.charts.push(Plate { x, y, w, h: end - y, at, key, source: source.clone(), shows: .Coded }) }
+        return end
+    }
+    let h = std.f32.ceil(chart.h) + 2.0 * PAD
+    s.slabs.push(front.sheet.Slab { x, y, w, h, fill: .Well, round: 10.0, edge: .Veil, at })
+    s.charts.push(Plate { x, y, w, h, at, key, source: source.clone(), chart: move chart })
+    s.text.push("\n")
+    s.h = std.num.max(s.h, y + h)
+    y + h
+}

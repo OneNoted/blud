@@ -1,0 +1,154 @@
+namespace picture
+
+pub const NATURAL: u32 = 0
+pub const STEPS: [u32; 10] = [64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072]
+const LARGEST: u32 = 8192
+const MOST_KEPT: f64 = 16_000_000.0
+const MOST_PIXELS: u64 = 50_000_000
+
+pub struct Made {
+    pub w: u32
+    pub h: u32
+    pub natural_w: u32
+    pub natural_h: u32
+    pub pixels: Vec<u8>
+    pub ground: Ground = .Solid
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ground { Solid, Dark, Light }
+
+@derive(Copy, Eq, Show)
+pub enum Trouble { Unknown, Broken, TooLarge }
+
+pub fn step(edge: f32) -> u32 {
+    for s in STEPS { if edge <= s.to_f32() * 1.02 { return s } }
+    NATURAL
+}
+
+pub fn ground(pixels: [u8]) -> Ground {
+    let n = pixels.len() / 4
+    let every = std.num.max(n / 40_000, 1) | 1
+    let (all, clear, dark, bright): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let i: u64 = 0
+    while i < n {
+        let at = i * 4
+        i += every
+        all += 1
+        if pixels[at + 3] < 200 { clear += 1 }
+        if pixels[at + 3] < 80 { continue }
+        let light = pixels[at].to_u32() * 3 + pixels[at + 1].to_u32() * 6 + pixels[at + 2].to_u32()
+        if light < 800 { dark += 1 }
+        if light > 2250 { bright += 1 }
+    }
+    if clear * 50 < all { .Solid } else if dark > bright && dark * 40 > all - clear { .Light } else { .Dark }
+}
+
+pub fn covers(have: u32, want: u32) -> bool { have == NATURAL || (want != NATURAL && have >= want) }
+
+priv fn trouble(e: image.Error) -> Trouble {
+    match e {
+        .Malformed => .Broken
+        .Unsupported => .Unknown
+        .PixelLimit { .. } => .TooLarge
+    }
+}
+
+priv fn read16(b: [u8], at: u64, little: bool) -> u64 {
+    if at + 2 > b.len() { return 0 }
+    if little { b[at].to_u64() | (b[at + 1].to_u64() << 8) } else { (b[at].to_u64() << 8) | b[at + 1].to_u64() }
+}
+
+priv fn read32(b: [u8], at: u64, little: bool) -> u64 {
+    let (one, two) = (read16(b, at, little), read16(b, at + 2, little))
+    if little { one | (two << 16) } else { (one << 16) | two }
+}
+
+pub fn turned(b: [u8]) -> u64 {
+    if b.len() < 4 || b[0] != 0xff || b[1] != 0xd8 { return 1 }
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xff && b[at + 1] != 0xda {
+        let size = read16(b, at + 2, false)
+        let tiff = at + 10
+        if b[at + 1] == 0xe1 && tiff + 8 <= b.len() && read32(b, at + 4, false) == 0x4578_6966 {
+            let little = b[tiff] == 0x49
+            let list = tiff + read32(b, tiff + 4, little)
+            for i in 0..std.num.min(read16(b, list, little), 64) {
+                let one = list + 2 + i * 12
+                if read16(b, one, little) == 0x0112 {
+                    let way = read16(b, one + 8, little)
+                    return if way >= 1 && way <= 8 { way } else { 1 }
+                }
+            }
+            return 1
+        }
+        at += 2 + std.num.max(size, 2)
+    }
+    1
+}
+
+priv fn turn(p: image.Image, way: u64) -> image.Image {
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let side = way >= 5
+    let (nw, nh) = if side { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match way {
+                2 => (w - 1 - x, y)
+                3 => (w - 1 - x, h - 1 - y)
+                4 => (x, h - 1 - y)
+                5 => (y, x)
+                6 => (y, h - 1 - x)
+                7 => (w - 1 - y, h - 1 - x)
+                8 => (w - 1 - y, x)
+                _ => (x, y)
+            }
+            let from = (sy * w + sx) * 4
+            let to = (y * nw + x) * 4
+            for c in 0..4u64 { out[to + c] = p.pixels[from + c] }
+        }
+    }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: move out }
+}
+
+priv fn fit(w: u32, h: u32, edge: u32) -> (u32, u32) {
+    let long = std.num.max(w, h)
+    let area = w.to_f64() * h.to_f64()
+    let room = if area > MOST_KEPT { (long.to_f64() * (MOST_KEPT / area).sqrt()).to_u32() } else { long }
+    let most = std.num.min(if edge == NATURAL { LARGEST } else { edge }, room)
+    if long <= most { return (w, h) }
+    let k = most.to_f64() / long.to_f64()
+    (std.num.max(std.f64.round(w.to_f64() * k).to_u32(), 1), std.num.max(std.f64.round(h.to_f64() * k).to_u32(), 1))
+}
+
+priv fn open(bytes: [u8], head: image.Header, w: u32) -> image.Image fails { image.Error } {
+    let caps = image.Caps { max_pixels: MOST_PIXELS }
+    if head.format is .Jpeg && head.w >= w * 2 {
+        let scale: u32 = if head.w >= w * 8 { 1 } else if head.w >= w * 4 { 2 } else { 4 }
+        return image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale })?
+    }
+    image.decode(bytes, caps)?
+}
+
+priv fn drawn(bytes: [u8]) -> bool {
+    let head = std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len, 400)])
+    head.contains("<svg") || head.trim().starts_with("<?xml")
+}
+
+pub fn make(bytes: [u8], edge: u32) -> Made fails { Trouble } {
+    if drawn(bytes) {
+        let whole = svg.render(bytes, std.num.max(edge, 32).to_u64(), 0) catch { _ => fail .Broken }
+        let under = ground(whole.pixels)
+        return Made { ground: under, w: whole.width.to_u32(), h: whole.height.to_u32(), natural_w: whole.width.to_u32(), natural_h: whole.height.to_u32(), pixels: move whole.pixels }
+    }
+    let head = image.inspect(bytes, image.Caps { max_pixels: MOST_PIXELS }) catch { e => fail trouble(e) }
+    let way = turned(bytes)
+    let (w, h) = fit(head.w, head.h, edge)
+    let p = open(bytes, head, w) catch { e => fail trouble(e) }
+    if p.w != w || p.h != h { p = image.resize(p, w, h) catch { e => fail trouble(e) } }
+    if way > 1 { p = turn(p, way) }
+    let (natural_w, natural_h) = if way >= 5 { (head.h, head.w) } else { (head.w, head.h) }
+    let under = ground(p.pixels)
+    Made { w: p.w, h: p.h, natural_w, natural_h, pixels: move p.pixels, ground: under }
+}

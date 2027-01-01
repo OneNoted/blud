@@ -1,0 +1,313 @@
+namespace bus
+
+const LONGEST: u64 = 16_777_216
+
+pub struct Odd { pub why: str }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Return, Error, Signal }
+
+@derive(Eq, Show)
+pub enum Value { Text(str), Path(str), U32(u32), I32(i32), I64(i64), Byte(u8), Yes(bool), Texts(Vec<str>), Book(Vec<(str, Value)>) }
+
+@derive(Eq, Show)
+pub struct Mail {
+    pub kind: Kind = .Call
+    pub serial: u32 = 0
+    pub reply: u32 = 0
+    pub to: str = ""
+    pub from: str = ""
+    pub path: str = ""
+    pub interface: str = ""
+    pub member: str = ""
+    pub error: str = ""
+    pub body: Vec<Value> = []
+}
+
+pub fn Value.sign(v: Value) -> str {
+    match v {
+        .Text(_) => "s"
+        .Path(_) => "o"
+        .U32(_) => "u"
+        .I32(_) => "i"
+        .I64(_) => "x"
+        .Byte(_) => "y"
+        .Yes(_) => "b"
+        .Texts(_) => "as"
+        .Book(_) => "a{sv}"
+    }
+}
+
+priv fn pad(mut out: Vec<u8>, to: u64) { while out.len() % to != 0 { out.push_byte(0) } }
+
+priv fn word(mut out: Vec<u8>, n: u32) {
+    pad(mut out, 4)
+    out.push_u32_le(n)
+}
+
+priv fn text(mut out: Vec<u8>, s: str) {
+    word(mut out, s.len().to_u32())
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+priv fn short(mut out: Vec<u8>, s: str) {
+    out.push_byte(s.len().to_u8())
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+priv fn length(mut out: Vec<u8>, at: u64, n: u64) {
+    let all: Vec<u8> = []
+    all.push_u32_le(n.to_u32())
+    for i in 0..4u64 { out[at + i] = all[i] }
+}
+
+priv fn write(mut out: Vec<u8>, v: Value) {
+    match v {
+        .Text(s) | .Path(s) => text(mut out, s)
+        .U32(n) => word(mut out, n)
+        .I32(n) => {
+            pad(mut out, 4)
+            out.push_u32_le(if n >= 0 { n.to_u32() } else { std.u32.MAX - (0 - (n + 1)).to_u32() })
+        }
+        .I64(n) => {
+            pad(mut out, 8)
+            out.push_u64_le(if n >= 0 { n.to_u64() } else { std.u64.MAX - (0 - (n + 1)).to_u64() })
+        }
+        .Byte(b) => out.push_byte(b)
+        .Yes(on) => word(mut out, if on { 1 } else { 0 })
+        .Texts(all) => {
+            word(mut out, 0)
+            let from = out.len()
+            for s in all { text(mut out, s) }
+            let n = out.len() - from
+            length(mut out, from - 4, n)
+        }
+        .Book(all) => {
+            word(mut out, 0)
+            let at = out.len() - 4
+            pad(mut out, 8)
+            let from = out.len()
+            for one in all {
+                pad(mut out, 8)
+                text(mut out, one.0)
+                short(mut out, one.1.sign())
+                write(mut out, one.1)
+            }
+            let n = out.len() - from
+            length(mut out, at, n)
+        }
+    }
+}
+
+pub fn Mail.bytes(m: Mail) -> Vec<u8> {
+    let body: Vec<u8> = []
+    let sign = ""
+    for v in m.body {
+        write(mut body, v)
+        sign.push(v.sign())
+    }
+    let out: Vec<u8> = [108, match m.kind {
+        .Call => 1
+        .Return => 2
+        .Error => 3
+        .Signal => 4
+    }, 0, 1]
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(m.serial)
+    out.push_u32_le(0)
+    for (code, said) in [(1u8, m.path.clone()), (2u8, m.interface.clone()), (3u8, m.member.clone()), (4u8, m.error.clone()), (6u8, m.to.clone())] { if !said.is_empty() {
+        pad(mut out, 8)
+        out.push_byte(code)
+        short(mut out, if code == 1 { "o" } else { "s" })
+        text(mut out, said)
+    } }
+    if m.reply > 0 {
+        pad(mut out, 8)
+        out.push_byte(5)
+        short(mut out, "u")
+        word(mut out, m.reply)
+    }
+    if !sign.is_empty() {
+        pad(mut out, 8)
+        out.push_byte(8)
+        short(mut out, "g")
+        short(mut out, sign)
+    }
+    let n = out.len() - 16
+    length(mut out, 12, n)
+    pad(mut out, 8)
+    out.append_copy(body)
+    out
+}
+
+priv struct Reader {
+    raw: Vec<u8>
+    at: u64 = 0
+    base: u64 = 0
+    big: bool = false
+}
+
+priv fn Reader.align(mut r: Reader, to: u64) { while (r.at - r.base) % to != 0 { r.at += 1 } }
+
+priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Odd } {
+    if n > r.raw.len() || r.at > r.raw.len() - n { fail Odd { why: "a message that ends too early" } }
+    let at = r.at
+    r.at += n
+    at
+}
+
+priv fn Reader.byte(mut r: Reader) -> u8 fails { Odd } {
+    let at = r.take(1)?
+    r.raw[at]
+}
+
+priv fn Reader.word(mut r: Reader) -> u32 fails { Odd } {
+    r.align(4)
+    let at = r.take(4)?
+    if r.big { std.bytes.load_u32_be(r.raw, at) } else { std.bytes.load_u32_le(r.raw, at) }
+}
+
+priv fn Reader.text(mut r: Reader, wide: bool = true) -> str fails { Odd } {
+    let n: u64 = if wide { r.word()?.to_u64() } else { r.byte()?.to_u64() }
+    let at = r.take(n)?
+    let _ = r.take(1)?
+    std.text.from_utf8_lossy(r.raw[at..at + n])
+}
+
+priv fn whole(sign: str, from: u64) -> u64 fails { Odd } {
+    let odd = Odd { why: "a type that ends too early" }
+    if from >= sign.len() { fail odd }
+    let c = sign.byte(from)
+    if c == 'a' { return whole(sign, from + 1)? }
+    if c != '(' && c != '{' { return from + 1 }
+    let deep: u64 = 0
+    for i in from..sign.len() {
+        let b = sign.byte(i)
+        if b == '(' || b == '{' { deep += 1 }
+        if b == ')' || b == '}' {
+            deep -= 1
+            if deep == 0 { return i + 1 }
+        }
+    }
+    fail odd
+}
+
+priv fn width(c: u8) -> u64 {
+    match c {
+        'x' | 't' | 'd' | '(' | '{' => 8
+        'y' | 'g' | 'v' => 1
+        'n' | 'q' => 2
+        _ => 4
+    }
+}
+
+priv fn Reader.value(mut r: Reader, sign: str, deep: u64 = 0) -> Value fails { Odd } {
+    if deep > 32 || sign.is_empty() { fail Odd { why: "a value nested too deeply" } }
+    let c = sign.byte(0)
+    match c {
+        's' => .Text(r.text()?)
+        'o' => .Path(r.text()?)
+        'g' => .Text(r.text(false)?)
+        'y' => .Byte(r.byte()?)
+        'u' | 'h' => .U32(r.word()?)
+        'b' => .Yes(r.word()? != 0)
+        'i' => {
+            r.align(4)
+            let at = r.take(4)?
+            .I32(if r.big { std.bytes.load_i32_be(r.raw, at) } else { std.bytes.load_i32_le(r.raw, at) })
+        }
+        'v' => {
+            let inner = r.text(false)?
+            r.value(inner, deep + 1)?
+        }
+        'x' | 't' | 'd' => {
+            r.align(8)
+            let at = r.take(8)?
+            .I64(if r.big { std.bytes.load_i64_be(r.raw, at) } else { std.bytes.load_i64_le(r.raw, at) })
+        }
+        'n' | 'q' => {
+            r.align(2)
+            let _ = r.take(2)?
+            .U32(0)
+        }
+        'a' => {
+            let n = r.word()?.to_u64()
+            let inner = sign[1..].clone()
+            r.align(width(inner.byte(0)))
+            let end = r.at + n
+            if n > LONGEST || end > r.raw.len() { fail Odd { why: "a list that ends too early" } }
+            if inner == "s" {
+                let all: Vec<str> = []
+                while r.at < end { all.push(r.text()?) }
+                return .Texts(all)
+            }
+            if inner == "{sv}" {
+                let all: Vec<(str, Value)> = []
+                while r.at < end {
+                    r.align(8)
+                    let key = r.text()?
+                    all.push((key, r.value("v", deep + 1)?))
+                }
+                return .Book(all)
+            }
+            r.at = end
+            .Texts([])
+        }
+        _ => fail Odd { why: "a type blud does not read" }
+    }
+}
+
+pub fn read(mut held: std.bytes.Bytes) -> Option<Mail> fails { Odd } {
+    if held.len() < 16 { return .None }
+    let big = held.view_of()[0] == 66
+    let head = Reader { raw: held.view_range(0, 16).to_vec(), at: 4, big }
+    let body = head.word()?.to_u64()
+    let serial = head.word()?
+    let fields = head.word()?.to_u64()
+    if body > LONGEST || fields > LONGEST { fail Odd { why: "a message that is too long" } }
+    let from = 16 + (fields + 7) / 8 * 8
+    if held.len() < from + body { return .None }
+    let r = Reader { raw: held.view_range(0, from + body).to_vec(), at: 16, big }
+    held.consume(from + body)
+    let m = Mail { serial, kind: match r.raw[1] {
+        1 => .Call
+        2 => .Return
+        3 => .Error
+        _ => .Signal
+    } }
+    let sign = ""
+    while r.at < 16 + fields {
+        r.align(8)
+        let code = r.byte()?
+        let v = r.value("v")?
+        match v {
+            .Path(s) => m.path = s
+            .U32(n) => { if code == 5 { m.reply = n } }
+            .Text(s) => match code {
+                2 => m.interface = s
+                3 => m.member = s
+                4 => m.error = s
+                6 => m.to = s
+                7 => m.from = s
+                8 => sign = s
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    r.at = from
+    let at: u64 = 0
+    while at < sign.len() {
+        let end = whole(sign, at)?
+        if sign.byte(at) == '(' { break }
+        m.body.push(r.value(sign[at..end].clone())?)
+        at = end
+    }
+    .Some(m)
+}
+
+pub fn call(to: str, path: str, interface: str, member: str, move body: Vec<Value>) -> Mail { Mail { to: to.clone(), path: path.clone(), interface: interface.clone(), member: member.clone(), body } }
+
+pub fn signal(path: str, interface: str, member: str, move body: Vec<Value>) -> Mail { Mail { kind: .Signal, path: path.clone(), interface: interface.clone(), member: member.clone(), body } }

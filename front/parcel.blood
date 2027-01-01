@@ -1,0 +1,361 @@
+namespace front.parcel
+
+pub const ECHOES: u64 = 8_000_000_000
+
+@derive(Eq, Show)
+pub enum Stage { Packing, Given, Stored, Held(str), Refused(str), Lost(str), Landed }
+
+@derive(Eq, Show)
+pub enum After { Nothing, Write, Forget }
+
+@derive(Eq, Show)
+pub struct Parcel {
+    pub id: str
+    pub command: str
+    pub chat: str
+    pub text: str
+    pub chips: Vec<front.box.Chip> = []
+    pub later: bool = false
+    pub steers: bool = false
+    pub into: str = ""
+    pub anew: bool = false
+    pub plan: str = ""
+    pub start: Option<front.box.Start> = .None
+    pub title: str = ""
+    pub stage: Stage = .Packing
+    pub after: After = .Nothing
+    pub landed_at: u64 = 0
+}
+
+pub fn waits_for_draft(parcels: Vec<Parcel>, command: str) -> bool {
+    !parcels.any({ p => p.command == command && p.after is .Forget })
+}
+
+pub fn Parcel.busy(p: Parcel) -> bool { p.chips.any({ c => !(c.stage is .Ready | .Lost(_)) }) || p.start is .Some(s) && s.makes is .Some(_) }
+
+pub fn Parcel.lost(p: Parcel) -> bool { p.chips.any({ c => c.stage is .Lost(_) }) }
+
+pub fn Parcel.kept(p: Parcel) -> Vec<t3.say.Kept> { [c.kept.clone() for c in p.chips if c.stage is .Ready] }
+
+pub fn Parcel.words(p: Parcel) -> str { t3.say.with_kept(p.text, [c.kept.clone() for c in p.chips]) }
+
+pub fn Parcel.shown(p: Parcel) -> Vec<t3.show.Shown> { [t3.show.Shown { thing: c.thing(), w: 0, h: 0 } for c in p.chips if c.is_picture()] }
+
+pub fn Parcel.rests(p: Parcel) -> bool { p.stage is .Held(_) | .Refused(_) | .Lost(_) || p.stage is .Packing && p.lost() }
+
+pub fn Parcel.kept_here(p: Parcel) -> bool { p.stage is .Packing | .Given | .Lost(_) || p.after is .Write }
+
+pub fn Parcel.is_in(p: Parcel, n: t3.session.Note) -> bool { n.item.run == p.into && n.words.trim() == p.text.trim() && [k.key.clone() for k in n.kept] == [c.key.clone() for c in p.chips] }
+
+pub fn Parcel.why(p: Parcel) -> (str, bool) {
+    match p.stage {
+        .Packing => {
+            for c in p.chips { if c.stage is .Lost(why) { return ("${c.kept.name}: $why", true) } }
+            if p.start is .Some(s) && s.makes is .Some(_) { (if s.fetches { "Fetching the repository" } else { "Making the project" }, false) } else if p.busy() { ("Uploading", false) } else { ("Waits for the one before", false) }
+        }
+        .Held(why) => (why.clone(), false)
+        .Refused(why) | .Lost(why) => (why.clone(), true)
+        _ => ("", false)
+    }
+}
+
+namespace front
+
+fn State.parcel(s: State, id: str) -> Option<u64> { s.parcels.find_index({ p => p.id == id }) }
+
+fn State.by_command(s: State, command: str) -> Option<u64> { s.parcels.find_index({ p => p.command == command }) }
+
+fn State.sends_to(s: State, chat: str) -> bool { s.parcels.any({ p => p.chat == chat }) }
+
+fn State.post(mut s: State, move p: front.parcel.Parcel) {
+    if p.start is .None && !s.may("message.dispatch", p.chat) { return }
+    if p.plan.is_empty() { front.recall.keep(mut s.desk.said, p.text) }
+    s.parcels.push(move p)
+    s.parcels_due = true
+    s.saves_words = true
+    s.ship()
+}
+
+fn State.ship(mut s: State) {
+    let stuck: Set<str> = Set.new()
+    for i in 0..s.parcels.len() {
+        let p = s.parcels[i]
+        if !(p.stage is .Packing) || stuck.contains(p.chat) { continue }
+        if p.lost() || p.busy() || s.unborn(p.chat) {
+            let _ = stuck.insert(p.chat.clone())
+            continue
+        }
+        let sent = if p.start is .Some(first) { s.put(t3.say.LAUNCH, s.launching(p, first)) } else { s.put(t3.say.DISPATCH, s.saying(p)) }
+        s.parcels[i].stage = if sent { .Given } else { .Lost("This cannot be sent") }
+        s.parcels_due = true
+        s.saves_words = true
+    }
+}
+
+priv fn State.saying(s: State, p: front.parcel.Parcel) -> str {
+    let works = p.steers || s.chat(p.chat) is .Some(i) && s.chats[i].working() || s.sessions.get_view(p.chat) is .Some(one) && one.state is .Working
+    let kept = p.kept()
+    let seed = if p.text.is_empty() && !kept.is_empty() { kept[0].name.clone() } else { t3.find.spoken(p.text) }
+    if !p.into.is_empty() { return t3.say.change_line(p.command, p.chat, p.into, p.text, kept) }
+    t3.say.message(t3.say.Ids { command: p.command.clone(), message: p.id.clone() }, p.chat, t3.say.with_kept(p.text, kept), if !works { .Auto } else if p.later || p.anew { .Queue } else { .Steer }, kept, seed, p.anew, p.plan)
+}
+
+priv fn State.launching(s: State, p: front.parcel.Parcel, start: front.box.Start) -> str {
+    let place: t3.say.Where = if start.apart { .Apart { from: start.branch(), newest: s.offer_at(start.on).newest } } else { .Folder }
+    let kept = p.kept()
+    let first = t3.say.Start { session: p.chat.clone(), project: start.project.clone(), title: p.title.clone(), pick: start.pick.clone(), access: start.access, plans: start.plans, place }
+    t3.say.launch(t3.say.Ids { command: p.command.clone(), message: p.id.clone() }, first, t3.say.with_kept(p.text, kept), kept[..])
+}
+
+fn State.carried(mut s: State, command: str, why: str, held: bool) {
+    let .Some(i) = s.by_command(command) else { return }
+    let stage: front.parcel.Stage = if held { .Held(if why.is_empty() { "Not sent yet" } else { why.clone() }) } else if !why.is_empty() { .Refused(why.clone()) } else { .Stored }
+    if s.parcels[i].stage == stage { return }
+    s.parcels[i].stage = stage
+    s.parcels_due = true
+    s.saves_words = true
+}
+
+fn State.landed(mut s: State, command: str) {
+    let .Some(i) = s.by_command(command) else { return }
+    if s.chat(s.parcels[i].chat) is .None || !s.parcels[i].into.is_empty() && s.parcels[i].stage is .Landed { let _ = try s.parcels.remove(i) } else {
+        s.parcels[i].stage = .Landed
+        s.parcels[i].landed_at = s.time.ns
+    }
+    s.parcels_due = true
+    s.saves_words = true
+}
+
+fn State.unsaved(mut s: State, command: str) {
+    let .Some(i) = s.by_command(command) else { return }
+    s.parcels[i].stage = .Lost("This computer could not keep it")
+    s.parcels_due = true
+}
+
+fn State.taken_out(mut s: State, command: str) {
+    let .Some(i) = s.by_command(command) else { return }
+    let .Ok(p) = move try s.parcels.remove(i) else { return }
+    s.parcels_due = true
+    s.saves_words = true
+    if !(p.after is .Write) { s.unlaunch(p) } else if !s.changes_again(p) { s.write_again(move p) }
+}
+
+fn State.echoed(mut s: State, id: str, news: Vec<t3.session.News>) -> bool {
+    if !s.sends_to(id) { return false }
+    let whole = false
+    let here: Set<str> = Set.new()
+    let said: Vec<t3.session.Note> = []
+    for one in news { match one {
+        .Item(i) => { if !i.word.is_empty() { let _ = here.insert(i.word.clone()) } }
+        .Said(n) => said.push(n.clone())
+        .Whole { items, notes, .. } => {
+            whole = true
+            for n in notes { said.push(n.clone()) }
+            for i in items { if !i.word.is_empty() { let _ = here.insert(i.word.clone()) } }
+        }
+        _ => {}
+    } }
+    let had = s.parcels.len()
+    s.parcels.retain { p => p.chat != id || !(whole && p.stage is .Landed || if p.into.is_empty() { here.contains(p.id) } else { said.any({ n => p.is_in(n) }) }) }
+    if s.parcels.len() == had { return false }
+    s.parcels_due = true
+    s.saves_words = true
+    true
+}
+
+fn front.chat.Chat.pin_last(mut c: front.chat.Chat) {
+    let turns = c.talk.turns()
+    if !turns.is_empty() { c.pinned = turns[turns.len() - 1].id.clone() }
+    c.follow = true
+}
+
+fn State.tend_parcels(mut s: State) {
+    if s.parcels.is_empty() && !s.parcels_due { return }
+    let (had, now) = (s.parcels.len(), s.time.ns)
+    s.parcels.retain { p => !(p.stage is .Landed) || now < p.landed_at + front.parcel.ECHOES }
+    for i in 0..s.chats.len() { if s.sends_to(s.chats[i].id) {
+        let mine = [l.note.item.id.clone() for l in s.chats[i].talk.queue() if !(l.note.item.text == "Waiting message" && l.note.fixed)]
+        if !mine.is_empty() { s.parcels.retain { p => p.chat != s.chats[i].id || !p.into.is_empty() || !mine.contains(p.id) } }
+    } }
+    if s.parcels.len() != had { s.parcels_due = true }
+    s.ship()
+    if !s.parcels_due { return }
+    s.parcels_due = false
+    for p in s.parcels { if p.start is .Some(_) && s.desk.born.contains(p.chat) && s.sessions.get_cloned(p.chat) is .Some(one) {
+        let state: t3.list.State = if !p.rests() { .Working } else if p.stage is .Held(_) { .Quiet } else { .Broken }
+        if one.state != state { s.sessions.insert(p.chat.clone(), t3.list.Session { state, ..one }) }
+    } }
+    s.list_due = true
+    for i in 0..s.chats.len() {
+        let id = s.chats[i].id.clone()
+        let next: Vec<front.chat.Unsent> = []
+        for p in s.parcels { if p.chat == id {
+            let (why, bad) = p.why()
+            next.push(front.chat.Unsent { id: p.id.clone(), command: p.command.clone(), text: p.words(), why, bad, rests: p.rests(), shown: p.shown(), later: p.later || p.anew && s.chats[i].working(), into: p.into.clone() })
+        } }
+        if next == s.chats[i].unsent { continue }
+        s.chats[i].unsent = move next
+        s.chats[i].due = true
+    }
+}
+
+fn State.open_parcel(mut s: State, id: str) {
+    let .Some(i) = s.parcel(id) else { return }
+    if s.using == .Parcel(id.clone()) && s.menu is .Some(_) { return s.shut_menu() }
+    let again = s.parcels[i].stage is .Held(_) | .Lost(_) | .Refused(_) | .Packing
+    let from = s.row_foot(s.parcels[i].chat, front.flow.unsent_key(id))
+    let m = front.menu.of("parcel", from, [
+        front.menu.Item { id: "again", text: "Send it again", mark: .Sign(.RotateCw), off: !again }
+        front.menu.Item { id: "write", text: "Change it first", mark: .Sign(.PenLine) }
+        front.menu.Item { id: "forget", text: "Throw it away", mark: .Sign(.X) }
+    ])
+    s.pop(.Parcel(id.clone()), move m)
+}
+
+priv fn State.row_foot(s: State, chat: str, key: u64) -> ui.Rect {
+    let nowhere = s.part_rect(chat, "add")
+    let .Some(i) = s.chat(chat) else { return nowhere }
+    let tab = s.tab_of(chat)
+    let .Some(k) = s.panes.find_index({ p => p.leaf.tab() == tab }) else { return nowhere }
+    let r = s.panes[k].at
+    let c = s.chats[i]
+    let .Some(at) = c.flow.find(key) else { return nowhere }
+    let wide = c.column()
+    ui.Rect { x: r.x + std.f32.floor((r.w - wide) / 2.0) + wide - 190.0, y: r.y + front.chat.STRIP + c.flow.rows[at].y + front.flow.HEAD + c.flow.rows[at].h - 24.0 - c.scroll - c.shift, w: 184.0, h: 24.0 }
+}
+
+fn State.does_parcel(mut s: State, id: str, what: str) {
+    let .Some(i) = s.parcel(id) else { return }
+    if !s.may("message.dispatch", s.parcels[i].chat) { return }
+    let here = s.parcels[i].stage is .Packing | .Lost(_)
+    s.parcels_due = true
+    s.saves_words = true
+    match what {
+        "again" => {
+            if !s.parcels[i].into.is_empty() && s.parcels[i].stage is .Refused(_) {
+                s.order_near(s.parcels[i].chat, .Drop(s.parcels[i].command.clone()))
+                s.parcels[i].into = ""
+                s.parcels[i].id = s.name()
+                s.parcels[i].command = s.name()
+                here = true
+            }
+            if !here { return s.order_near(s.parcels[i].chat, .Confirm(s.parcels[i].command.clone())) }
+            if s.parcels[i].stage is .Lost(_) { s.makes_again(i) }
+            s.parcels[i].stage = .Packing
+            for k in 0..s.parcels[i].chips.len() { if s.parcels[i].chips[k].stage is .Lost(_) { s.parcels[i].chips[k] = s.reload(s.parcels[i].chips[k]) } }
+            s.ship()
+        }
+        _ => {
+            s.parcels[i].after = if what == "write" { .Write } else { .Forget }
+            let command = s.parcels[i].command.clone()
+            if here { s.taken_out(command) } else { s.order_near(s.parcels[i].chat, .Drop(command)) }
+        }
+    }
+}
+
+priv fn State.unlaunch(mut s: State, p: front.parcel.Parcel) {
+    let .Some(first) = p.start else { return }
+    if s.sessions.get_view(p.chat) is .Some(one) && one.told { return }
+    if s.sends_to(p.chat) || s.chat(p.chat) is .Some(i) && (!s.chats[i].pen.text().trim().is_empty() || !s.chats[i].box.chips.is_empty() || !s.chats[i].box.aside.is_empty()) {
+        let _ = s.unstart(p.chat, first)
+        return
+    }
+    let _ = s.sessions.remove(p.chat)
+    s.desk.born.retain { b => b != p.chat }
+    if s.chat(p.chat) is .Some(i) { let _ = try s.chats.remove(i) }
+    if s.room is .Some(n) && front.room.holding(n, .Talk(p.chat.clone())) is .Some(l) {
+        let rest = front.room.without(n, .Talk(p.chat.clone()))
+        s.set_room(rest, l.id)
+    }
+    s.list_due = true
+}
+
+fn State.unstart(mut s: State, chat: str, first: front.box.Start) -> str {
+    if s.desk.drafts.contains(chat) { s.wake(chat) }
+    let n = s.fresh_leaf()
+    let id = blank_id(n)
+    s.begin(n)
+    let own = first.clone()
+    own.makes = .None
+    s.change_start(id) { mut x => x = own.clone() }
+    let was = front.room.Tab.Talk(chat.clone())
+    let _ = s.sessions.remove(chat)
+    s.desk.born.retain { b => b != chat }
+    let words: Vec<str> = []
+    let chips: Vec<front.box.Chip> = []
+    let aside: Vec<front.box.Put> = []
+    for p in s.parcels { if p.chat == chat {
+        words.push(p.text.clone())
+        chips.append_cloned(p.chips)
+        if !p.kept_here() || p.stage is .Given { s.order_near(chat, .Drop(p.command.clone())) }
+    } }
+    s.parcels.retain { p => p.chat != chat }
+    if s.chat(chat) is .Some(k) {
+        words.push(s.chats[k].pen.text())
+        chips.append_move(std.mem.take(mut s.chats[k].box.chips))
+        aside = std.mem.take(mut s.chats[k].box.aside)
+        let _ = try s.chats.remove(k)
+    }
+    if s.chat(id) is .Some(i) {
+        s.chats[i].pen.set(std.text.join([w.clone() for w in words if !w.trim().is_empty()], "\n\n"))
+        s.chats[i].box.aside = move aside
+        s.gives_back(i, move chips)
+    }
+    if s.room is .Some(room) && front.room.holding(room, was) is .Some(l) {
+        let next = front.room.edit(room, l.id) { mut x => for k in 0..x.tabs.len() { if x.tabs[k] == was { x.tabs[k] = .Blank(n) } } }
+        s.set_room(.Some(next), l.id)
+    } else { s.add_blank(n, false) }
+    s.list_due = true
+    for x in mut s.inks.sheets { if x.chat == chat { x.chat = id.clone() } }
+    id
+}
+
+fn State.gives_back(mut s: State, i: u64, move chips: Vec<front.box.Chip>) {
+    let id = s.chats[i].id.clone()
+    for c in move chips { s.chats[i].box.chips.push(if c.stage is .Lost(_) { s.reload(c) } else if !c.drawn.is_empty() && !c.kept.id.is_empty() && s.sheet_by(c.drawn) is .None { front.drafts.there(id, c.kept) } else { c }) }
+}
+
+fn State.write_again(mut s: State, move p: front.parcel.Parcel) {
+    let front.parcel.Parcel { chat, text, chips, start, .. } = move p
+    let id = chat.clone()
+    if start is .Some(first) && !(s.sessions.get_view(chat) is .Some(one) && one.told) { id = s.unstart(chat, first) } else { s.wake(id) }
+    let .Some(i) = s.chat(id) else { return }
+    let had = s.chats[i].pen.text()
+    if !text.is_empty() { s.chats[i].pen.set(if had.trim().is_empty() { text.clone() } else { "$text\n\n$had" }) }
+    let after = std.mem.take(mut s.chats[i].box.chips)
+    s.gives_back(i, move chips)
+    s.chats[i].box.chips.append_move(move after)
+    s.asks.due = true
+}
+
+fn State.add_blank(mut s: State, n: u64, shown: bool) {
+    let tab = front.room.Tab.Blank(n)
+    let .Some(room) = s.room else {
+        let leaf = s.fresh_leaf()
+        return s.set_room(.Some(.Leaf(front.room.Leaf { id: leaf, tabs: [tab] })), leaf)
+    }
+    let focus = s.focus
+    s.set_room(.Some(front.room.edit(room, focus) { mut x =>
+        if x.tabs.find_index({ t => s.unused(t) }) is .Some(i) { x.tabs[i] = tab.clone() } else { x.tabs.push(tab.clone()) }
+        if shown { x.on = x.tabs.find_index({ t => t == tab }) ?? x.on }
+    }), focus)
+}
+
+fn State.set_aside(s: State) -> Option<front.room.Tab> {
+    let .Some(n) = s.room else { return .None }
+    for c in s.chats { if c.id.starts_with(BLANK) && (!c.pen.view_of().trim().is_empty() || !c.box.chips.is_empty() || !c.box.aside.is_empty()) && front.room.holding(n, s.tab_of(c.id)) is .None { return .Some(s.tab_of(c.id)) } }
+    .None
+}
+
+fn State.unused(s: State, tab: front.room.Tab) -> bool {
+    let .Blank(n) = tab else { return false }
+    let .Some(i) = s.chat(blank_id(n)) else { return true }
+    s.chats[i].pen.text().trim().is_empty() && s.chats[i].box.chips.is_empty()
+}
+
+fn State.unused_in(s: State, leaf: u64) -> Option<front.room.Tab> {
+    let .Some(n) = s.room else { return .None }
+    let .Some(l) = front.room.find(n, leaf) else { return .None }
+    for t in l.tabs { if s.unused(t) { return .Some(t.clone()) } }
+    .None
+}

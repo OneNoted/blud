@@ -1,0 +1,201 @@
+namespace front
+
+const WEB: str = "web look "
+const PUT_AWAY: u64 = 20_000_000_000
+
+fn State.view_looking(s: State, look: u64) -> Option<u64> { if look == 0 { .None } else { s.mirrors.views.find_index({ x => x.look == look }) } }
+
+priv fn look_in(id: str) -> u64 {
+    let rest = id[WEB.len()..]
+    std.num.parse_u64(rest[..rest.find(" ") ?? rest.len()]) ?? 0
+}
+
+fn State.enters_page(mut s: State, i: u64, a: t3.preview.Asks) {
+    let (look, session) = (s.mirrors.views[i].look, s.mirrors.views[i].session.clone())
+    let (name, word) = (s.mirrors.views[i].name.text(), s.mirrors.views[i].secret.text())
+    if look == 0 || name.is_empty() && word.is_empty() { return }
+    s.mirrors.views[i].barred = ""
+    s.order_near(session, .Speak { id: look, text: t3.preview.enter(a, name, word), sealed: true })
+}
+
+fn State.barred(mut s: State, look: u64) { if s.view_looking(look) is .Some(i) { s.mirrors.views[i].barred = "This connection is not encrypted, so nothing was sent" } }
+
+fn State.wants_file(mut s: State, i: u64, w: t3.preview.Want) {
+    s.mirrors.views[i].wants = .Some(w.clone())
+    s.mirrors.views[i].gifts = []
+    s.mirrors.views[i].hands = false
+    s.mirrors.views[i].note = ""
+}
+
+fn State.no_file(mut s: State, i: u64) {
+    s.mirrors.views[i].wants = .None
+    s.mirrors.views[i].gifts = []
+    s.mirrors.views[i].hands = false
+    if s.using is .Disk(id) && id.starts_with(WEB) { s.shut_menu() }
+}
+
+fn State.choose_file(mut s: State, i: u64) needs { front.ink.Letters, front.look.Skin } {
+    if s.mirrors.views[i].wants is .None || s.mirrors.views[i].hands { return }
+    let m = front.menu.of("disk", s.mirror_middle(i), [])
+    m.asks = "Find a file here"
+    m.waits = true
+    m.least = 340.0
+    s.show_caret()
+    s.pop(.Disk("$WEB${s.mirrors.views[i].look}"), move m)
+    s.desk.chores.push(.List("~"))
+}
+
+fn State.mirror_middle(s: State, i: u64) -> ui.Rect {
+    let leaf = s.mirrors.views[i].leaf
+    let .Some(p) = s.panes.find({ q => q.leaf.id == leaf }) else { return ui.Rect { x: s.w / 2.0, y: 80.0, w: 1.0, h: 1.0 } }
+    ui.Rect { x: p.at.x + p.at.w / 2.0 - 170.0, y: p.at.y + front.chat.STRIP + BAR + s.mirrors.views[i].h / 2.0 + 20.0, w: 340.0, h: 1.0 }
+}
+
+fn State.takes_file(s: State, id: str, name: str) -> bool { if s.view_looking(look_in(id)) is .Some(i) && s.mirrors.views[i].wants is .Some(w) { w.takes(name) } else { true } }
+
+fn State.picked_file(mut s: State, id: str, path: str) {
+    if !s.may("blud.files") { return }
+    let look = look_in(id)
+    let .Some(i) = s.view_looking(look) else { return }
+    let .Some(w) = s.mirrors.views[i].wants else { return }
+    if !w.many { s.mirrors.views[i].gifts = [] }
+    let key = "$WEB$look ${s.fresh_leaf()}"
+    s.mirrors.views[i].note = ""
+    s.mirrors.views[i].gifts.push(front.mirror.Gift { key: key.clone(), name: t3.find.name(path) })
+    s.desk.chores.push(.Load { key, path: path.clone() })
+}
+
+fn State.loaded_file(mut s: State, key: str, move bytes: Option<Vec<u8>>) {
+    let .Some(i) = s.view_looking(look_in(key)) else { return }
+    let .Some(k) = s.mirrors.views[i].gifts.find_index({ g => g.key == key }) else { return }
+    if bytes is .None {
+        s.mirrors.views[i].note = "${s.mirrors.views[i].gifts[k].name} is empty, larger than 50 MB or not readable"
+        let _ = try s.mirrors.views[i].gifts.remove(k)
+        return
+    }
+    s.mirrors.views[i].gifts[k].bytes = move bytes
+    if s.mirrors.views[i].wants is .Some(w) && !w.many { s.hand_files(i, true) }
+}
+
+fn State.hand_files(mut s: State, i: u64, yes: bool) {
+    let .Some(w) = s.mirrors.views[i].wants.clone() else { return }
+    let (session, id) = (s.mirrors.views[i].session.clone(), s.mirrors.views[i].id.clone())
+    let files: Vec<t3.preview.File> = []
+    if yes {
+        if s.mirrors.views[i].hands || s.mirrors.views[i].gifts.is_empty() || s.mirrors.views[i].gifts.any({ g => g.bytes is .None }) { return }
+        for g in s.mirrors.views[i].gifts { if g.bytes is .Some(all) { files.push(t3.preview.File { name: g.name.clone(), bytes: all.clone() }) } }
+        s.mirrors.views[i].hands = true
+    } else { s.no_file(i) }
+    let (kind, body) = t3.preview.form(files, s.time.ns)
+    let ticket = s.show_ticket(front.mirror.TICKET)
+    s.mirrors.asked.insert(ticket, .Handed { session: session.clone(), id: id.clone() })
+    s.order_near(session, .Fetch(line.Errand { ticket, method: "POST", path: t3.preview.upload(session, id, w.id), kind, body }))
+}
+
+fn State.handed(mut s: State, session: str, id: str, status: u64, why: str) {
+    let .Some(i) = s.view_at(session, id) else { return }
+    if !s.mirrors.views[i].hands { return }
+    s.mirrors.views[i].hands = false
+    if status >= 200 && status < 300 { return s.no_file(i) }
+    s.mirrors.views[i].note = match status {
+        401 | 403 => "This device may not hand files over"
+        409 => "The page no longer asks for a file"
+        413 => "That is too much at once, a page takes 100 MB"
+        _ => if why.is_empty() { "The file did not get there, try again" } else { why.clone() }
+    }
+    if status == 409 { s.mirrors.views[i].wants = .None }
+    s.mirrors.views[i].gifts = []
+}
+
+fn State.got_key(s: State, x: front.mirror.View, g: t3.preview.Get) -> str { "$WEB${s.host_of(x.session)} ${x.session} ${x.id} ${g.id}" }
+
+fn State.web_got(mut s: State, i: u64, g: t3.preview.Get) {
+    s.mirrors.views[i].gets = .Some(g.clone())
+    s.mirrors.views[i].got = s.time.ns
+    s.mirrors.views[i].kept = false
+    if s.mirrors.views[i].steers() { s.keep_web(i) }
+}
+
+fn State.keep_web(mut s: State, i: u64) {
+    let .Some(g) = s.mirrors.views[i].gets.clone() else { return }
+    if !s.saves.on() { return }
+    let key = s.got_key(s.mirrors.views[i], g)
+    if s.save_pressed(key) { return }
+    let (session, id) = (s.mirrors.views[i].session.clone(), s.mirrors.views[i].id.clone())
+    s.saves.all.push(front.save.Save { id: s.fresh_leaf(), key, name: front.save.tidy(g.name), source: .Page { host: s.host_of(session), path: t3.preview.download(session, id, g.id) }, size: g.size, at: s.time.ns })
+}
+
+fn State.settle_gets(mut s: State, i: u64) {
+    let .Some(g) = s.mirrors.views[i].gets.clone() else { return }
+    let at = s.saves.at(s.got_key(s.mirrors.views[i], g))
+    if at is .Some(k) { if s.saves.all[k].stage is .Kept(_) { s.mirrors.views[i].kept = true } } else if s.mirrors.views[i].kept || !s.saves.on() && s.time.ns > s.mirrors.views[i].got + PUT_AWAY { s.mirrors.views[i].gets = .None }
+}
+
+fn State.turns_page(mut s: State, i: u64, turn: t3.preview.Turn) {
+    if turn is .Cookies && !s.may("blud.cookies") { return }
+    let (session, id) = (s.mirrors.views[i].session.clone(), s.mirrors.views[i].id.clone())
+    let .Some(k) = s.mirrors.tabs.find_index({ t => t.session == session && t.id == id }) else { return }
+    match turn {
+        .Zoom(n) => {
+            if s.mirrors.tabs[k].zoom == n { return }
+            s.mirrors.tabs[k].zoom = n
+        }
+        .Light => s.mirrors.tabs[k].scheme = "light"
+        .Dark => s.mirrors.tabs[k].scheme = "dark"
+        .System => s.mirrors.tabs[k].scheme = "system"
+        _ => {}
+    }
+    s.mirror_asks(session, .Quiet, t3.preview.ADJUST, t3.preview.adjust(session, id, turn))
+    if s.using == front.box.Use.Tuned(session.clone()) { s.give(.Tuned(session), s.page_items(i), true) }
+}
+
+fn State.zooms_page(mut s: State, i: u64, up: bool) {
+    let now = if s.web_tab(s.mirrors.views[i].session, s.mirrors.views[i].id) is .Some(t) { t.zoom } else { 100 }
+    s.turns_page(i, .Zoom(t3.preview.next_level(now, up)))
+}
+
+priv fn State.page_items(s: State, i: u64) -> Vec<front.menu.Item> {
+    let t = s.web_tab(s.mirrors.views[i].session, s.mirrors.views[i].id) ?? t3.preview.Tab { session: "", id: "" }
+    let look = if t.scheme.is_empty() { "system" } else { t.scheme.clone() }
+    let web = t.url.starts_with("http")
+    [
+        front.menu.Item { id: "page in", text: "Larger", hint: "Ctrl +", mark: .Sign(.ZoomIn), stays: true, off: t.zoom >= 500 }
+        front.menu.Item { id: "page out", text: "Smaller", hint: "Ctrl -", mark: .Sign(.ZoomOut), stays: true, off: t.zoom <= 25 }
+        front.menu.Item { id: "page whole", text: "Its own size", hint: "${t.zoom}%", mark: .Sign(.Maximize), stays: true, off: t.zoom == 100 }
+        front.menu.Item { id: "page afresh", text: "Load it afresh", hint: "Ctrl+Shift+R", mark: .Sign(.RotateCw), rule: true }
+        front.menu.Item { id: "page outside", text: "Open it in your own browser", mark: .Sign(.ExternalLink), off: !web }
+        front.menu.Item { id: "page copy", text: "Copy the address", mark: .Sign(.Copy), off: t.url.is_empty() }
+        front.menu.Item { id: "page light", text: "Light", part: "How the page looks", on: look == "light", stays: true }
+        front.menu.Item { id: "page dark", text: "Dark", part: "How the page looks", on: look == "dark", stays: true }
+        front.menu.Item { id: "page system", text: "As the computer", part: "How the page looks", on: look == "system", stays: true }
+        front.menu.Item { id: "page cookies", text: "Clear cookies", part: "What the browser keeps", mark: .Sign(.X) }
+        front.menu.Item { id: "page cache", text: "Clear the cache", part: "What the browser keeps", mark: .Sign(.X) }
+    ]
+}
+
+fn State.web_more(mut s: State, i: u64) needs { front.ink.Letters, front.look.Skin } {
+    let session = s.mirrors.views[i].session.clone()
+    let m = front.menu.of("page", s.mirror_corner(i), s.page_items(i))
+    m.ends = true
+    m.least = 240.0
+    s.pop(.Tuned(session), move m)
+}
+
+fn State.turn_chosen(mut s: State, what: str) needs { front.ink.Letters, front.look.Skin } {
+    let .Some(i) = s.mirror_on(s.focus) else { return }
+    let (session, id) = (s.mirrors.views[i].session.clone(), s.mirrors.views[i].id.clone())
+    match what {
+        "in" => s.zooms_page(i, true)
+        "out" => s.zooms_page(i, false)
+        "whole" => s.turns_page(i, .Zoom(100))
+        "afresh" => s.turns_page(i, .Afresh)
+        "outside" => s.mirror_does(i, .Outside)
+        "copy" => s.mirror_does(i, .Copy)
+        "light" => s.turns_page(i, .Light)
+        "dark" => s.turns_page(i, .Dark)
+        "system" => s.turns_page(i, .System)
+        "cache" => s.turns_page(i, .Cache)
+        "cookies" => s.ask_sure(.ClearWeb { session, id }, "Clear the cookies of the shared browser?", "Every page the agent or you signed in to there is signed out.", "Clear them", s.mirror_corner(i))
+        _ => {}
+    }
+}

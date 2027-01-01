@@ -139,6 +139,7 @@ priv fn next_request(l: Line, p: line.pipe.Pipe) -> Option<Request> {
             .Some(Request { stage: .Upgrading, method: "GET", path: SOCKET_PATH, query: SOCKET_QUERY })
         }
         .Renew => .None
+        .Look(id) => look_request(l, id)
         .Fetch => {
             if l.errands.is_empty() { return .None }
             let whole = l.errands[0].errand.path.clone()
@@ -218,7 +219,8 @@ priv fn send_request(mut l: Line, i: u64, r: Request, proof: str, mut out: Vec<O
         }
         .Fetching => {
             headers.append_move(credentials(l, proof))
-            headers.push(("Accept-Encoding", "gzip"))
+            let part = l.errands[0].errand
+            if part.most > 0 { headers.push(("Range", "bytes=${part.from}-${part.from + part.most - 1}")) } else { headers.push(("Accept-Encoding", "gzip")) }
             if !l.errands[0].errand.kind.is_empty() { headers.push(("Content-Type", l.errands[0].errand.kind.clone())) }
             body.push_bytes(l.errands[0].errand.body)
             l.pipes[i].answers_within = if body.is_empty() { line.pipe.DEAD_AFTER } else { line.pipe.UPLOAD_ANSWER }
@@ -441,6 +443,7 @@ priv fn answer(mut l: Line, n: u64, reply: line.http.Reply, mut out: Vec<Out>) {
     let stage = l.pipes[i].stage
     if stage is .Checking { return checked(mut l, n, reply, mut out) }
     read_clock(mut l, i, reply, mut out)
+    if stage is .Upgrading && l.pipes[i].goal is .Look(id) { return looked(mut l, n, id, reply, mut out) }
     let why = said_no(reply)
     if stage is .Fetching && !(reply.status == 401 && why.code == "auth_invalid") { return fetched(mut l, n, reply, mut out) }
     let shut = among(NO_ENTRY, why.code) || (reply.status == 426 && why.code == OTHER_PROTOCOL)
@@ -473,6 +476,7 @@ priv fn starts_now(mut l: Line) { if l.errands[0].tries == 0 { l.errands[0].unti
 priv fn wait_anew(mut l: Line) { for c in mut l.errands { if c.tries == 0 { c.until = l.now.mono + QUESTION_WAITS } } }
 
 priv fn lose_errand(mut l: Line, p: line.pipe.Pipe, mut out: Vec<Out>) {
+    if p.goal is .Look(id) { return lose_look(mut l, id, 0, mut out) }
     if p.renewed && p.goal is .Renew { return }
     if p.goal is .Renew {
         l.renew_after = l.now.mono + (RENEW_AGAIN_AFTER << std.num.min(l.renew_fails, 6).to_i64())
@@ -492,8 +496,20 @@ priv fn drop_late_errands(mut l: Line, mut out: Vec<Out>) {
     l.errands.retain { c => l.now.mono < c.until }
 }
 
+pub fn span_of(said: str) -> Option<(u64, u64)> {
+    if !said.starts_with("bytes ") { return .None }
+    let dash = said.find("-") ?? return .None
+    let cut = said.find("/") ?? return .None
+    if dash < 6 || cut < dash { return .None }
+    let at = std.num.parse_u64(said[6..dash]) ?? return .None
+    let size = std.num.parse_u64(said[cut + 1..]) ?? return .None
+    .Some((at, size))
+}
+
 priv fn fetched(mut l: Line, n: u64, reply: line.http.Reply, mut out: Vec<Out>) {
-    let ticket = (l.errands.remove(0) ?? return).errand.ticket
+    let done = l.errands.remove(0) ?? return
+    let ticket = done.errand.ticket
+    let from = done.errand.from
     wait_anew(mut l)
     let next_page = !l.errands.is_empty() && l.errands[0].errand.method == "GET"
     if index_of(l, n) is .Some(i) && next_page && reply.goes_on() {
@@ -506,5 +522,11 @@ priv fn fetched(mut l: Line, n: u64, reply: line.http.Reply, mut out: Vec<Out>) 
         out.push(.Close(n))
     }
     let .Some(body) = unfolded(reply) else { return out.push(.Note(.Unanswered(ticket))) }
-    out.push(.Note(.Fetched { ticket, status: reply.status, kind: reply.header("content-type") ?? "", body }))
+    let whole: u64 = 0
+    if reply.status == 206 {
+        let .Some((at, size)) = span_of(reply.header("content-range") ?? "") else { return out.push(.Note(.Unanswered(ticket))) }
+        if at != from { return out.push(.Note(.Unanswered(ticket))) }
+        whole = size
+    }
+    out.push(.Note(.Fetched { ticket, status: reply.status, kind: reply.header("content-type") ?? "", body, whole }))
 }

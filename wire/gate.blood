@@ -1,0 +1,276 @@
+namespace wire.gate
+
+pub const FIRST: u64 = 2_251_799_813_685_248
+const CHUNK: u64 = 65_536
+const HELD: u64 = 33_554_432
+const LINGERS: u64 = 10_000_000_000
+const PATIENCE: u64 = 20_000_000_000
+const MOST: u64 = 128
+const EAR: u64 = 0
+const V4_IN_V6: str = "0000000000000000FFFF0000"
+
+pub enum In {
+    Open { gate: u64, computer: str, port: u16 }
+    Shut(u64)
+    Bytes { id: u64, bytes: Vec<u8> }
+    Drained(u64)
+    Dark { id: u64, code: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Told {
+    Opened { gate: u64, port: u16 }
+    Failed(u64)
+    Trouble { gate: u64, code: u64 }
+    Fine(u64)
+}
+
+pub enum Out { Send { computer: str, order: line.Order }, Tell(Told) }
+
+priv linear struct Door {
+    gate: u64
+    computer: str
+    port: u16
+    fd: std.os.Fd
+    ill: bool
+}
+
+priv linear struct Guest {
+    id: u64
+    gate: u64
+    computer: str
+    fd: std.os.Fd
+    tx: std.bytes.Bytes
+    sent: u64
+    waits: bool
+    ended: bool
+    dark: bool
+    met: bool
+    until: u64
+}
+
+fn trusted(four: str, six: str, port: u16, inode: str) -> bool {
+    let me = ""
+    let door = ":${std.enc.hex_str_in([(port >> 8).to_u8(), (port & 255).to_u8()], .Upper)}"
+    let others: Vec<str> = []
+    for table in [four.clone(), six.clone()] { for row in table.lines() {
+        let parts = std.text.split_whitespace(row)
+        if parts.len() < 10 { continue }
+        if parts[9] == inode { me = parts[7].clone() }
+        if parts[3] == LISTENS && parts[1].ends_with(door) { others.push(parts[7].clone()) }
+    } }
+    !me.is_empty() && !others.is_empty() && others.all({ who => who == me || who == "0" })
+}
+
+const LISTENS: str = "0A"
+
+pub fn mine(four: str, six: str, inode: str) -> bool {
+    let (here, there, who) = ("", "", "")
+    for row in four.lines() {
+        if !row.contains(inode) { continue }
+        let parts = std.text.split_whitespace(row)
+        if parts.len() < 10 || parts[9] != inode { continue }
+        here = parts[1].clone()
+        there = parts[2].clone()
+        who = parts[7].clone()
+        break
+    }
+    if here.is_empty() { return false }
+    for (table, lead) in [(four.clone(), ""), (six.clone(), V4_IN_V6)] {
+        let (from, to) = ("$lead$there", "$lead$here")
+        for row in table.lines() {
+            if !row.contains(from) { continue }
+            let parts = std.text.split_whitespace(row)
+            if parts.len() >= 10 && parts[1] == from && parts[2] == to && parts[9] != "0" { return parts[7] == who }
+        }
+    }
+    false
+}
+
+priv fn inode(fd: std.os.Fd) -> Option<str> needs { std.sys.Fs } {
+    let link = std.sys.Fs.read_link("/proc/self/fd/${fd.borrow().raw_fd()}") ?? return .None
+    if link.starts_with("socket:[") && link.ends_with("]") { .Some(link[8..link.len() - 1].clone()) } else { .None }
+}
+
+priv fn same_person(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let four = std.sys.Fs.read_text("/proc/net/tcp") ?? return false
+    inode(fd) is .Some(own) && mine(four, std.sys.Fs.read_text("/proc/net/tcp6") ?? "", own)
+}
+
+fn own_server(fd: std.os.Fd, to: line.route.Address) -> bool needs { std.sys.Fs } {
+    if to.tls || !(to.host is "127.0.0.1" | "localhost" | "::1" | "[::1]") { return true }
+    let four = std.sys.Fs.read_text("/proc/net/tcp") ?? return false
+    inode(fd) is .Some(own) && trusted(four, std.sys.Fs.read_text("/proc/net/tcp6") ?? "", to.port, own)
+}
+
+priv fn six_is_free(port: u16) -> bool needs { std.sys.Net } {
+    let at = std.sys.SocketAddr.parse_ip("::1", port) ?? return true
+    let fd = std.sys.Net.listen(at, std.sys.ListenOptions {}) ?? return false
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+priv fn open_door(mut poller: std.sys.Poller, gate: u64, computer: str, port: u16) -> Option<(Door, u16)> needs { std.sys.Net, std.sys.Poll } {
+    for turn in 0..9u64 {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(if turn == 0 { port } else { 0 }), std.sys.ListenOptions { backlog: 64 }) ?? continue
+        let local = std.sys.Net.local_port(fd) ?? 0
+        let fine = local != 0 && six_is_free(local) && (try std.sys.Net.set_nonblocking(fd, true)).is_ok() && (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: gate }, std.sys.Interest.of(.Readable))).is_ok()
+        if fine { return .Some((Door { gate, computer: computer.clone(), port, fd: move fd, ill: false }, local)) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    .None
+}
+
+priv fn shut_door(mut poller: std.sys.Poller, move d: Door) needs { std.sys.Net, std.sys.Poll } {
+    let Door { fd, .. } = move d
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn see_off(mut poller: std.sys.Poller, move g: Guest) needs { std.sys.Net, std.sys.Poll } {
+    let Guest { fd, .. } = move g
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn attend(mut poller: std.sys.Poller, g: Guest) needs { std.sys.Poll } {
+    let want = std.sys.Interest.empty()
+    if !g.waits && !g.ended && !g.dark { want = want.with(.Readable) }
+    if g.sent < g.tx.len() { want = want.with(.Writable) }
+    let _ = try std.sys.Poll.modify_fd(mut poller, g.fd.borrow(), std.sys.Token { raw: g.id }, want)
+}
+
+priv fn Guest.flush(mut g: Guest) -> bool needs { std.sys.Net } {
+    while g.sent < g.tx.len() {
+        let went = std.sys.Net.send_from(g.fd, g.tx, g.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true
+            _ => return false
+        }
+        if went == 0 { return true }
+        g.sent += went
+    }
+    g.tx.clear()
+    g.sent = 0
+    !g.dark
+}
+
+pub fn serve(orders: std.sync.Channel<In>, ear: std.os.Fd, say: (move Out) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let _ = try std.sys.Poll.register_fd(mut poller, ear.borrow(), std.sys.Token { raw: EAR }, std.sys.Interest.of(.Readable))
+    let doors = Vec.new_linear<Door>()
+    let guests = Vec.new_linear<Guest>()
+    let last = FIRST
+    let heard = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        while orders.try_recv() is .Ok(one) { match move one {
+            .Open { gate, computer, port } => match move open_door(mut poller, gate, computer, port) {
+                .Some((door, local)) => {
+                    doors.push_linear(move door)
+                    say(.Tell(.Opened { gate, port: local }))
+                }
+                .None => say(.Tell(.Failed(gate)))
+            }
+            .Shut(gate) => {
+                if doors.find_index({ d => d.gate == gate }) is .Some(i) && (try doors.swap_remove(i)) is .Ok(d) { shut_door(mut poller, move d) }
+                while guests.find_index({ g => g.gate == gate }) is .Some(i) { part(mut poller, mut guests, i, say) }
+            }
+            .Bytes { id, bytes } => { if guests.find_index({ g => g.id == id }) is .Some(i) {
+                meets(mut guests[i])
+                guests[i].tx.push_bytes(bytes)
+                let gate = guests[i].gate
+                if doors.find_index({ d => d.gate == gate && d.ill }) is .Some(k) {
+                    doors[k].ill = false
+                    say(.Tell(.Fine(gate)))
+                }
+                if guests[i].tx.len() - guests[i].sent > HELD || !guests[i].flush() { part(mut poller, mut guests, i, say) } else { attend(mut poller, guests[i]) }
+            } }
+            .Drained(id) => { if guests.find_index({ g => g.id == id }) is .Some(i) {
+                guests[i].waits = false
+                meets(mut guests[i])
+                attend(mut poller, guests[i])
+            } }
+            .Dark { id, code } => { if guests.find_index({ g => g.id == id }) is .Some(i) {
+                guests[i].dark = true
+                let gate = guests[i].gate
+                if !guests[i].met && doors.find_index({ d => d.gate == gate }) is .Some(k) {
+                    doors[k].ill = true
+                    say(.Tell(.Trouble { gate, code }))
+                }
+                if guests[i].flush() { attend(mut poller, guests[i]) } else { part(mut poller, mut guests, i, say) }
+            } }
+        } }
+        if orders.is_closed() { break }
+        let now = std.sys.Clock.now()
+        while guests.find_index({ g => g.until <= now }) is .Some(i) {
+            if !guests[i].met {
+                let gate = guests[i].gate
+                if doors.find_index({ d => d.gate == gate }) is .Some(k) { doors[k].ill = true }
+                say(.Tell(.Trouble { gate, code: 0 }))
+            }
+            part(mut poller, mut guests, i, say)
+        }
+        let soon = std.u64.MAX
+        for g in guests { soon = std.num.min(soon, g.until) }
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poller, mut events, if soon == std.u64.MAX { .None } else { .Some(soon - now) })
+        for e in events {
+            if e.token.raw == EAR {
+                heard.clear()
+                let _ = try std.sys.Net.recv_upto(ear, mut heard, 4096)
+            } else if e.token.raw < FIRST {
+                if doors.find_index({ d => d.gate == e.token.raw }) is .Some(i) { greet(mut poller, doors[i], mut guests, mut last, say) }
+            } else if guests.find_index({ g => g.id == e.token.raw }) is .Some(i) { if !listens(mut poller, mut guests, i, e, say) { part(mut poller, mut guests, i, say) } }
+        }
+    }
+    Vec.drain_with(move guests) { move g => see_off(mut poller, move g) }
+    Vec.drain_with(move doors) { move d => shut_door(mut poller, move d) }
+}
+
+priv fn meets(mut g: Guest) {
+    if g.met { return }
+    g.met = true
+    if !g.ended { g.until = std.u64.MAX }
+}
+
+priv fn part(mut poller: std.sys.Poller, mut guests: std.Vec<Guest>, i: u64, say: (move Out) -> ()) needs { std.sys.Net, std.sys.Poll } {
+    let .Ok(g) = move try guests.swap_remove(i) else { return }
+    if !g.dark { say(.Send { computer: g.computer.clone(), order: .Unlook(g.id) }) }
+    see_off(mut poller, move g)
+}
+
+priv fn greet(mut poller: std.sys.Poller, d: Door, mut guests: std.Vec<Guest>, mut last: u64, say: (move Out) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    for _ in 0..MOST {
+        let fd = std.sys.Net.accept_nonblocking(d.fd) ?? return
+        last += 1
+        let fine = guests.len() < MOST && same_person(fd) && (try std.sys.Net.set_nonblocking(fd, true)).is_ok() && (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: last }, std.sys.Interest.of(.Readable))).is_ok()
+        if !fine {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        guests.push_linear(Guest { id: last, gate: d.gate, computer: d.computer.clone(), fd: move fd, tx: std.bytes.Bytes.new(), sent: 0, waits: false, ended: false, dark: false, met: false, until: std.sys.Clock.now() + PATIENCE })
+        say(.Send { computer: d.computer.clone(), order: .Look { id: last, path: "/api/preview/tunnel?port=${d.port}" } })
+    }
+}
+
+priv fn listens(mut poller: std.sys.Poller, mut guests: std.Vec<Guest>, i: u64, e: std.sys.PollEvent, say: (move Out) -> ()) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if e.error || e.hangup && !e.readable { return false }
+    if e.writable && !guests[i].flush() { return false }
+    if e.readable && !guests[i].waits && !guests[i].ended && !guests[i].dark {
+        let got = std.bytes.Bytes.with_capacity(CHUNK)
+        let n = std.sys.Net.recv_upto(guests[i].fd, mut got, CHUNK) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true
+            _ => return false
+        }
+        if n == 0 {
+            guests[i].ended = true
+            guests[i].until = std.sys.Clock.now() + LINGERS
+        } else {
+            guests[i].waits = true
+            say(.Send { computer: guests[i].computer.clone(), order: .Pour { id: guests[i].id, bytes: std.bytes.Bytes.into_vec(move got) } })
+        }
+    }
+    attend(mut poller, guests[i])
+    true
+}

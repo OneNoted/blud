@@ -1,0 +1,164 @@
+namespace front
+
+const LATE: u64 = 1_200_000_000
+
+pub struct Seen {
+    pub url: str
+    pub had: Map<str, bool> = Map.new()
+    pub want: Map<str, (bool, str)> = Map.new()
+    pub asks: Option<u64> = .None
+    pub flies: Option<u64> = .None
+    pub sent: Vec<str> = []
+    pub known: bool = false
+    pub at: u64 = 0
+}
+
+fn State.views_of(s: State, url: str) -> Option<u64> { s.board.seen.find_index({ x => x.url == url && x.known }) }
+
+fn State.has_viewed(s: State, url: str, path: str) -> Option<bool> {
+    let k = s.views_of(url)?
+    if s.board.seen[k].want.get_cloned(path) is .Some((on, _)) { return .Some(on) }
+    s.board.seen[k].had.get_cloned(path)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Glance { New, Seen, Aged }
+
+fn State.viewed_at(s: State, x: Sight, line: u64) -> Option<Glance> {
+    let .Patch(url) = x.thing else { return .None }
+    if s.views_of(url) is .None || line >= x.paper.kins.len() { return .None }
+    let of = x.paper.kins[line].of.to_u64()
+    if of >= x.heads.len() { return .None }
+    .Some(match s.has_viewed(url, x.heads[of].path) {
+        .Some(true) => .Seen
+        .Some(false) => if s.changed_since(url, x.heads[of].path) { .Aged } else { .New }
+        .None => .New
+    })
+}
+
+priv fn State.changed_since(s: State, url: str, path: str) -> bool { s.views_of(url) is .Some(k) && !s.board.seen[k].want.contains(path) && s.board.seen[k].had.get_cloned(path) == .Some(false) }
+
+fn State.want_views(mut s: State, i: u64, url: str) {
+    let .Some(p) = s.board_known(url) else { return }
+    if !p.may.views { return }
+    let k = s.board.seen.find_index({ x => x.url == url }) ?? {
+        s.board.seen.push(Seen { url: url.clone() })
+        s.board.seen.len() - 1
+    }
+    if s.board.seen[k].asks is .Some(_) || s.board.seen[k].flies is .Some(_) { return }
+    if s.board.seen[k].at > 0 && s.time.ns < s.board.seen[k].at + 60_000_000_000 { return }
+    let .Some(r) = t3.pull.of(url) else { return }
+    let project = s.board_project(s.sights[i].session, url)
+    if project.is_empty() { return }
+    s.board.seen[k].at = s.time.ns
+    s.board.seen[k].asks = .Some(s.quest(.Viewed, t3.pull.VIEWED, t3.pull.ask_about(project, r)))
+}
+
+fn State.told_views(mut s: State, k: u64, move said: Said) {
+    s.board.seen[k].asks = .None
+    let .Viewed(had) = said else { return }
+    s.board.seen[k].had = had
+    s.board.seen[k].known = true
+    let url = s.board.seen[k].url.clone()
+    for x in mut s.sights { if x.thing == t3.show.Thing.Patch(url.clone()) { x.made = 0 } }
+}
+
+fn State.fold_viewed(mut s: State, i: u64, url: str) {
+    if s.sights[i].fresh || s.sights[i].paper.kins.is_empty() { return }
+    if s.sights[i].ready == 0 { s.sights[i].ready = s.time.ns }
+    let late = s.sights[i].paper.at > 0.0 || s.time.ns > s.sights[i].ready + LATE
+    if !late && s.views_of(url) is .None { return }
+    s.sights[i].fresh = true
+    if late { return }
+    let some = false
+    for of in 0..s.sights[i].heads.len() { if s.has_viewed(url, s.sights[i].heads[of].path) == .Some(true) {
+        let _ = s.sights[i].paper.shut.insert(of.to_u32())
+        some = true
+    } }
+    if some { s.sights[i].paper.stale() }
+}
+
+fn State.turn_viewed(mut s: State, i: u64, line: u64) {
+    let .Patch(url) = s.sights[i].thing.clone() else { return }
+    let .Some(k) = s.views_of(url) else { return }
+    if line >= s.sights[i].paper.kins.len() { return }
+    let of = s.sights[i].paper.kins[line].of
+    let f = s.sights[i].heads[of.to_u64()].clone()
+    let on = s.has_viewed(url, f.path) != .Some(true)
+    s.board.seen[k].want.insert(f.path.clone(), (on, f.blob.clone()))
+    if on != s.sights[i].paper.shut.contains(of) {
+        let head = s.sights[i].paper.kins.find_index({ x => x.of == of && x.sort is .File }) ?? line
+        s.sights[i].paper.folds_file(head, s.time.ns)
+    }
+    for x in mut s.sights { if x.thing == t3.show.Thing.Patch(url.clone()) { x.made = 0 } }
+    s.send_views(k, s.sights[i].session.clone())
+}
+
+priv fn State.send_views(mut s: State, k: u64, session: str) {
+    if s.board.seen[k].flies is .Some(_) || s.board.seen[k].want.is_empty() { return }
+    let url = s.board.seen[k].url.clone()
+    let .Some(r) = t3.pull.of(url) else { return }
+    let project = s.board_project(session, url)
+    if project.is_empty() { return }
+    let all: Vec<(str, bool, str)> = []
+    s.board.seen[k].want.for_each { path, w => if all.len() < t3.pull.VIEWS { all.push((path.clone(), w.0, w.1.clone())) } }
+    let ticket = s.show_ticket(front.board.TICKET)
+    s.board.seen[k].flies = .Some(ticket)
+    s.board.seen[k].sent = ["${a.0} ${a.1}" for a in all]
+    s.order(.Ask { ticket, tag: t3.pull.VIEW, payload: t3.pull.view(project, r, all[..]), repeat: false })
+}
+
+fn State.heard_views(mut s: State, h: front.board.Heard) -> bool {
+    let .Some(k) = s.board.seen.find_index({ x => x.flies == .Some(h.ticket) }) else { return false }
+    s.board.seen[k].flies = .None
+    let sent = std.mem.take(mut s.board.seen[k].sent)
+    let done: Vec<(str, bool)> = []
+    s.board.seen[k].want.for_each { path, w => if sent.contains("$path ${w.0}") { done.push((path.clone(), w.0)) } }
+    for (path, on) in done {
+        let _ = s.board.seen[k].want.remove(path)
+        if h.why is .None { if on { s.board.seen[k].had.insert(path.clone(), true) } else { let _ = s.board.seen[k].had.remove(path) } }
+    }
+    let url = s.board.seen[k].url.clone()
+    if h.why is .Some(why) {
+        s.board.said.insert(url.clone(), front.git.Told { fine: false, words: "Not marked as viewed: $why", at: s.time.ns })
+        s.board.seen[k].at = 0
+    }
+    let session = ""
+    for x in mut s.sights { if x.thing == t3.show.Thing.Patch(url.clone()) {
+        x.made = 0
+        session = x.session.clone()
+    } }
+    s.send_views(k, session)
+    true
+}
+
+fn State.viewed_words(s: State, url: str, heads: [t3.diff.File]) -> str {
+    if s.views_of(url) is .None || heads.is_empty() { return "" }
+    let n: u64 = 0
+    for f in heads { if s.has_viewed(url, f.path) == .Some(true) { n += 1 } }
+    if n == 0 { "" } else if n == heads.len() { "all viewed" } else { "$n viewed" }
+}
+
+fn State.board_deed(mut s: State, d: front.keys.Deed) needs { front.ink.Letters, front.look.Skin } {
+    let .Some(p) = s.panes.find({ p => p.leaf.id == s.focus }) else { return s.vim_says("Open a pull request or an issue first") }
+    let (leaf, at) = (p.leaf.clone(), p.at)
+    let seat: (str, str) = match leaf.tab() {
+        .View { session, thing: .Pull(url) } | .View { session, thing: .Patch(url) } => (session.clone(), url.clone())
+        .Talk(id) => (id.clone(), if s.sessions.get_view(id) is .Some(one) { one.page.clone() } else { "" })
+        _ => ("", "")
+    }
+    let (session, url) = seat
+    if url.is_empty() { return s.vim_says("Open a pull request or an issue first") }
+    if d is .Viewed {
+        let i = s.sight(leaf.tab()) ?? return s.vim_says("Open the changes of the pull request first")
+        if !(s.sights[i].thing is .Patch(_)) || s.views_of(url) is .None { return s.vim_says("Files can be marked in the changes of a pull request") }
+        return s.turn_viewed(i, if s.vim.on { s.eye(.Paper(i)).row } else { s.sights[i].paper.place().line })
+    }
+    let from = if s.foot(s.focus) is .Some(k) { ui.Rect { x: at.x + 8.0, y: at.y + at.h - 34.0, w: s.slips.feet[k].name, h: 26.0 } } else { ui.Rect { x: at.x + at.w / 2.0 - 8.0, y: at.y + at.h * 0.3, w: 16.0, h: 20.0 } }
+    if d is .Tie { return s.opened_box(.Ties { session: session.clone(), url: url.clone() }, from) }
+    if d is .Watch { return if s.sessions.contains(session) && s.issue_of(session, url) is .None { s.turn_watch(session, url) } else { s.vim_says("Open it from a session first") } }
+    let .Some(p) = s.board_known(url) else { return s.open_pull(session, url) }
+    let may = if p.issue is .Some(i) { if d is .People { i.gives } else { i.tags } } else if d is .People { p.may.asks } else { p.may.tags }
+    if !may { return s.vim_says(if d is .People { "People cannot be changed here" } else { "Labels cannot be changed here" }) }
+    s.opened_box(.Crowd { session: session.clone(), url: url.clone(), kind: if d is .People { .People } else { .Tags } }, from)
+}

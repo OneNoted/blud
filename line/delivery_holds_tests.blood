@@ -144,13 +144,17 @@ test "an approval given away from the network answers only its own question" {
     }
 }
 
+priv fn World.goes_back(mut w: World, lane: str) fails { line.outbox.Unfit } {
+    let item = line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"checkpoint.rollback\",\"commandId\":\"back\",\"threadId\":\"$lane\",\"checkpointId\":\"c\"}")?
+    w.devices[0].wrote.push(Wrote { id: "back", lane: lane.clone(), kind: item.kind.clone(), wrote_at: w.now })
+    w.feed(0, .Order(.Write(move item)))
+}
+
 test "what was written after going back is not sent when going back is refused, until the user says so" {
     let w = calm(208, 60)
     w.pass(5_000)
     w.vanish(0)
-    let item = line.outbox.Item.of("orchestration.dispatchCommand", "{\"type\":\"checkpoint.rollback\",\"commandId\":\"back\",\"threadId\":\"nowhere\",\"checkpointId\":\"c\"}")?
-    w.devices[0].wrote.push(Wrote { id: "back", lane: "nowhere", kind: item.kind.clone(), wrote_at: w.now })
-    w.feed(0, .Order(.Write(move item)))
+    w.goes_back("nowhere")?
     w.say("after", "nowhere")?
     w.say("other")?
     w.pass(5_000)
@@ -164,6 +168,62 @@ test "what was written after going back is not sent when going back is refused, 
     w.feed(0, .Order(.Confirm("after")))
     w.pass(5_000)
     assert w.times_ran("after") == 1
+}
+
+test "going back that came too late or broke too often is given up, what was written after it waits for the user, and the session is free again" {
+    for way in [line.outbox.Why.MovedOn, .KeptBreaking, .CannotTell] {
+        let w = calm(209, 90)
+        w.pass(5_000)
+        if way is .KeptBreaking { w.server.crash_odds = 100 } else { w.vanish(0) }
+        w.goes_back("s1")?
+        w.say("after")?
+        if way is .CannotTell { for k in 0..w.devices[0].line.box.items.len() { w.devices[0].line.box.items[k].state = .Held(if k == 0 { .CannotTell } else { .Behind }) } }
+        if way is .MovedOn {
+            w.pass(WAITS)
+            w.server.elsewhere("s1", w.server_wall())
+            w.pass(WAITS)
+        }
+        if !(way is .KeptBreaking) { w.connect(0, 0) }
+        let by = w.now + 240_000
+        while !(w.state("back")? is .Refused(_)) && w.next(by) {}
+        w.pass(900)
+        assert w.state("back")? == .Refused(way.stays()) && w.state("after")? == .Held(.NotBack)
+        w.server.crash_odds = 0
+        w.pass(20_000)
+        assert w.times_ran("after") == 0 || w.devices[0].wrote.any({ x => x.id == "after" && x.asked_again })
+        w.feed(0, .Order(.Drop("back")))
+        w.feed(0, .Order(.Drop("after")))
+        w.say("next")?
+        w.pass(20_000)
+        assert w.times_ran("next") == 1
+    }
+}
+
+test "wherever a kill stops the saving, a message behind a going back that failed is never left free to go" {
+    for lane in ["nowhere", "s1"] {
+        let w = calm(210, 90)
+        w.pass(5_000)
+        w.vanish(0)
+        w.goes_back(lane)?
+        w.say("after", lane)?
+        if lane == "s1" {
+            w.pass(WAITS)
+            w.server.elsewhere("s1", w.server_wall())
+            w.pass(WAITS)
+        } else { w.pass(5_000) }
+        w.connect(0, 0)
+        let by = w.now + 20_000
+        while !(w.devices[0].line.item("back") is .Some(i) && i.state is .Refused(_)) && w.next(by) {}
+        let raw = w.devices[0].outbox.clone()
+        let from = raw.len()
+        for p in w.devices[0].pending { if p.file is .Outbox { raw.push_bytes(p.bytes) } }
+        assert raw.len() > from
+        for cut in from..raw.len() + 1 {
+            let box = line.outbox.Box.open(raw[..cut]).0
+            let states = [i.state.clone() for i in box.items]
+            assert states.len() == 2 && (states[1] == .Held(.NotBack) || !(states[0] is .Refused(_)) && cut < raw.len())
+        }
+    }
 }
 
 test "a refused message leaves the ones behind it alone, and a new id sends it" {

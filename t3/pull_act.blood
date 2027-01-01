@@ -1,0 +1,171 @@
+namespace t3.pull
+
+pub const RUN: str = "pullRequests.runAction"
+pub const SAY: str = "pullRequests.comment"
+pub const REVIEW: str = "pullRequests.submitReview"
+pub const ANSWER: str = "pullRequests.replyToThread"
+pub const SETTLE: str = "pullRequests.setThreadResolution"
+
+@derive(Copy, Eq, Show)
+pub enum Way { Merge, Squash, Rebase, Forward }
+
+@derive(Copy, Eq, Show)
+pub enum Turn { Ready, Draft, Close, Reopen, Update, Waits, WaitsNot, Branch }
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Comment, Approve, Changes }
+
+@derive(Eq, Show)
+pub struct Rights {
+    pub turns: Vec<Turn> = []
+    pub ways: Vec<Way> = []
+    pub verdicts: Vec<Verdict> = []
+    pub says: bool = false
+    pub answers: bool = false
+    pub settles: bool = false
+    pub lines: bool = false
+    pub asks: bool = false
+    pub finds: bool = false
+    pub tags: bool = false
+    pub views: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Own {
+    pub path: str
+    pub was: str = ""
+    pub line: u64 = 0
+    pub old: u64 = 0
+    pub text: str = ""
+}
+
+pub fn changes(tag: str) -> bool { tag == RUN || tag == SAY || tag == REVIEW || tag == ANSWER || tag == SETTLE || more_changes(tag) }
+
+pub fn Way.word(x: Way) -> str {
+    match x {
+        .Merge => "merge"
+        .Squash => "squash"
+        .Rebase => "rebase"
+        .Forward => "fast-forward"
+    }
+}
+
+pub fn Turn.word(x: Turn) -> str {
+    match x {
+        .Ready => "ready"
+        .Draft => "draft"
+        .Close => "close"
+        .Reopen => "reopen"
+        .Update => "update-branch"
+        .Waits => "enable-auto-merge"
+        .WaitsNot => "disable-auto-merge"
+        .Branch => "delete-branch"
+    }
+}
+
+pub fn Verdict.word(x: Verdict) -> str {
+    match x {
+        .Comment => "comment"
+        .Approve => "approve"
+        .Changes => "request-changes"
+    }
+}
+
+const TURNS: [Turn; 8] = [.Ready, .Draft, .Close, .Reopen, .Update, .Waits, .WaitsNot, .Branch]
+const WAYS: [Way; 4] = [.Merge, .Squash, .Rebase, .Forward]
+const VERDICTS: [Verdict; 3] = [.Comment, .Approve, .Changes]
+
+priv fn words(c: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    t3.read.each(c, name) { one => if one.kind()? is .Str { out.push(one.as_str()?) } }?
+    out
+}
+
+priv fn granted(c: std.json.Cursor, name: str) -> bool fails { std.json.Bad } { if c.opt_field(name)? is .Some(v) && v.kind()? is .Bool { v.as_bool()? } else { true } }
+
+pub fn rights(c: std.json.Cursor) -> Rights fails { std.json.Bad } {
+    let out = Rights {}
+    let (Option.Some(can), Option.Some(may)) = (c.opt_field("capabilities")?, c.opt_field("viewerPermissions")?) else { return out }
+    let (all, mine) = (words(can, "actions")?, words(may, "actions")?)
+    for x in TURNS { if all.contains(x.word()) && mine.contains(x.word()) { out.turns.push(x) } }
+    if all.contains("merge") && mine.contains("merge") && c.opt_field("mergeCapabilities")? is .Some(allowed) {
+        let known = words(can, "mergeMethods")?
+        for x in WAYS { if known.contains(x.word()) && t3.read.yes(allowed, x.word())? { out.ways.push(x) } }
+    }
+    out.says = t3.read.yes(can, "comment")? && granted(may, "comment")?
+    if can.opt_field("reviewers")? is .Some(k) && k.kind()? is .Object {
+        out.asks = t3.read.yes(k, "request")? && t3.read.yes(k, "listCandidates")? && granted(may, "requestReviewers")?
+        out.finds = t3.read.yes(k, "searchCandidates")?
+    }
+    out.tags = t3.read.yes(can, "labels")? && granted(may, "labels")?
+    out.views = !t3.read.text(can, "viewedFiles")?.is_empty()
+    let .Some(review) = can.opt_field("review")? else { return out }
+    let (offered, given) = (words(review, "verdicts")?, words(may, "verdicts")?)
+    for x in VERDICTS { if offered.contains(x.word()) && given.contains(x.word()) { out.verdicts.push(x) } }
+    out.answers = out.says && t3.read.yes(review, "reply")?
+    out.settles = t3.read.yes(review, "resolve")? && granted(may, "resolve")?
+    out.lines = !out.verdicts.is_empty() && t3.read.yes(review, "inlineComment")?
+    out
+}
+
+priv fn about(project: str, r: Ref, rest: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("projectId", project)
+        w.field_str("host", r.host)
+        w.field_str("repository", r.repository)
+        w.field_u64("number", r.number)
+        rest(mut w)
+    }
+    w.finish()
+}
+
+pub fn turn(project: str, r: Ref, to: Turn, way: Option<Way> = .None) -> str {
+    about(project, r) { mut w =>
+        w.field_str("action", to.word())
+        if way is .Some(x) { w.field_str("mergeMethod", x.word()) }
+    }
+}
+
+pub fn merge(project: str, r: Ref, way: Way, head: str) -> str {
+    about(project, r) { mut w =>
+        if !head.is_empty() { w.field_str("expectedHeadSha", head) }
+        w.field_str("action", "merge")
+        w.field_str("mergeMethod", way.word())
+    }
+}
+
+pub fn say(project: str, r: Ref, text: str) -> str { about(project, r) { mut w => w.field_str("body", text) } }
+
+pub fn answer(project: str, r: Ref, thread: str, text: str) -> str {
+    about(project, r) { mut w =>
+        w.field_str("threadId", thread)
+        w.field_str("body", text)
+    }
+}
+
+pub fn settle(project: str, r: Ref, thread: str, on: bool) -> str {
+    about(project, r) { mut w =>
+        w.field_str("threadId", thread)
+        w.field_bool("resolved", on)
+    }
+}
+
+pub fn review(project: str, r: Ref, v: Verdict, text: str, own: [Own], head: str) -> str {
+    about(project, r) { mut w =>
+        if !head.is_empty() { w.field_str("expectedHeadSha", head) }
+        w.field_str("verdict", v.word())
+        w.field_str("body", text)
+        w.field_array("comments") { mut w => for o in own { w.object { mut w =>
+            w.field_str("path", o.path)
+            if !o.was.is_empty() && o.was != o.path { w.field_str("oldPath", o.was) }
+            w.field_object("position") { mut w =>
+                w.field_str("kind", if o.old == 0 { "added" } else if o.line == 0 { "deleted" } else { "context" })
+                if o.old > 0 { w.field_u64("oldLine", o.old) }
+                if o.line > 0 { w.field_u64("newLine", o.line) }
+                if o.old > 0 && o.line > 0 { w.field_str("side", "right") }
+            }
+            w.field_str("body", o.text)
+        } } }
+    }
+}

@@ -1,0 +1,307 @@
+namespace t3.diff
+
+pub const TURN: str = "orchestration.getTurnDiff"
+pub const WHOLE: str = "orchestration.getFullThreadDiff"
+pub const LOOSE: str = "review.getDiffPreview"
+const CUT: str = "\n\n[truncated]"
+
+@derive(Copy, Eq, Show)
+pub enum Side { Same, Plus, Minus }
+
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub side: Side
+    pub at: u32
+    pub end: u32
+    pub old: u32
+    pub new: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hunk {
+    pub old: u64 = 0
+    pub new: u64 = 0
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Bare { Unknown, Binary, Empty, Renamed, Rights, Withheld }
+
+@derive(Eq, Show)
+pub struct File {
+    pub path: str
+    pub was: str = ""
+    pub touch: t3.session.Touch = .Edited
+    pub added: u64 = 0
+    pub gone: u64 = 0
+    pub bare: Bare = .Unknown
+    pub hunks: Vec<Hunk> = []
+    pub blob: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Change {
+    pub text: str = ""
+    pub files: Vec<File> = []
+    pub lines: Vec<Line> = []
+    pub cut: bool = false
+}
+
+pub fn ask(session: str, turn: u64, last: u64, hides: bool = false) -> (str, str) {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        if turn > 0 { w.field_u64("fromTurnCount", turn - 1) }
+        w.field_u64("toTurnCount", if turn > 0 { turn } else { last })
+        w.field_bool("ignoreWhitespace", hides)
+    }
+    (if turn > 0 { TURN } else { WHOLE }, w.finish())
+}
+
+pub fn read(answer: str) -> Option<Change> {
+    let c = std.json.Cursor.new(answer)
+    try {
+        let out = Change {}
+        let .Some(own) = c.opt_field("diff")? else { return .None }
+        out.add(own.as_str()?, "")
+        t3.read.each(c, "repositories") { r => out.add(t3.read.text(r, "diff")?, t3.read.text(r, "relativePath")?) }?
+        .Some(out)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn of(patch: str) -> Change {
+    let out = Change {}
+    out.add(patch, "")
+    out
+}
+
+pub fn hunk(line: view str) -> Option<Hunk> {
+    if !line.starts_with("@@ -") { return .None }
+    let nums: [u64; 4] = [0, 1, 0, 1]
+    let k: u64 = 0
+    let i: u64 = 4
+    let seen = false
+    while i < line.len() {
+        let c = line.byte(i)
+        if c >= '0' && c <= '9' {
+            nums[k] = if seen { nums[k] * 10 + (c - '0').to_u64() } else { (c - '0').to_u64() }
+            seen = true
+        } else if c == ',' {
+            k += 1
+            seen = false
+        } else if c == '+' {
+            k = 2
+            seen = false
+        } else if c == '@' { break }
+        if k > 3 || nums[k] > 100_000_000 { return .None }
+        i += 1
+    }
+    .Some(Hunk { old: nums[0], new: nums[2], from: nums[1], to: nums[3] })
+}
+
+priv fn unquoted(raw: str) -> str {
+    let n = raw.len()
+    if n < 2 || raw.byte(0) != '"' || raw.byte(n - 1) != '"' { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 1
+    while i + 1 < n {
+        let c = raw.byte(i)
+        i += 1
+        if c != '\\' || i + 1 >= n {
+            out.push_byte(c)
+            continue
+        }
+        let d = raw.byte(i)
+        if d >= '0' && d <= '3' && i + 2 < n {
+            out.push_byte((((d - '0') & 3) << 6) | (((raw.byte(i + 1) - '0') & 7) << 3) | ((raw.byte(i + 2) - '0') & 7))
+            i += 3
+            continue
+        }
+        out.push_byte(match d {
+            'n' => 10
+            't' => 9
+            'r' => 13
+            _ => d
+        })
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn side_path(raw: str) -> str {
+    let end = raw.find("\t") ?? raw.len()
+    let p = unquoted(raw[..end].clone())
+    if p.starts_with("a/") || p.starts_with("b/") { p[2..].clone() } else { p }
+}
+
+priv fn header_path(rest: str) -> str {
+    if rest.ends_with("\"") {
+        let at = rest.rfind(" \"") ?? return side_path(rest)
+        return side_path(rest[at + 1..].clone())
+    }
+    let half = rest.len() / 2
+    if rest.len() % 2 == 1 && rest.byte(half) == ' ' && rest.is_char_boundary(half) && side_path(rest[..half].clone()) == side_path(rest[half + 1..].clone()) { return side_path(rest[half + 1..].clone()) }
+    let at = rest.find(" b/") ?? return side_path(rest)
+    rest[at + 3..].clone()
+}
+
+priv struct Reading {
+    file: File = File { path: "" }
+    open: bool = false
+    olds: u64 = 0
+    news: u64 = 0
+    old: u64 = 0
+    new: u64 = 0
+}
+
+priv fn Reading.begin(mut r: Reading, path: str) {
+    r.file = File { path: path.clone() }
+    r.open = true
+}
+
+priv fn Change.close(mut c: Change, mut r: Reading, within: str) {
+    let one = std.mem.replace(mut r.file, File { path: "" })
+    let had = r.open
+    r.open = false
+    if !had || one.path.is_empty() { return }
+    if !within.is_empty() {
+        one.path = "$within/${one.path}"
+        if !one.was.is_empty() { one.was = "$within/${one.was}" }
+    }
+    c.files.push(move one)
+}
+
+pub fn Change.add(mut c: Change, patch: str, within: str) {
+    let base = c.text.len()
+    let end = patch.len()
+    if patch.ends_with(CUT) {
+        c.cut = true
+        end -= CUT.len()
+    }
+    c.text.push(patch[..end])
+    let r = Reading {}
+    let at: u64 = 0
+    while at < end {
+        let stop = std.num.min(patch.find_from("\n", at) ?? end, end)
+        let line: view str = patch[at..stop]
+        let from = base + at
+        at = stop + 1
+        if r.olds + r.news > 0 && (line.is_empty() || line.byte(0) == ' ' || line.byte(0) == '+' || line.byte(0) == '-') {
+            c.take(mut r, line, from)
+            continue
+        }
+        if line.starts_with("\\") { continue }
+        r.olds = 0
+        r.news = 0
+        if line.starts_with("diff --git ") {
+            c.close(mut r, within)
+            r.begin(header_path(line[11..].clone()))
+            continue
+        }
+        if hunk(line) is .Some(h) {
+            if !r.open { r.begin("") }
+            r.olds = h.from
+            r.news = h.to
+            r.old = h.old
+            r.new = h.new
+            let n = c.lines.len()
+            r.file.hunks.push(Hunk { old: h.old, new: h.new, from: n, to: n })
+            continue
+        }
+        if line.starts_with("--- ") && (!r.open || !r.file.hunks.is_empty()) {
+            c.close(mut r, within)
+            r.begin("")
+        }
+        header(mut r.file, line.to_owned())
+    }
+    c.close(mut r, within)
+}
+
+const NOTHING: str = "e69de29"
+
+priv fn holds_nothing(line: str, touch: t3.session.Touch) -> bool {
+    let at = line.find("..") ?? return false
+    match touch {
+        .Made => line[at + 2..].starts_with(NOTHING)
+        .Removed => line[6..at].starts_with(NOTHING)
+        _ => false
+    }
+}
+
+priv fn header(mut f: File, line: str) {
+    if line.starts_with("new file") { f.touch = .Made } else if line.starts_with("deleted file") { f.touch = .Removed } else if line.starts_with("rename from ") {
+        f.touch = .Moved
+        f.was = unquoted(line[12..].clone())
+    } else if line.starts_with("rename to ") { f.path = unquoted(line[10..].clone()) } else if line.starts_with("--- ") {
+        if line == "--- /dev/null" { f.touch = .Made } else if f.path.is_empty() { f.path = side_path(line[4..].clone()) }
+    } else if line.starts_with("+++ ") {
+        if line == "+++ /dev/null" { f.touch = .Removed } else { f.path = side_path(line[4..].clone()) }
+    } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") { f.bare = .Binary } else if line == "similarity index 100%" { f.bare = .Renamed } else if line.starts_with("new mode ") { if f.bare is .Unknown { f.bare = .Rights } } else if line.starts_with("index ") {
+        f.bare = if holds_nothing(line, f.touch) { .Empty } else { .Unknown }
+        if (try line.find("..")) is .Ok(at) {
+            let rest: view str = line[at + 2..]
+            f.blob = rest[..rest.find(" ") ?? rest.len()].clone()
+        }
+    }
+}
+
+priv fn Change.take(mut c: Change, mut r: Reading, line: view str, from: u64) {
+    let side: Side = if line.is_empty() { .Same } else if line.byte(0) == '+' { .Plus } else if line.byte(0) == '-' { .Minus } else { .Same }
+    let n = line.len()
+    let end = if n > 1 && line.byte(n - 1) == '\r' { n - 1 } else { n }
+    c.lines.push(Line { side, at: (from + std.num.min(1, n)).to_u32(), end: (from + end).to_u32(), old: r.old.to_u32(), new: r.new.to_u32() })
+    if !(side is .Plus) {
+        r.old += 1
+        r.olds = r.olds.saturating_sub(1)
+    }
+    if !(side is .Minus) {
+        r.new += 1
+        r.news = r.news.saturating_sub(1)
+    }
+    if side is .Plus { r.file.added += 1 }
+    if side is .Minus { r.file.gone += 1 }
+    let k = r.file.hunks.len() - 1
+    r.file.hunks[k].to = c.lines.len()
+}
+
+pub struct Page {
+    pub change: Change
+    pub next: str = ""
+    pub single: bool = false
+}
+
+pub fn read_page(answer: str) -> Option<Page> {
+    let c = std.json.Cursor.new(answer)
+    try {
+        let .Some(patch) = c.opt_field("patch")? else { return .None }
+        let p = Page { change: of(patch.as_str()?), next: t3.read.text(c, "nextCursor")?, single: t3.read.yes(c, "withheldFilesReadable")? }
+        let held: Map<str, (u64, u64)> = Map.new()
+        t3.read.each(c, "omittedFileStats") { one => held.insert(t3.read.text(one, "path")?, (t3.read.count(one, "additions")?, t3.read.count(one, "deletions")?)) }?
+        for f in mut p.change.files {
+            if !f.hunks.is_empty() { continue }
+            if held.get_cloned(f.path) is .Some((added, gone)) {
+                f.bare = .Withheld
+                f.added = added
+                f.gone = gone
+            }
+        }
+        p.change.cut = held.is_empty() && p.next.is_empty() && t3.read.yes(c, "truncated")?
+        .Some(p)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn Change.find(c: Change, path: str) -> Option<u64> {
+    if path.is_empty() { return .None }
+    if c.files.find_index({ f => f.path == path || f.was == path }) is .Some(i) { return .Some(i) }
+    c.files.find_index({ f => path.ends_with("/${f.path}") })
+}
+
+pub fn Change.sum(c: Change) -> (u64, u64) {
+    let (added, gone): (u64, u64) = (0, 0)
+    for f in c.files {
+        added += f.added
+        gone += f.gone
+    }
+    (added, gone)
+}

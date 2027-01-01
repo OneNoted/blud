@@ -1,0 +1,123 @@
+namespace t3.board
+
+pub const LIST: str = "pullRequests.list"
+pub const SUMS: str = "pullRequests.listStats"
+const MOST: u64 = 200
+
+@derive(Copy, Eq, Show)
+pub enum Shelf { Open, Merged }
+
+@derive(Copy, Eq, Show)
+pub enum Whose { All, Mine, Asked }
+
+@derive(Copy, Eq, Show)
+pub enum Went { Unknown, Passed, Failed, Runs }
+
+@derive(Eq, Show)
+pub struct Row {
+    pub project: str
+    pub at: t3.pull.Ref
+    pub title: str
+    pub url: str
+    pub by: str = ""
+    pub mine: bool = false
+    pub asked: bool = false
+    pub state: t3.pull.State = .Open
+    pub went: Went = .Unknown
+    pub clashes: bool = false
+    pub verdict: str = ""
+    pub moved: i64 = 0
+    pub added: u64 = 0
+    pub gone: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Board {
+    pub rows: Vec<Row> = []
+    pub more: bool = false
+    pub faults: Vec<(str, str)> = []
+}
+
+pub fn ask(shelf: Shelf, whose: Whose) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.object { mut w =>
+        w.field_str("state", if shelf is .Open { "open" } else { "merged" })
+        w.field_str("involvement", match whose {
+            .All => "all"
+            .Mine => "authored"
+            .Asked => "reviewing"
+        })
+        w.field_u64("limit", if shelf is .Open { MOST } else { 60 })
+    }
+    w.finish()
+}
+
+pub fn ask_sums(rows: [Row]) -> str {
+    let w = std.json.Writer.with_capacity(64 + rows.len() * 120)
+    w.object { mut w => w.field_array("refs") { mut w => for r in rows { w.object { mut w =>
+        w.field_str("projectId", r.project)
+        w.field_str("host", r.at.host)
+        w.field_str("repository", r.at.repository)
+        w.field_u64("number", r.at.number)
+    } } } }
+    w.finish()
+}
+
+priv fn row(c: std.json.Cursor, viewers: Map<str, str>) -> Row fails { std.json.Bad } {
+    let host = t3.read.text(c, "host")?
+    let r = Row {
+        project: t3.read.text(c, "projectId")?
+        at: t3.pull.Ref { host: host.clone(), repository: c.field("repository")?.as_str()?, number: c.field("number")?.as_u64()? }
+        title: t3.read.text(c, "title")?
+        url: c.field("url")?.as_str()?
+        asked: t3.read.yes(c, "viewerReviewRequested")?
+        clashes: t3.read.text(c, "mergeability")? == "conflicting"
+        verdict: t3.read.text(c, "reviewDecision")?
+        moved: t3.read.when(c, "updatedAt")?
+        added: t3.read.count(c, "additions")?
+        gone: t3.read.count(c, "deletions")?
+    }
+    if c.opt_field("author")? is .Some(a) && a.kind()? is .Object { r.by = t3.read.text(a, "login")? }
+    let own = t3.read.text(c, "viewer")?
+    let me = if own.is_empty() { viewers.get_cloned(host) ?? "" } else { own }
+    r.mine = !me.is_empty() && std.text.eq_ignore_ascii_case(me, r.by)
+    r.state = match t3.read.text(c, "state")? {
+        "merged" => .Merged
+        "closed" => .Closed
+        _ => if t3.read.yes(c, "isDraft")? { .Draft } else { .Open }
+    }
+    r.went = match t3.read.text(c, "checksState")? {
+        "passing" => .Passed
+        "failing" => .Failed
+        "pending" => .Runs
+        _ => .Unknown
+    }
+    r
+}
+
+pub fn read(answer: str) -> Option<Board> {
+    let c = std.json.Cursor.new(answer)
+    try {
+        let viewers: Map<str, str> = Map.new()
+        if c.opt_field("viewers")? is .Some(found) && found.kind()? is .Object {
+            let all = found
+            while all.next_field()? is .Some(one) { if one.value.kind()? is .Str { viewers.insert(one.key_str()?, one.value.as_str()?) } }
+        }
+        let _ = c.field("entries")?
+        let b = Board { more: t3.read.yes(c, "truncated")? }
+        t3.read.each(c, "entries") { one => if (try row(one, viewers)) is .Ok(r) { b.rows.push(r) } }?
+        t3.read.each(c, "errors") { one => b.faults.push((t3.read.text(one, "projectTitle")?, t3.read.text(one, "message")?)) }?
+        t3.read.each(c, "providers") { one => if one.opt_field("configured")? is .Some(v) && v.kind()? is .Bool && !v.as_bool()? { b.faults.push((t3.read.text(one, "host")?, t3.read.text(one, "detail")?)) } }?
+        .Some(b)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn Board.sum(mut b: Board, answer: str) {
+    let _ = try t3.read.each(std.json.Cursor.new(answer), "stats") { one =>
+        let (project, repository, number) = (t3.read.text(one, "projectId")?, t3.read.text(one, "repository")?, t3.read.count(one, "number")?)
+        for r in mut b.rows { if r.project == project && r.at.repository == repository && r.at.number == number {
+            r.added = t3.read.count(one, "additions")?
+            r.gone = t3.read.count(one, "deletions")?
+        } }
+    }
+}

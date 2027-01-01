@@ -1,0 +1,410 @@
+namespace front
+
+const WARM_VIEWS: u64 = 3
+const TIDE: u64 = 400_000_000
+
+pub struct Mirrors {
+    pub devices: bool = true
+    pub tabs: Vec<t3.preview.Tab> = []
+    pub known: Map<str, str> = Map.new()
+    pub asked: Map<u64, front.mirror.Errand> = Map.new()
+    pub views: Vec<front.mirror.View> = []
+    pub hears: Map<str, u64> = Map.new()
+    pub jobs: Vec<front.mirror.Job> = []
+    pub gone: Vec<ui.ImageId> = []
+    pub phones: Map<str, t3.device.All> = Map.new()
+    pub rings: Map<str, u64> = Map.new()
+    pub feeds: Vec<front.mirror.Feed> = []
+}
+
+fn mirror_id(leaf: u64) -> ui.Id { pane_id(leaf).child("body").child("mirror").child("hold") }
+
+fn mirror_place_id(leaf: u64) -> ui.Id { pane_id(leaf).child("body").child("mirror").child("bar").child("place").child("in") }
+
+fn mirror_reply_id(leaf: u64, to: front.mirror.Typed) -> ui.Id { mirror_id(leaf).child("asks").child("card").child(match to { .Name => "name", .Secret => "secret", _ => "reply" }) }
+
+fn mirrored(note: line.Note) -> Option<Word> {
+    match note {
+        .Answer { ticket, value } if ticket >= front.mirror.TICKET && ticket < front.mirror.LAST => .Some(.Mirror(.Told { ticket, value: .Some(value.clone()), why: "" }))
+        .Refusal { ticket, exit } if ticket >= front.mirror.TICKET && ticket < front.mirror.LAST => .Some(.Mirror(.Told { ticket, value: .None, why: mirror_why(exit) }))
+        .Unanswered(ticket) if ticket >= front.mirror.TICKET && ticket < front.mirror.LAST => .Some(.Mirror(.Told { ticket, value: .None, why: "T3 Code did not answer" }))
+        .Fetched { ticket, status, body, .. } if ticket >= front.mirror.TICKET && ticket < front.mirror.LAST => .Some(.Mirror(.Still { ticket, status, bytes: body.clone() }))
+        .Sight { id, bytes } => .Some(.Mirror(.Sight { look: id, bytes: bytes.clone() }))
+        .Spoke { id, text } if t3.device.restarts(text) => .Some(.Mirror(.Fresh(id)))
+        .Spoke { id, text } => if t3.preview.hear(text) is .Some(said) { .Some(.Mirror(.Spoke { look: id, said })) } else { .None }
+        .Dark { id, code } => .Some(.Mirror(.Dark { look: id, code }))
+        .Unsafe(id) if id >= STREAM => .Some(.Mirror(.Barred(id)))
+        _ => .None
+    }
+}
+
+priv fn mirror_why(exit: str) -> str {
+    let f = line.talk.read_fault(std.json.Cursor.new(exit))
+    match f.tag {
+        "PreviewSessionLookupError" => "That tab is closed already"
+        "PreviewInvalidUrlError" => "That is not a web address"
+        "EnvironmentAuthorizationError" => "This device may not use the shared browser"
+        _ => if f.why.is_empty() { "T3 Code refused" } else { f.why }
+    }
+}
+
+fn State.web_tabs(s: State, session: str) -> Vec<t3.preview.Tab> { [t.clone() for t in s.mirrors.tabs if t.session == session] }
+
+fn State.web_tab(s: State, session: str, id: str) -> Option<t3.preview.Tab> { if s.mirrors.tabs.find({ t => t.session == session && t.id == id }) is .Some(t) { .Some(t.clone()) } else { .None } }
+
+fn State.web_name(s: State, session: str, id: str) -> str {
+    if front.mirror.phone_of(id) is .Some((_, one)) { return if s.phone_at(session, id) is .Some(d) { front.mirror.phone_name(d) } else { one } }
+    if s.web_tab(session, id) is .Some(t) { front.mirror.title(t) } else { "Shared browser" } }
+
+fn State.view_at(s: State, session: str, id: str) -> Option<u64> { s.mirrors.views.find_index({ x => x.session == session && x.id == id }) }
+
+priv fn State.view_by(s: State, look: u64) -> Option<u64> { if look == 0 { .None } else { s.mirrors.views.find_index({ x => x.look == look }) } }
+
+fn State.mirror_on(s: State, leaf: u64) -> Option<u64> {
+    let .Some(n) = s.room else { return .None }
+    let .Some(l) = front.room.find(n, leaf) else { return .None }
+    if l.tab() is .Mirror { session, id } { s.view_at(session, id) } else { .None }
+}
+
+fn State.mirror_asks(mut s: State, session: str, e: front.mirror.Errand, tag: str, payload: str, repeat: bool = false) {
+    let ticket = s.show_ticket(front.mirror.TICKET)
+    s.mirrors.asked.insert(ticket, e.clone())
+    s.order_near(session, .Ask { ticket, tag: tag.clone(), payload: payload.clone(), repeat })
+}
+
+fn State.speaks(mut s: State, i: u64, text: str) {
+    let (look, session) = (s.mirrors.views[i].look, s.mirrors.views[i].session.clone())
+    if look > 0 { s.order_near(session, .Speak { id: look, text: text.clone() }) }
+}
+
+fn State.open_web(mut s: State, session: str, id: str) { s.aside(.Mirror { session: session.clone(), id: id.clone() }) }
+
+fn State.new_web(mut s: State, session: str, url: str = "") {
+    if session.is_empty() || !s.sessions.contains(session) { return }
+    s.mirror_asks(session, .Open(session.clone()), t3.preview.OPEN, t3.preview.open(session, url))
+}
+
+fn State.shut_web(mut s: State, session: str, id: str) {
+    if front.mirror.phone_of(id) is .Some(_) { return }
+    s.mirror_asks(session, .Quiet, t3.preview.CLOSE, t3.preview.close(session, id))
+    s.mirrors.tabs.retain { t => t.session != session || t.id != id }
+    s.shut(.Mirror { session: session.clone(), id: id.clone() })
+}
+
+fn State.turn_web(mut s: State) {
+    if s.mirror_on(s.focus) is .Some(i) { return s.leave_term(s.mirrors.views[i].session.clone()) }
+    let session = s.here()
+    if session.is_empty() || !s.sessions.contains(session) { return s.told_no("The shared browser belongs to a session. Open one first") }
+    let all = s.web_tabs(session)
+    let best: Option<(u64, str)> = .None
+    for t in all {
+        let used = if s.view_at(session, t.id) is .Some(i) { s.mirrors.views[i].used + 1 } else { 1 }
+        if best is .None || best is .Some(b) && used >= b.0 { best = .Some((used, t.id.clone())) }
+    }
+    if best is .Some(b) { s.open_web(session, b.1) } else { s.new_web(session) }
+}
+
+fn State.web_items(s: State, session: str) -> Vec<front.menu.Item> {
+    let out: Vec<front.menu.Item> = []
+    for t in s.web_tabs(session) { out.push(front.menu.Item { id: "at ${t.id}", text: front.mirror.title(t), hint: if t.title.is_empty() { "" } else { front.mirror.short(t.url)[..(front.mirror.short(t.url).find("/") ?? front.mirror.short(t.url).len())].clone() }, mark: .Sign(.Globe), on: s.mirror_on(s.focus) is .Some(i) && s.mirrors.views[i].id == t.id }) }
+    out.push(front.menu.Item { id: "new ", text: "New tab", mark: .Sign(.Plus), rule: !out.is_empty() })
+    if s.mirrors.devices { out.append_move(s.phone_items(session)) }
+    else { out.push(front.menu.Item { id: "devices", text: "Open devices on the computer.", part: "Phones and tablets", mark: .Sign(.Monitor), off: true }) }
+    out.append_move(s.server_items(session))
+    out
+}
+
+fn State.chose_web(mut s: State, session: str, what: str, id: str) needs { front.ink.Letters, front.look.Skin } {
+    match what {
+        "new" => s.new_web(session)
+        "seek" => s.seek_phones(session)
+        "phone" => { if front.mirror.phone_of("phone $id") is .Some((host, one)) { s.open_phone(session, host, one) } }
+        _ => s.open_web(session, id)
+    }
+}
+
+fn State.chose_option(mut s: State, look: u64, item: str) {
+    let .Some(i) = s.view_by(look) else { return }
+    let cut = item.find(" ") ?? return
+    let at = (try std.num.parse_u64(item[..cut])).ok() ?? return
+    s.speaks(i, t3.preview.pick(item[cut + 1..].clone(), at))
+}
+
+priv fn State.keep_tab(mut s: State, t: t3.preview.Tab) { if s.mirrors.tabs.find_index({ x => x.session == t.session && x.id == t.id }) is .Some(i) { s.mirrors.tabs[i] = t.clone() } else { s.mirrors.tabs.push(t.clone()) } }
+
+fn State.hear_tabs(mut s: State, all: Vec<t3.preview.News>) {
+    for n in all { match n {
+        .One(t) => s.keep_tab(t)
+        .Failed { session, id, url, why, back, onward } => { if s.mirrors.tabs.find_index({ x => x.session == session && x.id == id }) is .Some(i) {
+            s.mirrors.tabs[i].stage = .Failed(why.clone())
+            if !url.is_empty() { s.mirrors.tabs[i].url = url.clone() }
+            s.mirrors.tabs[i].back = back ?? s.mirrors.tabs[i].back
+            s.mirrors.tabs[i].onward = onward ?? s.mirrors.tabs[i].onward
+        } }
+        .Gone { session, id } => {
+            s.mirrors.tabs.retain { x => x.session != session || x.id != id }
+            if s.view_at(session, id) is .Some(i) { s.mirrors.views[i].stage = .Gone }
+        }
+    } }
+}
+
+fn State.hear_mirror(mut s: State, move word: front.mirror.Heard) {
+    let now = s.time.ns
+    match move word {
+        .Told { ticket, value, why } => s.told_mirror(ticket, value, why)
+        .Sight { look, bytes } => {
+            let .Some(i) = s.view_by(look) else { return }
+            if s.mirrors.views[i].kind is .Android { s.phone_sight(i, bytes) } else if bytes.is_empty() { s.speaks(i, t3.preview.ACK) } else { s.mirrors.jobs.push(front.mirror.Job { look, bytes }) }
+        }
+        .Drawn { look, made } => {
+            let .Some(i) = s.view_by(look) else { return }
+            if move made is .Some(m) {
+                if s.mirrors.views[i].page_w < 1.0 || !(s.mirrors.views[i].kind is .Page) {
+                    s.mirrors.views[i].page_w = m.w.to_f32() / s.scale
+                    s.mirrors.views[i].page_h = m.h.to_f32() / s.scale
+                }
+                s.mirrors.views[i].shape = m.w.to_f32() / std.num.max(m.h, 1).to_f32()
+                s.mirrors.views[i].fresh = .Some(move m)
+                s.mirrors.views[i].stage = .Live
+                s.mirrors.views[i].fails = 0
+            }
+            match s.mirrors.views[i].kind {
+                .Page => s.speaks(i, t3.preview.ACK)
+                .Android => {}
+                .Iphone => {
+                    s.mirrors.views[i].look = 0
+                    s.mirrors.views[i].again = now + front.mirror.STILL
+                }
+            }
+        }
+        .Fresh(look) => { if s.view_by(look) is .Some(i) {
+            s.mirrors.views[i].keyed = false
+            s.mirrors.feeds.push(front.mirror.Feed { look, stops: true })
+            s.speaks(i, t3.device.FRESH)
+        } }
+        .Still { ticket, status, bytes } => if s.mirrors.asked.remove(ticket) is .Some(.Handed { session, id }) { s.handed(session, id, status, "") } else { s.phone_still(ticket, status, bytes) }
+        .Barred(look) => s.barred(look)
+        .Spoke { look, said } => { if s.view_by(look) is .Some(i) { s.mirror_said(i, said) } }
+        .Dark { look, code } => {
+            let .Some(i) = s.view_by(look) else { return }
+            s.mirrors.views[i].fell(code, now)
+            if s.mirrors.views[i].kind is .Android { s.mirrors.feeds.push(front.mirror.Feed { look, stops: true }) }
+            if s.using is .Choice(l) && l == look { s.shut_menu() }
+        }
+    }
+}
+
+priv fn State.told_mirror(mut s: State, ticket: u64, value: Option<str>, why: str) {
+    let .Some(e) = s.mirrors.asked.remove(ticket) else { return }
+    match e {
+        .List(session) => {
+            if value is .Some(v) && t3.preview.list(v) is .Some(all) {
+                s.mirrors.tabs.retain { t => t.session != session }
+                for t in all { s.keep_tab(t) }
+                return
+            }
+            for x in mut s.mirrors.views { if x.session == session && x.stage is .Opens { x.stage = .Lost(if why.is_empty() { "T3 Code answered in a way this version does not know" } else { why.clone() }) } }
+        }
+        .Open(session) => {
+            if value is .Some(v) && t3.preview.opened(v) is .Some(t) {
+                s.keep_tab(t)
+                s.open_web(session, t.id)
+                if t.url.is_empty() { s.blank_web(session, t.id) }
+            } else { s.told_no(why) }
+        }
+        .Phone(session) => {
+            if value is .Some(_) { return }
+            for x in mut s.mirrors.views { if x.session == session && !(x.kind is .Page) && x.stage is .Opens { x.stage = .Lost(why.clone()) } }
+        }
+        .Phones(host) => {
+            if value is .Some(v) && t3.device.read(v) is .Some(all) {
+                let none = all.devices.is_empty()
+                let said = if all.why.is_empty() { "No simulator or emulator was found there" } else { all.why.clone() }
+                s.mirrors.phones.insert(host, all)
+                if none { s.told_no(said) }
+            } else { s.told_no(why) }
+        }
+        .Handed { session, id } => s.handed(session, id, 0, why)
+        .Quiet => { if value is .None && !why.is_empty() { s.told_no(why) } }
+    }
+}
+
+priv fn State.blank_web(mut s: State, session: str, id: str) {
+    if s.view_at(session, id) is .None { s.mirrors.views.push(front.mirror.View.new(session, id, s.time.ns)) }
+    let i = s.view_at(session, id) ?? return
+    s.mirrors.views[i].typed = .Place
+}
+
+priv fn State.mirror_said(mut s: State, i: u64, said: t3.preview.Said) {
+    let now = s.time.ns
+    match said {
+        .Size { w, h } => {
+            s.mirrors.views[i].page_w = w
+            s.mirrors.views[i].page_h = h
+        }
+        .Control { may, who, asks } => {
+            let fresh = asks is .Some(a) && !(s.mirrors.views[i].asks is .Some(b) && a.id == b.id)
+            if who is .You && !s.mirrors.views[i].steers() { s.mirrors.views[i].fits = .None }
+            s.mirrors.views[i].may = may
+            s.mirrors.views[i].who = .Some(who)
+            s.mirrors.views[i].asks = asks.clone()
+            if fresh && asks is .Some(a) {
+                s.mirrors.views[i].reply = front.pen.Pen {}
+                s.mirrors.views[i].reply.set(a.had)
+                s.mirrors.views[i].reply.all()
+                s.mirrors.views[i].forgets()
+                if a.kind == "prompt" { s.mirrors.views[i].typed = .Reply }
+                if !a.door.is_empty() { s.mirrors.views[i].typed = .Name }
+            }
+            if asks is .None {
+                s.mirrors.views[i].forgets()
+                if s.mirrors.views[i].typed is .Reply | .Name | .Secret { s.mirrors.views[i].typed = .Page }
+            }
+        }
+        .Points { x, y, click } => s.mirrors.views[i].points = .Some((x, y, now, click))
+        .Clip(text) => { if !text.is_empty() { s.errands.push(.Copy(text.clone())) } }
+        .Popup(id) => {
+            let session = s.mirrors.views[i].session.clone()
+            if s.mirrors.views[i].steers() { s.open_web(session, id) }
+        }
+        .Picks(p) => s.offer_options(i, p)
+        .NoPicks => { if s.using is .Choice(_) { s.shut_menu() } }
+        .WantsFile(w) => s.wants_file(i, w)
+        .NoFile(id) => { if s.mirrors.views[i].wants is .Some(w) && w.id == id { s.no_file(i) } }
+        .Saved(g) => s.web_got(i, g)
+        .Setup(command) => s.mirrors.views[i].stage = .Setup(command.clone())
+        .Broken(why) => s.mirrors.views[i].stage = .Lost(why.clone())
+    }
+}
+
+priv fn State.offer_options(mut s: State, i: u64, p: t3.preview.Picks) {
+    let x = s.mirrors.views[i]
+    let .Some(k) = s.panes.find_index({ q => q.leaf.id == x.leaf }) else { return }
+    let r = x.rect()
+    let part = if x.page_w > 0.0 { r.w / x.page_w } else { 1.0 }
+    let from = ui.Rect { x: s.panes[k].at.x + r.x + p.x * part, y: s.panes[k].at.y + front.chat.STRIP + BAR + r.y + p.y * part, w: 10.0, h: p.h * part }
+    let items: Vec<front.menu.Item> = []
+    for n in 0..p.all.len() { items.push(front.menu.Item { id: "$n ${p.id}", text: if p.all[n].0.trim().is_empty() { "\u{2013}" } else { p.all[n].0.clone() }, off: p.all[n].1, on: n.to_i64() == p.on }) }
+    let m = front.menu.of("options", from, move items)
+    let look = x.look
+    s.pop(.Choice(look), move m)
+}
+
+fn State.settle_mirrors(mut s: State) needs { front.ink.Letters } {
+    let shown: Vec<(u64, u64)> = []
+    let looked: Vec<str> = []
+    for k in 0..s.panes.len() { match s.panes[k].leaf.tab() {
+        .Talk(id) => if s.sessions.contains(id) && !looked.contains(id) { looked.push(id.clone()) }
+        .Mirror { session, id } => {
+            if !looked.contains(session) { looked.push(session.clone()) }
+            let i = s.view_at(session, id) ?? {
+                s.mirrors.views.push(front.mirror.View.new(session, id, s.time.ns))
+                s.mirrors.views.len() - 1
+            }
+            shown.push((i, k))
+        }
+        _ => {}
+    } }
+    for session in looked { s.follow_webs(session) }
+    for (i, k) in shown { s.show_mirror(i, s.panes[k].leaf.id, s.panes[k].at.w, std.num.max(s.panes[k].at.h - front.chat.STRIP - BAR, 40.0)) }
+    for i in 0..s.mirrors.views.len() { if s.mirrors.views[i].leaf != 0 && !shown.any({ x => x.0 == i }) { s.hide_mirror(i) } }
+    while s.mirrors.views.len() > WARM_VIEWS + shown.len() {
+        let oldest: Option<u64> = .None
+        for i in 0..s.mirrors.views.len() { if s.mirrors.views[i].leaf == 0 && (oldest is .None || oldest is .Some(o) && s.mirrors.views[i].used < s.mirrors.views[o].used) { oldest = .Some(i) } }
+        let .Some(o) = oldest else { break }
+        if !s.mirrors.views[o].image.is_none() { s.mirrors.gone.push(s.mirrors.views[o].image) }
+        let _ = (try s.mirrors.views.remove(o)).ok() ?? break
+    }
+}
+
+priv fn State.follow_webs(mut s: State, session: str) {
+    let host = s.host_of(session)
+    if !(s.status_at(host) is .Live) { return s.forgets_webs(host) }
+    if !s.mirrors.hears.contains(host) {
+        let id = s.show_ticket(STREAM)
+        s.mirrors.hears.insert(host.clone(), id)
+        s.order_to(host, .Hold { id, tag: t3.preview.WATCH, payload: "{}" })
+        if s.mirrors.devices { s.follow_phones(host) }
+    }
+    if s.mirrors.known.contains(session) { return }
+    s.mirrors.known.insert(session.clone(), host)
+    s.mirror_asks(session, .List(session.clone()), t3.preview.LIST, t3.preview.of(session), true)
+}
+
+fn State.forgets_webs(mut s: State, host: str) {
+    let stale = [e.0.clone() for e in s.mirrors.known.entries() if e.1 == host]
+    for k in stale { let _ = s.mirrors.known.remove(k) }
+}
+
+fn State.hears_webs(s: State, id: u64) -> bool {
+    let mine = false
+    s.mirrors.hears.for_each { _, v => if v == id { mine = true } }
+    mine
+}
+
+priv fn pixels(w: f32, scale: f32) -> u64 { std.num.max(std.f32.round(w * scale), 1.0).to_u64() }
+
+priv fn State.show_mirror(mut s: State, i: u64, leaf: u64, w: f32, h: f32) needs { front.ink.Letters } {
+    let now = s.time.ns
+    let (session, id) = (s.mirrors.views[i].session.clone(), s.mirrors.views[i].id.clone())
+    let live = s.status_at(s.host_of(session)) is .Live
+    if s.mirrors.views[i].leaf == 0 { s.mirrors.views[i].since = now }
+    s.mirrors.views[i].leaf = leaf
+    if s.mirrors.views[i].w != w || s.mirrors.views[i].h != h {
+        s.mirrors.views[i].w = w
+        s.mirrors.views[i].h = h
+        s.mirrors.views[i].sized = now
+    }
+    if s.focus == leaf && s.focused { s.mirrors.views[i].used = now }
+    if front.mirror.phone_of(id) is .Some((_, one)) {
+        let d = s.phone_at(session, id)
+        s.mirrors.views[i].kind = if d is .Some(x) && x.kind is .Iphone { .Iphone } else { .Android }
+        s.show_phone(i, w, h)
+        return s.mirrors.views[i].lay_phone(if d is .Some(x) { front.mirror.phone_name(x) } else { one }, if d is .Some(x) { front.mirror.phone_about(x) } else { "" })
+    }
+    let tab = s.web_tab(session, id)
+    if tab is .Some(t) {
+        if !t.streams { s.mirrors.views[i].stage = .Elsewhere }
+        if s.mirrors.views[i].typed != front.mirror.Typed.Place {
+            let url = front.mirror.short(t.url)
+            if s.mirrors.views[i].place.text() != url { s.mirrors.views[i].place.set(url) }
+        }
+    } else if s.mirrors.known.contains(session) && !s.mirrors.asked.values().any({ e => e == front.mirror.Errand.List(session.clone()) }) && s.mirrors.views[i].stage is .Opens | .Live { s.mirrors.views[i].stage = .Gone }
+    let want = (pixels(w, s.scale), pixels(h, s.scale))
+    if tab is .Some(t) && t.streams && live && s.mirrors.views[i].look == 0 && s.mirrors.views[i].stage is .Opens && now >= s.mirrors.views[i].again {
+        let look = s.show_ticket(STREAM)
+        s.mirrors.views[i].look = look
+        s.mirrors.views[i].cap = .Some(want)
+        s.mirrors.views[i].fits = .None
+        s.mirrors.views[i].rests = false
+        s.order_near(session, .Look { id: look, path: t3.preview.stream(session, id, want.0, want.1) })
+    }
+    if s.mirrors.views[i].look > 0 && s.mirrors.views[i].rests == s.seen {
+        s.mirrors.views[i].rests = !s.seen
+        s.speaks(i, t3.preview.rests(!s.seen))
+    }
+    if s.mirrors.views[i].look > 0 && s.mirrors.views[i].who is .Some(_) && now >= s.mirrors.views[i].sized + front.mirror.SETTLES {
+        if s.mirrors.views[i].cap != .Some(want) {
+            s.mirrors.views[i].cap = .Some(want)
+            s.speaks(i, t3.preview.cap(want.0, want.1))
+        }
+        let own = (pixels(w, 1.0), pixels(h, 1.0))
+        if s.mirrors.views[i].steers() && s.mirrors.views[i].fits != .Some(own) {
+            s.mirrors.views[i].fits = .Some(own)
+            s.speaks(i, t3.preview.fits(own.0, own.1))
+        }
+    }
+    s.settle_gets(i)
+    s.mirrors.views[i].lay(tab)
+}
+
+priv fn State.hide_mirror(mut s: State, i: u64) {
+    s.looks_away(i)
+    s.mirrors.views[i].leaf = 0
+    s.mirrors.views[i].who = .None
+    s.mirrors.views[i].asks = .None
+    s.mirrors.views[i].points = .None
+    s.mirrors.views[i].down = .None
+    s.mirrors.views[i].again = 0
+    if s.mirrors.views[i].stage is .Live | .Lost(_) | .Setup(_) { s.mirrors.views[i].stage = .Opens }
+}

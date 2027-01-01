@@ -1,0 +1,522 @@
+namespace page
+
+pub const ADDRESS: str = "http://page.localhost/page"
+const POLICY: str = "sandbox allow-scripts allow-forms allow-popups"
+const PATIENCE: u64 = 9_000_000_000
+const PRESSED: u64 = 1_500_000_000
+const AHEAD: u64 = 3000
+
+pub struct Paper {
+    pub body: Vec<u8>
+    pub kind: str = "text/html; charset=utf-8"
+    pub mark: str = ""
+    pub ground: str = ""
+    pub dark: bool = true
+    pub at: u32 = 0
+    pub inner: Option<Inner> = .None
+    pub w: u32
+    pub h: u32
+    pub scale: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Key { Enter, Tab, Escape, Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown }
+
+@derive(Copy, Eq, Show)
+pub struct Held {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Touch {
+    Move { x: f32, y: f32, down: bool }
+    Down { x: f32, y: f32, clicks: u32 }
+    Up { x: f32, y: f32, clicks: u32 }
+    Wheel { x: f32, y: f32, dx: f32, dy: f32 }
+    Press { key: Key, held: Held }
+    Chord { letter: str, held: Held }
+    Words(str)
+}
+
+pub enum Order {
+    Draw { id: u64, paper: Paper, cut: u32 }
+    Open { id: u64, paper: Paper }
+    Size { id: u64, w: u32, h: u32, scale: f32 }
+    Touch { id: u64, touch: Touch }
+    Shows { id: u64, yes: bool }
+    Tell { id: u64, text: str }
+    Give { id: u64, given: Given }
+    Copy(u64)
+    Take(u64)
+    Shut(u64)
+}
+
+pub fn Order.id(o: Order) -> u64 {
+    match o {
+        .Draw { id, .. } | .Open { id, .. } | .Size { id, .. } | .Touch { id, .. } | .Shows { id, .. } | .Tell { id, .. } | .Give { id, .. } | .Copy(id) | .Take(id) | .Shut(id) => id
+    }
+}
+
+pub fn Order.starts(o: Order) -> bool { o is .Draw { .. } | .Open { .. } }
+
+@derive(Copy, Eq, Show)
+pub enum Trouble { Missing, Slow, Broken }
+
+pub enum News {
+    Drawn { id: u64, cuts: Vec<Vec<u8>>, tall: u32, reached: bool }
+    Shown { id: u64, frame: Vec<u8> }
+    Taken { id: u64, frame: Vec<u8> }
+    Hand { id: u64, hand: bool }
+    Link { id: u64, url: str }
+    Copied { id: u64, text: str }
+    Stands { id: u64, at: u32 }
+    Says { id: u64, text: str }
+    Copies { id: u64, text: str }
+    Left { id: u64, missing: bool }
+    Wants { id: u64, wanted: Wanted }
+    Lost { id: u64, why: Trouble }
+}
+
+pub fn News.id(n: News) -> u64 {
+    match n {
+        .Drawn { id, .. } | .Shown { id, .. } | .Taken { id, .. } | .Hand { id, .. } | .Link { id, .. } | .Copied { id, .. } | .Stands { id, .. } | .Says { id, .. } | .Copies { id, .. } | .Left { id, .. } | .Wants { id, .. } | .Lost { id, .. } => id
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Wait { Context, Target, Session, Ready, Measure, Cut(u32), Still, Take, Hand, Copy, Where }
+
+priv struct View {
+    id: u64
+    paper: Paper
+    cut: u32
+    live: bool
+    context: str = ""
+    target: str = ""
+    session: str = ""
+    cuts: Vec<Vec<u8>> = []
+    tall: u32 = 0
+    reached: bool = false
+    pressed: u64 = 0
+    since: u64
+    done: bool = false
+    asks: bool = false
+    due: Option<(f32, f32)> = .None
+    moved: u64 = 0
+    sharp: bool = true
+    hidden: bool = false
+    last: u64 = 0
+    stilled: u64 = 0
+    above: u64 = 0
+    inside: u64 = 0
+    app: str = ""
+    guests: Vec<str> = []
+}
+
+pub struct Machine {
+    priv views: Vec<View> = []
+    priv waits: Map<u64, (u64, Wait)> = Map.new()
+    priv n: u64 = 0
+    pub out: Vec<std.bytes.Bytes> = []
+    pub news: Vec<News> = []
+}
+
+pub fn Machine.new() -> Machine { Machine {} }
+
+fn quoted(s: str) -> str {
+    let w = std.json.Writer.with_capacity(s.len() + 2)
+    w.str(s)
+    w.finish()
+}
+
+priv fn num(x: f32) -> str { "${std.f32.round(x * 100.0).to_i64()}e-2" }
+
+fn Machine.send(mut m: Machine, session: str, method: str, params: str = "{}") -> u64 {
+    m.n += 1
+    let b = std.bytes.Bytes.with_capacity(params.len() + 96)
+    b.push_str("{\"id\":${m.n},\"method\":\"$method\",\"params\":$params")
+    if !session.is_empty() { b.push_str(",\"sessionId\":${quoted(session)}") }
+    b.push_str("}")
+    b.push_byte(0)
+    m.out.push(move b)
+    m.n
+}
+
+priv fn Machine.ask(mut m: Machine, id: u64, wait: Wait, session: str, method: str, params: str = "{}") {
+    let n = m.send(session, method, params)
+    m.waits.insert(n, (id, wait))
+}
+
+fn Machine.at(m: Machine, id: u64) -> Option<u64> { m.views.find_index({ v => v.id == id }) }
+
+pub fn Machine.busy(m: Machine) -> bool { !m.views.is_empty() }
+
+pub fn Machine.lives(m: Machine) -> bool { m.views.any({ v => v.live }) }
+
+pub fn Machine.order(mut m: Machine, move o: Order, now: u64) {
+    match move o {
+        .Draw { id, paper, cut } => m.begin(View { id, paper: move paper, cut, live: false, since: now })
+        .Open { id, paper } => m.begin(View { id, paper: move paper, cut: 0, live: true, since: now })
+        .Size { id, w, h, scale } => {
+            let .Some(i) = m.at(id) else { return }
+            m.views[i].paper.w = w
+            m.views[i].paper.h = h
+            m.views[i].paper.scale = scale
+            let session = m.views[i].session.clone()
+            if session.is_empty() { return }
+            m.measures(i)
+            m.watch(i)
+        }
+        .Touch { id, touch } => m.touch(id, touch, now)
+        .Shows { id, yes } => {
+            let .Some(i) = m.at(id) else { return }
+            m.views[i].hidden = !yes
+            if m.views[i].session.is_empty() { return }
+            let session = m.views[i].session.clone()
+            if yes {
+                let _ = m.send(session, "Page.setWebLifecycleState", "{\"state\":\"active\"}")
+                let _ = m.send(session, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
+                return m.watch(i)
+            }
+            let _ = m.send(session, "Page.stopScreencast")
+            let _ = m.send(session, "Emulation.setFocusEmulationEnabled", "{\"enabled\":false}")
+            let _ = m.send(session, "Page.setWebLifecycleState", "{\"state\":\"frozen\"}")
+            m.views[i].sharp = true
+        }
+        .Copy(id) => {
+            let .Some(i) = m.at(id) else { return }
+            let session = m.views[i].session.clone()
+            if !session.is_empty() { m.ask(id, .Copy, session, "Runtime.evaluate", "{${m.views[i].there()}\"returnByValue\":true,\"timeout\":500,\"expression\":\"String(getSelection()).slice(0,200000)\"}") }
+        }
+        .Take(id) => {
+            let .Some(i) = m.at(id) else { return }
+            let session = m.views[i].session.clone()
+            if !session.is_empty() { m.ask(id, .Take, session, "Page.captureScreenshot", "{\"format\":\"png\"}") }
+        }
+        .Tell { id, text } => m.tells(id, text)
+        .Give { id, given } => { if m.at(id) is .Some(i) { m.fulfils(i, given) } }
+        .Shut(id) => m.shut(id)
+    }
+}
+
+priv fn View.there(v: View) -> str { if v.inside > 0 { "\"contextId\":${v.inside}," } else { "" } }
+
+priv fn Machine.begin(mut m: Machine, move v: View) {
+    m.shut(v.id)
+    let id = v.id
+    if v.paper.inner is .Some(_) { v.paper.body = std.bytes.of_str(ROOF) }
+    m.views.push(move v)
+    m.ask(id, .Context, "", "Target.createBrowserContext", "{\"disposeOnDetach\":true}")
+}
+
+pub fn Machine.shut(mut m: Machine, id: u64) {
+    let .Some(i) = m.at(id) else { return }
+    let (target, context) = (m.views[i].target.clone(), m.views[i].context.clone())
+    if !target.is_empty() { let _ = m.send("", "Target.closeTarget", "{\"targetId\":${quoted(target)}}") }
+    if !context.is_empty() { let _ = m.send("", "Target.disposeBrowserContext", "{\"browserContextId\":${quoted(context)}}") }
+    let _ = try m.views.remove(i)
+}
+
+priv fn Machine.lose(mut m: Machine, id: u64, why: Trouble) {
+    if m.at(id) is .None { return }
+    m.shut(id)
+    m.news.push(.Lost { id, why })
+}
+
+pub fn Machine.stuck(m: Machine, now: u64) -> Option<u64> {
+    for v in m.views { if !v.done && now.saturating_sub(v.since) > PATIENCE { return .Some(v.id) } }
+    .None
+}
+
+pub fn Machine.first(m: Machine) -> Option<u64> { if m.views.is_empty() { .None } else { .Some(m.views[0].id) } }
+
+pub fn Machine.leave(move m: Machine, without: Option<u64>, now: u64) -> Machine {
+    let next = Machine { news: move m.news }
+    for v in move m.views {
+        if without is .Some(w) && w == v.id { next.news.push(.Lost { id: v.id, why: .Slow }) } else { next.begin(View { id: v.id, cut: v.cut, live: v.live, since: now, paper: move v.paper }) }
+    }
+    next
+}
+
+priv fn Machine.measures(mut m: Machine, i: u64) {
+    let p = m.views[i].paper
+    let params = "{\"width\":${p.w},\"height\":${p.h},\"deviceScaleFactor\":${num(p.scale)},\"mobile\":false}"
+    let session = m.views[i].session.clone()
+    let _ = m.send(session, "Emulation.setDeviceMetricsOverride", params)
+}
+
+priv fn Machine.watch(mut m: Machine, i: u64) {
+    let p = m.views[i].paper
+    let (w, h) = ((p.w.to_f32() * p.scale).to_u32(), (p.h.to_f32() * p.scale).to_u32())
+    let session = m.views[i].session.clone()
+    let _ = m.send(session, "Page.stopScreencast")
+    let _ = m.send(session, "Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":88,\"maxWidth\":$w,\"maxHeight\":$h}")
+    m.views[i].sharp = false
+    m.views[i].last = 0
+}
+
+const BEFORE: str = "delete window.RTCPeerConnection;delete window.webkitRTCPeerConnection;delete window.WebTransport;"
+
+priv fn Machine.load(mut m: Machine, i: u64) {
+    let session = m.views[i].session.clone()
+    let (dark, live) = (m.views[i].paper.dark, m.views[i].live)
+    let _ = m.send(session, "Page.enable")
+    let _ = m.send(session, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}")
+    m.measures(i)
+    if !live { let _ = m.send(session, "Emulation.setDefaultBackgroundColorOverride", "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}") }
+    let motion = if live { "no-preference" } else { "reduce" }
+    let _ = m.send(session, "Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"${if dark { "dark" } else { "light" }}\"},{\"name\":\"prefers-reduced-motion\",\"value\":\"$motion\"}]}")
+    if !live { let _ = m.send(session, "Emulation.setVirtualTimePolicy", "{\"policy\":\"pause\"}") }
+    if live { let _ = m.send(session, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}") }
+    m.raises(i)
+    let id = m.views[i].id
+    m.ask(id, .Ready, session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quoted(BEFORE)},\"runImmediately\":true}")
+}
+
+priv fn Machine.go(mut m: Machine, i: u64) {
+    let session = m.views[i].session.clone()
+    let _ = m.send(session, "Page.navigate", "{\"url\":${quoted("$ADDRESS${m.views[i].paper.mark}")}}")
+    if !m.views[i].live {
+        let _ = m.send(session, "Emulation.setVirtualTimePolicy", "{\"policy\":\"pauseIfNetworkFetchesPending\",\"budget\":$AHEAD,\"maxVirtualTimeTaskStarvationCount\":1000}")
+        return
+    }
+    if !m.views[i].hidden { m.watch(i) }
+}
+
+priv fn measure(ground: str) -> str {
+    let code = "new Promise(d=>requestAnimationFrame(()=>requestAnimationFrame(d))).then(()=>{const r=document.documentElement,g=${quoted(ground)};for(const e of [r,document.body])if(g&&e&&getComputedStyle(e).backgroundColor===g)e.style.setProperty('background-color','transparent','important');const b=r.getBoundingClientRect().height;return Math.ceil(r.scrollHeight>r.clientHeight?Math.max(r.scrollHeight,b):b)})"
+    "{\"awaitPromise\":true,\"returnByValue\":true,\"timeout\":2000,\"expression\":${quoted(code)}}"
+}
+
+priv fn Machine.cut_next(mut m: Machine, i: u64) {
+    let p = m.views[i].paper
+    let k = m.views[i].cuts.len().to_u32()
+    let y = k * m.views[i].cut
+    let tall = std.num.min(m.views[i].cut, p.h - y)
+    let session = m.views[i].session.clone()
+    let id = m.views[i].id
+    m.ask(id, .Cut(k), session, "Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true,\"clip\":{\"x\":0,\"y\":$y,\"width\":${p.w},\"height\":$tall,\"scale\":1}}")
+}
+
+priv fn decoded(c: std.json.Cursor) -> Option<Vec<u8>> {
+    let raw = try { c.field("data")?.as_str_raw()? } catch { std.json.Bad { .. } => return .None }
+    (try std.enc.base64_decode_vec(raw, .Standard)).ok()
+}
+
+priv fn Machine.answered(mut m: Machine, id: u64, wait: Wait, c: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(i) = m.at(id) else { return }
+    match wait {
+        .Context => {
+            let context = c.field("browserContextId")?.as_str()?
+            m.views[i].context = context.clone()
+            m.ask(id, .Target, "", "Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${quoted(context)}}")
+        }
+        .Target => {
+            let target = c.field("targetId")?.as_str()?
+            m.views[i].target = target.clone()
+            m.ask(id, .Session, "", "Target.attachToTarget", "{\"flatten\":true,\"targetId\":${quoted(target)}}")
+        }
+        .Session => {
+            m.views[i].session = c.field("sessionId")?.as_str()?
+            m.load(i)
+        }
+        .Ready => m.go(i)
+        .Measure => {
+            let tall = try { c.field("result")?.field("value")?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+            m.views[i].tall = std.num.clamp(tall, 0.0, 100_000.0).to_u32()
+            if m.views[i].live { m.views[i].done = true } else { m.cut_next(i) }
+        }
+        .Cut(k) => {
+            let .Some(png) = decoded(c) else { return m.lose(id, .Broken) }
+            if k.to_u64() != m.views[i].cuts.len() { return }
+            m.views[i].cuts.push(move png)
+            let v = m.views[i]
+            if v.cuts.len().to_u32() * v.cut < v.paper.h { return m.cut_next(i) }
+            let (tall, reached) = (v.tall, v.reached)
+            let cuts = std.mem.take(mut m.views[i].cuts)
+            m.news.push(.Drawn { id, cuts: move cuts, tall, reached })
+            m.shut(id)
+        }
+        .Still => { if decoded(c) is .Some(frame) { m.news.push(.Shown { id, frame }) } }
+        .Take => { if decoded(c) is .Some(frame) { m.news.push(.Taken { id, frame }) } }
+        .Where => { if (try c.field("result")?.field("value")?.as_f64()) is .Ok(at) { m.news.push(.Stands { id, at: std.num.max(at, 0.0).to_u32() }) } }
+        .Copy => {
+            let text = try { c.field("result")?.field("value")?.as_str()? } catch { std.json.Bad { .. } => "" }
+            if !text.is_empty() { m.news.push(.Copied { id, text }) }
+        }
+        .Hand => {
+            let hand = try { c.field("result")?.field("value")?.as_bool()? } catch { std.json.Bad { .. } => false }
+            m.views[i].asks = false
+            m.news.push(.Hand { id, hand })
+            if std.mem.take(mut m.views[i].due) is .Some(p) { m.feel(i, p.0, p.1) }
+        }
+    }
+}
+
+priv fn Machine.feel(mut m: Machine, i: u64, x: f32, y: f32) {
+    if m.views[i].asks {
+        m.views[i].due = .Some((x, y))
+        return
+    }
+    m.views[i].asks = true
+    let (id, session) = (m.views[i].id, m.views[i].session.clone())
+    let code = "(()=>{const e=document.elementFromPoint(${num(x)},${num(y)});return !!e&&getComputedStyle(e).cursor==='pointer'})()"
+    m.ask(id, .Hand, session, "Runtime.evaluate", "{${m.views[i].there()}\"returnByValue\":true,\"timeout\":300,\"expression\":${quoted(code)}}")
+}
+
+priv fn Machine.paused(mut m: Machine, i: u64, c: std.json.Cursor, now: u64) fails { std.json.Bad } {
+    if m.inner_paused(i, c)? { return }
+    let request = quoted(c.field("requestId")?.as_str()?)
+    let url = c.field("request")?.field("url")?.as_str()?
+    let session = m.views[i].session.clone()
+    let whole = c.opt_str("frameId")? == .Some(m.views[i].target.clone()) && c.opt_str("resourceType")? == .Some("Document")
+    let bare = url.split("#")[0].clone()
+    if whole && bare == ADDRESS && !m.views[i].paper.body.is_empty() {
+        m.n += 1
+        let kind = quoted(m.views[i].paper.kind)
+        let b = std.bytes.Bytes.with_capacity(m.views[i].paper.body.len() * 4 / 3 + 600)
+        b.push_str("{\"id\":${m.n},\"sessionId\":${quoted(session)},\"method\":\"Fetch.fulfillRequest\",\"params\":{\"requestId\":$request,\"responseCode\":200,\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":$kind},{\"name\":\"Content-Security-Policy\",\"value\":\"$POLICY\"},{\"name\":\"X-Content-Type-Options\",\"value\":\"nosniff\"}],\"body\":\"")
+        b.push_str(std.enc.base64_str(m.views[i].paper.body, .Standard))
+        b.push_str("\"}}")
+        b.push_byte(0)
+        m.out.push(move b)
+        return
+    }
+    let _ = m.send(session, "Fetch.failRequest", "{\"requestId\":$request,\"errorReason\":\"AccessDenied\"}")
+    if whole { m.leads(i, url, now) } else { m.views[i].reached = true }
+}
+
+priv fn Machine.leads(mut m: Machine, i: u64, url: str, now: u64) {
+    let web = url.starts_with("https://") || url.starts_with("http://")
+    if !m.views[i].live || !web || url.starts_with(ADDRESS) || m.views[i].pressed == 0 || now.saturating_sub(m.views[i].pressed) > PRESSED { return }
+    m.views[i].pressed = 0
+    let id = m.views[i].id
+    m.news.push(.Link { id, url: url.clone() })
+}
+
+pub fn Machine.hear(mut m: Machine, line: [u8], now: u64) {
+    try { m.heard(line, now)? } catch { std.json.Bad { .. } => {} }
+}
+
+priv fn Machine.heard(mut m: Machine, line: [u8], now: u64) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    if c.opt_u64("id")? is .Some(n) {
+        let .Some((id, wait)) = m.waits.remove(n) else { return }
+        if c.opt_field("result")? is .Some(result) { return m.answered(id, wait, result) catch { std.json.Bad { .. } => m.lose(id, .Broken) } }
+        if wait is .Hand { if m.at(id) is .Some(i) { m.views[i].asks = false } } else if !(wait is .Still | .Take | .Copy | .Where) { m.lose(id, .Broken) }
+        return
+    }
+    let .Some(method) = c.opt_str("method")? else { return }
+    let .Some(session) = c.opt_str("sessionId")? else { return }
+    let .Some(i) = m.views.find_index({ v => v.session == session && !session.is_empty() }) else { return }
+    let id = m.views[i].id
+    let params = c.field("params")?
+    match method {
+        "Fetch.requestPaused" => m.paused(i, params, now)?
+        "Emulation.virtualTimeBudgetExpired" => {
+            if m.views[i].live { return }
+            let ground = m.views[i].paper.ground.clone()
+            m.ask(id, .Measure, session, "Runtime.evaluate", measure(ground))
+        }
+        "Page.loadEventFired" => { if m.views[i].live {
+            m.views[i].done = true
+            let at = m.views[i].paper.at
+            if at > 0 { let _ = m.send(session, "Runtime.evaluate", "{\"timeout\":300,\"expression\":\"scrollTo({top:$at,behavior:'instant'})\"}") }
+        } }
+        "Page.screencastFrame" => {
+            let ack = params.field("sessionId")?.as_u64()?
+            let _ = m.send(session, "Page.screencastFrameAck", "{\"sessionId\":$ack}")
+            let same = std.hash.fnv1a(params.field("data")?.as_str_raw()?)
+            if m.views[i].last == same { return }
+            m.views[i].last = same
+            m.views[i].moved = now
+            m.views[i].sharp = false
+            if decoded(params) is .Some(frame) { m.news.push(.Shown { id, frame }) }
+        }
+        "Runtime.executionContextCreated" => m.born(i, params)?
+        "Runtime.bindingCalled" => m.called(i, params)?
+        "Page.windowOpen" => m.leads(i, params.field("url")?.as_str()?, now)
+        "Inspector.targetCrashed" => m.lose(id, .Broken)
+        _ => {}
+    }
+}
+
+pub fn Machine.rests(mut m: Machine, now: u64) {
+    for i in 0..m.views.len() {
+        let quiet: u64 = if m.views[i].stilled > 0 && now.saturating_sub(m.views[i].stilled) < 3_000_000_000 { 1_000_000_000 } else { 140_000_000 }
+        if !m.views[i].live || m.views[i].sharp || m.views[i].moved == 0 || now.saturating_sub(m.views[i].moved) < quiet { continue }
+        m.views[i].sharp = true
+        m.views[i].stilled = now
+        let (id, session) = (m.views[i].id, m.views[i].session.clone())
+        m.ask(id, .Still, session, "Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true}")
+        m.ask(id, .Where, m.views[i].session.clone(), "Runtime.evaluate", "{\"returnByValue\":true,\"timeout\":300,\"expression\":\"Math.round(scrollY)\"}")
+    }
+}
+
+priv fn bits(h: Held) -> u32 { (if h.alt { 1 } else { 0 }) + (if h.ctrl { 2 } else { 0 }) + (if h.shift { 8 } else { 0 }) }
+
+priv fn named(k: Key) -> (str, u32, str) {
+    match k {
+        .Enter => ("Enter", 13, "\r")
+        .Tab => ("Tab", 9, "")
+        .Escape => ("Escape", 27, "")
+        .Backspace => ("Backspace", 8, "")
+        .Delete => ("Delete", 46, "")
+        .Left => ("ArrowLeft", 37, "")
+        .Up => ("ArrowUp", 38, "")
+        .Right => ("ArrowRight", 39, "")
+        .Down => ("ArrowDown", 40, "")
+        .Home => ("Home", 36, "")
+        .End => ("End", 35, "")
+        .PageUp => ("PageUp", 33, "")
+        .PageDown => ("PageDown", 34, "")
+    }
+}
+
+priv fn Machine.mouse(mut m: Machine, i: u64, kind: str, x: f32, y: f32, more: str) {
+    let session = m.views[i].session.clone()
+    let _ = m.send(session, "Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"x\":${num(x)},\"y\":${num(y)}$more}")
+}
+
+priv fn Machine.touch(mut m: Machine, id: u64, t: Touch, now: u64) {
+    let .Some(i) = m.at(id) else { return }
+    if m.views[i].session.is_empty() || !m.views[i].live { return }
+    let session = m.views[i].session.clone()
+    match t {
+        .Move { x, y, down } => {
+            m.mouse(i, "mouseMoved", x, y, if down { ",\"button\":\"left\",\"buttons\":1" } else { "" })
+            m.feel(i, x, y)
+        }
+        .Down { x, y, clicks } => {
+            m.views[i].pressed = now
+            m.mouse(i, "mousePressed", x, y, ",\"button\":\"left\",\"buttons\":1,\"clickCount\":$clicks")
+        }
+        .Up { x, y, clicks } => {
+            m.views[i].pressed = now
+            m.mouse(i, "mouseReleased", x, y, ",\"button\":\"left\",\"clickCount\":$clicks")
+        }
+        .Wheel { x, y, dx, dy } => m.mouse(i, "mouseWheel", x, y, ",\"deltaX\":${num(dx)},\"deltaY\":${num(dy)}")
+        .Press { key, held } => {
+            if key is .Enter { m.views[i].pressed = now }
+            let (name, code, text) = named(key)
+            let words = if text.is_empty() { "" } else { ",\"text\":${quoted(text)}" }
+            let same = "\"key\":\"$name\",\"code\":\"$name\",\"windowsVirtualKeyCode\":$code,\"modifiers\":${bits(held)}"
+            let _ = m.send(session, "Input.dispatchKeyEvent", "{\"type\":\"${if text.is_empty() { "rawKeyDown" } else { "keyDown" }}\",$same$words}")
+            let _ = m.send(session, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$same}")
+        }
+        .Chord { letter, held } => {
+            let code = std.text.ascii_upper_str(letter).byte(0)
+            let doing = if held.ctrl && !held.alt { match letter {
+                "a" => ",\"commands\":[\"selectAll\"]"
+                "z" => ",\"commands\":[\"undo\"]"
+                _ => ""
+            } } else { "" }
+            let same = "\"key\":${quoted(letter)},\"windowsVirtualKeyCode\":$code,\"modifiers\":${bits(held)}"
+            let _ = m.send(session, "Input.dispatchKeyEvent", "{\"type\":\"rawKeyDown\",$same$doing}")
+            let _ = m.send(session, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$same}")
+        }
+        .Words(text) => { let _ = m.send(session, "Input.insertText", "{\"text\":${quoted(text)}}") }
+    }
+}

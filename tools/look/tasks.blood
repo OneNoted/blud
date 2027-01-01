@@ -1,0 +1,59 @@
+namespace look
+
+priv fn task_json(id: str, title: str, prompt: str, on: bool, schedule: str, project: str, next: str, last: str, went: str, more: str = "", session: str = "") -> str { "{\"id\":\"$id\",\"title\":\"$title\",\"prompt\":\"$prompt\",\"enabled\":$on,\"schedule\":$schedule,\"projectId\":\"$project\",\"threadId\":${if session.is_empty() { "null" } else { "\"$session\"" }},\"threadMode\":\"${if session.is_empty() { "new_thread" } else { "continue" }}\",\"sendMode\":\"queue\",\"workspaceStrategy\":{\"type\":\"root\"},\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-6\"},\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"createdBy\":\"user\",\"creationSource\":\"web\",\"createdAt\":\"2026-12-01T00:00:00Z\",\"updatedAt\":\"2026-12-01T00:00:00Z\",\"nextRunAt\":${if next.is_empty() { "null" } else { "\"$next\"" }},\"lastRunAt\":${if last.is_empty() { "null" } else { "\"$last\"" }},\"lastRunStatus\":\"$went\",\"lastRunError\":null,\"runCount\":14$more}" }
+
+priv fn at_time(wall: i64, zone: i64, minute: i64, ahead: bool, weekdays: bool = false) -> str {
+    let day: i64 = 86_400_000
+    let here = wall + zone
+    let at = here / day * day + minute * 60_000
+    while ahead && at <= here { at += day }
+    while !ahead && at >= here { at -= day }
+    while weekdays && ((at / day + 4) % 7 == 0 || (at / day + 4) % 7 == 6) { at += if ahead { day } else { -day } }
+    stamp(at - zone)
+}
+
+priv fn task_list(wall: i64, zone: i64) -> Vec<str> {
+    let h: i64 = 3_600_000
+    [
+        task_json("night", "Night build report", "Build everything from nothing, run all tests and write down what broke and since when.\\n\\nSay nothing if all is well.", true, "{\"type\":\"fixed_time\",\"timeOfDay\":\"02:00\"}", "notes", at_time(wall, zone, 120, true), at_time(wall, zone, 120, false), "failed", ",\"lastRunError\":\"The build machine answered 503 four times\"").replace("\"lastRunError\":null,", "")
+        task_json("deps", "Bump dependencies", "Move every package to its newest minor version and open a pull request if the build passes.", true, "{\"type\":\"fixed_time\",\"timeOfDay\":\"09:30\",\"weekdays\":[1,2,3,4,5]}", "trellis", at_time(wall, zone, 570, true, true), at_time(wall, zone, 570, false, true), "succeeded")
+        task_json("tides", "Read the tide tables", "Compare the tables with yesterday's and tell me what moved by more than ten minutes.", true, "{\"type\":\"interval\",\"everyMs\":21600000}", "harbour", stamp(wall + 40 * 60_000), stamp(wall - h / 20), "succeeded", ",\"lastRunInProgress\":true")
+        task_json("hook", "Answer a crash report", "Find the cause of {{body.title}} and suggest a fix.", false, "{\"type\":\"webhook\",\"signature\":null}", "meadow", "", stamp(wall - 60 * h), "succeeded", ",\"webhook\":{\"path\":\"/hooks/x\",\"url\":\"https://hooks.example/t/made-up\",\"hasSecret\":false}")
+    ]
+}
+
+priv fn called(wall: i64) -> str { "{\"deliveries\":[${std.text.join(["{\"id\":\"$id\",\"taskId\":\"hook\",\"receivedAt\":\"${stamp(wall - min * 60_000)}\",\"method\":\"POST\",\"contentType\":\"application/json\",\"bodyBytes\":412,\"outcome\":\"$went\",\"signatureVerified\":true,\"missingFields\":[],\"error\":null}" for (id, min, went) in [("a", 12i64, "accepted"), ("b", 95, "duplicate"), ("c", 96, "accepted"), ("d", 1500, "rejected_signature")]], ",")}]}" }
+
+fn Show.tell_tasks(mut w: Show, at: u64) { if w.tasks_id > 0 { w.sends(w.tasks_id, "[{\"timeZone\":\"Europe/Stockholm\",\"tasks\":[${std.text.join(w.tasks, ",")}]}]", at) } }
+
+fn Show.holds_tasks(mut w: Show, id: u64, now: u64) {
+    w.tasks_id = id
+    let wall = w.wall + (now / 1_000_000).to_i64() - 1000
+    if w.hubs.mood != "empty" && w.tasks.is_empty() { w.tasks = task_list(wall, w.zone * 1000) }
+    w.tell_tasks(now + w.slow + 120_000_000)
+}
+
+fn Show.task_answer(mut w: Show, ticket: u64, tag: str, payload: str, now: u64) -> bool {
+    if !tag.starts_with("scheduledTasks.") { return false }
+    w.did.push("asks $tag $payload")
+    let at = now + w.slow + 180_000_000
+    let refused = w.hubs.mood == "refused"
+    if front.read(if refused { .Refusal { ticket, exit: "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"ScheduledTaskError\",\"message\":\"The project is not on this computer any more.\"}}]}" } } else { .Answer { ticket, value: if tag == t3.tasks.CALLS { called(w.wall + (now / 1_000_000).to_i64()) } else { "{\"task\":{\"id\":\"made\"}}" } } }) is .Some(word) { w.later.push((at, move word)) }
+    if refused { return true }
+    let c = std.json.Cursor.new(payload)
+    let id = t3.read.text(c, "id") ?? ""
+    let wall = w.wall + (now / 1_000_000).to_i64() - 1000
+    let i = w.tasks.find_index({ t => t.contains("\"id\":\"$id\"") && !id.is_empty() })
+    match tag {
+        "scheduledTasks.setEnabled" => { if i is .Some(k) { w.tasks[k] = if payload.contains("true") { w.tasks[k].replace("\"enabled\":false", "\"enabled\":true") } else { w.tasks[k].replace("\"enabled\":true", "\"enabled\":false") } } }
+        "scheduledTasks.delete" => { if i is .Some(k) { let _ = try w.tasks.remove(k) } }
+        "scheduledTasks.runNow" => { if i is .Some(k) { w.tasks[k] = w.tasks[k].replace("\"lastRunStatus\":\"failed\"", "\"lastRunStatus\":\"running\"").replace("\"lastRunStatus\":\"succeeded\"", "\"lastRunStatus\":\"running\"") } }
+        "scheduledTasks.upsert" => {
+            let made = task_json(if id.is_empty() { "made" } else { id }, t3.read.text(c, "title") ?? "", (t3.read.text(c, "prompt") ?? "").replace("\n", "\\n"), true, std.text.from_utf8_lossy((c.field("schedule") ?? c).raw() ?? []), t3.read.text(c, "projectId") ?? "", if payload.contains("\"runAt\"") { t3.read.text(c.field("schedule") ?? c, "runAt") ?? "" } else if payload.contains("\"webhook\"") { "" } else { stamp(wall + 9 * 3_600_000) }, "", "never", if payload.contains("\"webhook\"") { ",\"webhook\":{\"path\":\"/hooks/y\",\"url\":\"https://hooks.example/t/kestrel-4417\",\"hasSecret\":false}" } else { "" }, t3.read.text(c, "threadId") ?? "")
+            if i is .Some(k) { w.tasks[k] = made } else { w.tasks.push(made) }
+        }
+        _ => {}
+    }
+    w.tell_tasks(at + 60_000_000)
+    true
+}

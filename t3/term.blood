@@ -1,0 +1,238 @@
+namespace t3.term
+
+pub const ALL: str = "subscribeTerminalMetadata"
+pub const OPEN: str = "terminal.open"
+pub const ATTACH: str = "terminal.attach"
+pub const WRITE: str = "terminal.write"
+pub const RESIZE: str = "terminal.resize"
+pub const CLEAR: str = "terminal.clear"
+pub const CLOSE: str = "terminal.close"
+pub const WATCH: str = "terminal.observe"
+pub const KEEPS: u64 = 1_048_576
+pub const WHOLE: u64 = 8_388_608
+const PIECE: u64 = 60_000
+
+@derive(Copy, Eq, Show)
+pub enum State { Starts, Runs, Ended, Failed }
+
+@derive(Eq, Show)
+pub struct Term {
+    pub session: str
+    pub id: str
+    pub folder: str = ""
+    pub apart: str = ""
+    pub state: State = .Starts
+    pub busy: bool = false
+    pub label: str = ""
+    pub code: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub enum News { All(Vec<Term>), One(Term), Gone { session: str, id: str } }
+
+@derive(Copy, Eq, Show)
+pub struct Grid {
+    pub cols: u64
+    pub rows: u64
+}
+
+@derive(Eq, Show)
+pub struct Shot {
+    pub term: Term
+    pub history: str = ""
+    pub more: bool = false
+    pub at: Option<u64> = .None
+    pub round: str = ""
+    pub grid: Option<Grid> = .None
+    pub why: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Said {
+    Shot(Shot)
+    Out { text: str, at: Option<u64> }
+    Ended(Option<i64>)
+    Closed
+    Trouble(str)
+    Cleared(str)
+    Grid { grid: Option<Grid>, busy: bool, label: str }
+}
+
+@derive(Eq, Show)
+pub struct Place {
+    pub folder: str
+    pub apart: str = ""
+    pub root: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Way { Typed, Pasted, Answer }
+
+priv fn state(word: str) -> State {
+    match word {
+        "running" => .Runs
+        "exited" => .Ended
+        "error" => .Failed
+        _ => .Starts
+    }
+}
+
+priv fn whole(c: std.json.Cursor, key: str) -> Option<i64> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return .None }
+    if v.kind()? is .Number { .Some(v.as_i64()?) } else { .None }
+}
+
+priv fn grid(c: std.json.Cursor) -> Option<Grid> fails { std.json.Bad } {
+    let (cols, rows) = (t3.read.count(c, "cols")?, t3.read.count(c, "rows")?)
+    if cols == 0 || rows == 0 { .None } else { .Some(Grid { cols, rows }) }
+}
+
+priv fn place(c: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field("sequence")? else { return .None }
+    if v.kind()? is .Number { .Some(v.as_u64()?) } else { .None }
+}
+
+priv fn term(c: std.json.Cursor) -> Term fails { std.json.Bad } {
+    Term {
+        session: c.field("threadId")?.as_str()?
+        id: c.field("terminalId")?.as_str()?
+        folder: t3.read.text(c, "cwd")?
+        apart: t3.read.text(c, "worktreePath")?
+        state: state(t3.read.text(c, "status")?)
+        busy: t3.read.yes(c, "hasRunningSubprocess")?
+        label: t3.read.text(c, "label")?
+        code: whole(c, "exitCode")?
+    }
+}
+
+pub fn news(items: str) -> Vec<News> {
+    let out: Vec<News> = []
+    let each = std.json.Cursor.new(items)
+    let _: Option<()> = try { while each.next_elem()? is .Some(one) { match t3.read.text(one, "type")? {
+        "snapshot" => {
+            let all: Vec<Term> = []
+            t3.read.each(one, "terminals") { t => all.push(term(t)?) }?
+            out.push(.All(all))
+        }
+        "upsert" => out.push(.One(term(one.field("terminal")?)?))
+        "remove" => out.push(.Gone { session: t3.read.text(one, "threadId")?, id: t3.read.text(one, "terminalId")? })
+        _ => {}
+    } } }
+    out
+}
+
+priv fn shot(c: std.json.Cursor) -> Shot fails { std.json.Bad } {
+    Shot { term: term(c)?, history: t3.read.text(c, "history")?, more: t3.read.yes(c, "incremental")?, at: place(c)?, round: t3.read.text(c, "sessionGeneration")?, grid: grid(c)?, why: t3.read.text(c, "error")? }
+}
+
+pub fn said(items: str) -> Vec<Said> {
+    let out: Vec<Said> = []
+    let each = std.json.Cursor.new(items)
+    let _: Option<()> = try { while each.next_elem()? is .Some(one) { match t3.read.text(one, "type")? {
+        "snapshot" | "started" | "restarted" => out.push(.Shot(shot(one.field("snapshot")?)?))
+        "output" => out.push(.Out { text: t3.read.text(one, "data")?, at: place(one)? })
+        "exited" => out.push(.Ended(whole(one, "exitCode")?))
+        "closed" => out.push(.Closed)
+        "error" => out.push(.Trouble(t3.read.text(one, "message")?))
+        "cleared" => out.push(.Cleared(t3.read.text(one, "pendingControlSequence")?))
+        "activity" => out.push(.Grid { grid: grid(one)?, busy: t3.read.yes(one, "hasRunningSubprocess")?, label: t3.read.text(one, "label")? })
+        _ => {}
+    } } }
+    out
+}
+
+priv fn named(session: str, id: str, rest: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut w =>
+        w.field_str("threadId", session)
+        w.field_str("terminalId", id)
+        rest(mut w)
+    }
+    w.finish()
+}
+
+priv fn sized(mut w: std.json.Writer, g: Grid) {
+    w.field_u64("cols", std.num.clamp(g.cols, 1, 1000))
+    w.field_u64("rows", std.num.clamp(g.rows, 1, 500))
+}
+
+pub fn open(session: str, id: str, at: Place, g: Grid, stops: bool = false) -> str {
+    named(session, id) { mut w =>
+        w.field_str("cwd", if at.apart.is_empty() { at.folder } else { at.apart })
+        if !at.apart.is_empty() { w.field_str("worktreePath", at.apart) }
+        w.field_object("env") { mut w =>
+            w.field_str("T3CODE_PROJECT_ROOT", at.root)
+            if !at.apart.is_empty() { w.field_str("T3CODE_WORKTREE_PATH", at.apart) }
+        }
+        sized(mut w, g)
+        if stops { w.field_bool("stopOnSettle", true) }
+    }
+}
+
+pub fn attach(session: str, id: str, g: Grid, after: Option<u64> = .None, round: str = "", most: u64 = KEEPS) -> str {
+    named(session, id) { mut w =>
+        sized(mut w, g)
+        w.field_u64("maxHistoryBytes", most)
+        if after is .Some(at) && !round.is_empty() {
+            w.field_u64("afterSequence", at)
+            w.field_str("sessionGeneration", round)
+        }
+    }
+}
+
+pub fn changes(tag: str) -> bool { tag == OPEN || tag == WRITE || tag == RESIZE || tag == CLEAR || tag == CLOSE }
+
+pub fn watch(attach: str) -> str {
+    let c = std.json.Cursor.new(attach)
+    let (session, id) = try { (t3.read.text(c, "threadId")?, t3.read.text(c, "terminalId")?) } catch { std.json.Bad { .. } => ("", "") }
+    named(session, id) { mut w => w.field_u64("maxHistoryBytes", KEEPS) }
+}
+
+pub fn resize(session: str, id: str, g: Grid) -> str { named(session, id) { mut w => sized(mut w, g) } }
+
+pub fn clear(session: str, id: str) -> str { named(session, id) { mut _ => {} } }
+
+pub fn close(session: str, id: str) -> str { named(session, id) { mut w => w.field_bool("deleteHistory", true) } }
+
+pub fn write(session: str, id: str, data: str, way: Way = .Typed) -> Vec<str> {
+    let out: Vec<str> = []
+    if data.is_empty() { return out }
+    let from: u64 = 0
+    while from < data.len() {
+        let end = if data.len() - from <= PIECE { data.len() } else { data.floor_char_boundary(from + PIECE) }
+        let piece: view str = data[from..end]
+        out.push(named(session, id) { mut w =>
+            w.field_str("data", piece.to_owned())
+            if way is .Answer { w.field_bool("reply", true) }
+            if data.len() > PIECE { w.field_str(if way is .Pasted { "bracketedPaste" } else { "plainWrite" }, if from == 0 { "start" } else if end == data.len() { "end" } else { "continue" }) }
+        })
+        from = end
+    }
+    out
+}
+
+pub fn runs(command: str) -> str { " ${command.replace("\r\n", "\r").replace("\n", "\r")}\r" }
+
+pub fn number(id: str) -> Option<u64> {
+    let from: u64 = if id.starts_with("terminal-") { 9 } else if id.starts_with("term-") { 5 } else { return .None }
+    let end = from
+    while end < id.len() && id.byte(end) >= '0' && id.byte(end) <= '9' { end += 1 }
+    if end == from || end < id.len() && (id.byte(end) != '-' || id.len() - end != 37) { return .None }
+    (try std.num.parse_u64(id[from..end])).ok()
+}
+
+pub fn fresh(taken: [str], a: u64, b: u64) -> str {
+    let n: u64 = 1
+    while taken.any({ id => number(id) == .Some(n) }) { n += 1 }
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(a)
+    bytes.push_u64_le(b)
+    let x = std.enc.hex_str(bytes)
+    "term-$n-${x[..8]}-${x[8..12]}-${x[12..16]}-${x[16..20]}-${x[20..]}"
+}
+
+pub fn script(id: str) -> Option<(bool, str)> {
+    if id.starts_with("setup-") && id.len() > 6 { return .Some((false, id[6..].clone())) }
+    if id.starts_with("settle-") && id.len() > 16 { return .Some((true, id[7..id.len() - 9].clone())) }
+    .None
+}

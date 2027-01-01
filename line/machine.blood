@@ -97,6 +97,7 @@ pub struct Line {
     priv holds: Vec<Hold> = []
     priv questions: Vec<Question> = []
     priv errands: Vec<Chore> = []
+    priv looks: Vec<Looking> = []
     priv link: Link = Link {}
     priv saving: Vec<Saving> = []
     priv leaving: Vec<Leaving> = []
@@ -292,7 +293,7 @@ priv fn obey(mut l: Line, move order: Order, mut out: Vec<Out>) {
         .Watch { session, cursor, stamp, late } => watch(mut l, session, if stamp == l.stamp { cursor } else { 0 }, late)
         .Leave(session) => l.watched.retain { w => w.id != session }
         .Glimpse(session) => { if index_of(l, l.main) is .Some(i) { l.pipes[i].talk.ask(.Glimpse(session.clone()), GLIMPSE, glimpse_of(session)) } }
-        .Ask { ticket, tag, payload, repeat } => ask(mut l, Question { ticket, tag, payload, repeat, until: l.now.mono + QUESTION_WAITS }, mut out)
+        .Ask { ticket, tag, payload, repeat, sealed } => ask(mut l, Question { ticket, tag, payload, repeat, until: l.now.mono + QUESTION_WAITS }, sealed, mut out)
         .Hold { id, tag, payload, once } => {
             l.holds.retain { h => h.id != id }
             for p in mut l.pipes { p.talk.stop(.Hold(id)) }
@@ -302,6 +303,10 @@ priv fn obey(mut l: Line, move order: Order, mut out: Vec<Out>) {
         .Release(id) => l.holds.retain { h => h.id != id }
         .Tell { ticket, session, item, values } => tell(mut l, ticket, session, item, move values, mut out)
         .Fetch(errand) => fetch(mut l, move errand, mut out)
+        .Look { id, path } => begin_look(mut l, id, path, mut out)
+        .Speak { id, text, sealed } => if sealed && !(index_of(l, l.main) is .Some(i) && l.pipes[i].address.is_private()) { out.push(.Note(.Unsafe(id))) } else { speak(mut l, id, text) }
+        .Pour { id, bytes } => pour(mut l, id, move bytes)
+        .Unlook(id) => unlook(mut l, id, mut out)
         .Pair(invite) => pair(mut l, invite, mut out)
         .Renew(c) => renew(mut l, move c, mut out)
         .Learn(addresses) => learn(mut l, addresses)
@@ -339,6 +344,25 @@ priv fn learn(mut l: Line, addresses: Vec<line.route.Address>) {
     }
 }
 
+priv fn thumb(key: line.proof.Key) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.object { mut w =>
+        w.field_str("crv", "P-256")
+        w.field_str("kty", "EC")
+        w.field_str("x", std.enc.base64_str(key.x, .UrlNoPad))
+        w.field_str("y", std.enc.base64_str(key.y, .UrlNoPad))
+    }
+    std.enc.base64_str(std.crypto.sha256(w.finish()), .UrlNoPad)
+}
+
+pub fn revoke(key: line.proof.Key, ticket: u64) -> Errand {
+    Errand { ticket, method: "POST", path: "/api/auth/connect-devices/revoke", kind: "application/json", body: std.bytes.of_str("{\"proofKeyThumbprint\":\"${thumb(key)}\"}") }
+}
+
+pub fn Line.revoke(l: Line, ticket: u64) -> Errand { revoke(l.key, ticket) }
+
+pub fn Line.pending(l: Line) -> Vec<line.fleet.Waits> { line.fleet.commands(l.box.items) }
+
 pub fn Line.recap(l: Line, mut out: Vec<Note>) {
     if !l.list.is_empty() { out.push(.Rows { reset: true, rows: l.list.rows() }) }
     if !l.config.is_empty() { out.push(.Config(l.config.clone())) }
@@ -346,8 +370,8 @@ pub fn Line.recap(l: Line, mut out: Vec<Note>) {
     out.push(.Status(l.status()))
 }
 
-priv fn ask(mut l: Line, move q: Question, mut out: Vec<Out>) {
-    if q.tag == "scheduledTasks.upsert" && q.payload.contains("\"secret\":") && !(index_of(l, l.main) is .Some(i) && l.pipes[i].address.is_private()) { q.payload.zeroize(); return out.push(.Note(.Unsafe(q.ticket))) }
+priv fn ask(mut l: Line, move q: Question, sealed: bool, mut out: Vec<Out>) {
+    if (sealed || q.tag == "scheduledTasks.upsert" && q.payload.contains("\"secret\":")) && !(index_of(l, l.main) is .Some(i) && l.pipes[i].address.is_private()) { q.payload.zeroize(); return out.push(.Note(.Unsafe(q.ticket))) }
     let heard = if q.repeat { !(l.presence is .Away) } else { live(l) }
     if !heard { return out.push(.Note(.Unanswered(q.ticket))) }
     l.questions.push(move q)
@@ -621,6 +645,7 @@ priv fn settle(mut l: Line, mut out: Vec<Out>) {
     rest_on_mobile(mut l, mut out)
     reach(mut l, mut out)
     run_errands(mut l, mut out)
+    run_looks(mut l, mut out)
     for n in [p.n for p in l.pipes] { advance(mut l, n, mut out) }
     keep_order(mut l, mut out)
     deliver(mut l, mut out)
@@ -665,7 +690,10 @@ pub fn Line.step_with(mut l: Line, now: Now, move e: In, mut out: Vec<Out>, read
         .Presence(p) => show_up(mut l, p, mut out)
         .Opened(n) => opened(mut l, n)
         .Closed(n) => lose(mut l, n, false, true, mut out)
-        .Sent(n) => if index_of(l, n) is .Some(i) { l.pipes[i].sent = l.now.mono }
+        .Sent(n) => {
+            if index_of(l, n) is .Some(i) { l.pipes[i].sent = l.now.mono }
+            drained(mut l, n, mut out)
+        }
         .Heard { pipe, bytes } => hear(mut l, pipe, bytes, mut out, read)
         .Kept(ticket) => kept(mut l, ticket, mut out)
         .Unkept(ticket) => unkept(mut l, ticket, mut out)

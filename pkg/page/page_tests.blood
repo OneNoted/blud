@@ -1,0 +1,189 @@
+namespace page
+
+priv fn said(mut m: Machine) -> str {
+    let all: Vec<str> = []
+    for b in std.mem.take(mut m.out) { all.push(std.text.from_utf8_lossy(b.view_of()[..b.len() - 1])) }
+    std.text.join(all, "\n")
+}
+
+priv fn hears(mut m: Machine, text: str, now: u64) -> str {
+    m.hear(std.bytes.of_str(text), now)
+    said(mut m)
+}
+
+priv fn opened(live: bool) -> Machine {
+    let m = Machine.new()
+    let paper = Paper { body: b"<p>a", w: 300, h: 200 }
+    m.order(if live { .Open { id: 9, paper } } else { .Draw { id: 9, paper, cut: 100 } }, 1)
+    let _ = said(mut m)
+    let _ = hears(mut m, "{\"id\":1,\"result\":{\"browserContextId\":\"C\"}}", 1)
+    let _ = hears(mut m, "{\"id\":2,\"result\":{\"targetId\":\"T\"}}", 1)
+    m
+}
+
+test "the page is loaded only after every setting has been taken, so none of them can come too late" {
+    for live in [true, false] {
+        let m = opened(live)
+        let set = hears(mut m, "{\"id\":3,\"result\":{\"sessionId\":\"S\"}}", 1)
+        assert set.contains("Fetch.enable") && set.contains("RTCPeerConnection") && !set.contains("Page.navigate")
+        let last = "\"id\":"
+        let at = set.rfind(last) ?? 0
+        let end = set.find_from(",", at) ?? 0
+        assert hears(mut m, "{\"id\":${set[at + 5..end]},\"result\":{}}", 1).contains("Page.navigate")
+    }
+}
+
+priv fn asks(url: str, frame: str, kind: str) -> str { "{\"sessionId\":\"S\",\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"R\",\"frameId\":\"$frame\",\"resourceType\":\"$kind\",\"request\":{\"url\":\"$url\"}}}" }
+
+test "only the page itself is handed over, everything else is refused, and that is remembered" {
+    let m = opened(false)
+    let _ = hears(mut m, "{\"id\":3,\"result\":{\"sessionId\":\"S\"}}", 1)
+    let own = hears(mut m, asks("$ADDRESS#x", "T", "Document"), 1)
+    assert own.contains("Fetch.fulfillRequest") && own.contains("sandbox allow-scripts") && !m.views[0].reached
+    for (url, frame, kind) in [(ADDRESS, "F", "Document"), ("https://example.com/a.js", "T", "Script"), ("http://127.0.0.1:3773/", "T", "XHR"), ("$ADDRESS/other", "T", "Fetch")] {
+        let answer = hears(mut m, asks(url, frame, kind), 1)
+        assert answer.contains("Fetch.failRequest") && !answer.contains("fulfill")
+    }
+    assert m.views[0].reached
+}
+
+test "a page cannot send people to a site by itself, only a press on a link does" {
+    let m = opened(true)
+    let _ = hears(mut m, "{\"id\":3,\"result\":{\"sessionId\":\"S\"}}", 1)
+    let _ = hears(mut m, asks("https://example.com/a", "T", "Document"), 5_000_000_000)
+    assert m.news.is_empty()
+    m.order(.Touch { id: 9, touch: .Down { x: 5.0, y: 5.0, clicks: 1 } }, 6_000_000_000)
+    for url in ["file:///etc/passwd", "javascript:alert(1)", ADDRESS] { let _ = hears(mut m, asks(url, "T", "Document"), 6_100_000_000) }
+    assert m.news.is_empty()
+    let _ = hears(mut m, asks("https://example.com/a", "T", "Document"), 6_200_000_000)
+    let _ = hears(mut m, asks("https://example.com/b", "T", "Document"), 6_300_000_000)
+    assert m.news.len() == 1 && m.news[0] is .Link { url: "https://example.com/a", .. }
+}
+
+test "a page that hangs does not take the others with it" {
+    let m = opened(false)
+    m.order(.Draw { id: 10, paper: Paper { body: b"<p>b", w: 10, h: 10 }, cut: 10 }, PATIENCE / 2)
+    assert m.stuck(PATIENCE / 2) is .None && m.stuck(PATIENCE + 2) == .Some(9)
+    let next = Machine.leave(move m, .Some(9), PATIENCE + 2)
+    assert next.news.len() == 1 && next.news[0] is .Lost { id: 9, why: .Slow }
+    assert next.views.len() == 1 && next.views[0].id == 10 && !next.out.is_empty()
+}
+
+test "nonsense from the browser stops nothing" {
+    let m = opened(true)
+    for text in ["", "{", "[]", "{\"id\":77}", "{\"method\":\"Page.screencastFrame\",\"sessionId\":\"S\"}", "{\"id\":3}"] { let _ = hears(mut m, text, 1) }
+    assert m.news.len() <= 1
+}
+
+priv fn frame(data: str) -> str { "{\"sessionId\":\"S\",\"method\":\"Page.screencastFrame\",\"params\":{\"sessionId\":1,\"data\":\"$data\"}}" }
+
+test "a page at rest is asked for its sharp picture once, although every such picture makes the browser send the old one again" {
+    let m = opened(true)
+    let _ = hears(mut m, "{\"id\":3,\"result\":{\"sessionId\":\"S\"}}", 1)
+    let stills: u64 = 0
+    let now: u64 = 1_000_000_000
+    let _ = hears(mut m, frame("QUJD"), now)
+    for _ in 0..20u64 {
+        now += 200_000_000
+        m.rests(now)
+        if said(mut m).contains("captureScreenshot") {
+            stills += 1
+            let _ = hears(mut m, frame("QUJD"), now + 1)
+        }
+    }
+    assert stills == 1 && m.news.len() == 1
+    let _ = hears(mut m, frame("QUJE"), now)
+    m.rests(now + 200_000_000)
+    assert m.news.len() == 2 && said(mut m).contains("captureScreenshot")
+}
+
+test "a still of a live page is its own answer, so it never replaces what the page shows" {
+    let m = opened(true)
+    let _ = hears(mut m, "{\"id\":3,\"result\":{\"sessionId\":\"S\"}}", 1)
+    m.order(.Take(9), 1)
+    let asks = said(mut m)
+    assert asks.contains("Page.captureScreenshot")
+    let at = asks.rfind("\"id\":") ?? 0
+    let _ = hears(mut m, "{\"id\":${asks[at + 5..asks.find_from(",", at) ?? 0]},\"result\":{\"data\":\"AQID\"}}", 1)
+    assert m.news.len() == 1 && m.news[0] is .Taken { id: 9, frame } && frame == [1, 2, 3]
+}
+
+priv fn with_app() -> Machine {
+    let m = Machine.new()
+    m.order(.Open { id: 9, paper: Paper { body: [], w: 300, h: 200, inner: .Some(Inner { body: b"<p>app", proof: "P", reach: ["https://cdn.example.com", "https://*.tiles.example.com"], frames: ["https://maps.example.com"] }) } }, 1)
+    let _ = said(mut m)
+    let _ = hears(mut m, "{\"id\":1,\"result\":{\"browserContextId\":\"C\"}}", 1)
+    let _ = hears(mut m, "{\"id\":2,\"result\":{\"targetId\":\"T\"}}", 1)
+    let _ = hears(mut m, "{\"id\":3,\"result\":{\"sessionId\":\"S\"}}", 1)
+    let _ = hears(mut m, asks(ADDRESS, "T", "Document"), 1)
+    m
+}
+
+test "an app is handed over once, in its own frame, and can neither leave it nor load it again" {
+    let m = with_app()
+    let first = hears(mut m, asks("$APP?t3-color-scheme=dark", "F", "Document"), 1)
+    assert first.contains("fulfillRequest") && first.contains(std.enc.base64_str(b"<p>app", .Standard)) && first.contains("sandbox allow-scripts allow-forms\"")
+    for url in ["$APP?t3-color-scheme=dark", "https://cdn.example.com/a.html", "https://maps.example.com/x"] { assert hears(mut m, asks(url, "F", "Document"), 1).contains("failRequest") }
+    assert m.news.is_empty()
+}
+
+test "an app reaches only what it named, a site it frames loads its parts from anywhere, and only what the app named itself may be near" {
+    let m = with_app()
+    let _ = hears(mut m, asks(APP, "F", "Document"), 1)
+    for url in ["https://cdn.example.com/a.js", "https://a.tiles.example.com/1.png"] { assert hears(mut m, asks(url, "F", "Script"), 1).is_empty() }
+    assert m.news.len() == 2 && m.news[0] is .Wants { wanted, .. } && wanted.url == "https://cdn.example.com/a.js"
+    for (url, frame, kind) in [("https://example.com/a.js", "F", "Script"), ("http://127.0.0.1:3773/", "F", "XHR"), ("https://cdn.example.com/a.js", "T", "Script"), ("https://other.example.com/", "G", "Document"), ("https://any.example.net/b.js", "G", "Script")] { assert hears(mut m, asks(url, frame, kind), 1).contains("failRequest") }
+    assert m.news.len() == 2
+    let _ = hears(mut m, asks("https://maps.example.com/embed", "G", "Document"), 1)
+    let named = ["https://maps.example.com/b.js", "https://cdn.example.com/c.js"]
+    let parts = ["https://a.tiles.example.com/2.png", "https://any.example.net/b.js", "http://127.0.0.1:3773/api", "https://maps.example.com:8443/x"]
+    for url in named { assert hears(mut m, asks(url, "G", "Script"), 1).is_empty() && m.news[m.news.len() - 1] is .Wants { wanted, .. } && wanted.url == url && wanted.named }
+    for url in parts { assert hears(mut m, asks(url, "G", "Script"), 1).is_empty() && m.news[m.news.len() - 1] is .Wants { wanted, .. } && wanted.url == url && !wanted.named }
+    assert m.news.len() == 9
+    for (url, kind) in [("https://any.example.net/", "Document"), ("http://localhost/", "Document"), ("file:///etc/hosts", "Image")] { assert hears(mut m, asks(url, "G", kind), 1).contains("failRequest") }
+    assert m.news.len() == 9
+    m.order(.Give { id: 9, given: Given { request: "R", status: 200, headers: [("Content-Type", "text/plain")], body: b"ok" } }, 2)
+    assert said(mut m).contains("fulfillRequest")
+    m.order(.Give { id: 9, given: Given { request: "R" } }, 2)
+    assert said(mut m).contains("failRequest")
+}
+
+test "a name covers its own scheme, port and parts, never a site that only ends like it" {
+    assert within("https://a.example.com/x?y", "https://a.example.com") && within("https://a.example.com:443/", "http://a.example.com") && within("https://x.y.example.com/", "https://*.example.com")
+    assert within("http://localhost:3000/a", "http://localhost:3000") && within("HTTPS://A.example.com/", "https://a.EXAMPLE.com")
+    for (url, domain) in [("https://badexample.com/", "https://*.example.com"), ("https://example.com/", "https://*.example.com"), ("http://a.example.com/", "https://a.example.com"), ("https://a.example.com:8443/", "https://a.example.com"), ("https://a.example.com@evil.test/", "https://a.example.com"), ("https://evil.test/#https://a.example.com", "https://a.example.com"), ("data:text/html,x", "https://a.example.com")] { assert !within(url, domain) }
+}
+
+priv fn world(frame: str, n: u64) -> str { "{\"sessionId\":\"S\",\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":$n,\"name\":\"blud\",\"auxData\":{\"frameId\":\"$frame\"}}}}" }
+
+priv fn call(n: u64) -> str { "{\"sessionId\":\"S\",\"method\":\"Runtime.bindingCalled\",\"params\":{\"executionContextId\":$n,\"name\":\"blud\",\"payload\":\"{\\\"says\\\":{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1}}\"}}" }
+
+test "only the bridge above the app is listened to, never a page that calls it itself" {
+    let m = with_app()
+    let _ = hears(mut m, asks(APP, "F", "Document"), 1)
+    let _ = hears(mut m, world("T", 3), 1)
+    let _ = hears(mut m, world("F", 5), 1)
+    let _ = hears(mut m, call(5), 1)
+    assert m.news.is_empty()
+    let _ = hears(mut m, call(3), 1)
+    assert m.news.len() == 1 && m.news[0] is .Says { text: "{\"jsonrpc\":\"2.0\",\"id\":1}", .. }
+}
+
+test "a page that keeps ticking is not photographed after every tick, one that comes to rest is" {
+    let m = opened(true)
+    let _ = hears(mut m, "{\"id\":3,\"result\":{\"sessionId\":\"S\"}}", 1)
+    let asked: u64 = 0
+    let now: u64 = 10_000_000_000
+    for k in 0..20u64 {
+        let _ = hears(mut m, "{\"sessionId\":\"S\",\"method\":\"Page.screencastFrame\",\"params\":{\"sessionId\":1,\"data\":\"AA$k\"}}", now)
+        for _ in 0..5u64 {
+            now += 50_000_000
+            m.rests(now)
+            if said(mut m).contains("captureScreenshot") { asked += 1 }
+        }
+    }
+    assert asked >= 1 && asked <= 3
+    now += 1_100_000_000
+    m.rests(now)
+    assert said(mut m).contains("captureScreenshot")
+}

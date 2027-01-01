@@ -1,0 +1,114 @@
+namespace front
+
+priv enum Near { Card { chat: u64, at: u64 }, Row { chat: u64, at: u64 }, Far(str), Nobody }
+
+fn State.choices_of(s: State, id: str) -> Vec<front.card.Choice> {
+    let out: Vec<front.card.Choice> = []
+    let .Some(i) = s.chat(id) else { return out }
+    let .Some(k) = s.row_ask(i) else { return out }
+    let h = s.chats[i].asks[k]
+    if h.item.kind is .Needs(a) && a.what is .Allow(g) {
+        if g.offers.any({ o => o.to is .Accept }) { out.push(front.card.Choice { words: "Yes", key: s.key_for(.Nod(true)), press: .Nod(true) }) }
+        if g.offers.any({ o => o.to is .Decline }) { out.push(front.card.Choice { words: "No", key: s.key_for(.Nod(false)), press: .Nod(false) }) }
+        return out
+    }
+    let all = h.questions()
+    if all.len() != 1 || all[0].many { return out }
+    for n in 0..std.num.min(all[0].choices.len(), MANY) { out.push(front.card.Choice { words: all[0].choices[n].label.clone(), key: "Alt+${n + 1}", press: .Pick(n + 1) }) }
+    out
+}
+
+priv fn State.row_ask(s: State, i: u64) -> Option<u64> { s.chats[i].asks.find_index({ h => h.phase is .Open && h.draft.sent is .No | .Failed(_) | .Unsure && h.item.kind is .Needs(_) }) }
+
+fn State.reads_ask(mut s: State, id: str) {
+    let .Some(one) = s.sessions.get_view(id) else { return }
+    if !(one.state is .Waiting) { return }
+    s.wake(id)
+    let .Some(i) = s.chat(id) else { return }
+    if !s.chats[i].talk.loaded || s.row_ask(i) is .Some(_) { return }
+    let all = s.find_asks(i)
+    if all.is_empty() { return }
+    s.chats[i].asks = move all
+    s.peek_due = true
+}
+
+priv fn State.near_ask(mut s: State) -> Near {
+    if s.peek is .Some(p) && (p.gone == 0 || p.gone == s.time.ns) && s.time.ns >= p.born + front.ask.CALM {
+        let id = p.card.id.clone()
+        if s.chat(id) is .Some(i) && s.row_ask(i) is .Some(k) { return .Row { chat: i, at: k } }
+    }
+    let here = s.here()
+    if here.is_empty() { return .Nobody }
+    let .Some(i) = s.chat(here) else { return .Nobody }
+    let .Some(k) = s.chats[i].asks.find_index({ h => h.active }) else { return .Nobody }
+    if s.ask_card(i, s.chats[i].asks[k].clone()) is .Some(_) { .Card { chat: i, at: k } } else { .Far(here) }
+}
+
+priv fn State.shows_ask(mut s: State, chat: str) { if s.chat(chat) is .Some(i) {
+    s.chats[i].follow = true
+    s.chats[i].pinned = ""
+} }
+
+fn State.nods(mut s: State, yes: bool) needs { front.ink.Letters, front.look.Skin } {
+    match s.near_ask() {
+        .Card { chat, at } | .Row { chat, at } => s.says(chat, at, yes)
+        .Far(id) => s.shows_ask(id)
+        .Nobody => s.do_key(.Waiting(1))
+    }
+}
+
+priv fn State.says(mut s: State, i: u64, k: u64, yes: bool) {
+    let h = s.chats[i].asks[k].clone()
+    let chat = s.chats[i].id.clone()
+    let item = h.item.id.clone()
+    if s.time.ns < h.draft.born + front.ask.CALM { return }
+    if h.item.kind is .Needs(a) && a.what is .Allow(g) {
+        let to: t3.ask.Decision = if yes { .Accept } else { .Decline }
+        let .Some(o) = g.offers.find({ o => o.to == to }) else { return s.vim_says(if yes { "This cannot be allowed here" } else { "This cannot be refused here" }) }
+        if !yes && s.chats[i].answers == item && s.ask_send(chat) { return }
+        if !o.warning.is_empty() && h.draft.lit != .Some(.Grant(to)) {
+            s.edit_ask(item) { mut d => d.lit = .Some(.Grant(to)) }
+            return s.vim_says("${o.warning}. Once more to do it")
+        }
+        s.on_ask(chat, item, .Grant(to), false)
+        return
+    }
+    let card = s.ask_card(i, h)
+    if !h.questions().is_empty() { return s.vim_says("Choose one with Alt+1 to Alt+9") }
+    let .Some(c) = card else { return s.enter(chat) }
+    if !yes {
+        if c.zones.any({ z => z.press is .Refuse && !z.off }) { s.on_ask(chat, item, .Refuse, false) }
+        return
+    }
+    if c.enters() is .Some(p) { s.on_ask(chat, item, p, false) }
+}
+
+fn State.picks_choice(mut s: State, n: u64) -> bool {
+    let near = s.near_ask()
+    let (i, k, row) = match near {
+        .Card { chat, at } => (chat, at, false)
+        .Row { chat, at } => (chat, at, true)
+        _ => return false
+    }
+    let h = s.chats[i].asks[k].clone()
+    let chat = s.chats[i].id.clone()
+    let item = h.item.id.clone()
+    let press: Option<front.ask.Press> = if row {
+        let all = h.questions()
+        if all.len() == 1 && !all[0].many && n <= all[0].choices.len() { .Some(.Choose(n - 1)) } else { .None }
+    } else if s.ask_card(i, h) is .Some(c) { c.counted(n) } else { .None }
+    let .Some(p) = press else { return false }
+    if s.time.ns < h.draft.born + front.ask.CALM { return true }
+    if p is .Grant(_) && h.draft.lit != .Some(p.clone()) { s.edit_ask(item) { mut d => d.lit = .Some(p.clone()) } } else { s.on_ask(chat, item, p, false) }
+    true
+}
+
+fn State.on_nod(mut s: State, id: str, n: Option<u64>) {
+    let .Some(i) = s.chat(id) else { return }
+    let .Some(k) = s.row_ask(i) else { return }
+    let h = s.chats[i].asks[k].clone()
+    if s.time.ns < h.draft.born + front.ask.CALM { return }
+    if n is .Some(c) && c > 0 { s.on_ask(id, h.item.id, .Choose(c - 1), false) } else { s.says(i, k, n is .None) }
+    s.shut_peek()
+    s.list_due = true
+}

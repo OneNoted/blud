@@ -1,0 +1,95 @@
+namespace bus.line
+
+const CHUNK: u64 = 65_536
+const PATIENCE: u64 = 2_000_000_000
+const SELF: str = "org.freedesktop.DBus"
+const ROOT: str = "/org/freedesktop/DBus"
+
+pub linear struct Line {
+    fd: std.os.Fd
+    held: std.bytes.Bytes
+    waits: Vec<bus.Mail>
+    serial: u32
+}
+
+pub fn address(said: str, runtime: str) -> Option<str> {
+    for one in said.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let parts = one[5..].clone().split(",")
+        for part in parts { if part.starts_with("path=/") {
+            let path = part[5..].clone()
+            return .Some(path)
+        } }
+    }
+    if runtime.starts_with("/") { .Some("$runtime/bus") } else { .None }
+}
+
+priv fn hush(mut l: Line, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bus.Odd } {
+    let away = bus.Odd { why: "The desktop does not answer" }
+    let poller = std.sys.Poll.open() ?? fail away.clone()
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, l.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail away.clone()
+    let events: Vec<std.sys.PollEvent> = []
+    let now = std.sys.Clock.now()
+    if now >= until || (std.sys.Poll.wait(mut poller, mut events, .Some(until - now)) ?? 0) == 0 { fail away }
+    l.fill()?
+}
+
+pub fn Line.fill(mut l: Line) needs { std.sys.Net } fails { bus.Odd } {
+    let n = std.sys.Net.recv_upto(l.fd, mut l.held, CHUNK) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        _ => fail bus.Odd { why: "The desktop went away" }
+    }
+    if n == 0 { fail bus.Odd { why: "The desktop went away" } }
+}
+
+pub fn Line.raw(l: Line) -> std.os.BorrowedFd from { l } { l.fd.borrow() }
+
+pub fn Line.next(mut l: Line) -> Option<bus.Mail> fails { bus.Odd } {
+    if !l.waits.is_empty() { return .Some(l.waits.remove(0) ?? return .None) }
+    bus.read(mut l.held)?
+}
+
+pub fn Line.send(mut l: Line, move m: bus.Mail) -> u32 needs { std.sys.Net } fails { bus.Odd } {
+    l.serial += 1
+    m.serial = l.serial
+    std.sys.Net.send(l.fd, m.bytes()) ?? fail bus.Odd { why: "The desktop went away" }
+    l.serial
+}
+
+pub fn Line.ask(mut l: Line, move m: bus.Mail) -> bus.Mail needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bus.Odd } {
+    let serial = l.send(move m)?
+    let until = std.sys.Clock.now() + PATIENCE
+    loop {
+        while bus.read(mut l.held)? is .Some(got) {
+            if got.reply != serial { l.waits.push(got) } else if got.kind is .Error { fail bus.Odd { why: got.error } } else { return got }
+        }
+        hush(mut l, until)?
+    }
+}
+
+pub fn Line.close(move l: Line) needs { std.sys.Net } {
+    let Line { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn open(path: str) -> Line needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bus.Odd } {
+    let away = bus.Odd { why: "There is no desktop to ring" }
+    let l = Line { fd: std.sys.Unix.connect(path) ?? fail away.clone(), held: std.bytes.Bytes.new(), waits: [], serial: 0 }
+    errdefer l.close()
+    std.sys.Net.send(l.fd, "\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n") ?? fail away
+    let until = std.sys.Clock.now() + PATIENCE
+    loop {
+        let all = std.text.from_utf8_lossy(l.held.view_of())
+        if all.contains("REJECTED") || all.contains("ERROR") { fail bus.Odd { why: "The desktop does not let blud in" } }
+        if (try all.find("OK ")) is .Ok(at) && (try all.find_from("\r\n", at)) is .Ok(end) {
+            l.held.consume(end + 2)
+            break
+        }
+        hush(mut l, until)?
+    }
+    let _ = l.ask(bus.call(SELF, ROOT, SELF, "Hello", []))?
+    move l
+}
+
+pub fn Line.listen(mut l: Line, interface: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bus.Odd } { let _ = l.ask(bus.call(SELF, ROOT, SELF, "AddMatch", [.Text("type='signal',sender='$interface',interface='$interface'")]))? }

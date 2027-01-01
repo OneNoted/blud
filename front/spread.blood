@@ -1,0 +1,373 @@
+namespace front.spread
+
+const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const ODD: u32 = 0x8000_0000
+const TRIED: u64 = 65_536
+const SAMPLES: u64 = 2_000
+const LONGEST: u64 = 4
+pub const ROW: f32 = 28.0
+pub const HEAD: f32 = 32.0
+pub const FOOT: f32 = 30.0
+pub const A_TIME: u64 = 1_000_000
+pub const MOST_HITS: u64 = 100_000
+
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub at: u32
+    pub end: u32
+}
+
+@derive(Eq, Show)
+pub struct Book {
+    pub between: u8 = ','
+    pub starts: Vec<u32> = []
+    pub cells: Vec<Cell> = []
+    pub cols: u64 = 0
+    pub head: bool = false
+    pub sides: Vec<front.grid.Side> = []
+    pub long: Vec<Vec<str>> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sort {
+    pub col: u64
+    pub down: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    pub row: u32
+    pub col: u32
+}
+
+priv struct Reading {
+    cells: Vec<Cell> = []
+    starts: Vec<u32> = [0]
+    most: u64 = 0
+    base: u64 = 0
+}
+
+impl csv.FieldSink for Reading {
+    fn unescape(s: Self) -> bool { false }
+    fn on_field(mut s: Self, field: [u8], opts: csv.Options, span: csv.FieldSpan) {
+        let end = (s.base + span.end).to_u32()
+        s.cells.push(Cell { at: (s.base + span.start).to_u32(), end: if span.quoting is .Escaped { end | ODD } else { end } })
+    }
+    fn on_row(mut s: Self, row: csv.Row) {
+        s.most = std.num.max(s.most, row.fields)
+        s.starts.push(s.cells.len().to_u32())
+    }
+}
+
+priv fn Reading.drops(mut r: Reading) { r.cells.truncate(r.starts[r.starts.len() - 1].to_u64()) }
+
+priv fn named(text: str) -> Option<(u8, u64)> {
+    if text.len() < 5 || !text.starts_with("sep=") { return .None }
+    let end = if text.len() > 5 && text.byte(5) == '\r' { 6 } else { 5 }
+    if end < text.len() && text.byte(end) == '\n' { .Some((text.byte(4), end + 1)) } else { .None }
+}
+
+pub fn between(text: str, ending: str) -> u8 {
+    if ending == "tsv" || ending == "tab" { return '\t' }
+    let part = std.num.min(text.len(), TRIED)
+    let best: (u64, u8) = (0, ',')
+    let marks: Vec<u8> = [',', ';', '\t', '|']
+    for mark in marks {
+        let counts: Map<u64, u64> = Map.new()
+        let quoted = false
+        let n: u64 = 1
+        let rows: u64 = 0
+        for i in 0..part {
+            let b = text.byte(i)
+            if b == '"' { quoted = !quoted } else if quoted { continue } else if b == mark { n += 1 } else if b == '\n' {
+                counts.insert(n, (counts.get_cloned(n) ?? 0) + 1)
+                rows += 1
+                n = 1
+                if rows >= 60 { break }
+            }
+        }
+        if rows == 0 { counts.insert(n, 1) }
+        let score: u64 = 0
+        for k in counts.keys_view() { if k > 1 { score = std.num.max(score, (counts.get_cloned(k) ?? 0) * 1000 + std.num.min(k, 900)) } }
+        if score > best.0 { best = (score, mark) }
+    }
+    best.1
+}
+
+pub fn read(text: str, ending: str) -> Option<Book> {
+    let from = csv.bom_len(text)
+    let mark = between(text, ending)
+    if named(text[from..]) is .Some((own, skip)) {
+        mark = own
+        from += skip
+    }
+    let r = Reading {}
+    let quote: u8 = '"'
+    while from < text.len() {
+        r.base = from
+        let o = csv.Options { delimiter: mark, quote, max_field_bytes: 1_073_741_824, track_lines: false }
+        if (try csv.scan_all(text[from..], o, mut r)) is .Ok(_) { break }
+        r.drops()
+        let last = r.starts.len() - 1
+        let on = if last == 0 { from } else { text.find_from("\n", (r.cells[r.cells.len() - 1].end & ~ODD).to_u64()) ?? text.len() }
+        if quote == 0 { break }
+        quote = 0
+        from = if last == 0 { on } else { on + 1 }
+    }
+    while r.starts.len() > 1 && blank(r, r.starts.len() - 2) {
+        r.starts.truncate(r.starts.len() - 1)
+        r.drops()
+    }
+    if r.starts.len() < 2 || r.most < 1 { return .None }
+    let Reading { cells, starts, most, .. } = move r
+    let b = Book { between: mark, starts: move starts, cells: move cells, cols: most }
+    b.head = b.names_itself(text)
+    b.look_over(text)
+    .Some(move b)
+}
+
+priv fn blank(r: Reading, i: u64) -> bool {
+    let (a, b) = (r.starts[i].to_u64(), r.starts[i + 1].to_u64())
+    b == a || b == a + 1 && r.cells[a].at == r.cells[a].end
+}
+
+pub fn Book.count(b: Book) -> u64 { b.starts.len() - 1 - (if b.head { 1 } else { 0 }) }
+
+priv fn Book.true_row(b: Book, row: u64) -> u64 { if b.head { row + 1 } else { row } }
+
+priv fn Book.cell_at(b: Book, line: u64, col: u64) -> Option<Cell> {
+    let i = b.starts[line].to_u64() + col
+    if i < b.starts[line + 1].to_u64() { .Some(b.cells[i]) } else { .None }
+}
+
+priv fn lifted(text: str, c: Cell) -> str {
+    let raw = text[c.at.to_u64()..(c.end & ~ODD).to_u64()].clone()
+    if c.end & ODD == 0 { raw } else { raw.replace("\"\"", "\"") }
+}
+
+pub fn Book.cell(b: Book, text: str, row: u64, col: u64) -> str { if b.cell_at(b.true_row(row), col) is .Some(c) { lifted(text, c) } else { "" } }
+
+pub fn Book.size(b: Book, row: u64, col: u64) -> u64 { if b.cell_at(b.true_row(row), col) is .Some(c) { ((c.end & ~ODD) - c.at).to_u64() } else { 0 } }
+
+pub fn Book.name(b: Book, text: str, col: u64) -> str {
+    let own = if b.head && b.cell_at(0, col) is .Some(c) { lifted(text, c).replace("\n", " ").trim() } else { "" }
+    if own.is_empty() { letters(col) } else { own }
+}
+
+pub fn letters(col: u64) -> str {
+    let out = ""
+    let n = col + 1
+    while n > 0 {
+        let d = (n - 1) % 26
+        out = "${LETTERS[d..d + 1]}$out"
+        n = (n - 1) / 26
+    }
+    out
+}
+
+pub fn number(text: str, comma: bool) -> Option<f64> {
+    let own: Vec<u8> = []
+    let digits: u64 = 0
+    let points: u64 = 0
+    let groups: u64 = 0
+    let after: u64 = 0
+    let (point, group): (u8, u8) = if comma { (',', '.') } else { ('.', ',') }
+    let t = text.trim()
+    let n = t.len()
+    if n == 0 || n > 32 { return .None }
+    let end = if t.byte(n - 1) == '%' { n - 1 } else { n }
+    let i: u64 = if t.byte(0) == '$' { 1 } else if t.starts_with("€") { 3 } else if t.starts_with("£") { 2 } else { 0 }
+    while i < end {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' {
+            digits += 1
+            after += 1
+            own.push(c)
+        } else if c == point && points == 0 && (groups == 0 || after == 3) {
+            points = 1
+            after = 0
+            own.push('.')
+        } else if (c == group || c == ' ' || c == '_') && points == 0 && digits > 0 && (groups == 0 && after <= 3 || after == 3) {
+            groups += 1
+            after = 0
+        } else if (c == '-' || c == '+') && (own.is_empty() || own[own.len() - 1] == 'e') { if c == '-' { own.push('-') } } else if (c == 'e' || c == 'E') && digits > 0 && i + 1 < end {
+            own.push('e')
+            points = 1
+        } else { return .None }
+        i += 1
+    }
+    if digits == 0 || groups > 0 && points == 0 && after != 3 { return .None }
+    if (try std.num.parse_f64_bytes(own)) is .Ok(out) { .Some(out) } else { .None }
+}
+
+pub fn Book.comma(b: Book) -> bool { b.between == ';' }
+
+priv fn Book.names_itself(b: Book, text: str) -> bool {
+    if b.starts.len() < 3 { return false }
+    let any = false
+    for c in 0..b.cols {
+        let .Some(one) = b.cell_at(0, c) else { continue }
+        let words = lifted(text, one)
+        if number(words, b.comma()) is .Some(_) { return false }
+        any = any || !words.trim().is_empty()
+    }
+    any
+}
+
+priv fn Book.look_over(mut b: Book, text: str) {
+    let n = b.count()
+    let step = std.num.max(n / SAMPLES, 1)
+    let full: Vec<u64> = Vec.filled(b.cols, 0)
+    let numbers: Vec<u64> = Vec.filled(b.cols, 0)
+    let sizes: Vec<Vec<(u64, u64)>> = [[] for _ in 0..b.cols]
+    for r in 0..n {
+        let line = b.true_row(r)
+        let (from, to) = (b.starts[line].to_u64(), b.starts[line + 1].to_u64())
+        let tries = r % step == 0
+        for i in from..to {
+            let c = i - from
+            let size = ((b.cells[i].end & ~ODD) - b.cells[i].at).to_u64()
+            if size == 0 { continue }
+            if tries {
+                full[c] += 1
+                if number(text[b.cells[i].at.to_u64()..(b.cells[i].end & ~ODD).to_u64()], b.comma()) is .Some(_) { numbers[c] += 1 }
+            }
+            sizes[c].insert_top_k((size, r), LONGEST, { x, y => x.0 > y.0 })
+        }
+    }
+    b.sides = [if full[c] > 0 && numbers[c] * 10 >= full[c] * 7 { front.grid.Side.Right } else { .Left } for c in 0..b.cols]
+    b.long = [[b.cell(text, one.1, c) for one in sizes[c]] for c in 0..b.cols]
+}
+
+priv fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn natural(a: str, b: str) -> std.Ordering {
+    let (i, k): (u64, u64) = (0, 0)
+    while i < a.len() && k < b.len() {
+        let (x, y) = (a.byte(i), b.byte(k))
+        if digit(x) && digit(y) {
+            while i < a.len() && a.byte(i) == '0' { i += 1 }
+            while k < b.len() && b.byte(k) == '0' { k += 1 }
+            let (from, at) = (i, k)
+            while i < a.len() && digit(a.byte(i)) { i += 1 }
+            while k < b.len() && digit(b.byte(k)) { k += 1 }
+            if i - from != k - at { return (i - from).cmp(k - at) }
+            for d in 0..i - from { if a.byte(from + d) != b.byte(at + d) { return a.byte(from + d).cmp(b.byte(at + d)) } }
+            continue
+        }
+        if low(x) != low(y) { return low(x).cmp(low(y)) }
+        i += 1
+        k += 1
+    }
+    (a.len() - i).cmp(b.len() - k)
+}
+
+pub struct Column {
+    pub text: str
+    pub cells: Vec<Cell>
+    pub numbers: bool
+    pub comma: bool
+    pub down: bool
+}
+
+pub fn Book.column(b: Book, move text: str, s: Sort) -> Column {
+    let n = b.count()
+    let cells = [b.cell_at(b.true_row(r), s.col) ?? Cell { at: 0, end: 0 } for r in 0..n]
+    Column { text: move text, cells: move cells, numbers: s.col < b.sides.len() && b.sides[s.col] is .Right, comma: b.comma(), down: s.down }
+}
+
+priv fn turned(o: std.Ordering, down: bool) -> std.Ordering { if down { o.reverse() } else { o } }
+
+pub fn Column.order(c: Column) -> Vec<u32> {
+    let n = c.cells.len()
+    let text: str = c.text
+    let full: Vec<u32> = []
+    let bare: Vec<u32> = []
+    let words: Vec<u32> = []
+    let keys: Vec<(f64, u32)> = []
+    for r in 0..n {
+        let one = c.cells[r]
+        let own: view str = text[one.at.to_u64()..(one.end & ~ODD).to_u64()]
+        if own.trim().is_empty() { bare.push(r.to_u32()) } else if c.numbers { if number(own, c.comma) is .Some(x) { keys.push((x, r.to_u32())) } else { words.push(r.to_u32()) } } else { words.push(r.to_u32()) }
+    }
+    std.slice.sort_by(mut keys, { a, b => turned(if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }, c.down) })
+    std.slice.sort_by(mut words, { a, b =>
+        let (x, y) = (c.cells[a.to_u64()], c.cells[b.to_u64()])
+        turned(natural(text[x.at.to_u64()..(x.end & ~ODD).to_u64()], text[y.at.to_u64()..(y.end & ~ODD).to_u64()]), c.down)
+    })
+    for k in keys { full.push(k.1) }
+    full.append_move(words)
+    full.append_move(bare)
+    full
+}
+
+pub fn ranks(order: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(order.len(), 0)
+    for i in 0..order.len() { out[order[i].to_u64()] = i.to_u32() }
+    out
+}
+
+pub struct Hunt {
+    pub words: str
+    pub at: u64 = 0
+    pub cell: u64 = 0
+    pub row: u64 = 0
+    pub done: bool = false
+}
+
+pub fn Hunt.goes_on(mut h: Hunt, b: Book, text: str, most: u64, mut out: Vec<Hit>) {
+    let n = h.words.len()
+    if n == 0 || b.cells.is_empty() { h.done = true }
+    if h.done { return }
+    let first = low(h.words.byte(0))
+    let end = text.len()
+    let stop = std.num.min(h.at + most, end)
+    if h.at == 0 && b.head {
+        h.cell = b.starts[1].to_u64()
+        h.row = 1
+        if h.cell < b.cells.len() { h.at = b.cells[h.cell].at.to_u64() }
+    }
+    while h.at < stop && h.at + n <= end {
+        let i = h.at
+        h.at += 1
+        if low(text.byte(i)) != first { continue }
+        let k: u64 = 1
+        while k < n && low(text.byte(i + k)) == low(h.words.byte(k)) { k += 1 }
+        if k < n { continue }
+        while h.cell < b.cells.len() && (b.cells[h.cell].end & ~ODD).to_u64() <= i { h.cell += 1 }
+        if h.cell >= b.cells.len() { break }
+        let c = b.cells[h.cell]
+        if i < c.at.to_u64() || i + n > (c.end & ~ODD).to_u64() { continue }
+        while b.starts[h.row + 1].to_u64() <= h.cell { h.row += 1 }
+        out.push(Hit { row: (h.row - (if b.head { 1 } else { 0 })).to_u32(), col: (h.cell - b.starts[h.row].to_u64()).to_u32() })
+        h.at = (c.end & ~ODD).to_u64()
+        if out.len() >= MOST_HITS {
+            h.done = true
+            return
+        }
+    }
+    if h.at + n > end || h.cell >= b.cells.len() { h.done = true }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sums {
+    pub cells: u64 = 0
+    pub full: u64 = 0
+    pub numbers: u64 = 0
+    pub sum: f64 = 0.0
+    pub least: f64 = 0.0
+    pub most: f64 = 0.0
+}
+
+pub fn Sums.adds(mut s: Sums, text: str, comma: bool) {
+    s.cells += 1
+    if text.trim().is_empty() { return }
+    s.full += 1
+    let .Some(x) = number(text, comma) else { return }
+    s.least = if s.numbers == 0 || x < s.least { x } else { s.least }
+    s.most = if s.numbers == 0 || x > s.most { x } else { s.most }
+    s.numbers += 1
+    s.sum += x
+}

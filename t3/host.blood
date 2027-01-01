@@ -1,0 +1,238 @@
+namespace t3.host
+
+pub const LOAD: str = "server.getHostResources"
+pub const LINKS: str = "peerLinks.list"
+pub const LINK: str = "peerLinks.link"
+pub const UNLINK: str = "peerLinks.unlink"
+pub const PAIR: str = "peerLinks.pairClient"
+pub const CLEAN: str = "server.runStorageCleanup"
+pub const CLEANED: str = "server.getStorageCleanupReport"
+pub const MEMORY: str = "server.getDatabaseStorage"
+pub const SHRINK: str = "server.reclaimDatabaseSpace"
+pub const OUT: str = "/api/auth/clients/revoke"
+pub const OTHERS: str = "/api/auth/clients/revoke-others"
+pub const LET_IN: str = "/api/auth/connect-devices/approve"
+pub const ACCESS: [str; 5] = ["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"]
+
+pub fn changes(tag: str) -> bool { tag == LINK || tag == UNLINK || tag == PAIR || tag == CLEAN || tag == SHRINK }
+
+@derive(Copy, Eq, Show)
+pub enum Fate { Gone, Kept, Failed }
+
+@derive(Eq, Show)
+pub struct Cleaned { pub name: str, pub session: str = "", pub title: str = "", pub why: str = "", pub fate: Fate = .Kept, pub bytes: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Sweep { pub at: i64 = 0, pub gone: u64 = 0, pub kept: u64 = 0, pub failed: u64 = 0, pub freed: u64 = 0, pub more: u64 = 0, pub all: Vec<Cleaned> = [] }
+
+@derive(Eq, Show)
+pub struct Memory { pub size: u64 = 0, pub loose: u64 = 0, pub can: bool = false, pub command: str = "", pub why: str = "" }
+
+priv fn cleaned(c: std.json.Cursor) -> Cleaned fails { std.json.Bad } {
+    let path = t3.read.text(c, "path")?
+    let kind = t3.read.text(c, "kind")?
+    let parts = path.replace("\\", "/").split("/")
+    let last = parts[parts.len() - 1].clone()
+    let fate: Fate = match t3.read.text(c, "outcome")? { "removed" => .Gone, "failed" => .Failed, _ => .Kept }
+    Cleaned {
+        name: if kind == "logs" { "Old logs" } else if kind == "browser-artifacts" { "Pictures of the shared browser" } else if last.is_empty() { "An own copy" } else { line.pairing.tidy(last, 80) }
+        session: t3.read.text(c, "threadId")?
+        title: t3.read.text(c, "threadTitle")?
+        why: t3.read.text(c, "reason")?
+        fate
+        bytes: if whole(c, "bytes")? > 0 { whole(c, "bytes")? } else { whole(c, "bytesFreed")? }
+    }
+}
+
+priv fn sweep(c: std.json.Cursor) -> Sweep fails { std.json.Bad } {
+    let n = c.field("counts")?
+    let out = Sweep { at: t3.read.when(c, "finishedAt")?, gone: whole(n, "removed")?, kept: whole(n, "kept")?, failed: whole(n, "failed")?, freed: whole(c, "bytesFreed")?, more: whole(c, "omittedCount")? }
+    t3.read.each(c, "entries") { e => out.all.push(cleaned(e)?) }?
+    out.all.sort_by { a, b => rank(a.fate).cmp(rank(b.fate)) }
+    out
+}
+
+priv fn rank(f: Fate) -> u64 { match f { .Failed => 0, .Gone => 1, .Kept => 2 } }
+
+pub fn swept(body: str) -> Option<Sweep> { (try sweep(std.json.Cursor.new(body))).ok() }
+
+pub fn last_sweep(items: str) -> Option<Sweep> {
+    let out: Option<Sweep> = .None
+    let each = std.json.Cursor.new(items)
+    let _ = try { while each.next_elem()? is .Some(one) { if one.kind()? is .Object { out = .Some(sweep(one)?) } } }
+    out
+}
+
+pub fn memory(items: str) -> Option<Memory> {
+    let out: Option<Memory> = .None
+    let each = std.json.Cursor.new(items)
+    let _ = try { while each.next_elem()? is .Some(c) { if c.kind()? is .Object {
+        out = .Some(Memory { size: whole(c, "databaseBytes")?, loose: whole(c, "reclaimableBytes")?, can: t3.read.yes(c, if t3.read.yes(c, "incrementalVacuumEnabled")? { "canReclaimIncremental" } else { "canReclaim" })?, command: t3.read.text(c, "compactCommand")?, why: t3.read.text(c, "reclaimFailure")? })
+    } } }
+    out
+}
+
+pub fn Memory.minutes(m: Memory) -> u64 { std.num.max((m.size.saturating_sub(m.loose) + 2_147_483_647) / 2_147_483_648, 1) }
+
+@derive(Eq, Show)
+pub struct Disk { pub name: str = "", pub free: u64 = 0, pub of: u64 = 0, pub main: bool = false }
+
+@derive(Eq, Show)
+pub struct Load {
+    pub cpu: f32 = -1.0
+    pub cores: u64 = 0
+    pub free: u64 = 0
+    pub memory: u64 = 0
+    pub disks: Vec<Disk> = []
+}
+
+@derive(Eq, Show)
+pub struct Device {
+    pub id: str
+    pub name: str
+    pub kind: str = ""
+    pub system: str = ""
+    pub on: bool = false
+    pub own: bool = false
+    pub seen: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Asks { pub id: str, pub name: str, pub code: str, pub until: i64 = 0 }
+
+@derive(Eq, Show)
+pub struct Doors { pub known: bool = false, pub devices: Vec<Device> = [], pub asks: Vec<Asks> = [] }
+
+@derive(Eq, Show)
+pub struct Link {
+    pub id: str
+    pub name: str
+    pub access: str
+    pub state: str = ""
+    pub until: i64 = 0
+    pub seen: i64 = 0
+}
+
+priv fn whole(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } { if c.opt_field(key)? is .Some(v) && v.kind()? is .Number { std.num.max(v.as_f64()?, 0.0).to_u64() } else { 0 } }
+
+pub fn load(body: str) -> Option<Load> {
+    let c = std.json.Cursor.new(body)
+    try {
+        let out = Load { cores: whole(c, "cpuCount")?, free: whole(c, "availableMemoryBytes")?, memory: c.field("totalMemoryBytes")?.as_f64()?.to_u64() }
+        if c.opt_field("cpuUtilization")? is .Some(v) && v.kind()? is .Number { out.cpu = std.num.clamp(v.as_f64()?.to_f32(), 0.0, 1.0) }
+        t3.read.each(c, "disks") { d => if whole(d, "totalBytes")? > 0 { out.disks.push(Disk { name: if t3.read.text(d, "label")?.is_empty() { t3.read.text(d, "mount")? } else { t3.read.text(d, "label")? }, main: t3.read.yes(d, "isT3Storage")?, free: whole(d, "freeBytes")?, of: whole(d, "totalBytes")? }) } }?
+        if out.disks.is_empty() && whole(c, "diskTotalBytes")? > 0 { out.disks.push(Disk { free: whole(c, "diskFreeBytes")?, of: whole(c, "diskTotalBytes")? }) }
+        .Some(move out)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn device(c: std.json.Cursor) -> Device fails { std.json.Bad } {
+    let out = Device { id: c.field("sessionId")?.as_str()?, name: "", on: t3.read.yes(c, "connected")?, own: t3.read.yes(c, "current")?, seen: t3.read.when(c, "lastConnectedAt")? }
+    if out.seen == 0 { out.seen = t3.read.when(c, "issuedAt")? }
+    if c.opt_field("client")? is .Some(x) && x.kind()? is .Object {
+        out.kind = t3.read.text(x, "deviceType")?
+        out.system = line.pairing.tidy(t3.read.text(x, "os")?, 40).trim()
+        let own = line.pairing.tidy(t3.read.text(x, "label")?, 60).trim()
+        out.name = if own.is_empty() { t3.invite.called("", out.kind, out.system) } else { own }
+    }
+    out
+}
+
+priv fn asks(c: std.json.Cursor) -> Option<Asks> fails { std.json.Bad } {
+    let .Some(r) = c.opt_field("connectDeviceRequest")? else { return .None }
+    if !(r.kind()? is .Object) { return .None }
+    let out = Asks { id: c.field("id")?.as_str()?, name: "A device", code: r.field("verificationCode")?.as_str()?, until: t3.read.when(c, "expiresAt")? }
+    if r.opt_field("client")? is .Some(x) && x.kind()? is .Object { out.name = t3.invite.called(t3.read.text(x, "label")?, t3.read.text(x, "deviceType")?, t3.read.text(x, "os")?) }
+    .Some(move out)
+}
+
+priv fn Doors.one(mut d: Doors, c: std.json.Cursor) fails { std.json.Bad } {
+    let p = c.field("payload")?
+    match t3.read.text(c, "type")? {
+        "snapshot" => {
+            d.devices.clear()
+            d.asks.clear()
+            d.known = true
+            t3.read.each(p, "clientSessions") { one => d.devices.push(device(one)?) }?
+            t3.read.each(p, "pairingLinks") { one => if asks(one)? is .Some(a) { d.asks.push(a) } }?
+        }
+        "clientUpserted" => {
+            let one = device(p)?
+            if d.devices.find_index({ x => x.id == one.id }) is .Some(i) { d.devices[i] = move one } else { d.devices.push(move one) }
+        }
+        "clientRemoved" => {
+            let id = p.field("sessionId")?.as_str()?
+            d.devices.retain { x => x.id != id }
+        }
+        "pairingLinkUpserted" => { if asks(p)? is .Some(a) {
+            d.asks.retain { x => x.id != a.id }
+            d.asks.push(a)
+        } }
+        "pairingLinkRemoved" => {
+            let id = p.field("id")?.as_str()?
+            d.asks.retain { x => x.id != id }
+        }
+        _ => {}
+    }
+}
+
+pub fn Doors.hear(mut d: Doors, items: str) {
+    let each = std.json.Cursor.new(items)
+    let _ = try { while each.next_elem()? is .Some(one) { let _ = try d.one(one) } }
+    d.devices.sort_by { a, b => if a.own != b.own { b.own.cmp(a.own) } else if a.on != b.on { b.on.cmp(a.on) } else { b.seen.cmp(a.seen) } }
+}
+
+pub fn links(body: str) -> Option<Vec<Link>> {
+    let out: Vec<Link> = []
+    let c = std.json.Cursor.new(body)
+    try {
+        let each = c.field("links")?
+        while each.next_elem()? is .Some(one) { if (try link_of(one)) is .Ok(l) { out.push(l) } }
+        .Some(move out)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn link_of(c: std.json.Cursor) -> Link fails { std.json.Bad } { Link { id: c.field("environmentId")?.as_str()?, name: line.pairing.tidy(t3.read.text(c, "label")?, 60).trim(), access: t3.read.text(c, "access")?, state: t3.read.text(c, "status")?, until: t3.read.when(c, "expiresAt")?, seen: t3.read.when(c, "lastReachedAt")? } }
+
+pub fn ask_code(access: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.object { mut w =>
+        w.field_str("label", "blud link")
+        w.field_str("access", access)
+        w.field_str("purpose", "peer-link")
+    }
+    w.finish()
+}
+
+pub fn code(body: [u8], access: str) -> Option<str> {
+    let c = std.json.Cursor.new(body)
+    try {
+        let said = c.field("credential")?.as_str()?
+        if t3.read.text(c, "purpose")? != "peer-link" || t3.read.text(c, "access")? != access || said.is_empty() || said.len() > 256 { .None } else { .Some(said) }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn link(ways: Vec<str>, id: str, name: str, code: str, access: str) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.object { mut w =>
+        w.field_str("url", ways[0])
+        if ways.len() > 1 { w.field_array("alternateUrls") { mut w => for one in ways[1..] { w.str(one) } } }
+        w.field_str("pairingCode", code)
+        w.field_str("access", access)
+        w.field_str("expectedEnvironmentId", id)
+        if !name.trim().is_empty() { w.field_str("expectedLabel", name.trim()) }
+    }
+    w.finish()
+}
+
+priv fn only(key: str, value: str) -> str {
+    let w = std.json.Writer.with_capacity(96)
+    w.object { mut w => w.field_str(key, value) }
+    w.finish()
+}
+
+pub fn unlink(id: str) -> str { only("environmentId", id) }
+
+pub fn out(id: str) -> str { only("sessionId", id) }
+
+pub fn let_in(id: str) -> str { only("pairingLinkId", id) }

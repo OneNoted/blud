@@ -1,0 +1,88 @@
+namespace wire.gate
+
+const FOUR: str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   1: 0100007F:0BB8 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1000        0 777 1\n"
+
+test "a program of another person on this computer is not let through, one of ours is" {
+    assert mine("$FOUR   2: 0100007F:D431 0100007F:0BB8 01 00000000:00000000 00:00000000 00000000  1000        0 778 1\n", "", "777")
+    assert !mine("$FOUR   2: 0100007F:D431 0100007F:0BB8 01 00000000:00000000 00:00000000 00000000  1001        0 778 1\n", "", "777")
+    assert mine(FOUR, "   2: 0000000000000000FFFF00000100007F:D431 0000000000000000FFFF00000100007F:0BB8 01 00000000:00000000 00:00000000 00000000  1000        0 778 1\n", "777")
+    assert !mine(FOUR, "", "777") && !mine("", "", "777")
+}
+
+priv fn door_row(who: str) -> str { "   2: 00000000:0EBD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  $who        0 778 1\n" }
+
+test "the sign-in goes to T3 Code only while the program that listens there is the owner's" {
+    for (who, fine) in [("1000", true), ("0", true), ("1001", false)] { for six in [false, true] {
+        let row = door_row(who)
+        assert trusted(if six { FOUR } else { "$FOUR$row" }, if six { row } else { "" }, 3773, "777") == fine
+    } }
+    assert !trusted("$FOUR${door_row("1000")}", "", 3774, "777") && !trusted(door_row("1000"), "", 3773, "777")
+}
+
+priv fn gate_drinks(fd: std.os.Fd, want: u64) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    for _ in 0..50u64 {
+        if got.len() >= want { break }
+        let n = std.sys.Net.recv_upto(fd, mut got, 1000) ?? 0
+        if n == 0 { break }
+    }
+    got.to_str() ?? ""
+}
+
+priv fn gate_next(said: std.sync.Channel<Out>) -> Option<Out> { (move try said.recv()).ok() }
+
+priv fn gate_ring(orders: std.sync.Channel<In>, rope: std.os.Fd, move one: In) needs { std.sys.Net } {
+    let _ = orders.try_send(move one)
+    let _ = try std.sys.Net.send(rope, [1])
+}
+
+priv fn gate_call(port: u16, talk: (std.os.Fd) -> ()) -> bool needs { std.sys.Net } {
+    let .Ok(fd) = move try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) else { return false }
+    talk(fd)
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+priv fn poured(one: Option<Out>) -> str { if one is .Some(.Send { order: .Pour { bytes, .. }, .. }) { std.text.from_utf8_lossy(bytes) } else { "" } }
+
+test "what a program says on 127.0.0.1 goes out as a tunnel to that port and the answer comes back, one piece at a time" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (ear, rope) = std.sys.Unix.pair_nonblocking()?
+    let orders = std.sync.Channel.unbounded<In>()
+    let said = std.sync.Channel.unbounded<Out>()
+    let (heard, local): (Vec<str>, u16) = ([], 0)
+    let shut = false
+    scope {
+        let gate = fork { serve(orders, ear) { move o => let _ = said.try_send(move o) } }
+        gate_ring(orders, rope, .Open { gate: 1, computer: "far", port: 1 })
+        if gate_next(said) is .Some(.Tell(.Opened { gate: 1, port })) { local = port }
+        let met = gate_call(local) { fd =>
+            let id: u64 = 0
+            if gate_next(said) is .Some(.Send { computer, order: .Look { id: n, path } }) {
+                heard.push("$computer $path")
+                id = n
+            }
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str("GET / HTTP/1.1")[..])
+            heard.push(poured(gate_next(said)))
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str("more")[..])
+            gate_ring(orders, rope, .Bytes { id, bytes: std.bytes.of_str("HTTP/1.1 200 OK") })
+            heard.push(gate_drinks(fd, 15))
+            heard.push(if said.try_recv() is .Ok(_) { "too early" } else { "waits" })
+            gate_ring(orders, rope, .Drained(id))
+            heard.push(poured(gate_next(said)))
+            gate_ring(orders, rope, .Bytes { id, bytes: std.bytes.of_str("end") })
+            gate_ring(orders, rope, .Dark { id, code: 1000 })
+            heard.push(gate_drinks(fd, 99))
+        }
+        heard.push("$met")
+        orders.close()
+        let _ = try std.sys.Net.send(rope, [1])
+        let _ = gate.join()
+        shut = !gate_call(local) { _ => {} }
+    }
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move said)
+    std.sys.Net.close_quiet(move ear)
+    std.sys.Net.close_quiet(move rope)
+    assert local > 1 && shut
+    assert heard == ["far /api/preview/tunnel?port=1", "GET / HTTP/1.1", "HTTP/1.1 200 OK", "waits", "more", "end", "true"]
+} }

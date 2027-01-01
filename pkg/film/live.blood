@@ -1,0 +1,103 @@
+namespace film
+
+const RESTS: u64 = 400_000_000
+const OWES: u64 = 10_000_000_000
+const STEP: u64 = 5_000_000
+const BEHIND: u64 = 6_291_456
+const CUT: [u8; 6] = [0, 0, 0, 1, 9, 0xf0]
+
+pub enum Feed {
+    Bytes { id: u64, key: bool, bytes: Vec<u8>, w: u32 }
+    Stop(u64)
+}
+
+pub struct Frame {
+    pub id: u64
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn Kit.decodes(k: Kit, w: u32) -> std.sys.Command {
+    let room = cell.Room { env: [("HOME", "/tmp"), ("LANG", "C.UTF-8")] }
+    room.hold(k.guard, [
+        k.ffmpeg.clone(), "-v", "error", "-protocol_whitelist", "pipe", "-threads", "1", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0", "-fpsprobesize", "0", "-f", "h264", "-i", "pipe:0"
+        "-an", "-vf", "scale='min($w,iw)':-2:flags=fast_bilinear", "-fps_mode", "passthrough", "-c:v", "pam", "-pix_fmt", "rgba", "-flush_packets", "1", "-f", "image2pipe", "pipe:1",
+    ])
+}
+
+pub fn cut_frame(raw: [u8]) -> Option<(u64, u32, u32, u64)> {
+    let end = std.bytes.find(raw, 0, std.num.min(raw.len(), 256), "ENDHDR\n")
+    if end >= std.num.min(raw.len(), 256) { return .None }
+    let (w, h): (u32, u32) = (0, 0)
+    let head = std.bytes.to_str_ascii(raw[..end]) ?? return .None
+    for line in head.lines() {
+        if line.starts_with("WIDTH ") { w = (std.num.parse_u64(line[6..]) ?? 0).to_u32() }
+        if line.starts_with("HEIGHT ") { h = (std.num.parse_u64(line[7..]) ?? 0).to_u32() }
+    }
+    let size = w.to_u64() * h.to_u64() * 4
+    if size == 0 || raw.len() < end + 7 + size { .None } else { .Some((end + 7, w, h, size)) }
+}
+
+pub fn Kit.live(k: Kit, feeds: std.sync.Channel<Feed>, tell: (move Frame) -> ()) needs { std.sys.Process, std.sys.Clock } {
+    let next: Option<Feed> = .None
+    loop {
+        let one = if move std.mem.take(mut next) is .Some(o) { move o } else { feeds.recv() catch { _ => return } }
+        match move one {
+            .Bytes { id, key, bytes, w } if key => next = k.follows(id, w, move bytes, feeds, tell)
+            _ => {}
+        }
+    }
+}
+
+priv fn Kit.follows(k: Kit, id: u64, w: u32, move first: Vec<u8>, feeds: std.sync.Channel<Feed>, tell: (move Frame) -> ()) -> Option<Feed> needs { std.sys.Process, std.sys.Clock } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(k.decodes(w), options) ?? return .None
+    let todo = std.bytes.Bytes.new()
+    todo.push_bytes(first)
+    todo.push_bytes(CUT)
+    let held = std.bytes.Bytes.new()
+    let next: Option<Feed> = .None
+    let used = std.sys.Clock.now()
+    let owed: u64 = 1
+    loop {
+        let idle = todo.is_empty() && std.sys.Clock.now() > used + (if owed == 0 { RESTS } else { OWES })
+        let heard = feeds.recv_timeout(if idle { 3_600_000_000_000 } else { 0 })
+        if heard is .Err(.Closed) { break }
+        if move heard is .Ok(f) {
+            match move f {
+                .Bytes { id: of, key, bytes, w: wide } => {
+                    if of != id || key && todo.len() > BEHIND || wide != w && key {
+                        next = .Some(.Bytes { id: of, key, bytes: move bytes, w: wide })
+                        break
+                    }
+                    todo.push_bytes(bytes)
+                    todo.push_bytes(CUT)
+                    owed += 1
+                    used = std.sys.Clock.now()
+                    continue
+                }
+                .Stop(of) => { if of == id { break } }
+            }
+        }
+        if !todo.is_empty() {
+            let went = child.write_some(todo.view_of()) ?? break
+            todo.consume(went)
+            if went > 0 { used = std.sys.Clock.now() }
+        }
+        let _ = try child.read_stdout_within(mut held, STEP)
+        let fresh: Option<Frame> = .None
+        while cut_frame(held.view_of()) is .Some((from, fw, fh, size)) {
+            fresh = .Some(Frame { id, w: fw, h: fh, pixels: held.view_range(from, from + size).to_vec() })
+            held.consume(from + size)
+            owed = owed.saturating_sub(1)
+        }
+        if move fresh is .Some(f) {
+            used = std.sys.Clock.now()
+            tell(move f)
+        } else if !((try child.try_wait()) is .Ok(.None)) { break }
+    }
+    std.sys.IoChild.abort(move child)
+    next
+}

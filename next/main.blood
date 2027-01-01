@@ -1,0 +1,438 @@
+namespace next
+
+priv fn look(mut r: ui.app.Runner<ui.app.Main, front.Msg>, mut s: front.State, turned: bool, home: wire.own.Home, clips: std.sync.Channel<works.Clip>, mut desk: next.steering.Desk, mut wardrobe: next.wardrobe.Wardrobe, post: std.sync.Shared<Post>, only_read: bool) needs { std.sys.Net, front.look.Skin, front.ink.Letters, ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, glass.Pane, glass.Lens } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let .Some(lw) = r.take_slot(ix) else { return }
+    let stale = turned || !s.errands.is_empty()
+    stale = wardrobe.tend(mut s, mut lw.sh, mut lw.session) || stale
+    stale = s.hang(mut lw.sh) || stale
+    stale = s.follow(mut lw.session.scene) || stale
+    if (s.focused || s.helm.turn is .Some(_)) && s.wants(lw.session.scene) is .Some(id) {
+        let cmds = lw.session.take_cmds()
+        cmds.focus(id)
+        lw.session.queue_cmds(move cmds)
+        while lw.session.next_send(0) is .Some(_) {}
+        stale = true
+    }
+    stale = desk.tend(mut s, mut lw.sh, lw.session.scene) || stale
+    for e in move std.mem.take(mut s.errands) { run_errand(move e, mut s, mut lw.sh, home, clips, post, only_read) }
+    let _ = lw.sh.set_cursor(if s.carry is .Some(_) { .Pointer } else { s.cursor })
+    if s.shown(glass.drawn(), lw.session.wakeup() is .Now) { stale = true }
+    if stale { lw.session.invalidate() }
+    if s.seen && lw.session.wakeup() is .Now { let _ = lw.sh.post_event(ui.engine.EV_TICK, 0, 0, 0) }
+    r.restore_slot(ix, move lw)
+}
+
+priv fn save_desks(mut s: front.State, path: str, mut wrote: str, only_read: bool, now: bool = false) needs { std.sys.Fs } {
+    if only_read { return }
+    let .Some(text) = s.saves(now) else { return }
+    if text == wrote { return }
+    let done: Option<()> = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text)[..])? }
+    if done is .Some(_) { wrote = text } else { s.desks_unsaved() }
+}
+
+priv fn save_words(s: front.State, path: str, mut wrote: str, only_read: bool) -> bool needs { std.sys.Fs } {
+    if only_read { return true }
+    let text = s.drafts()
+    if text == wrote { return true }
+    let done = (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)[..])) is .Ok(_)
+    if done { wrote = text }
+    done
+}
+
+priv fn take_drops(mut s: front.State) needs { glass.Hand, std.sys.Fs } {
+    match glass.held() {
+        .Nothing => { if s.drops is .Some(_) { s.hovers_off() } }
+        .Over { x, y } => s.hovers(x, y)
+        .Fell { x, y, text } => s.fell(x, y, [(p.clone(), (try std.sys.Fs.stat(p)) is .Ok(at) && at.kind is .Dir) for p in front.dropped_paths(text)])
+    }
+}
+
+priv fn send_off(mut s: front.State, turns: std.sync.Channel<wire.fleet.Turn>, post: std.sync.Shared<Post>, only_read: bool, demo: bool, safe: bool) needs { std.sys.Net } {
+    if demo {
+        s.far.out.clear()
+        for o in move std.mem.take(mut s.out) { if front.made_up(o) is .Some(said) { word(post, move said) } }
+        return
+    }
+    let later: Vec<line.In> = []
+    let farther: Vec<line.fleet.Want> = []
+    for o in move std.mem.take(mut s.out) {
+        if !safe && o is .Order(.Drop(id)) && front.parcel.waits_for_draft(s.parcels, id) {
+            later.push(move o)
+            continue
+        }
+        if only_read && front.held_back(o) is .Some(said) { word(post, move said) }
+        let one: Option<line.In> = if only_read { front.harmless(move o) } else { .Some(move o) }
+        if move one is .Some(it) { let _ = turns.try_send(.Want(.To { computer: "", order: move it })) }
+    }
+    for w in move std.mem.take(mut s.far.out) {
+        if !safe && (w is .Forget(_) || w is .To { order, .. } && order is .Order(.Drop(id)) && front.parcel.waits_for_draft(s.parcels, id)) {
+            farther.push(move w)
+            continue
+        }
+        if only_read && w is .To { computer, order } && front.held_back(order) is .Some(said) { mail(post, .From { computer: computer.clone(), word: move said }) }
+        let one: Option<line.fleet.Want> = if only_read { front.far.harmless(move w) } else { .Some(move w) }
+        if move one is .Some(it) { let _ = turns.try_send(.Want(move it)) }
+    }
+    s.out.append_move(move later)
+    s.far.out.append_move(move farther)
+}
+
+priv fn save_marks(mut s: front.State, path: str, only_read: bool, now: bool = false) needs { std.sys.Fs } {
+    if only_read { return }
+    let .Some(text) = s.inks_saves(now) else { return }
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)[..])) is .Err(_) { s.inks_unsaved() }
+}
+
+const HOUR: i64 = 3_600_000_000_000
+
+priv fn clock_turns(zone: i64) -> Vec<(i64, i64)> needs { std.sys.Clock } {
+    let out: Vec<(i64, i64)> = []
+    let from = std.sys.Clock.wall().ns / HOUR * HOUR
+    let last = zone
+    for d in 0..400i64 {
+        if (std.sys.Clock.zone_offset(std.time.Timestamp { ns: from + (d + 1) * 24 * HOUR }) ?? last) == last { continue }
+        for h in 1..25i64 {
+            let at = from + (d * 24 + h) * HOUR
+            let next = std.sys.Clock.zone_offset(std.time.Timestamp { ns: at }) ?? last
+            if next != last { out.push((at / 1_000_000, next)) }
+            last = next
+        }
+    }
+    out
+}
+
+priv fn set_clock(mut s: front.State, zone: i64) needs { std.sys.Clock } { s.time = front.chat.Time { ns: std.sys.Clock.now() + s.closet.ahead, now: wire.now().wall, zone } }
+
+priv fn heard(post: std.sync.Shared<Post>, mut drain: std.bytes.Bytes) -> Vec<Heard> needs { std.sys.Net } {
+    drain.clear()
+    let out: Vec<Heard> = []
+    post.with { p =>
+        let _ = try std.sys.Net.recv_upto(p.ear, mut drain, 4096)
+        while p.words.try_recv() is .Ok(w) { out.push(move w) }
+    }
+    out
+}
+
+priv enum Disk { Chore(front.Chore), Save(front.save.Job) }
+
+priv fn queue_files(queue: std.sync.Channel<Disk>, mut work: Vec<front.Chore>) {
+    for c in move std.mem.take(mut work) { let _ = queue.try_send(.Chore(move c)) }
+}
+
+priv struct Places { home: str, saved: str }
+
+priv fn serve_files(queue: std.sync.Channel<Disk>, at: Places, send: (move front.Word) -> ()) needs { std.sys.Fs, std.sys.Clock } {
+    let porter = works.Porter { folder: at.saved.clone() }
+    while (try queue.recv()) is .Ok(one) { match move one {
+        .Chore(c) => { if move front.chore(c, at.home) is .Some(word) { send(move word) } }
+        .Save(job) => if !queue.is_closed() { porter.does(move job, { => queue.is_closed() }) { move made => send(.Saved(move made)) } }
+    } }
+    porter.quits()
+}
+
+const WAITS: u64 = 8_000_000_000
+
+priv fn held(folder: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Env, std.sys.Fs } {
+    match move (try std.sys.Fs.try_lock_path(std.path.join(folder, "window"))) {
+        .Ok(l) => move l
+        .Err(_) => {
+            let _ = try front.disk.own_folder(steer.here())
+            std.sys.Fs.try_lock_path(std.path.join(steer.here(), "window")) ?? .None
+        }
+    }
+}
+
+priv fn first(folder: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let until = std.sys.Clock.now() + WAITS
+    while std.sys.Clock.now() < until {
+        if next.call.raised() { return .None }
+        if move held(folder) is .Some(l) { return .Some(move l) }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    std.sys.Stdio.eprintln("blud is open already and does not answer")
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, std.tasks.PoolTasks, ui.WindowHost, glass.Pane, glass.Lens, glass.Hand, glass.Book, std.Unsafe, seal.Here, front.look.Skin.Of(front.look.Palette {}) } {
+        let args = std.os.args()
+        if next.version.said(args) is .Some(words) {
+            let _ = try std.sys.Stdio.write_out("$words\n")
+            return 0
+        }
+        let home = std.sys.Env.var("HOME") ?? "/"
+        let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+        let visits = if !args.is_empty() && !(front.links.read(args[0]) is .Nowhere) { args[0].clone() } else { "" }
+        if !visits.is_empty() && next.call.call(["open", visits.clone(), "--raise"]) != next.call.AWAY { return 0 }
+        if !args.is_empty() && args[0] == "pair" {
+            let done = try wire.own.pair(wire.own.Home.of(home), wire.keep.Drawer.of(home, state))
+            std.sys.Stdio.eprintln(if done is .Err(e) { "blud: ${e.why}" } else { "blud may use T3 Code on this computer now" })
+            return if done is .Err(_) { 1 } else { 0 }
+        }
+        if !args.is_empty() && visits.is_empty() { return next.call.call(args) }
+        let dir = front.fonts()
+        if std.sys.Env.var("BLUD_PICTURE") is .Some(file) { return next.picture.draw(file, dir, wire.now().wall) }
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() && std.sys.Env.var("DISPLAY").is_none() {
+            std.sys.Stdio.eprintln(next.version.NO_WINDOW)
+            return 1
+        }
+        glass.thrifty()
+        let demo = std.sys.Env.var("BLUD_DEMO").is_some()
+        let cache = std.path.join(std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache", if demo { "blud/demo" } else { "blud/front" })
+        let keeps = if demo { cache.clone() } else { wire.keep.Drawer.of(home, state).dir }
+        for folder in [cache.clone(), keeps.clone()] { let _ = try front.disk.own_folder(folder) }
+        let others = demo || std.sys.Env.var("BLUD_READ_ONLY").is_some()
+        let only = if others { std.sys.Fs.try_lock_path(std.path.join(cache, "others"), .Shared) ?? .None } else { first(keeps) }
+        let .Some(lock) = move only else { return 0 }
+        defer std.sys.Fs.Lock.release(move lock)
+        let log = std.path.join(cache, "log")
+        let before = next.log.turn(log)
+        let s = front.State { glass: std.sys.Env.var("BLUD_SOLID").is_none(), seed: std.enc.hex_str(std.sys.Random.bytes(12) ?? [1, 2, 3]) }
+        let only_read = std.sys.Env.var("BLUD_READ_ONLY").is_some()
+        let zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+        let zoned: u64 = 0
+        set_clock(mut s, zone)
+        s.hub.zone = front.zone_name()
+        s.hub.turns = clock_turns(zone)
+        let desks = std.path.join(keeps, "desks")
+        let wrote = std.sys.Fs.read_text(desks) ?? ""
+        s.saved(front.desks.read(wrote))
+        let pantry = next.pantry.open(cache, mut s)
+        let keys = std.path.join(cache, "keys")
+        s.keys_kept(std.sys.Fs.read_text(keys) ?? "{}")
+        let drafts = std.path.join(keeps, "words")
+        s.desk.pastes = if only_read { "" } else { std.path.join(keeps, "pasted") }
+        let kept: Option<str> = try std.sys.Fs.read_text(drafts)
+        if kept is .Some(text) && front.drafts.fine(text) { front.disk.tidy(s.desk.pastes, "$text${std.sys.Fs.read_text("$drafts.unread") ?? ""}", wire.now().wall) }
+        if !only_read && kept is .Some(text) && !front.drafts.fine(text) { let _ = try std.sys.Fs.rename(drafts, "$drafts.unread") }
+        s.take_drafts(kept ?? "")
+        let words = s.drafts()
+        let words_at: u64 = 0
+        let safe = true
+        s.visits_soon(visits)
+        s.report_past(before, next.log.system(std.sys.Env.var("WAYLAND_DISPLAY").is_some(), std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""))
+        glass.wear(s.glass)
+        let r = ui.app.Runner.open<ui.app.Main, front.Msg>()
+        defer r.close()
+        s.icons = front.icons(dir)
+        let wardrobe = next.wardrobe.Wardrobe.of(home, dir)
+        for f in front.faces(dir) { r.font(f.0, f.1) }
+        let (bell_ear, bell_rope) = std.sys.Unix.pair_nonblocking() ?? return 3
+        defer std.sys.Net.close_quiet(move bell_ear)
+        defer std.sys.Net.close_quiet(move bell_rope)
+        let (door_ear, door_rope) = std.sys.Unix.pair_nonblocking() ?? return 3
+        defer std.sys.Net.close_quiet(move door_ear)
+        defer std.sys.Net.close_quiet(move door_rope)
+        let post = std.sync.Shared.new(move (Post.open() ?? return 3))
+        let turns = std.sync.Channel.unbounded<wire.fleet.Turn>()
+        let places = wire.fleet.Places { home: wire.own.Home.of(home), drawer: wire.keep.Drawer.of(home, state), cache: cache.clone(), only_read }
+        let files = std.sync.Channel.unbounded<Disk>()
+        let jobs = std.sync.Channel.unbounded<front.show.Job>()
+        let sights = std.sync.Channel.unbounded<front.mirror.Job>()
+        let feeds = std.sync.Channel.unbounded<film.Feed>()
+        let plates = std.sync.Channel.unbounded<front.plate.Job>()
+        let pages = std.sync.Channel.unbounded<page.Order>()
+        let films = std.sync.Channel.unbounded<film.Order>()
+        let webs = std.sync.Channel.unbounded<works.Web>()
+        let clips = std.sync.Channel.unbounded<works.Clip>()
+        let board = clip.Kit.find()
+        s.clips.works = board.gives()
+        s.saves.reach = .Disk
+        let shop = works.Shop.open(home, cache, dir)
+        let disk = Places { home: home.clone(), saved: shop.saved.clone() }
+        let leafs = std.sync.Channel.unbounded<front.folio.Job>()
+        s.rack.tools = shop.tools()
+        s.fetches = true
+        let inks = std.sync.Channel.unbounded<front.easel.Job>()
+        let drawn = std.path.join(keeps, "marks.json")
+        s.inks.folder = works.marks_in(keeps)
+        s.inks_saved(std.sys.Fs.read_text(drawn) ?? "")
+        let fresh = std.sync.Channel.unbounded<front.fresh.Order>()
+        let garden = if demo { Option<next.update.Place>.None } else { next.update.Place.find() }
+        let restarts = false
+        let bells = std.sync.Channel.unbounded<next.bell.Order>()
+        let sayings = std.sync.Channel.unbounded<next.door.Out>()
+        let desk = next.steering.Desk.of(home, dir, cache, !demo, !only_read)
+        if kept is .None && !demo && !only_read { s.took_over(std.sys.Fs.read_text(std.path.join(places.drawer.dir, "desk.json")) ?? "", std.sys.Fs.read_text(desk.config) ?? "") }
+        let run = desk.folder.clone()
+        let kit = next.bell.Kit.find(std.path.join(std.path.parent(dir) ?? ".", "sounds"))
+        provide { Ears(post), Porch(post) } { scope {
+            let porter = fork { provide { std.os.Libc } { next.door.serve(sayings, door_ear, run, std.sys.Process.pid().to_u64(), wire.own.Home.of(home).runtime) } }
+            let ringer = fork { next.bell.serve(kit, bells, bell_ear) { session, stamp, act => mail(post, .Rung { session: session.clone(), stamp: stamp.clone(), act: act.clone() }) } }
+            let worker = fork { if demo { for one in move next.demo.words(wire.now().wall) { word(post, move one) } } else { serve_lines(post, places, turns) } }
+            let gardener = fork { provide { seal.Here } { next.update.serve(garden, fresh) { move said => mail(post, .Fresh(move said)) } } }
+            let mirror = fork { while (try sights.recv()) is .Ok(job) { word(post, .Mirror(front.mirror.develop(job))) } }
+            let phone = fork { shop.live(feeds) { move said => word(post, .Mirror(move said)) } }
+            let reader = fork { serve_files(files, disk) { move w => word(post, move w) } }
+            let maker = fork { while (try jobs.recv()) is .Ok(job) {
+                word(post, .Made(shop.sketch(move job)))
+            } }
+            let scribe = fork { shop.clips(board, clips) { move said => word(post, move said) } }
+            let clerk = fork { shop.serve(plates) { move made => word(post, .Plate(move made)) } }
+            let press = fork { shop.press(pages, webs) { move made => word(post, .Plate(move made)) } }
+            let player = fork { shop.play(films) { move made => word(post, .Plate(move made)) } }
+            let drawer = fork {
+                let studio = works.Studio.open(keeps, dir)
+                studio.serve(shop, inks) { move made => word(post, .Marked(move made)) }
+            }
+            let readers = [fork { shop.leafs(leafs) { move made => word(post, .Folio(move made)) } } for _ in 0..3u64]
+            let drain = std.bytes.Bytes.new()
+            let fd = post.with { p => p.ear.borrow().raw_fd() }
+            let hand = glass.hand()
+            r.sh.window(ui.app.MAIN, s.window_title(), 1440.0, 900.0)
+            r.reconcile_windows()
+            let maths = front.maths(dir)
+            provide { front.ink.Letters.Window(r.window_handle(ui.app.MAIN), maths) } {
+            let acted = ""
+            while r.next(mut s, { s, mut shell =>
+                shell.window(ui.app.MAIN, s.window_title(), 1440.0, 900.0)
+                shell.fd(fd, .Woke)
+                shell.fd(hand, .Woke)
+                shell.every("tick", std.time.millis(530), .Tick)
+                if s.helm.busy(s.time.now) { shell.every("helm", std.time.millis(s.helm.pace(s.time.now)), .Woke) }
+            }, { _, s, mut v =>
+                let skin = s.palette
+                provide { front.look.Skin.Of(skin) } { front.draw(s, mut v) }
+            }, { mut s, move msg, mut _ =>
+                let skin = s.palette
+                provide { front.look.Skin.Of(skin) } {
+                if msg is .Woke {
+                    for h in move heard(post, mut drain) { match move h {
+                        .From { computer, word } => {
+                            let first = demo && word is .News { id, .. } && id == "login"
+                            if demo && word is .News { id, .. } { s.wake(id) }
+                            s.hear_from(computer, move word)
+                            if first { s.open("login") }
+                        }
+                        .Fleet(said) => s.hear_fleet(move said)
+                        .Fresh(said) => s.told_fresh(said)
+                        .Door(.Asked { id, ask }) => s.asked_by(id, desk.shows(move ask))
+                        .Door(.Left(id)) => s.guest_left(id)
+                        .Rung { session, stamp, act } => s.rung(session, stamp, act)
+                    } }
+                }
+                set_clock(mut s, zone)
+                take_drops(mut s)
+                next.log.acts(front.report.step(msg), mut acted)
+                front.on(mut s, move msg)
+                s.settle()
+                }
+            }) {
+                if s.time.ns > zoned + 60_000_000_000 {
+                    zoned = s.time.ns
+                    let there = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? zone
+                    if there != zone {
+                        zone = there
+                        s.hub.zone = front.zone_name()
+                        s.hub.turns = clock_turns(zone)
+                        s.list_due = true
+                    }
+                }
+                set_clock(mut s, zone)
+                let skin = s.palette
+                provide { front.look.Skin.Of(skin) } {
+                    let turned = s.pass(r.window(ui.app.MAIN))
+                    next.log.tend(log, mut s)
+                    if std.mem.take(mut s.report.out) is .Some(text) { if only_read { s.told_report(.None) } else { let _ = fresh.try_send(.Report(text)) } }
+                    desk.read(mut s)
+                    look(mut r, mut s, turned, places.home, clips, mut desk, mut wardrobe, post, only_read)
+                }
+                if !s.helm.out.is_empty() {
+                    for (id, say) in std.mem.take(mut s.helm.out) { let _ = sayings.try_send(next.door.Out { id, line: next.door.told(say) }) }
+                    let _ = try std.sys.Net.send(door_rope, [1])
+                }
+                save_desks(mut s, desks, mut wrote, only_read)
+                pantry.tend(mut s)
+                save_marks(mut s, drawn, only_read)
+                for job in move std.mem.take(mut s.inks.jobs) { if !(only_read && (job is .Keep(_) | .Forget(_))) { let _ = inks.try_send(move job) } }
+                if s.keys_saves() is .Some(text) && !only_read { let _ = try std.sys.Fs.write_atomic(keys, std.bytes.of_str(text)[..]) }
+                if s.saves_words || s.time.ns > words_at + 3_000_000_000 {
+                    s.saves_words = false
+                    words_at = s.time.ns
+                    safe = save_words(s, drafts, mut words, only_read)
+                    s.saves_words = !safe
+                }
+                for job in move std.mem.take(mut s.shelf.jobs) { let _ = jobs.try_send(move job) }
+                for f in move std.mem.take(mut s.mirrors.feeds) { let _ = feeds.try_send(works.fed(move f)) }
+                for job in move std.mem.take(mut s.mirrors.jobs) { let _ = sights.try_send(move job) }
+                for job in move std.mem.take(mut s.rack.jobs) {
+                    if shop.order(job) is .Some(o) { let _ = films.try_send(o) } else if job is .Page(_) { if move job is .Page(o) { let _ = pages.try_send(move o) } } else { let _ = plates.try_send(move job) }
+                }
+                for o in move std.mem.take(mut s.looked) { let _ = webs.try_send(.Picture { id: o.id, url: o.url.clone() }) }
+                for job in move std.mem.take(mut s.folios) { let _ = leafs.try_send(move job) }
+                for job in move std.mem.take(mut s.saves.jobs) { let _ = files.try_send(.Save(move job)) }
+                queue_files(files, mut s.desk.chores)
+                send_off(mut s, turns, post, only_read, demo, safe)
+                for o in move std.mem.take(mut s.fresh.out) { if only_read { continue } else if o is .Restart { restarts = true } else { let _ = fresh.try_send(o) } }
+                if restarts { break }
+                if std.mem.take(mut s.bell.raise) {
+                    let _ = bells.try_send(.Raise)
+                    let _ = try std.sys.Net.send(bell_rope, [1])
+                }
+                for j in move std.mem.take(mut s.bell.out) {
+                    let _ = bells.try_send(.Do(j))
+                    let _ = try std.sys.Net.send(bell_rope, [1])
+                }
+            }
+            }
+            save_desks(mut s, desks, mut wrote, only_read, true)
+            save_marks(mut s, drawn, only_read, true)
+            inks.close()
+            safe = save_words(s, drafts, mut words, only_read)
+            s.shut_connect()
+            send_off(mut s, turns, post, only_read, demo, safe)
+            turns.close()
+            bells.close()
+            fresh.close()
+            sayings.close()
+            let _ = try std.sys.Net.send(door_rope, [1])
+            let _ = try std.sys.Net.send(bell_rope, [1])
+            files.close()
+            jobs.close()
+            sights.close()
+            feeds.close()
+            plates.close()
+            pages.close()
+            webs.close()
+            films.close()
+            clips.close()
+            leafs.close()
+            let _ = worker.join()
+            provide { front.ink.Letters.Even } { for h in move heard(post, mut drain) { if move h is .From { computer, word } { s.hear_from(computer, move word) } } }
+            let _ = save_words(s, drafts, mut words, only_read)
+            let _ = reader.join()
+            let _ = maker.join()
+            let _ = mirror.join()
+            let _ = phone.join()
+            let _ = clerk.join()
+            let _ = press.join()
+            let _ = player.join()
+            let _ = drawer.join()
+            let _ = scribe.join()
+            for r in move readers { let _ = r.join() }
+            let _ = ringer.join()
+            let _ = gardener.join()
+            let _ = porter.join()
+        } }
+        post.release_with { move p => p.close() }
+        std.sync.Channel.release(move turns)
+        std.sync.Channel.release(move bells)
+        std.sync.Channel.release(move fresh)
+        std.sync.Channel.release(move sayings)
+        glass.note("blud ended")
+        if restarts && garden is .Some(g) { next.update.again(g) }
+        std.sync.Channel.release(move files)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move sights)
+        std.sync.Channel.release(move feeds)
+        std.sync.Channel.release(move plates)
+        std.sync.Channel.release(move pages)
+        std.sync.Channel.release(move webs)
+        std.sync.Channel.release(move films)
+        std.sync.Channel.release(move clips)
+        std.sync.Channel.release(move leafs)
+        std.sync.Channel.release(move inks)
+        0
+    }
+}
