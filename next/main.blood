@@ -1,6 +1,6 @@
 namespace next
 
-priv fn look(mut r: ui.app.Runner<ui.app.Main, front.Msg>, mut s: front.State, turned: bool, home: wire.own.Home, clips: std.sync.Channel<works.Clip>, mut desk: next.steering.Desk, mut wardrobe: next.wardrobe.Wardrobe, post: std.sync.Shared<Post>, only_read: bool) needs { std.sys.Net, front.look.Skin, front.ink.Letters, ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, glass.Pane, glass.Lens, glass.Hand } {
+priv fn look(mut r: ui.app.Runner<ui.app.Main, front.Msg>, mut s: front.State, turned: bool, home: wire.own.Home, clips: std.sync.Channel<works.Clip>, mut desk: next.steering.Desk, wardrobe: next.wardrobe.Wardrobe, post: std.sync.Shared<Post>, only_read: bool) needs { std.sys.Net, front.look.Skin, front.ink.Letters, ui.WindowHost, std.sys.Process, std.sys.Fs, glass.Pane, glass.Lens, glass.Hand } {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     let .Some(lw) = r.take_slot(ix) else { return }
     let stale = turned || !s.errands.is_empty()
@@ -133,29 +133,6 @@ priv fn serve_files(queue: std.sync.Channel<Disk>, at: Places, send: (move front
     porter.quits()
 }
 
-const WAITS: u64 = 8_000_000_000
-
-priv fn held(folder: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Env, std.sys.Fs } {
-    match move (try std.sys.Fs.try_lock_path(std.path.join(folder, "window"))) {
-        .Ok(l) => move l
-        .Err(_) => {
-            let _ = try front.disk.own_folder(steer.here())
-            std.sys.Fs.try_lock_path(std.path.join(steer.here(), "window")) ?? .None
-        }
-    }
-}
-
-priv fn first(folder: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let until = std.sys.Clock.now() + WAITS
-    while std.sys.Clock.now() < until {
-        if next.call.raised() { return .None }
-        if move held(folder) is .Some(l) { return .Some(move l) }
-        std.sys.Clock.sleep(std.time.millis(100))
-    }
-    std.sys.Stdio.eprintln("blud is open already and does not answer")
-    .None
-}
-
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, std.tasks.PoolTasks, ui.WindowHost, glass.Pane, glass.Lens, glass.Hand, glass.Book, std.Unsafe, seal.Here, front.look.Skin.Of(front.look.Palette {}) } {
         let args = std.os.args()
@@ -166,13 +143,19 @@ pub fn main() -> u8 {
         let home = std.sys.Env.var("HOME") ?? "/"
         let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
         let visits = if !args.is_empty() && !(front.links.read(args[0]) is .Nowhere) { args[0].clone() } else { "" }
-        if !visits.is_empty() && next.call.call(["open", visits.clone(), "--raise"]) != next.call.AWAY { return 0 }
+        let address = next.door.Address.of(home, state)
+        let demo = address.demo
+        let only_read = address.only_read
+        if !visits.is_empty() {
+            let code = next.call.call(["open", visits.clone(), "--raise"], address.owner)
+            if code != next.call.AWAY { return code }
+        }
         if !args.is_empty() && args[0] == "pair" {
             let done = try wire.own.pair(wire.own.Home.of(home), wire.keep.Drawer.of(home, state))
             std.sys.Stdio.eprintln(if done is .Err(e) { "blud: ${e.why}" } else { "blud may use T3 Code on this computer now" })
             return if done is .Err(_) { 1 } else { 0 }
         }
-        if !args.is_empty() && visits.is_empty() { return next.call.call(args) }
+        if !args.is_empty() && visits.is_empty() { return next.call.call(args, address.owner) }
         let dir = front.fonts()
         if std.sys.Env.var("BLUD_PICTURE") is .Some(file) { return next.picture.draw(file, dir, wire.now().wall) }
         if std.sys.Env.var("WAYLAND_DISPLAY").is_none() && std.sys.Env.var("DISPLAY").is_none() {
@@ -180,18 +163,30 @@ pub fn main() -> u8 {
             return 1
         }
         glass.thrifty()
-        let demo = std.sys.Env.var("BLUD_DEMO").is_some()
-        let cache = std.path.join(std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache", if demo { "blud/demo" } else { "blud/front" })
-        let keeps = if demo { cache.clone() } else { wire.keep.Drawer.of(home, state).dir }
+        let cache = address.cache.clone()
+        let keeps = address.keeps.clone()
         for folder in [cache.clone(), keeps.clone()] { let _ = try front.disk.own_folder(folder) }
-        let others = demo || std.sys.Env.var("BLUD_READ_ONLY").is_some()
-        let only = if others { std.sys.Fs.try_lock_path(std.path.join(cache, "others"), .Shared) ?? .None } else { first(keeps) }
-        let .Some(lock) = move only else { return 0 }
-        defer std.sys.Fs.Lock.release(move lock)
+        let .Some(window) = move (provide { std.os.Libc } {
+            next.door.first(address, visits) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("blud could not open ${address.owner}: ${kind.message()}")
+                    return 1
+                }
+                steer.Trouble { why } => {
+                    std.sys.Stdio.eprintln(why)
+                    return 1
+                }
+            }
+        }) else { return 0 }
+        let garden = if demo { Option<next.update.Place>.None } else { next.update.Place.find() }
+        let restarts = false
+        defer {
+            window.close()
+            if restarts && garden is .Some(g) { next.update.again(g) }
+        }
         let log = std.path.join(cache, "log")
         let before = next.log.turn(log)
         let s = front.State { seed: std.enc.hex_str(std.sys.Random.bytes(12) ?? [1, 2, 3]) }
-        let only_read = std.sys.Env.var("BLUD_READ_ONLY").is_some()
         let zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
         let zoned: u64 = 0
         set_clock(mut s, zone)
@@ -218,7 +213,16 @@ pub fn main() -> u8 {
         defer r.close()
         s.icons = front.icons(dir)
         let wardrobe = next.wardrobe.Wardrobe.of(home, dir)
-        wardrobe.themes(mut s)
+        let desk = next.steering.Desk.of(home, address)
+        let kit = next.bell.Kit.find(std.path.join(std.path.parent(dir) ?? ".", "sounds"))
+        let paths = wardrobe.paths()
+        if !(desk.access is .Off) { paths.push((.Settings, desk.config.clone())) }
+        if !kit.path.is_empty() { paths.push((.Bus, kit.path.clone())) }
+        if garden is .Some(g) && g.arch && g.me.starts_with("/usr/") { paths.push((.Program, std.path.join(g.me, "blud"))) }
+        let watch = provide { std.os.Libc } { next.files.open(move paths) ?? return 3 }
+        defer { provide { std.os.Libc } { watch.close() } }
+        let changes = watch.handles.ifd
+        wardrobe.changed(mut desk, mut s, [.Themes, .Desktop, .Motion, .Settings])
         for f in front.faces(dir) { r.font(f.0, f.1) }
         let (bell_ear, bell_rope) = std.sys.Unix.pair_nonblocking() ?? return 3
         defer std.sys.Net.close_quiet(move bell_ear)
@@ -250,19 +254,14 @@ pub fn main() -> u8 {
         let drawn = std.path.join(keeps, "marks.json")
         s.inks.folder = works.marks_in(keeps)
         s.inks_saved(std.sys.Fs.read_text(drawn) ?? "")
-        let fresh = std.sync.Channel.unbounded<front.fresh.Order>()
-        let garden = if demo { Option<next.update.Place>.None } else { next.update.Place.find() }
+        let fresh = std.sync.Channel.unbounded<next.update.Job>()
         if garden is .Some(g) && !only_read { g.mends() }
-        let restarts = false
         let bells = std.sync.Channel.unbounded<next.bell.Order>()
         let sayings = std.sync.Channel.unbounded<next.door.Out>()
-        let desk = next.steering.Desk.of(home, dir, cache, !demo, !only_read)
-        if kept is .None && !demo && !only_read { s.took_over(std.sys.Fs.read_text(std.path.join(places.drawer.dir, "desk.json")) ?? "", std.sys.Fs.read_text(desk.config) ?? "") }
-        let run = desk.folder.clone()
-        let kit = next.bell.Kit.find(std.path.join(std.path.parent(dir) ?? ".", "sounds"))
+        if kept is .None && !demo && !only_read { s.took_over(std.sys.Fs.read_text(std.path.join(places.drawer.dir, "desk.json")) ?? "", s.config.text.clone()) }
         provide { Ears(post), Porch(post) } { scope {
-            let porter = fork { provide { std.os.Libc } { next.door.serve(sayings, door_ear, run, std.sys.Process.pid().to_u64(), wire.own.Home.of(home).runtime) } }
-            let ringer = fork { next.bell.serve(kit, bells, bell_ear) { session, stamp, act => mail(post, .Rung { session: session.clone(), stamp: stamp.clone(), act: act.clone() }) } }
+            let porter = fork { next.door.serve(sayings, door_ear, window.door, wire.own.Home.of(home).runtime) }
+            let ringer = fork { next.bell.serve(kit, bells, bell_ear) { move event => mail(post, .Bell(move event)) } }
             let worker = fork { if demo { for one in move next.demo.words(wire.now().wall) { word(post, move one) } } else { serve_lines(post, places, turns) } }
             let gardener = fork { provide { seal.Here } { next.update.serve(garden, fresh) { move said => mail(post, .Fresh(move said)) } } }
             let mirror = fork { while (try sights.recv()) is .Ok(job) { word(post, .Mirror(front.mirror.develop(job))) } }
@@ -292,6 +291,7 @@ pub fn main() -> u8 {
                 shell.window(ui.app.MAIN, s.window_title(), 1440.0, 900.0)
                 shell.fd(fd, .Woke)
                 shell.fd(hand, .Woke)
+                shell.fd(changes, .Woke)
                 shell.every("tick", std.time.millis(530), .Tick)
                 if s.helm.busy(s.time.now) { shell.every("helm", std.time.millis(s.helm.pace(s.time.now)), .Woke) }
             }, { _, s, mut v =>
@@ -301,6 +301,13 @@ pub fn main() -> u8 {
                 let skin = s.palette
                 provide { front.look.Skin.Of(skin) } {
                 if msg is .Woke {
+                    let updated = provide { std.os.Libc } { watch.changed() }
+                    if updated.contains(.Program) { let _ = fresh.try_send(.ProgramChanged) }
+                    if updated.contains(.Bus) {
+                        let _ = bells.try_send(.Bus)
+                        let _ = try std.sys.Net.send(bell_rope, [1])
+                    }
+                    if !updated.is_empty() { wardrobe.changed(mut desk, mut s, updated) }
                     for h in move heard(post, mut drain) { match move h {
                         .From { computer, word } => {
                             let first = demo && word is .News { id, .. } && id == "login"
@@ -312,13 +319,15 @@ pub fn main() -> u8 {
                         .Fresh(said) => s.told_fresh(said)
                         .Door(.Asked { id, ask }) => s.asked_by(id, desk.shows(move ask))
                         .Door(.Left(id)) => s.guest_left(id)
-                        .Rung { session, stamp, act } => s.rung(session, stamp, act)
+                        .Bell(event) => s.desktop_bell(move event)
                     } }
                 }
                 set_clock(mut s, zone)
                 take_drops(mut s)
                 next.log.acts(front.report.step(msg), mut acted)
+                let visible = s.seen
                 front.on(mut s, move msg)
+                if visible && !s.seen { glass.tidy() }
                 s.settle()
                 }
             }) {
@@ -337,9 +346,9 @@ pub fn main() -> u8 {
                 provide { front.look.Skin.Of(skin) } {
                     let turned = s.pass(r.window(ui.app.MAIN))
                     next.log.tend(log, mut s)
-                    if std.mem.take(mut s.report.out) is .Some(text) { if only_read { s.told_report(.None) } else { let _ = fresh.try_send(.Report(text)) } }
+                    if std.mem.take(mut s.report.out) is .Some(text) { if only_read { s.told_report(.None) } else { let _ = fresh.try_send(.Do(.Report(text))) } }
                     desk.read(mut s)
-                    look(mut r, mut s, turned, places.home, clips, mut desk, mut wardrobe, post, only_read)
+                    look(mut r, mut s, turned, places.home, clips, mut desk, wardrobe, post, only_read)
                 }
                 if !s.helm.out.is_empty() {
                     for (id, say) in std.mem.take(mut s.helm.out) { let _ = sayings.try_send(next.door.Out { id, line: next.door.told(say) }) }
@@ -367,7 +376,7 @@ pub fn main() -> u8 {
                 for job in move std.mem.take(mut s.saves.jobs) { let _ = files.try_send(.Save(move job)) }
                 queue_files(files, mut s.desk.chores)
                 send_off(mut s, turns, post, only_read, demo, safe)
-                for o in move std.mem.take(mut s.fresh.out) { if only_read { continue } else if o is .Restart { restarts = true } else { let _ = fresh.try_send(o) } }
+                for o in move std.mem.take(mut s.fresh.out) { if only_read { continue } else if o is .Restart { restarts = true } else { let _ = fresh.try_send(.Do(o)) } }
                 if restarts { break }
                 if std.mem.take(mut s.bell.raise) {
                     let _ = bells.try_send(.Raise)
@@ -424,7 +433,6 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move fresh)
         std.sync.Channel.release(move sayings)
         glass.note("blud ended")
-        if restarts && garden is .Some(g) { next.update.again(g) }
         std.sync.Channel.release(move files)
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move sights)

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <webgpu/webgpu.h>
 
 static bool ready;
@@ -21,7 +22,7 @@ uint64_t blud_glass_ask(uint64_t on) {
 
 uint64_t blud_glass_bare(void) { ready = true; return ready; }
 
-void blud_shoot_configured(WGPUSurface surface, const WGPUSurfaceConfiguration *config);
+void blud_shoot_configure(WGPUSurfaceConfiguration *config);
 
 void wgpuSurfaceConfigure(WGPUSurface surface, const WGPUSurfaceConfiguration *config) {
     static void (*real)(WGPUSurface, const WGPUSurfaceConfiguration *);
@@ -29,10 +30,12 @@ void wgpuSurfaceConfigure(WGPUSurface surface, const WGPUSurfaceConfiguration *c
     WGPUSurfaceConfiguration own = *config;
     ready = blud_back_can();
     if (ready) own.alphaMode = WGPUCompositeAlphaMode_Premultiplied;
+    blud_shoot_configure(&own);
     real(surface, &own);
-    blud_shoot_configured(surface, &own);
     blud_back_tell();
 }
+
+bool blud_surface_view(WGPUTextureView target);
 
 WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder encoder, const WGPURenderPassDescriptor *pass) {
     static WGPURenderPassEncoder (*real)(WGPUCommandEncoder, const WGPURenderPassDescriptor *);
@@ -41,6 +44,7 @@ WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder encod
     if (!ready || pass->colorAttachmentCount != 1) return real(encoder, pass);
     WGPURenderPassDescriptor own = *pass;
     WGPURenderPassColorAttachment first = pass->colorAttachments[0];
+    if (!blud_surface_view(first.view) && !blud_surface_view(first.resolveTarget)) return real(encoder, pass);
     first.clearValue = (WGPUColor){0};
     own.colorAttachments = &first;
     return real(encoder, &own);

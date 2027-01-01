@@ -1,0 +1,116 @@
+namespace look.explore
+
+extern service Shell {
+    fn events(mut out: [u32]) -> u64 = "blud_explore_events"
+}
+
+priv fn system(mut state: State) needs { Shell } {
+    let events: [u32; 256] = [0; 256]
+    let n = Shell.events(mut events[..])
+    for code in events[..n] {
+        let summary = match code {
+            85 => "Attach"
+            96 => "Label"
+            102 => "Share"
+            113 => "Notifications"
+            117 => "Choose a file"
+            142 => "Scan code"
+            _ => "$code"
+        }
+        state.asked.push(Asked { tag: "android", summary })
+    }
+}
+
+const LIMIT: u64 = 16_777_216
+
+priv fn send(mut d: Driver, mut state: State) -> bool needs { std.sys.Stdio, ui.WindowHost, Shell } fails { std.sys.IoError } {
+    if d.page.s.fingers { system(mut state) }
+    d.e.crop = ui.Rect { x: 0.0, y: 0.0, w: d.e.w, h: d.e.h }
+    d.e.shoot()
+    let .Ok(s) = move try d.e.shots.pop() else {
+        std.sys.Stdio.write_out("{\"type\":\"error\",\"message\":\"could not read the window\"}\n")?
+        return false
+    }
+    state.picture = "${std.hash.xxh64(s.picture.pixels[..], 0)}"
+    let bytes = image.png_encode(s.picture) ?? []
+    if bytes.is_empty() {
+        std.sys.Stdio.write_out("{\"type\":\"error\",\"message\":\"could not encode the screenshot\"}\n")?
+        return false
+    }
+    let extra = if state.refused.is_empty() { "" } else { ",\"not_applied\":${std.json.encode(state.refused)}" }
+    let blobs = "[{\"name\":\"screenshot\",\"media_type\":\"image/png\",\"bytes\":${bytes.len()}}]"
+    let line = "{\"type\":\"state\",\"settled\":${state.settled}$extra,\"state\":${std.json.encode(state)},\"blobs\":$blobs}\n"
+    if line.len() > LIMIT + 1 {
+        std.sys.Stdio.write_out("{\"type\":\"error\",\"message\":\"state larger than 16 MiB\"}\n")?
+        return false
+    }
+    std.sys.Stdio.write_out(line)?
+    std.sys.Stdio.write_out(bytes[..])?
+    true
+}
+
+priv fn session(mut d: Driver) -> u8 needs { ui.WindowHost, front.ink.Letters, phone.Java, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Shell } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"type\":\"initialized\",\"protocol\":0,\"name\":\"blud\"}\n")?
+    let settled = rest(mut d)
+    let state = snapshot(d, .Null, "", settled)
+    if !send(mut d, mut state)? { return 1 }
+    let input = std.bytes.Bytes.new()
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find(input, from, input.len(), "\n")
+        if end - from > LIMIT {
+            std.sys.Stdio.write_out("{\"type\":\"error\",\"message\":\"request larger than 16 MiB\"}\n")?
+            return 1
+        }
+        if end == input.len() {
+            if from > 0 {
+                let more = std.bytes.Bytes.new()
+                more.push_bytes(input.view_of()[from..])
+                input = move more
+                from = 0
+            }
+            if std.sys.Stdio.read_in(mut input)? == 0 { return 0 }
+            continue
+        }
+        let message = std.json.Cursor.new(input.view_of()[from..end])
+        from = end + 1
+        let kind = message.str_or("type", "") ?? ""
+        if kind == "terminate" { return 0 }
+        if kind != "apply_action" {
+            std.sys.Stdio.write_out("{\"type\":\"error\",\"message\":\"expected apply_action or terminate\"}\n")?
+            return 1
+        }
+        let action = message.field("action") ?? std.json.Cursor.new("null")
+        let did = action.decode<std.json.Value>() ?? .Null
+        d.asked.clear()
+        d.drew = 0
+        let palette = d.page.s.palette
+        let refused = provide { front.look.Skin.Of(palette) } { apply(mut d, read_action(action, state)) }
+        if refused.is_empty() { settled = rest(mut d) }
+        state = snapshot(d, move did, refused, settled)
+        if !send(mut d, mut state)? { return 1 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, glass.Pane, phone.Java, Shell, front.look.Skin.Of(front.look.Palette {}) } {
+        let .Some(opt) = options(std.os.args()) else {
+            std.sys.Stdio.eprintln("usage: blud-explore [desktop|phone|phone-open] [WIDTHxHEIGHT] [SEED]")
+            return 2
+        }
+        glass.wear(true)
+        glass.bare()
+        let dir = front.fonts()
+        let e = eye.open<front.Msg>(opt.w.to_f32(), opt.h.to_f32(), front.faces(dir))
+        let maths = front.maths(dir)
+        let host = e.moment().host
+        provide { front.ink.Letters.Window(host, maths) } {
+            let d = open(move e, dir, opt)
+            defer d.e.close()
+            defer look.disconnect(mut d.page)
+            provide { std.sys.MemFs } {
+                session(mut d) ?? 1
+            }
+        }
+    }
+}

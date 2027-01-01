@@ -11,6 +11,7 @@ What the code cannot tell you. For everything else: `blood map front/state.blood
 | See it | `blood build --dev look.main -o dist/eye`, then [the look tool](#looking-at-it) |
 | Run it | `blood build --dev next.main -o dist/blud`, `BLUD_FONTS=assets/fonts dist/blud`. `BLUD_DEMO=1` opens made-up sessions |
 | Phone | `TMPDIR=$scratch sh phone/build.sh --fast`, `sh phone/check.sh` |
+| Let it look for faults by itself | `tools/explore/run.sh [desktop\|phone] [MINUTES]`, then [what it found](#letting-it-explore) |
 | Dead code | `blood lint --dead --entry next.main --entry look.main` |
 | A second checkout | `tools/tree.sh add NAME`, later `tools/tree.sh drop NAME` |
 | Release | `tools/release.sh [--dry-run] VERSION NEWS [NOTES]` on a commit of main, see [releases](#releases) |
@@ -76,6 +77,17 @@ Time is set by the script, so every picture of a movement can be seen. Verbs are
 | Look at the phone | `phone` |
 
 What would be sent is printed as `did: sends`, every request as `did: asks`. `LOOK_CONFIG=file` takes a real `server.getConfig`, `LOOK_HOME=folder` another home folder, `LOOK_BARE=1` pretends that no tool is installed, `LOOK_SAVES` is where saved files go, `breaks N` lets the line break N times. `LOOK_DOOR=folder` connects to a T3 Code server of your own, whose home is that folder. Everything pressed is then really sent, `raw TAG PAYLOAD` sends one request and prints the answer, and it refuses your own home.
+
+## Letting it explore
+
+`tools/explore/run.sh phone 10` uses blud like a person for ten minutes: it presses, holds, scrolls, types, goes back, lets computers go away and agents ask, and after every step it checks rules a person would say. It needs no window, no server and no sessions of yours. [Bombadil](https://github.com/antithesishq/bombadil) picks the steps and shrinks what it finds. The minutes cover both, a third goes to shrinking. It ends with 1 when it found something new.
+
+- What it found is in `dist/explore/LAYOUT.json`, with the steps that lead there, the seed, a trace and a picture. `bombadil trace --screenshots FOLDER TRACE` shows every step. The program itself is at `~/.cache/blud-explore`.
+- The rules are in `tools/explore/rules`, one function each, and say in a sentence what is wrong. They see only what is drawn and what the world knows, never a name from the code. `acts.ts` chooses what to do next.
+- A new rule needs its name in `hunt.ts` and a defect of the same name in `stand.py`, a toy client of two hundred lines. `tools/explore/run.sh prove` plays the toy with every defect in turn. A rule that misses its own defect, or complains about the sound toy, fails. It takes a minute.
+- A fault that is known and waits for its repair goes into `rules/known.json` as `{"rule": "...", "key": "..."}`, both as printed. Take it out with the repair, never to make a run pass.
+- A rule that complains wrongly is repaired in the rule. Look at the picture first.
+- `EXPLORE_SEED` starts at another seed, `EXPLORE_JOBS` sets how many run at once (4), `BLUD_EXPLORE` takes a driver that is built already.
 
 ## Checking the phone
 

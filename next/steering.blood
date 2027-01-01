@@ -1,51 +1,58 @@
 namespace next.steering
 
-const LIVE: i64 = 700
-const MOST: f32 = 1.0e7
+@derive(Copy, Eq)
+pub enum Access { Off, Read, Write }
 
 pub struct Desk {
     pub folder: str
     pub cache: str
     pub config: str
-    pub dir: str
-    pub reads: bool = true
-    pub writes: bool = true
-    pub stamp: i64 = -1
-    pub looked: i64 = 0
-    pub unsaved: Option<str> = .None
-    pub shot: Option<(str, ui.Rect, i64)> = .None
+    pub access: Access = .Write
+    pub pending: Vec<front.config.Want> = []
+    pub shot: Option<(str, ui.Rect)> = .None
     pub mine: Vec<str> = []
 }
 
-pub fn Desk.of(home: str, dir: str, cache: str, reads: bool, writes: bool) -> Desk needs { std.sys.Env, std.sys.Fs } { Desk { folder: steer.here(), cache: cache.clone(), config: std.sys.Env.var("BLUD_CONFIG") ?? std.path.join(std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config", "blud/config"), dir: dir.clone(), reads, writes } }
+pub fn Desk.of(home: str, address: next.door.Address) -> Desk needs { std.sys.Env } {
+    let path = std.sys.Env.var("BLUD_CONFIG")
+    let access: Access = if address.demo && path.is_none() { .Off } else if address.only_read { .Read } else { .Write }
+    let config = path ?? std.path.join(std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config", "blud/config")
+    Desk { folder: address.folder.clone(), cache: address.cache.clone(), config, access }
+}
 
-pub fn Desk.read(mut d: Desk, mut s: front.State) needs { std.sys.Fs } {
-    if !d.reads {
+pub fn Desk.read(mut d: Desk, mut s: front.State, changed: bool = false) needs { std.sys.Fs } {
+    if d.access is .Off {
         let _ = s.settles_config()
         return
     }
-    if s.config.path.is_empty() { s.config.path = d.config.clone() }
     s.saves_keys()
-    if s.config.wants.is_empty() && s.time.now < d.looked + 400 { return }
-    d.looked = s.time.now
-    let at = if (try std.sys.Fs.stat(d.config)) is .Ok(x) { x.modified.ns + x.len.to_i64() } else { 0 }
-    if at != d.stamp {
-        d.stamp = at
-        d.unsaved = .None
-        s.reads_config(std.sys.Fs.read_text(d.config) ?? "")
-    }
-    let fresh = s.settles_config()
-    let .Some(text) = (if fresh is .Some(_) { fresh.clone() } else { d.unsaved.clone() }) else { return }
-    if !d.writes { return }
-    let to = std.sys.Fs.resolve(d.config) ?? d.config.clone()
-    let _ = try std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")
-    if (try std.sys.Fs.write_atomic(to, std.bytes.of_str(text)[..])) is .Err(e) {
-        if fresh is .Some(_) { s.told_no("The settings could not be saved: ${e.kind.message()}. blud tries again while it is open") }
-        d.unsaved = .Some(text)
+    if !changed && s.config.wants.is_empty() { return }
+    s.config.path = d.config.clone()
+    let fresh = !s.config.wants.is_empty()
+    let disk: Option<str> = try { std.sys.Fs.read_text(d.config)? }
+    if disk is .None && (std.sys.Fs.exists(d.config) ?? true) {
+        if fresh || d.pending.is_empty() { s.told_no("The settings could not be read. The file was left alone") }
+        d.pending.append_move(std.mem.take(mut s.config.wants))
         return
     }
-    d.unsaved = .None
-    d.stamp = if (try std.sys.Fs.stat(d.config)) is .Ok(x) { x.modified.ns + x.len.to_i64() } else { 0 }
+    let text = disk ?? ""
+    if !d.pending.is_empty() {
+        d.pending.append_move(std.mem.take(mut s.config.wants))
+        s.config.wants = std.mem.take(mut d.pending)
+    }
+    s.reads_config(text)
+    let edits = s.config.wants.clone()
+    let .Some(wanted) = s.settles_config() else { return }
+    if !(d.access is .Write) || wanted == text { return }
+    let to = std.sys.Fs.resolve(d.config) ?? d.config.clone()
+    let result = try {
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+        std.sys.Fs.write_atomic(to, std.bytes.of_str(wanted)[..])?
+    }
+    if result is .Err(e) {
+        if fresh { s.told_no("The settings could not be saved: ${e.kind.message()}. blud will retry when the file or settings change") }
+        d.pending = edits
+    }
 }
 
 priv fn keep(path: str, w: u32, h: u32, move pixels: Vec<u8>, cut: ui.Rect, z: f32) -> bool needs { std.sys.Fs } {
@@ -63,35 +70,6 @@ priv fn keep(path: str, w: u32, h: u32, move pixels: Vec<u8>, cut: ui.Rect, z: f
     let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")
     let done: Option<()> = try { std.sys.Fs.write_atomic(path, image.png_encode(whole)?[..])? }
     done is .Some(_)
-}
-
-priv fn drawn_aside(s: front.State, dir: str, main: ui.Scene<front.Msg>) -> Option<(u32, u32, Vec<u8>)> needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, front.look.Skin } {
-    let e = eye.open<front.Msg>(s.w, s.h, [(f.0.slot(), std.path.join(dir, f.1)) for f in front.FACES])
-    defer e.close()
-    e.play("wait 12; wait 12; shot")
-    let set = false
-    loop {
-        match move e.next() {
-            .Done => break
-            .Draw => front.draw(s, mut e.session.scene.draft)
-            .On(_) | .Verb(_) => {}
-            .Beat => {
-                if !set {
-                    set = true
-                    let now = e.moment().now
-                    for i in 0..main.slab.v.decl.id.len() { if main.slab.v.decl.kind[i] is .Scroll {
-                        let id = main.slab.v.decl.id[i]
-                        let at = main.scroll_of(id)
-                        if at > 0.5 { let _ = e.session.scene.eph.scroll_by(id, at, MOST, now) }
-                    } }
-                }
-                e.session.invalidate()
-            }
-        }
-    }
-    let (made, _, _) = e.sheet()?
-    let image.Image { w, h, pixels } = move made
-    .Some((w, h, pixels))
 }
 
 priv fn text_at(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -118,30 +96,36 @@ pub fn Desk.shows(d: Desk, move ask: front.helm.Ask) -> front.helm.Ask needs { s
 
 fn Desk.taken(d: Desk, path: str) -> str needs { std.sys.Fs } { if !d.mine.contains(path) && (std.sys.Fs.exists(path) ?? true) { "$path is there already. take another name" } else { "" } }
 
-pub fn Desk.tend(mut d: Desk, mut s: front.State, mut sh: ui.Window, scene: ui.Scene<front.Msg>) -> bool needs { front.ink.Letters, ui.WindowHost, glass.Lens, std.sys.Clock, std.sys.Fs, front.look.Skin } {
+pub fn Desk.tend(mut d: Desk, mut s: front.State, mut sh: ui.Window, scene: ui.Scene<front.Msg>) -> bool needs { front.ink.Letters, ui.WindowHost, glass.Lens, std.sys.Fs, front.look.Skin } {
     let stale = s.tend_helm(scene)
     for f in std.mem.take(mut s.helm.feeds) { let _ = sh.post_event(f.kind, f.mods, f.a, f.b) }
     if std.mem.take(mut s.helm.shot) is .Some(p) {
         let path = if p.0.is_empty() { std.path.join(d.folder, "shot-${s.time.now}.png") } else if p.0.ends_with(".png") { p.0.clone() } else { "${p.0}.png" }
-        d.shot = .Some((path, p.1, if s.seen && glass.shoot(true) { s.time.now + LIVE } else { 0 }))
-        stale = true
+        if !s.seen || !glass.shoot(true) {
+            s.shot_taken("this window cannot be captured right now", path)
+            return true
+        }
+        d.shot = .Some((path, p.1))
     }
-    let .Some((path, cut, until)) = d.shot.clone() else { return stale }
-    let no = if s.shows_code() { front.connect.SEEN } else { d.taken(path) }
-    if !no.is_empty() {
+    let .Some((path, cut)) = d.shot.clone() else { return stale }
+    let no = if s.shows_code() { front.connect.SEEN } else if !s.seen { "the window is hidden" } else { d.taken(path) }
+    if !no.is_empty() || s.helm.turn.is_none() {
+        let _ = glass.shoot(false)
         d.shot = .None
         s.shot_taken(no, path)
         return true
     }
-    let got = glass.shot()
-    if got is .None {
-        if s.time.now < until { return true }
-        let _ = glass.shoot(false)
-        got = drawn_aside(s, d.dir, scene)
+    let why = match move glass.shot() {
+        .Waiting => return true
+        .Failed => "could not capture the window"
+        .Ready(w, h, pixels) => {
+            if keep(path, w, h, move pixels, cut, w.to_f32() / std.num.max(s.w, 1.0)) {
+                if !d.mine.contains(path) { d.mine.push(path.clone()) }
+                ""
+            } else { "could not save the picture to $path" }
+        }
     }
     d.shot = .None
-    let done = if move got is .Some((w, h, pixels)) { keep(path, w, h, move pixels, cut, w.to_f32() / std.num.max(s.w, 1.0)) } else { false }
-    if done { d.mine.push(path.clone()) }
-    s.shot_taken(if done { "" } else { "no picture this time. is $path a place you can write to?" }, path)
+    s.shot_taken(why, path)
     true
 }

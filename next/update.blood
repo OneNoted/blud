@@ -3,7 +3,6 @@ namespace next.update
 const GONE: str = " (deleted)"
 const FIRST: u64 = 15_000_000_000
 const REST: u64 = 14_400_000_000_000
-const GLANCE: u64 = 2_000_000_000
 const SLOW: u64 = 600_000_000_000
 
 pub struct Place {
@@ -18,7 +17,7 @@ pub fn root(exe: str) -> str { (std.path.parent(exe.replace(GONE, "")) ?? "").re
 pub fn Place.find() -> Option<Place> needs { std.sys.Fs, glass.Book } {
     let me = root(std.sys.Fs.read_link("/proc/self/exe") ?? "")
     let how = std.path.join(me, "install.sh")
-    if !me.ends_with("/lib/blud") || !(std.sys.Fs.exists(how) ?? false) { return .None }
+    if !me.ends_with("/lib/blud") || !(std.sys.Fs.exists(how) ?? false) || glass.stamp() == next.version.UNRELEASED { return .None }
     .Some(Place { me, how, arch: std.sys.Fs.exists("/etc/arch-release") ?? false, own: glass.stamp() })
 }
 
@@ -51,28 +50,26 @@ pub fn last(said: str) -> str {
     front.word.capital(bare)
 }
 
-priv fn Place.look(p: Place) -> front.fresh.Said needs { std.sys.Process } {
-    if p.own == next.version.UNRELEASED { return .Newest }
-    let .Some(out) = script(["sh", p.how.clone(), "--latest"], 30_000_000_000) else { return .Newest }
-    if !(out.status is .Code(0)) { return .Newest }
-    match front.fresh.read(out.stdout, p.own) {
-        .Out { version, notes, .. } => .Out { version, notes, by_page: p.by_page() }
-        _ => .Newest
+fn Place.look(p: Place) -> front.fresh.Said needs { std.sys.Process } {
+    let .Some(out) = script(["sh", p.how.clone(), "--latest"], 30_000_000_000) else { return .Unreadable("The update check could not start") }
+    if out.timed_out { return .Unreadable("The update check took too long") }
+    if !(out.status is .Code(0)) {
+        let why = last(out.stderr)
+        return .Unreadable(if why.is_empty() { "The update check failed" } else { why })
     }
+    front.fresh.read(out.stdout, p.own, p.by_page())
 }
 
 priv fn replaced() -> bool needs { std.sys.Fs } { (std.sys.Fs.read_link("/proc/self/exe") ?? "").ends_with(GONE) }
 
-priv fn Place.renew(p: Place, jobs: std.sync.Channel<front.fresh.Order>) -> front.fresh.Said needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    if p.me.starts_with("/usr/") {
-        let _ = script(["setsid", "-f", "xdg-terminal-exec", "sh", "-c", "sh \"$$0\" || { echo 'press enter to close'; read -r _; }", p.how.clone()], 20_000_000_000)
-        let until = std.sys.Clock.now() + SLOW
-        while std.sys.Clock.now() < until && !jobs.is_closed() {
-            if replaced() { return .Ready }
-            std.sys.Clock.sleep(std.time.millis(500))
-        }
-        return .Failed("The update was not finished in the terminal")
-    }
+pub enum Job { Do(front.fresh.Order), ProgramChanged }
+
+priv fn Place.terminal(p: Place) -> bool needs { std.sys.Process } {
+    let out = script(["setsid", "-f", "xdg-terminal-exec", "sh", "-c", "sh \"$$0\" || { echo 'press enter to close'; read -r _; }", p.how.clone()], 20_000_000_000)
+    out is .Some(result) && !result.timed_out && result.status is .Code(0)
+}
+
+priv fn Place.renew(p: Place) -> front.fresh.Said needs { std.sys.Process, std.sys.Fs } {
     let .Some(out) = script(["sh", p.how.clone(), "--quiet"], SLOW) else { return .Failed("The update would not start") }
     if out.timed_out { return .Failed("The update took too long") }
     if out.status is .Code(0) && replaced() { return .Ready }
@@ -80,29 +77,47 @@ priv fn Place.renew(p: Place, jobs: std.sync.Channel<front.fresh.Order>) -> fron
     .Failed(if why.is_empty() { "The update did not work" } else { why })
 }
 
-pub fn serve(place: Option<Place>, jobs: std.sync.Channel<front.fresh.Order>, tell: (move front.fresh.Said) -> ()) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.ProcSys, seal.Native } {
+pub fn serve(place: Option<Place>, jobs: std.sync.Channel<Job>, tell: (move front.fresh.Said) -> ()) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.ProcSys, seal.Native } {
     let next = std.sys.Clock.now() + FIRST
     let looks = true
+    let installing = false
     while !jobs.is_closed() {
         let now = std.sys.Clock.now()
-        match move jobs.recv_timeout(if next > now { next - now } else { 1_000_000 }) {
-            .Ok(.Renew) => { if place is .Some(p) { tell(p.renew(jobs)) } }
-            .Ok(.Report(text)) => tell(.Reported(wire.report(front.report.ADDRESS, text)))
-            .Ok(.Look) => {
-                looks = true
-                next = std.sys.Clock.now()
+        match move jobs.recv_timeout(if next > now { next - now } else { 0 }) {
+            .Ok(.Do(.Renew)) => if !installing && place is .Some(p) {
+                if !p.me.starts_with("/usr/") { tell(p.renew()) }
+                else if p.terminal() {
+                    installing = true
+                    next = std.sys.Clock.now() + SLOW
+                } else { tell(.Failed("The update terminal could not start")) }
             }
-            .Ok(.Restart) => {}
-            .Ok(.Rest) => looks = false
+            .Ok(.ProgramChanged) => if installing && replaced() {
+                installing = false
+                next = std.sys.Clock.now() + REST
+                tell(.Ready)
+            }
+            .Ok(.Do(.Report(text))) => tell(.Reported(wire.report(front.report.ADDRESS, text)))
+            .Ok(.Do(.Look)) => {
+                looks = true
+                if !installing && place is .Some(p) {
+                    tell(p.look())
+                    next = std.sys.Clock.now() + REST
+                }
+            }
+            .Ok(.Do(.Restart)) => {}
+            .Ok(.Do(.Rest)) => looks = false
             .Err(.Closed) => return
             .Err(.Timeout) => {
                 next = std.sys.Clock.now() + REST
-                if looks && place is .Some(p) { tell(p.look()) }
+                if installing {
+                    installing = false
+                    tell(.Failed("The update was not finished in the terminal"))
+                } else if looks && place is .Some(p) { tell(p.look()) }
             }
         }
     }
 }
 
 pub fn again(p: Place) needs { std.sys.Process } {
-    let _ = script(["setsid", "-f", "sh", "-c", "while kill -0 \"$$1\" 2>/dev/null; do sleep 0.05; done; exec \"$$0\"", std.path.join(p.me, "blud"), "${std.sys.Process.pid()}"], 5_000_000_000)
+    let _ = script(["setsid", "-f", std.path.join(p.me, "blud")], 5_000_000_000)
 }
