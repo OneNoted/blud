@@ -2,17 +2,18 @@ namespace wire.own
 
 const PATIENCE: u64 = 30_000_000_000
 const ANSWERS: u64 = 10_000_000_000
+const RESTARTS: u64 = 180_000_000_000
 const USUAL_PORT: u16 = 3773
 
 @derive(Eq, Show)
 pub struct Home {
     pub runtime: str
-    pub tool: str
+    pub tools: Vec<str>
 }
 
 pub struct Trouble { pub why: str }
 
-pub fn Home.of(home: str) -> Home { Home { runtime: std.path.join(home, ".t3/userdata/server-runtime.json"), tool: std.path.join(home, ".t3/bin/t3") } }
+pub fn Home.of(home: str) -> Home { Home { runtime: std.path.join(home, ".t3/userdata/server-runtime.json"), tools: ["t3", std.path.join(home, ".t3/bin/t3")] } }
 
 pub fn Home.called(h: Home) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "").trim() }
 
@@ -38,17 +39,33 @@ pub fn read_code(said: str) -> Option<str> {
     .None
 }
 
-priv fn ask_code(program: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn asks(program: str, args: Vec<str>, patience: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
-    std.sys.arg(mut cmd, "pair")
-    for r in wire.RIGHTS {
-        if r == "relay:read" { continue }
-        std.sys.arg(mut cmd, "--scope")
-        std.sys.arg(mut cmd, r)
-    }
-    for a in ["--ttl", "5m", "--label", "blud"] { std.sys.arg(mut cmd, a) }
-    cmd.timeout_ns = PATIENCE
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = patience
     std.sys.Process.run_status(cmd)?
+}
+
+priv fn Home.asks(h: Home, args: Vec<str>, patience: u64) -> std.sys.Output needs { std.sys.Process } fails { Trouble } {
+    for tool in h.tools {
+        let out = asks(tool, args, patience) ?? continue
+        if out.timed_out { fail Trouble { why: "T3 Code took too long" } }
+        return out.clone()
+    }
+    fail Trouble { why: "The command t3 was not found" }
+}
+
+pub fn Home.access(h: Home) -> line.fleet.Access needs { std.sys.Process } fails { Trouble } {
+    let out = h.asks(["status", "--json"], PATIENCE)?
+    line.fleet.Access.read(out.stdout) ?? fail Trouble { why: "This T3 Code does not say how it can be reached. Update it" }
+}
+
+pub fn Home.opens(h: Home, on: bool) needs { std.sys.Process } fails { Trouble } {
+    if !h.access()?.service { fail Trouble { why: "T3 Code does not run as a service here. Change it in its settings" } }
+    let out = h.asks(["up", if on { "--lan" } else { "--no-lan" }], RESTARTS)?
+    if out.status is .Code(0) { return }
+    let said = [l.trim() for l in out.stderr.lines() if !l.trim().is_empty()]
+    fail Trouble { why: said.get_cloned(0) ?? "T3 Code did not change it" }
 }
 
 fn trade(code: str) -> str {
@@ -101,8 +118,10 @@ priv fn post(port: u16, form: str) -> line.http.Reply needs { std.sys.Net, std.s
 
 pub fn pair(h: Home, d: wire.keep.Drawer) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
     let port = h.port() ?? fail Trouble { why: "T3 Code is not running on this computer" }
-    let said = try { ask_code("t3")? } catch { std.sys.IoError { .. } => ask_code(h.tool) ?? fail Trouble { why: "The command t3 was not found" } }
-    if said.timed_out { fail Trouble { why: "T3 Code took too long" } }
+    let args: Vec<str> = ["pair"]
+    for r in wire.RIGHTS { if r != "relay:read" { args.append_cloned(["--scope", r.clone()]) } }
+    args.append_cloned(["--ttl", "5m", "--label", "blud"])
+    let said = h.asks(args, PATIENCE)?
     let code = read_code(said.stdout) ?? fail Trouble { why: "T3 Code did not give a pairing code" }
     let reply = post(port, trade(code))?
     if reply.status != 200 { fail Trouble { why: "T3 Code refused the pairing code" } }
