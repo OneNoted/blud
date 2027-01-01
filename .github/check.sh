@@ -1,39 +1,27 @@
 #!/bin/bash
 set -euo pipefail
 
-export PATH="$HOME/.blood/bin:$PATH"
-export BLOOD_CC="$PWD/vendor/wgpu/bin/clang"
-case "$1" in
-    android|types) ;;
-    *)
-        mkdir -p "$HOME/.cache/blud-debs"
-        .github/quiet.sh
-        sudo .github/dependencies.sh "$TOOLS" "$HOME/.cache/blud-debs" &
-        deps=$!
-        tools/setup.sh &
-        graphics=$!
-        ;;
-esac
-.github/blood.sh
-.github/packages.sh
-if [[ -n ${deps:-} ]]; then
-    wait "$deps"
-    wait "$graphics"
-fi
-if [[ $1 == desktop || $1 == browser ]]; then
-    command -v google-chrome
-fi
-case "$1" in
-    types)
-        sh tools/check-feel.sh
-        blood check
-        python3 .github/tests.py expected
-        echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
-        ;;
+part=$1
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/vendor/wgpu/bin/clang"
+case $part in
     android)
+        blood pkg fetch
         test -n "$(find "$ANDROID_HOME/platforms" -name android.jar -print -quit)"
         sh phone/check.sh
-        echo "android=ok" >> "$GITHUB_OUTPUT"
         ;;
-    *) python3 .github/tests.py "$1" ;;
+    phone)
+        sh tools/check-feel.sh
+        blood check
+        tools/test.sh phone
+        ;;
+    rest)
+        sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+        bwrap --ro-bind / / true
+        google-chrome --version
+        ffmpeg -version > /dev/null
+        ffprobe -version > /dev/null
+        pdftoppm -v
+        tools/test.sh rest
+        ;;
+    *) tools/test.sh "$part" ;;
 esac
