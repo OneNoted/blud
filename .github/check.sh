@@ -26,8 +26,7 @@ case $part in
     rest)
         sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
         bwrap --ro-bind / / true
-        cat /opt/google/chrome/chrome > /dev/null &
-        command -v google-chrome
+        command -v chromium
         ffmpeg -version > /dev/null
         ffprobe -version > /dev/null
         pdftoppm -v
