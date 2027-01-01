@@ -797,6 +797,7 @@ public final class Blud extends Activity {
             view.postEvent(131, Shell.bytes(Long.toString(serial)));
             return;
         }
+        for (Core other : Core.all()) if (other.joining == serial) other.joining = 0;
         core.joining = serial;
         core.post(19, serial, Shell.bytes(value.substring(at + 1)));
     }
