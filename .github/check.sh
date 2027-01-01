@@ -6,7 +6,7 @@ export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/vendor/wgpu/bin/clang"
 case $part in
     android)
         blood pkg fetch
-        test -n "$(find "$ANDROID_HOME/platforms" -name android.jar -print -quit)"
+        ls "$ANDROID_HOME"/platforms/*/android.jar > /dev/null
         sh phone/check.sh
         ;;
     phone)
