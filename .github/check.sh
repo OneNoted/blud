@@ -24,6 +24,7 @@ if [[ $1 == desktop || $1 == browser ]]; then
 fi
 case "$1" in
     types)
+        sh tools/check-feel.sh
         blood check
         python3 .github/tests.py expected
         echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
