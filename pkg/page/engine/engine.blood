@@ -1,7 +1,7 @@
 namespace page.engine
 
+const STARTUP: u64 = 30_000_000_000
 const REST: u64 = 20_000_000_000
-const STARTS_IN: u64 = 30_000_000_000
 const HOLD: u64 = 25_000_000
 const QUICK: u64 = 3_000_000
 const LARGEST: u64 = 200_000_000
@@ -84,10 +84,9 @@ pub linear struct Engine {
     priv inbox: std.bytes.Bytes
     priv seen: u64
     priv m: page.Machine
-    priv heard: bool
     priv home: str
+    priv started: u64
     pub used: u64
-    priv began: u64
     pub dead: bool
 }
 
@@ -98,7 +97,7 @@ pub fn Way.start(w: Way, move m: page.Machine) -> Engine needs { std.sys.Process
     let home = if w.guard.shut() { "" } else { std.path.join(w.scratch, "${std.sys.Process.pid()}-${std.sys.Clock.now()}") }
     let child = std.sys.spawn_io(w.command(home), options) catch { std.sys.IoError { .. } => fail .Broken }
     let now = std.sys.Clock.now()
-    Engine { child: move child, inbox: std.bytes.Bytes.new(), seen: 0, m: move m, heard: false, home, used: now, began: now, dead: false }
+    Engine { child: move child, inbox: std.bytes.Bytes.new(), seen: 0, m: move m, home, started: now, used: now, dead: false }
 }
 
 priv fn leaves(move child: std.sys.IoChild, home: str) needs { std.sys.Process, std.sys.Fs } {
@@ -117,7 +116,7 @@ pub fn Engine.lives(e: Engine) -> bool { e.m.lives() }
 
 pub fn Engine.order(mut e: Engine, move o: page.Order) needs { std.sys.Clock } {
     e.used = std.sys.Clock.now()
-    e.m.order(move o, e.used)
+    e.m.order(move o)
 }
 
 priv fn Engine.say(mut e: Engine) {
@@ -130,8 +129,6 @@ priv fn Engine.listen(mut e: Engine, now: u64) {
     let at = e.seen
     while at < all.len() {
         if all[at] == 0 {
-            if !e.heard { e.m.woke(now) }
-            e.heard = true
             e.m.hear(all[from..at], now)
             from = at + 1
         }
@@ -153,45 +150,44 @@ pub fn Engine.turn(mut e: Engine, ns: u64) -> Vec<page.News> needs { std.sys.Clo
         .Err(x) => { if !(x.kind is .TimedOut | .WouldBlock) && !x.kind.is_interrupted() { e.dead = true } }
     }
     let now = std.sys.Clock.now()
+    if !e.m.attached && now.saturating_sub(e.started) >= STARTUP { e.dead = true }
+    e.m.expire(now)
     e.m.rests(now)
     e.say()
     if e.busy() { e.used = now }
     std.mem.take(mut e.m.news)
 }
 
-priv fn Engine.again(move e: Engine, w: Way, without: Option<u64>) -> Engine needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { page.Trouble } {
+priv fn Engine.recover(move e: Engine, mut way: Way) -> std.Result<Engine, Vec<page.News>> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let Engine { child, m, home, .. } = move e
     leaves(move child, home)
-    w.start(page.Machine.leave(move m, without, std.sys.Clock.now()))?
+    if !m.attached {
+        if way.others.is_empty() { return .Err(page.Machine.failed(move m, .Broken)) }
+        way = way.other()
+    }
+    let pending = page.Machine.reissue(move m)
+    if !pending.busy() { return .Err(move pending.news) }
+    let next = way.start(page.Machine.new()) catch { why => return .Err(page.Machine.failed(move pending, why)) }
+    next.m = move pending
+    .Ok(move next)
 }
-
-fn late(m: page.Machine, heard: bool, began: u64, now: u64) -> Option<u64> { if heard { m.stuck(now) } else if now.saturating_sub(began) > STARTS_IN { m.first() } else { .None } }
-
-priv fn Engine.silent(e: Engine, w: Way) -> bool { e.dead && !e.heard && !w.others.is_empty() }
 
 pub fn once(w: Way, move o: page.Order) -> page.News needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let id = o.id()
     let way = w.clone()
     let e = way.start(page.Machine.new()) catch { why => return .Lost { id, why } }
     e.order(move o)
-    let out = page.News.Lost { id, why: .Broken }
-    while !e.dead || e.silent(way) {
-        if e.dead {
-            way = way.other()
-            e = e.again(way, .None) catch { why => return .Lost { id, why } }
-        }
+    loop {
         let news = e.turn(HOLD)
         if !news.is_empty() {
-            out = news.remove(0) ?? page.News.Lost { id, why: .Broken }
-            break
+            e.end()
+            return news.remove(0) ?? page.News.Lost { id, why: .Broken }
         }
-        if late(e.m, e.heard, e.began, std.sys.Clock.now()) is .Some(_) {
-            out = .Lost { id, why: .Slow }
-            break
-        }
+        if e.dead { match move Engine.recover(move e, mut way) {
+            .Ok(next) => e = move next
+            .Err(lost) => return lost.remove(0) ?? page.News.Lost { id, why: .Broken }
+        } }
     }
-    e.end()
-    out
 }
 
 pub fn serve(w: Way, orders: std.sync.Channel<page.Order>, tell: (move page.News) -> ()) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
@@ -206,7 +202,6 @@ priv fn run(mut w: Way, move first: page.Order, orders: std.sync.Channel<page.Or
         return true
     } }
     e.order(move first)
-    let falls: u64 = 0
     loop {
         let shut = false
         loop {
@@ -229,15 +224,12 @@ priv fn run(mut w: Way, move first: page.Order, orders: std.sync.Channel<page.Or
         }
         let quick = e.lives() && std.sys.Clock.now().saturating_sub(e.used) < 1_000_000_000
         for n in move e.turn(if quick { QUICK } else { HOLD }) { tell(move n) }
-        let late = late(e.m, e.heard, e.began, std.sys.Clock.now())
-        if !e.dead && late is .None { continue }
-        if e.silent(w) {
-            w = w.other()
-            e = e.again(w, .None) catch { _ => return true }
-            continue
-        }
-        falls += 1
-        let blamed = if late is .Some(_) { late } else if falls > 2 { e.m.first() } else { Option<u64>.None }
-        e = e.again(w, blamed) catch { _ => return true }
+        if e.dead { match move Engine.recover(move e, mut w) {
+            .Ok(next) => e = move next
+            .Err(lost) => {
+                for n in move lost { tell(move n) }
+                return true
+            }
+        } }
     }
 }
