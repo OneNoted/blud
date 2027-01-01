@@ -18,7 +18,7 @@ list() {
         front-2) front "$heavy_2" 2 ;;
         front-3) front "$heavy_3" 0 ;;
         phone) echo phone ;;
-        rest) printf '%s\n' t3 wire line next works; for p in pkg/*/package.blood; do dirname "$p"; done ;;
+        rest) printf '%s\n' t3 wire line next works; find pkg -name '*_tests.blood' | cut -d/ -f1,2 | sort -u ;;
         *) usage ;;
     esac
 }
