@@ -2,17 +2,20 @@
 set -eu
 cd "$(dirname "$0")/.."
 export LC_ALL=C
-parts="long-1 long-2 long-3 long-4 front phone rest"
+parts="long-1 long-2 long-3 long-4 long-5 long-6 front-1 front-2 phone rest"
 usage() { echo "usage: tools/test.sh [list] [PART...]   parts: $parts" >&2; exit 2; }
 
 long() { printf 'front/long/%s_tests.blood\n' "$@"; }
 list() {
     case $1 in
-        long-1) long carry_rough_1 rough viewer ;;
-        long-2) long carry_rough_2 marks vim_read ;;
-        long-3) long carry_rough_3 box rights ;;
-        long-4) long carry_rough_4 vim_rough vim ;;
-        front) printf '%s\n' front/*_tests.blood ;;
+        long-1) long carry_rough_1 marks ;;
+        long-2) long carry_rough_2 box ;;
+        long-3) long carry_rough_3 rights ;;
+        long-4) long carry_rough_4 rough_1 ;;
+        long-5) long carry_rough_5 rough_2 ;;
+        long-6) long vim_rough ;;
+        front-1) printf '%s\n' front/[a-m]*_tests.blood ;;
+        front-2) printf '%s\n' front/[n-z]*_tests.blood ;;
         phone) echo phone ;;
         rest) printf '%s\n' t3 wire line next works tools/look/explore; find pkg -name '*_tests.blood' | cut -d/ -f1,2 | sort -u ;;
         *) usage ;;
@@ -32,7 +35,7 @@ cmp -s "$work/all" "$work/held" || { echo "every test file belongs in exactly on
 for part in "$@"; do list "$part"; done > "$work/wanted"
 if [ -n "$only" ]; then cat "$work/wanted"; exit; fi
 
-export BLOOD_CC="${BLOOD_CC:-$PWD/vendor/wgpu/bin/clang}"
+export BLOOD_TEST_COHORT=1 BLOOD_CC="${BLOOD_CC:-$PWD/vendor/wgpu/bin/clang}"
 code=0
 xargs blood test --self-profile --timeout=120 < "$work/wanted" > "$work/said" 2>&1 || code=$?
 sed '/^profile: /,/^peak rss: /d' "$work/said"
