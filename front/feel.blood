@@ -1,0 +1,335 @@
+namespace front
+
+@derive(Copy, Eq)
+enum Feel { Row, Tab, Button, Main, Sign, Switch, Segment, Field, Edge, Carry, Drop, Pane }
+
+const HIT_ALPHA: f32 = 1.0 / 4096.0
+const ENTER_MS: f32 = 30.0
+const RELEASE_MS: f32 = 180.0
+const CHANGE_MS: f32 = 200.0
+const PANE_MS: f32 = 160.0
+const LIFT_DISTANCE: f32 = 5.0
+const GRIP_WIDTH: f32 = 14.0
+const SOURCE_LIGHT: f32 = 0.35
+pub const RESPONSE: motion.Token = motion.Token { enter: motion.Spring { duration: ENTER_MS / 1000.0, bounce: 0.0 }, exit: front.gait.NEAR }
+const CHOICE: motion.Token = motion.Token { enter: motion.Spring { duration: CHANGE_MS / 1000.0, bounce: 0.0 }, exit: motion.Spring { duration: CHANGE_MS / 1000.0, bounce: 0.0 } }
+
+fn crisp(t: f32) -> f32 { motion.ease_at(.Bezier { x1: 0.2, y1: 0.8, x2: 0.2, y2: 1.0 }, std.num.clamp(t, 0.0, 1.0)) }
+
+@derive(Copy)
+struct Light {
+    id: ui.Id = ui.NO_KEY
+    was: ui.Id = ui.NO_KEY
+    since: u64 = 0
+    start: f32 = 0.0
+    left: f32 = 0.0
+}
+
+fn Light.at(l: Light, id: ui.Id, now: u64, ms: f32) -> f32 {
+    if id.is_none() { return 0.0 }
+    if l.id == id { return if ms == 0.0 { 1.0 } else { l.start + (1.0 - l.start) * crisp(front.gait.part(l.since, now, ms)) } }
+    if l.was == id { return l.left * (1.0 - crisp(front.gait.part(l.since, now, RELEASE_MS))) }
+    0.0
+}
+
+fn Light.turn(mut l: Light, id: ui.Id, now: u64, ms: f32, snap: bool) -> bool {
+    if snap {
+        let changed = l.id != id || !l.was.is_none() || l.start != 1.0
+        l = Light { id, start: 1.0 }
+        return changed
+    }
+    if id != l.id {
+        let start = l.at(id, now, ms)
+        let left = l.at(l.id, now, ms)
+        l = Light { id, was: l.id, since: now, start, left }
+        return true
+    }
+    if !l.was.is_none() {
+        if front.gait.part(l.since, now, RELEASE_MS) >= 1.0 { l.was = ui.NO_KEY }
+        return true
+    }
+    if l.start == 1.0 || id.is_none() { return false }
+    if ms == 0.0 || front.gait.part(l.since, now, ms) >= 1.0 { l.start = 1.0 }
+    true
+}
+
+pub struct Feedback {
+    point: Light = Light {}
+    down: Light = Light {}
+    pub reduced: bool = false
+}
+
+pub fn State.instant(s: State) -> bool { s.closet.wear.retro || s.feedback.reduced }
+
+pub fn State.respond(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let clear = s.carry is .Some(_) || s.drops is .Some(_) || !s.focused && !s.fingers
+    let at = if clear || s.fingers { ui.NO_KEY } else { scene.hovered() }
+    let down = if clear { ui.NO_KEY } else if scene.eph.input_grip is .Some(g) && g.button is .Left { ui.Id { bits: g.owner.key } } else { scene.pressed() }
+    let snap = s.instant() || clear
+    let now = s.time.ns
+    let changed = s.feedback.turn(at, down, now, snap, s.fingers)
+    for x in mut s.sights {
+        if x.mouse is .None && x.spread.mouse is .None && x.column_hand is .None && x.line_light.idle() { continue }
+        let (id, held) = if clear { (ui.NO_KEY, false) } else { x.under_hand(now, s.pressing) }
+        changed = x.line_light.turn(if s.fingers { ui.NO_KEY } else { id }, if held { id } else { ui.NO_KEY }, now, snap, s.fingers) || changed
+    }
+    changed
+}
+
+priv fn Sight.under_hand(x: Sight, now: u64, pressing: bool) -> (ui.Id, bool) {
+    if x.tabled() {
+        if x.column_hand is .Some((i, held)) { return (ui.Id { bits: i * 2 + 2 }, held) }
+        if x.spread.mouse is .Some((_, y)) { return (ui.Id { bits: x.spread.row_at(y + x.spread.at) * 2 + 1 }, x.spread.held is .Some(.Picks)) }
+        return (ui.NO_KEY, false)
+    }
+    let held = pressing && x.drags is .Some(_)
+    let row = if x.paper.prose() { x.hot_row(now) } else { x.hovers(held) }
+    if row is .Some(i) { (ui.Id { bits: i + 1 }, held) } else { (ui.NO_KEY, false) }
+}
+
+fn Feedback.band(f: Feedback, key: u64, now: u64, radius: f32 = 0.0) -> ui.Style needs { front.look.Skin } {
+    ui.Style { radius, bg: f.wash(ui.Id { bits: key }, now) }
+}
+
+priv fn Feedback.idle(f: Feedback) -> bool { f.point.id.is_none() && f.point.was.is_none() && f.down.id.is_none() && f.down.was.is_none() }
+
+priv fn Feedback.turn(mut f: Feedback, at: ui.Id, down: ui.Id, now: u64, snap: bool, touch: bool) -> bool {
+    let changed = f.point.turn(at, now, ENTER_MS, snap || touch)
+    f.down.turn(down, now, 0.0, snap) || changed
+}
+
+fn keyline(style: ui.Style, keys: bool = true) -> ui.Style needs { front.look.Skin } {
+    if !keys { return style }
+    ui.Style { border_w: 1.0, border: .Some(front.look.ink(.Strong).with_alpha(0.45)), ..style }
+}
+
+priv fn wash(ground: ui.Color, ink: ui.Color) -> ui.Color {
+    let a = ink.a + ground.a * (1.0 - ink.a)
+    if a <= 0.0 { ui.Color.clear() } else { front.look.between(ground, ink, ink.a / a).with_alpha(a) }
+}
+
+fn feel(kind: Feel, rest: ui.Style, off: bool = false, keys: bool = false) -> ui.Style needs { front.look.Skin } {
+    if kind is .Pane { return ui.Style { border_w: 1.0, border: .Some(pane_line(if keys { 1.0 } else { 0.0 })), ..rest } }
+    if kind is .Drop { return ui.Style { border_w: 1.0, border: .Some(front.look.Skin.film(0.4)), blocks_input: false, fade_enter: true, transition: .Curve(RESPONSE.enter), ..rest } }
+    if kind is .Edge { return reveal(rest, if keys { 1.0 } else { 0.55 }) }
+    let base = keyline(rest, keys && !off)
+    if off { return base }
+    let fill = rest.bg ?? ui.Color.clear()
+    let light = front.look.ink(.Light)
+    let line = (kind is .Field | .Carry) && base.border_w > 0.0 && !keys
+    let bright = fill == front.look.ink(.Bright)
+    let over = if bright { front.look.ink(.Night).with_alpha(0.06) } else if fill.a > 0.0 { front.look.Skin.film(0.06) } else { front.look.ink(.Glass) }
+    let press = front.look.ink(.Veil2)
+    ui.Style {
+        hover_bg: .Some(wash(fill, over))
+        pressed_bg: .Some(wash(fill, if kind is .Main || bright { front.look.ink(.Night).with_alpha(0.15) } else { press }))
+        hover_border: if line { .Some(light.with_alpha(0.24)) } else { .None }
+        pressed_border: if line { .Some(light.with_alpha(0.4)) } else { .None }
+        scale: if kind is .Button | .Main | .Sign { 0.985 } else { 1.0 }
+        ..base
+    }
+}
+
+pub fn field_style(rest: ui.Style) -> ui.Style needs { front.look.Skin } { feel(.Field, rest) }
+
+fn reveal(style: ui.Style, to: f32 = 1.0) -> ui.Style { ui.Style { hover_opacity: .Some(to), pressed_opacity: .Some(to), inherit_hover: true, ..style } }
+
+fn edge_style(held: bool) -> ui.Style needs { front.look.Skin } {
+    feel(.Edge, ui.Style { radius: 2.0, bg: .Some(front.look.ink(.Strong)), opacity: if held { 1.0 } else { 0.0 } }, false, held)
+}
+
+fn target_style(radius: f32, fill: bool = true) -> ui.Style needs { front.look.Skin } {
+    feel(.Drop, ui.Style { radius, bg: if fill { .Some(front.look.ink(.Glass)) } else { .None } })
+}
+
+fn landing(ink: ui.Color, on: bool) -> ui.Style {
+    ui.Style { radius: 10.0, bg: .Some(ink.with_alpha(if on { 0.06 } else { 0.0 })), border_w: 1.0, border: .Some(ink.with_alpha(if on { 0.4 } else { 0.0 })), blocks_input: false, animate: true, transition: .Curve(if on { RESPONSE.enter } else { RESPONSE.exit }) }
+}
+
+fn pane_line(on: f32) -> ui.Color needs { front.look.Skin } {
+    front.look.Skin.film(0.065 + 0.135 * std.num.clamp(on, 0.0, 1.0))
+}
+
+fn State.pixels(s: State) -> f32 {
+    let zoom = if s.fingers { 1.0 } else { s.closet.wear.size.to_f32() / 100.0 }
+    if s.scale > 0.0 && zoom > 0.0 { s.scale * zoom } else { 1.0 }
+}
+
+fn pixel(x: f32, scale: f32) -> f32 { if scale > 0.0 { std.f32.round(x * scale) / scale } else { x } }
+
+fn on_pixels(r: ui.Rect, scale: f32) -> ui.Rect {
+    let (x, y) = (pixel(r.x, scale), pixel(r.y, scale))
+    ui.Rect { x, y, w: pixel(r.x + r.w, scale) - x, h: pixel(r.y + r.h, scale) - y }
+}
+
+priv fn brighten(mut t: ui.engine.PaintTextAt, p: front.look.Palette, k: f32) {
+    let rgb = t.rgb[0].to_u32() << 16 | t.rgb[1].to_u32() << 8 | t.rgb[2].to_u32()
+    if rgb != p.quiet && rgb != p.faint { return }
+    let to = mix(rgb, if rgb == p.quiet { p.body } else { p.quiet }, 0.65 * k)
+    t.rgb = [(to >> 16).to_u8(), ((to >> 8) & 255).to_u8(), (to & 255).to_u8()]
+}
+
+priv fn tinted(base: Option<ui.Color>, over: Option<ui.Color>, pressed: Option<ui.Color>, a: f32, b: f32) -> Option<ui.Color> {
+    let .Some(hover) = over else { return base }
+    if a == 0.0 && b == 0.0 { return base }
+    let start = base ?? hover.with_alpha(0.0)
+    .Some(front.look.between(front.look.between(start, hover, a), pressed ?? hover, b))
+}
+
+priv fn response(st: ui.Style, a: f32, b: f32, visible: f32, snap: bool) -> ui.Style {
+    let hidden = st.inherit_hover && st.opacity == 0.0 && visible == 0.0 && (st.hover_opacity ?? 0.0) > 0.0
+    ui.Style {
+        bg: tinted(st.bg, st.hover_bg, st.pressed_bg, a, b)
+        border: tinted(st.border, st.hover_border, st.pressed_border, a, b)
+        opacity: st.opacity + ((st.hover_opacity ?? st.opacity) - st.opacity) * visible
+        scale: if st.hover_bg is .Some(_) { 1.0 + (st.scale - 1.0) * b } else { st.scale }
+        hover_bg: .None, pressed_bg: .None, hover_border: .None, pressed_border: .None
+        hover_opacity: if hidden { .Some(HIT_ALPHA) } else { .None }
+        pressed_opacity: .None, inherit_hover: hidden
+        transition: if snap { .Snap } else if st.fade_enter || st.fade_exit { .Curve(RESPONSE.exit) } else { .Inherit }
+        animate: false
+        ..st
+    }
+}
+
+priv fn is_action(d: ui.engine.Decl, i: u64) -> bool {
+    if d.msg[i] is .Some(_) || d.kind[i] is .Button { return true }
+    let (lo, hi) = (0u64, d.marks.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if d.marks[mid].node.to_u64() < i { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < d.marks.len() && d.marks[lo].node.to_u64() == i {
+        if d.marks[lo].input_mask != 0 { return true }
+        lo += 1
+    }
+    false
+}
+
+priv fn owner(d: ui.engine.Decl, i: u64, parent: bool) -> u64 {
+    let j = if parent { d.parent[i].to_u64() } else { i }
+    while j < d.len() {
+        if is_action(d, j) { return j }
+        let up = d.parent[j].to_u64()
+        if up >= j { break }
+        j = up
+    }
+    i
+}
+
+@derive(Copy)
+priv struct Hits {
+    current: u64
+    last: u64
+    rising: f32
+    falling: f32
+}
+
+priv fn Light.hits(l: Light, d: ui.engine.Decl, now: u64, ms: f32) -> Hits {
+    Hits {
+        current: if l.id.is_none() { d.len() } else { (d.find(l.id) ?? ui.NO_NODE).to_u64() }
+        last: if l.was.is_none() { d.len() } else { (d.find(l.was) ?? ui.NO_NODE).to_u64() }
+        rising: l.at(l.id, now, ms)
+        falling: l.at(l.was, now, ms)
+    }
+}
+
+priv fn Hits.inside(h: Hits, i: u64, end: u64) -> f32 {
+    let hit = i <= h.current && h.current < end
+    let old = i <= h.last && h.last < end
+    if hit && old { 1.0 } else if hit { h.rising } else if old { h.falling } else { 0.0 }
+}
+
+fn State.wash_at(s: State, id: ui.Id) -> Option<ui.Color> needs { front.look.Skin } {
+    s.feedback.wash(id, s.time.ns)
+}
+
+fn Feedback.wash(f: Feedback, id: ui.Id, now: u64) -> Option<ui.Color> needs { front.look.Skin } {
+    let a = f.point.at(id, now, ENTER_MS)
+    let b = f.down.at(id, now, 0.0)
+    tinted(.None, .Some(front.look.ink(.Glass)), .Some(front.look.ink(.Veil2)), a, b)
+}
+
+fn tray_style(light: f32, snap: bool) -> ui.Style {
+    let enter = light >= 1.0 && !snap
+    ui.Style { opacity: light, blocks_input: false, fade_enter: enter, transition: if enter { .Curve(RESPONSE.enter) } else { .Snap } }
+}
+
+fn State.finish_draw(s: State, mut v: ui.View<Msg>) {
+    if v.is_probe { return }
+    let now = s.time.ns
+    let scale = s.pixels()
+    let snap = s.instant()
+    let point = s.feedback.point.hits(v.decl, now, ENTER_MS)
+    let down = s.feedback.down.hits(v.decl, now, 0.0)
+    let t = 0u64
+    let end = 0u64
+    let light: f32 = 0.0
+    for i in 0..v.decl.len() {
+        let st = v.decl.style_of(i)
+        let style = st
+        if st.hover_bg is .Some(_) || st.hover_opacity is .Some(_) {
+            let at = owner(v.decl, i, false)
+            let a = point.inside(at, at + 1)
+            let b = down.inside(at, at + 1)
+            let visible = std.num.max(a, b)
+            if st.inherit_hover {
+                let up = owner(v.decl, i, true)
+                let stop = v.decl.end[up].to_u64()
+                visible = std.num.max(visible, std.num.max(point.inside(up, stop), down.inside(up, stop)))
+            }
+            style = response(st, a, b, visible, snap)
+            if st.hover_bg is .Some(_) {
+                light = std.num.max(a, b)
+                end = v.decl.end[i].to_u64()
+            }
+        }
+        if style.border_w == 1.0 { style.border_w = 1.0 / scale }
+        if style != st {
+            let slot = v.decl.intern_style(ui.engine.NO_SLOT, style)
+            v.decl.style[i] = slot
+        }
+        while t < v.decl.paint_texts.len() && v.decl.paint_texts[t].node.to_u64() <= i {
+            if light > 0.0 && i < end { brighten(mut v.decl.paint_texts[t], s.palette, light) }
+            t += 1
+        }
+    }
+    for p in mut v.decl.paints {
+        let r = p.mark.at
+        let line = r.h == 1.0 || r.w == 1.0
+        if !line && p.mark.border_w != 1.0 { continue }
+        let box = on_pixels(r, scale)
+        if r.w == 1.0 { box.w = 1.0 / scale }
+        if r.h == 1.0 { box.h = 1.0 / scale }
+        if p.mark.border_w == 1.0 { p.mark.border_w = 1.0 / scale }
+        p.mark.at = box
+    }
+}
+
+const PANE_FADE: motion.Token = motion.Token { enter: motion.Spring { duration: PANE_MS / 1000.0, bounce: 0.0 }, exit: motion.Spring { duration: PANE_MS / 1000.0, bounce: 0.0 } }
+
+fn hand_light(s: State, mut v: ui.View<Msg>, key: str, over: bool, held: bool) -> f32 {
+    let on = held || over && !s.fingers && s.carry is .None && s.drops is .None
+    let goal: f32 = if on { 1.0 } else { 0.0 }
+    if s.instant() { return goal }
+    let k = v.spring(key, goal, RESPONSE)
+    if held { 1.0 } else { std.num.clamp(k, 0.0, 1.0) }
+}
+
+fn choice_at(s: State, mut v: ui.View<Msg>, key: str, goal: f32) -> f32 {
+    if s.instant() { goal } else { v.spring(key, goal, CHOICE) }
+}
+
+fn choice_mark(s: State, mut v: ui.View<Msg>, r: ui.Rect, radius: f32, key: str = "choice") needs { front.look.Skin } {
+    let x = choice_at(s, mut v, "$key-x", r.x)
+    let w = choice_at(s, mut v, "$key-w", r.w)
+    let _ = v.paint_rect(ui.PaintRect { at: on_pixels(ui.Rect { x, w, ..r }, s.pixels()), radius, fill: front.look.ink(.Veil2) })
+}
+
+fn draw_knob(s: State, mut v: ui.View<Msg>, hit: ui.Id, track: ui.Rect, on: bool, off: bool) needs { front.look.Skin } {
+    let to = choice_at(s, mut v, "knob", if on { track.w - track.h + 2.0 } else { 2.0 })
+    let stretch = if off { 0.0 } else { 3.0 * s.feedback.down.at(hit, s.time.ns, 0.0) }
+    let size = track.h - 4.0
+    let at = ui.Rect { x: track.x + to - (if on { stretch } else { 0.0 }), y: track.y + 2.0, w: size + stretch, h: size }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: dim(front.look.ink(if on { .Night } else { .Quiet }), if off { 0.5 } else { 1.0 }), radius: size / 2.0 })
+}
