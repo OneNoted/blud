@@ -75,7 +75,8 @@ cp -R front line t3 package.lock "$work/"
 cp -R pkg/qr pkg/leaf pkg/page pkg/picture pkg/marks pkg/vim "$work/pkg/"
 cp phone/*.blood "$work/phone/"
 native_id=$(printf '%s' "$id" | tr . /)
-sed "s|io/github/onenoted/blud|$native_id|g" phone/host.c > "$work/phone/host.c"
+sed -i "s|io/github/onenoted/blud|$native_id|g;s|Java_io_github_onenoted_blud_|Java_$(printf %s "$id" | tr . _)_|g" "$work"/phone/*.blood
+cp phone/host.c "$work/phone/"
 sed "s/io\.github\.onenoted\.blud/$id/g" phone/AndroidManifest.xml > "$work/AndroidManifest.xml"
 cp "$ui"/ui_*.h "$work/phone/"
 cp "$ui/mac/ui_types.h" "$work/phone/mac/"
@@ -117,7 +118,7 @@ for source in phone/*.java; do
     sed "s/io\.github\.onenoted\.blud/$id/g" "$source" > "$work/gen/${source##*/}"
 done
 if [ "$id" = "$release.next" ] && [ "${BLUD_PHONE_CHECKS:-0}" = 1 ]; then
-    sed "s/io\.github\.onenoted\.blud/$id/g" phone/checks/HostCheck.java > "$work/gen/HostCheck.java"
+    for check in HostCheck VaultCheck; do sed "s/io\.github\.onenoted\.blud/$id/g" "phone/checks/$check.java" > "$work/gen/$check.java"; done
     sed -i "s|</manifest>|<instrumentation android:name=\".HostCheck\" android:targetPackage=\"$id\" /></manifest>|" "$work/AndroidManifest.xml"
 fi
 measure=false

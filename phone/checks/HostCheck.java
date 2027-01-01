@@ -24,6 +24,16 @@ public final class HostCheck extends Instrumentation {
             Context context = getTargetContext();
             if (!context.getPackageName().endsWith(".next")) throw new AssertionError("test package only");
             System.loadLibrary("pocket");
+            java.io.File lab = java.nio.file.Files.createTempDirectory(context.getCacheDir().toPath(), "vault").toFile();
+            try { VaultCheck.main(new String[] { lab.getAbsolutePath() }); }
+            finally {
+                java.io.File[] files = lab.listFiles();
+                if (files != null) for (java.io.File file : files) {
+                    if (file.isDirectory()) for (java.io.File child : file.listFiles()) child.delete();
+                    file.delete();
+                }
+                lab.delete();
+            }
             Core.ready(context);
             android.net.Uri first = android.net.Uri.parse("content://lake/one"), second = android.net.Uri.parse("content://lake/two");
             android.content.ClipData items = android.content.ClipData.newRawUri("Lake", first);
@@ -42,6 +52,17 @@ public final class HostCheck extends Instrumentation {
     }
 
     private void storage() throws Exception {
+        byte[] mine = Vault.halves(true);
+        if (mine.length != 64) throw new AssertionError("test sign-in");
+        byte[] request = java.util.Arrays.copyOf(mine, 65);
+        if (Vault.sign(request).length == 0) throw new AssertionError("no signature");
+        request[0] ^= 1;
+        try {
+            Vault.sign(request);
+            throw new AssertionError("signed for a different key");
+        } catch (java.security.GeneralSecurityException gone) {
+            if (!Vault.gone(gone)) throw gone;
+        }
         String room = "c-" + UUID.randomUUID();
         if (!Vault.inside(room).mkdir()) throw new AssertionError("test storage");
         Vault.put(room + "/computer", new byte[]{1, 2, 3});
@@ -66,8 +87,10 @@ public final class HostCheck extends Instrumentation {
             if (Core.pending != core || !"Blue hill".equals(core.paired)) throw new AssertionError("lost pairing between activities");
             if (!read.await(6, TimeUnit.SECONDS)) throw new AssertionError("no first read");
             Core.named(room).post(Core.PRESS, 0, Shell.bytes("{\"key\":\"finished lake before\",\"session\":\"lake\",\"act\":\"reply\",\"text\":\"Check the map\"}"));
-            Vault.put(room + "/computer", new byte[0]);
-            if (!kept.await(8, TimeUnit.SECONDS) || !Shell.text(Vault.get(room + "/replies")).contains("Check the map"))
+            Vault.protect(room + "/computer");
+            if (!Vault.aside(room + "/computer")) throw new AssertionError("no repaired copy");
+            core.retryStorage();
+            if (!kept.await(8, TimeUnit.SECONDS) || !Shell.text(Vault.cached(room + "/replies")).contains("Check the map"))
                 throw new AssertionError("the worker never recovered the pending reply");
             retryReply(core);
             runOnMainSync(() -> {
@@ -100,7 +123,7 @@ public final class HostCheck extends Instrumentation {
         CountDownLatch attempted = new CountDownLatch(1), saved = new CountDownLatch(1);
         FileObserver events = new FileObserver(journal.getParent(), FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
             @Override public void onEvent(int kind, String file) {
-                if (kind == CLOSE_WRITE && "replies.part".equals(file)) attempted.countDown();
+                if (kind == CLOSE_WRITE && file != null && !file.equals("replies")) attempted.countDown();
                 if (kind == MOVED_TO && "replies".equals(file)) saved.countDown();
             }
         };
@@ -113,7 +136,7 @@ public final class HostCheck extends Instrumentation {
                 java.nio.file.Files.copy(old.toPath(), journal.toPath());
             }
             if (!saved.await(9, TimeUnit.SECONDS)) throw new AssertionError("no retry after the failed journal write");
-            String words = Shell.text(Vault.get(core.name + "/replies"));
+            String words = Shell.text(Vault.cached(core.name + "/replies"));
             if (!words.contains("The north shore") || !words.contains("Check the map")) throw new AssertionError("incomplete journal");
         } finally { events.stopWatching(); }
     }

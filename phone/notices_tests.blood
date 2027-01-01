@@ -1,0 +1,175 @@
+namespace phone
+
+priv fn show_quiet(all: [Bulletin]) -> Caption { quiet(all) { at => "14:0${at / 10}" } }
+
+test "the quiet line combines live, old and unavailable computers without double counting" {
+    let a = Bulletin { name: "acacia", live: true, holds: true, working: 1, titles: "sleeper" }
+    let b = Bulletin { name: "bamboo", live: true, holds: true, needs: 2 }
+    assert show_quiet([a.clone(), b.clone()]) == Caption { head: "1 working, 2 need you", text: "sleeper" }
+    a.needs = 1
+    a.unsent = 1
+    assert show_quiet([a.clone()]) == Caption { head: "1 working, 1 needs you, 1 unsent", text: "sleeper" }
+    a.needs = 0
+    a.live = false
+    a.since = 50
+    a.working = 2
+    a.trouble = "acacia does not answer"
+    assert show_quiet([a.clone()]) == Caption { head: "acacia does not answer, 1 unsent", text: "2 were working at 14:05" }
+    a.working = 1
+    a.unsent = 0
+    b.needs = 0
+    b.working = 1
+    b.titles = "sleeper"
+    assert show_quiet([a.clone(), b.clone()]) == Caption { head: "1 working", text: "acacia does not answer, 1 was working at 14:05, sleeper" }
+    a.trouble = "no network"
+    b = Bulletin { name: "bamboo", holds: true, needs: 1, trouble: "no network", since: 50 }
+    assert show_quiet([a.clone(), b.clone()]) == Caption { head: "no network", text: "acacia had 1 working at 14:05, bamboo had 1 waiting for you at 14:05" }
+    a.holds = false
+    b = Bulletin { holds: true, unsent: 2 }
+    assert show_quiet([a.clone(), b]) == Caption { head: "2 waiting to be sent", text: "" }
+    a.holds = true
+    a.since = 40
+    a.trouble = ""
+    assert show_quiet([a]) == Caption { head: "1 working", text: "as of 14:04, sleeper" }
+}
+
+test "lost connections keep their last activity until that computer comes back" {
+    let one = Bulletin { name: "acacia", quit: true, trouble: "acacia does not answer", since: 50, working: 1 }
+    assert lost(one, { _ => "14:05" }) == .Some(Caption { head: "acacia does not answer", text: "1 was working at 14:05. blud looks again now and then" })
+    one.quit = false
+    assert lost(one, { _ => "" }) is .None
+    one.gone = true
+    assert lost(one, { _ => "" }) == .Some(Caption { head: "acacia no longer knows this phone", text: "connect it again with a new link to hear from your agents" })
+    assert !clear_notice("event c-a needs s1 q1", false, false, false)
+    assert clear_notice("event c-a needs s1 q1", true, true, false)
+    assert clear_notice("event c-b finished s1", false, false, true)
+    assert !clear_notice("lost c-a silent", true, false, false)
+    assert clear_notice("lost c-a silent", true, true, false)
+    assert owner("event c-a needs s1 q1") == "c-a"
+}
+
+test "delivery ids survive a hash collision and a gap in pending jobs" {
+    let jobs: Map<i32, str> = Map.new()
+    let a = delivery("c-Aa", jobs)
+    jobs.insert(a, "c-Aa")
+    let b = delivery("c-BB", jobs)
+    assert a != b
+    jobs.insert(b, "c-BB")
+    let _ = jobs.remove(a)
+    assert delivery("c-BB", jobs) == b && delivery("c-Aa", jobs) != b
+}
+
+test "locked notifications hide text and actions and restore them on unlock" {
+    let board = Board {}
+    let b = question_bell()
+    b.events[0].answers.buttons = true
+    board.rooms.insert("c-one", b.bulletin("Map", .Live, 0))
+    let hidden = board.display(false, true, false, "", { _ => "" })
+    assert hidden.events.len() == 1 && hidden.events[0].event.actions.is_empty()
+    assert hidden.events[0].event.title == "blud" && hidden.events[0].event.text == "unlock to read"
+    let seen = board.display(false, false, true, "c-one\na", { _ => "" })
+    assert seen.events.is_empty()
+    let unlocked = board.display(false, false, false, "", { _ => "" })
+    assert unlocked.events[0].event.actions.len() == 3 && unlocked.events[0].event.title == "Map"
+}
+
+test "two rounds never post twice and a receipt waits for Android to list the tag" {
+    let board = Board {}
+    let b = question_bell()
+    board.rooms.insert("c-one", b.bulletin("Map", .Live, 0))
+    let up: Map<str, str> = Map.new()
+    let shown = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut shown, up, 10)
+    assert shown.events[0].post && !shown.events[0].receipt && shown.after == CHECK_POST
+    let again = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut again, up, 11)
+    assert !again.events[0].post && !again.events[0].receipt && again.after == CHECK_POST - 1
+    up.insert(shown.events[0].tag.clone(), shown.events[0].what.clone())
+    let active = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut active, up, 15)
+    assert active.events[0].receipt && !active.events[0].post && active.after == 0
+    let seen = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut seen, up, 16)
+    assert !seen.events[0].receipt && !seen.events[0].post
+    let _ = up.remove(shown.events[0].tag)
+    let removed = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut removed, up, 17)
+    assert !removed.events[0].post && !removed.events[0].receipt
+}
+
+test "a refusal or a silently dropped post delays just its tag, even with six new alerts" {
+    let board = Board {}
+    let b = question_bell()
+    for i in 0..6u64 { board.rooms.insert("c-$i", b.bulletin("Map", .Live, 0)) }
+    let up: Map<str, str> = Map.new()
+    let first = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut first, up, 0)
+    assert first.events.len() == 6 && !first.events.any({ n => !n.post || n.receipt })
+    let key = first.events[0].tag.clone()
+    board.refused(key, 1)
+    board.rooms.insert("c-fresh", b.bulletin("Map", .Live, 0))
+    let second = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut second, up, CHECK_POST)
+    for n in second.events { assert n.post == (n.core == "c-fresh") && !n.receipt }
+    let third = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut third, up, WAIT_POST + 1)
+    for n in third.events { assert n.post == (n.tag == key) && !n.receipt }
+}
+
+test "a blocked Android channel sleeps until its settings change and only unheard alerts ring" {
+    let board = Board {}
+    let b = question_bell()
+    board.rooms.insert("c-one", b.bulletin("Map", .Live, 0))
+    let up: Map<str, str> = Map.new()
+    let shown = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut shown, up, 10)
+    board.refused(shown.events[0].tag, 20, true)
+    let still = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut still, up, 900_000)
+    assert !still.events[0].post && !still.events[0].receipt && still.after == 0
+    board.channels()
+    let allowed = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut allowed, up, 900_010)
+    assert allowed.events[0].post && !allowed.events[0].receipt
+    b.events[0].known = true
+    board.rooms.insert("c-one", b.bulletin("Map", .Live, 0))
+    board.channels()
+    let read = board.display(true, false, false, "", { _ => "" })
+    board.plan(mut read, up, 900_020)
+    assert !read.events[0].post && read.after == 0
+}
+
+test "only the earliest pending notification check owns a callback" {
+    let b = Board {}
+    assert b.schedule(90)
+    assert !b.schedule(90) && !b.schedule(100)
+    assert b.schedule(25) && b.scheduled == 25
+    assert !b.schedule(30)
+}
+
+test "unlocking during confirmation replaces the hidden text at once and respects a disabled channel" {
+    let board = Board {}
+    let b = question_bell()
+    b.events[0].answers.buttons = true
+    board.rooms.insert("c-one", b.bulletin("Map", .Live, 0))
+    let up: Map<str, str> = Map.new()
+    let hidden = board.display(false, true, false, "", { _ => "" })
+    board.plan(mut hidden, up, 0)
+    let tag = hidden.events[0].tag.clone()
+    up.insert(tag.clone(), hidden.events[0].what.clone())
+    let open = board.display(false, false, false, "", { _ => "" })
+    board.plan(mut open, up, 150)
+    assert open.events[0].post && open.events[0].receipt && open.events[0].event.actions.len() == 3
+    let again = board.display(false, false, false, "", { _ => "" })
+    board.plan(mut again, up, 500)
+    assert !again.events[0].post && !again.events[0].receipt && again.after == 150
+    board.refused(tag, 505, true)
+    let blocked = board.display(false, false, false, "", { _ => "" })
+    board.plan(mut blocked, up, 700)
+    assert !blocked.events[0].post && blocked.after == 0
+    board.channels()
+    let _ = up.remove(tag)
+    let gone = board.display(false, false, false, "", { _ => "" })
+    board.plan(mut gone, up, 710)
+    assert !gone.events[0].post
+}

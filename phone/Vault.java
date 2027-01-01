@@ -2,18 +2,12 @@ package io.github.onenoted.blud;
 
 import android.content.Context;
 import android.security.keystore.KeyGenParameterSpec;
-import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
-import android.system.ErrnoException;
-import android.system.Os;
-import android.system.OsConstants;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileDescriptor;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -22,17 +16,17 @@ import java.nio.file.NoSuchFileException;
 import java.security.GeneralSecurityException;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
-import java.security.PrivateKey;
 import java.security.ProviderException;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Arrays;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
@@ -43,290 +37,223 @@ import javax.crypto.spec.SecretKeySpec;
 
 final class Vault {
     private static final String STORE = "AndroidKeyStore", WRAP = "blud files", SIGN = "blud sign-in", SEAL = "AES/GCM/NoPadding";
-    private static final byte[] MARK = { 1, 'b', 'l', 'u', 'd', 1, 0, 0 };
     private static final int NONCE = 12, TAG = 16;
-    private record End(long index, long length) { }
-    private static final Map<String, End> next = new HashMap<>();
-    private static final HashSet<String> blocked = new HashSet<>();
-    private static final HashSet<String> protectedFiles = new HashSet<>();
+    private static long cabinet;
+    private static long current() { return cabinet; }
+    private static native long create(String home);
+    private static native byte[] read(long cabinet, String name, boolean status);
+    private static native boolean replace(long cabinet, String name, byte[] bytes);
+    private static native boolean append(long cabinet, String name, List<byte[]> parts);
+    private static native void guard(long cabinet, String name, boolean on);
+    private static native boolean repair(long cabinet, String name);
+    private static native boolean store(String path, byte[] bytes);
+    private static native void prune(long cabinet, String desks, long before);
+    private static native void drop(long cabinet, String room);
+    private static native void trim(long cabinet, String room, boolean sessions);
     private static final SecureRandom dice = new SecureRandom();
     private static File home;
     private static SecretKey key;
+    private static boolean lost;
+    private static native boolean restart(long cabinet);
+    private static native int records(String home);
 
-    static void open(Context on) { home = on.getFilesDir(); }
+    static void open(Context on) { open(on.getFilesDir()); }
+
+    static synchronized void open(File dir) {
+        home = dir;
+        key = null;
+        lost = false;
+        cabinet = create(dir.getAbsolutePath());
+        if (cabinet == 0) throw new IllegalStateException("storage unavailable");
+    }
 
     static File inside(String name) {
         if (name.contains("..") || name.startsWith("/")) throw new IllegalArgumentException(name);
         return new File(home, name);
     }
 
-    private static SecretKey wrapper(boolean create) throws GeneralSecurityException, IOException {
+    private static SecretKey wrapper(String alias, boolean create) throws GeneralSecurityException, IOException {
         KeyStore store = KeyStore.getInstance(STORE);
         store.load(null);
-        SecretKey old = (SecretKey)store.getKey(WRAP, null);
+        SecretKey old = (SecretKey)store.getKey(alias, null);
+        if (old == null) {
+            store.load(null);
+            old = (SecretKey)store.getKey(alias, null);
+        }
         if (old != null) return old;
-        if (!create) throw new GeneralSecurityException("no wrapping key");
+        if (!create) throw new MissingKey();
         KeyGenerator maker = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE);
-        maker.init(new KeyGenParameterSpec.Builder(WRAP, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+        maker.init(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build());
         return maker.generateKey();
     }
 
-    private interface Try<T> { T run() throws GeneralSecurityException, IOException; }
-
-    private static <T> T patient(Try<T> what) throws GeneralSecurityException, IOException {
-        for (int i = 1; ; i++) {
-            try { return what.run(); } catch (AEADBadTagException | KeyPermanentlyInvalidatedException sure) { throw sure; } catch (GeneralSecurityException | RuntimeException odd) {
-                if (i == 5) throw odd instanceof GeneralSecurityException ? (GeneralSecurityException)odd : new GeneralSecurityException(odd);
-                try { Thread.sleep(40L << i); } catch (InterruptedException stop) { throw new IOException(stop); }
-            }
+    private static SecretKey loadKey(boolean create) throws GeneralSecurityException, IOException {
+        byte[] raw;
+        try { raw = Files.readAllBytes(new File(home, "key").toPath()); }
+        catch (NoSuchFileException absent) {
+            if (!create) throw new MissingKey();
+            int found = records(home.getAbsolutePath());
+            if (found < 0) throw new IOException("cannot check saved files");
+            if (found > 0) throw new MissingKey();
+            return makeKey(home, WRAP);
         }
+        if (raw.length != NONCE + 32 + TAG) throw new MissingKey();
+        String alias;
+        try { alias = new String(Files.readAllBytes(new File(home, "wrap").toPath()), StandardCharsets.UTF_8); }
+        catch (NoSuchFileException legacy) { alias = WRAP; }
+        if (!alias.equals(WRAP) && !alias.startsWith(WRAP + " ")) throw new MissingKey();
+        Cipher box = Cipher.getInstance(SEAL);
+        box.init(Cipher.DECRYPT_MODE, wrapper(alias, false), new GCMParameterSpec(TAG * 8, raw, 0, NONCE));
+        return new SecretKeySpec(box.doFinal(raw, NONCE, raw.length - NONCE), "AES");
     }
 
-    private static synchronized SecretKey key(boolean create) throws GeneralSecurityException, IOException {
-        if (key != null) return key;
-        File kept = new File(home, "key");
-        Cipher box = Cipher.getInstance(SEAL);
-        try {
-            byte[] raw = Files.readAllBytes(kept.toPath());
-            if (raw.length != NONCE + 32 + TAG) throw new IOException("incomplete file key");
-            return key = new SecretKeySpec(patient(() -> {
-                box.init(Cipher.DECRYPT_MODE, wrapper(false), new GCMParameterSpec(TAG * 8, raw, 0, NONCE));
-                return box.doFinal(raw, NONCE, raw.length - NONCE);
-            }), "AES");
-        } catch (NoSuchFileException absent) {
-            if (!create) throw absent;
-        }
+    private static SecretKey makeKey(File dir, String alias) throws GeneralSecurityException, IOException {
         byte[] fresh = new byte[32];
         dice.nextBytes(fresh);
-        box.init(Cipher.ENCRYPT_MODE, wrapper(true));
+        Cipher box = Cipher.getInstance(SEAL);
+        box.init(Cipher.ENCRYPT_MODE, wrapper(alias, true));
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(box.getIV());
         out.write(box.doFinal(fresh));
-        write(kept, out.toByteArray());
-        return key = new SecretKeySpec(fresh, "AES");
+        if (!store(new File(dir, "key").getPath(), out.toByteArray())) throw new IOException("key not saved");
+        return new SecretKeySpec(fresh, "AES");
     }
 
-    private static byte[] seal(String name, long n, byte[] bytes) throws GeneralSecurityException, IOException {
+    private static synchronized int openKey(boolean create) {
+        if (key != null) return 1;
+        if (!lost) {
+            try { key = loadKey(create); return 1; }
+            catch (GeneralSecurityException | IOException | RuntimeException error) {
+                Shell.fault("Vault.openKey", error);
+                lost = gone(error) || error instanceof AEADBadTagException;
+            }
+        }
+        if (lost && create) Shell.ui(146, 0, "");
+        return lost ? 2 : 0;
+    }
+
+    private static boolean freshKey(String path) throws GeneralSecurityException, IOException {
+        File dir = new File(path);
+        String alias = WRAP + " " + java.util.UUID.randomUUID();
+        if (!store(new File(dir, "wrap").getPath(), alias.getBytes(StandardCharsets.UTF_8))) return false;
+        makeKey(dir, alias);
+        return true;
+    }
+
+    static synchronized boolean startOver() {
+        if (!lost || !restart(cabinet)) return false;
+        key = null;
+        lost = false;
+        return true;
+    }
+
+    private static byte[] seal(byte[] identity, byte[] bytes) throws GeneralSecurityException, IOException {
         byte[] nonce = new byte[NONCE];
         dice.nextBytes(nonce);
         Cipher box = Cipher.getInstance(SEAL);
-        box.init(Cipher.ENCRYPT_MODE, key(true), new GCMParameterSpec(TAG * 8, nonce));
-        box.updateAAD((name + " " + n).getBytes(StandardCharsets.UTF_8));
-        byte[] shut = box.doFinal(bytes);
-        return ByteBuffer.allocate(4 + NONCE + shut.length).putInt(shut.length).put(nonce).put(shut).array();
+        box.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(TAG * 8, nonce));
+        box.updateAAD(identity);
+        return ByteBuffer.allocate(NONCE + bytes.length + TAG).put(nonce).put(box.doFinal(bytes)).array();
     }
 
-    private static void sync(File dir) throws IOException {
-        try {
-            FileDescriptor at = Os.open(dir.getPath(), OsConstants.O_RDONLY, 0);
-            try { Os.fsync(at); } finally { Os.close(at); }
-        } catch (ErrnoException odd) { throw new IOException("a folder was not synced", odd); }
+    private static byte[] unseal(byte[] identity, byte[] raw) throws GeneralSecurityException, IOException {
+        Cipher box = Cipher.getInstance(SEAL);
+        box.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG * 8, raw, 0, NONCE));
+        box.updateAAD(identity);
+        try { return box.doFinal(raw, NONCE, raw.length - NONCE); } catch (AEADBadTagException bad) { return null; }
     }
 
-    private static void write(File to, byte[]... parts) throws IOException {
-        File part = new File(to.getPath() + ".part");
-        try (FileOutputStream out = new FileOutputStream(part)) {
-            for (byte[] one : parts) out.write(one);
-            out.getFD().sync();
-        }
-        if (!part.renameTo(to)) throw new IOException("not renamed");
-        sync(to.getParentFile());
+    static synchronized void put(String name, byte[] bytes) throws IOException {
+        if (!replace(cabinet, name, bytes)) throw new IOException("save failed");
     }
 
-    static synchronized void put(String name, byte[] bytes) throws GeneralSecurityException, IOException {
-        File to = inside(name);
-        if (blocked.contains(name) || protectedFiles.contains(name)) throw new IOException("unreadable " + to.getName());
-        if (!to.getParentFile().isDirectory()) throw new IOException("no folder");
-        byte[] sealed = seal(name, 0, bytes);
-        next.remove(name);
-        write(to, MARK, sealed);
-        next.put(name, new End(1, MARK.length + sealed.length));
-    }
-
-    static synchronized void putFile(String path, String name, byte[] bytes) throws GeneralSecurityException, IOException {
-        put(path + ".name", name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    static synchronized void putFile(String path, String name, byte[] bytes) throws IOException {
+        put(path + ".name", name.getBytes(StandardCharsets.UTF_8));
         put(path, bytes);
     }
 
-    static synchronized void add(String name, List<byte[]> all) throws GeneralSecurityException, IOException {
-        File to = inside(name);
-        if (protectedFiles.contains(name)) throw new IOException("unreadable " + to.getName());
-        End end = next.get(name);
-        if (end == null || to.length() != end.length) {
-            byte[] old = get(name);
-            if (!next.containsKey(name)) put(name, old == null ? new byte[0] : old);
-            end = next.get(name);
-        }
-        long at = end.index;
-        next.remove(name);
-        try (RandomAccessFile out = new RandomAccessFile(to, "rw")) {
-            if (out.length() != end.length) throw new IOException("file changed");
-            out.seek(end.length);
-            try {
-                for (byte[] one : all) out.write(seal(name, at++, one));
-                out.getFD().sync();
-            } catch (IOException | GeneralSecurityException failed) {
-                out.setLength(end.length);
-                throw failed;
+    static synchronized void add(String name, List<byte[]> all) throws IOException {
+        if (!append(cabinet, name, all)) throw new IOException("append failed");
+    }
+
+    enum State { MISSING, CONTENT, DAMAGED }
+    record Opened(State state, byte[] bytes) {}
+    static class Unavailable extends Exception {}
+    static final class LostKey extends Unavailable {}
+    static final class LaterVersion extends Unavailable {}
+
+    static synchronized Opened opened(String name) throws Unavailable {
+        byte[] raw = read(cabinet, name, true);
+        if (raw == null) throw new Unavailable();
+        if (raw.length == 0) return new Opened(State.DAMAGED, raw);
+        if (raw[0] == 1) return new Opened(State.MISSING, new byte[0]);
+        if (raw[0] == 3) throw new LostKey();
+        if (raw[0] == 4) throw new LaterVersion();
+        return new Opened(State.CONTENT, Arrays.copyOfRange(raw, 1, raw.length));
+    }
+
+    static synchronized byte[] cached(String name) {
+        byte[] data = read(cabinet, name, false);
+        return data == null ? new byte[0] : data;
+    }
+
+    interface Read { void run() throws Unavailable; }
+    private static native long retryAfter(long attempt);
+
+    static void whenReady(ScheduledExecutorService worker, BooleanSupplier current, Read read) {
+        whenReady(worker, current, event -> {}, read);
+    }
+
+    static void whenReady(ScheduledExecutorService worker, BooleanSupplier current, java.util.function.Consumer<String> status, Read read) {
+        worker.execute(new Runnable() {
+            long attempt;
+            @Override public void run() {
+                if (!current.getAsBoolean()) return;
+                try { read.run(); }
+                catch (LostKey gone) { status.accept("lost"); }
+                catch (LaterVersion newer) { status.accept("newer"); }
+                catch (Unavailable later) {
+                    if (attempt == 0) status.accept("away");
+                    worker.schedule(this, retryAfter(attempt++), TimeUnit.MILLISECONDS);
+                }
             }
-            next.put(name, new End(at, out.length()));
+        });
+    }
+
+    private static void recovered(boolean answers) {
+        android.util.Log.w("Pocket", answers ? "Damaged notification replies set aside" : "Damaged local cache set aside");
+        if (answers && Core.on != null) {
+            Bell.prefs(Core.on).edit().putBoolean("check-answers", true).apply();
+            Shell.ui(147, 0, "");
         }
     }
 
-    private static byte[] record(String name, byte[] raw, int at, long n) throws GeneralSecurityException, IOException {
-        int size = size(raw, at);
-        if (size < 0) return null;
-        Cipher box = Cipher.getInstance(SEAL);
-        box.init(Cipher.DECRYPT_MODE, key(false), new GCMParameterSpec(TAG * 8, raw, at + 4, NONCE));
-        box.updateAAD((name + " " + n).getBytes(StandardCharsets.UTF_8));
-        try { return box.doFinal(raw, at + 4 + NONCE, size); } catch (AEADBadTagException bad) { return null; }
+    static synchronized void protect(String name) { guard(cabinet, name, true); }
+    static synchronized void allow(String name) { guard(cabinet, name, false); }
+    static synchronized boolean aside(String name) { return repair(cabinet, name); }
+    static synchronized void clean(Map<String, String> desks, long before) { prune(cabinet, new org.json.JSONObject(desks).toString(), before); }
+    static synchronized void wipe(String name) { drop(cabinet, name); }
+    static synchronized void thin(String room, boolean sessions) { trim(cabinet, room, sessions); }
+
+    private static final class MissingKey extends GeneralSecurityException {}
+
+    static boolean gone(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause())
+            if (cause instanceof KeyPermanentlyInvalidatedException || cause instanceof MissingKey) return true;
+        return false;
     }
 
-    private static int size(byte[] raw, int at) {
-        int size = raw.length - at < 4 ? -1 : ByteBuffer.wrap(raw, at, 4).getInt();
-        return size < TAG || size > raw.length - at - 4 - NONCE ? -1 : size;
-    }
-
-    static synchronized byte[] get(String name) throws GeneralSecurityException, IOException {
-        File from = inside(name);
-        next.remove(name);
-        blocked.add(name);
-        byte[] raw;
-        try {
-            raw = Files.readAllBytes(from.toPath());
-        } catch (NoSuchFileException absent) {
-            blocked.remove(name);
-            return null;
-        }
-        if (raw.length == 0 || raw[0] != MARK[0]) {
-            if (raw.length >= MARK.length && Arrays.equals(raw, 1, MARK.length, MARK, 1, MARK.length)) throw new IOException("damaged header");
-            blocked.remove(name);
-            return raw;
-        }
-        if (raw.length <= MARK.length || !Arrays.equals(Arrays.copyOf(raw, MARK.length), MARK)) throw new IOException("damaged header");
-        ByteArrayOutputStream out = new ByteArrayOutputStream(raw.length);
-        int at = MARK.length;
-        long n = 0;
-        while (at < raw.length) {
-            byte[] one = record(name, raw, at, n);
-            int size = size(raw, at);
-            if (one != null) {
-                out.write(one);
-                at += 4 + NONCE + size;
-                n++;
-                continue;
-            }
-            if (n == 0) throw new IOException("damaged first record");
-            if (size >= 0 && record(name, raw, at + 4 + NONCE + size, n + 1) != null) throw new IOException("damaged between records");
-            preserve(from);
-            write(from, Arrays.copyOf(raw, at));
-            Report.add("kept a copy after an interrupted save of " + from.getName());
-            break;
-        }
-        next.put(name, new End(n, at));
-        blocked.remove(name);
-        return out.toByteArray();
-    }
-
-    static byte[] load(String name, boolean status) {
-        try {
-            byte[] bytes = get(name);
-            if (bytes == null) return status ? new byte[] { 1 } : new byte[0];
-            return status ? ByteBuffer.allocate(1 + bytes.length).put((byte)2).put(bytes).array() : bytes;
-        } catch (GeneralSecurityException | IOException | RuntimeException bad) {
-            Report.add(new File(name).getName() + " can not be read: " + bad);
-            return new byte[0];
-        }
-    }
-
-    private static void preserve(File from) throws IOException {
-        for (int n = 1; ; n++) {
-            File to = new File(from.getPath() + ".interrupted-" + n);
-            try {
-                Files.copy(from.toPath(), to.toPath());
-                try (RandomAccessFile copy = new RandomAccessFile(to, "rw")) { copy.getFD().sync(); }
-                sync(from.getParentFile());
-                return;
-            } catch (java.nio.file.FileAlreadyExistsException taken) { }
-        }
-    }
-
-    static synchronized void protect(String name) {
-        next.remove(name);
-        protectedFiles.add(name);
-    }
-
-    static synchronized void allow(String name) { protectedFiles.remove(name); }
-
-    static synchronized boolean aside(String name) {
-        if (!protectedFiles.contains(name)) return false;
-        File from = inside(name);
-        try {
-            preserve(from);
-            Files.delete(from.toPath());
-            sync(from.getParentFile());
-            blocked.remove(name);
-            protectedFiles.remove(name);
-            return true;
-        } catch (IOException failed) {
-            Report.add("cannot set aside " + from.getName() + ": " + failed);
-            return false;
-        }
-    }
-
-    static synchronized void clean(Map<String, String> desks, long before) {
-        for (String room : desks.keySet()) {
-            if (protectedFiles.contains(room + "/desk") || protectedFiles.contains(room + "/outbox")) return;
-        }
-        List<File> unused = new java.util.ArrayList<>();
-        for (String room : desks.keySet()) {
-            File[] files = inside(room).listFiles((dir, name) -> name.startsWith("file-"));
-            if (files == null) continue;
-            for (File file : files) if (file.lastModified() < before) unused.add(file);
-        }
-        for (String desk : desks.values()) unused.removeIf(file -> desk.contains(file.getName().replace(".name", "")));
-        for (String room : desks.keySet()) {
-            if (unused.isEmpty()) return;
-            byte[] raw = load(room + "/outbox", true);
-            if (raw.length == 0) return;
-            String waiting = new String(raw, java.nio.charset.StandardCharsets.ISO_8859_1);
-            unused.removeIf(file -> waiting.contains(file.getName().replace(".name", "")));
-        }
-        for (File file : unused) if (file.delete()) next.remove(file.getParentFile().getName() + "/" + file.getName());
-    }
-
-    static synchronized void wipe(String name) {
-        File room = inside(name);
-        File[] all = room.listFiles();
-        if (all != null) for (File one : all) {
-            next.remove(name + "/" + one.getName());
-            blocked.remove(name + "/" + one.getName());
-            protectedFiles.remove(name + "/" + one.getName());
-            one.delete();
-        }
-        room.delete();
-    }
-
-    static void thin(String room, int most) {
-        File[] all = inside(room).listFiles((dir, name) -> name.startsWith("s-"));
-        if (all == null || all.length <= most) return;
-        Arrays.sort(all, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
-        for (int i = most; i < all.length; i++) all[i].delete();
-    }
-
-    private static KeyStore.PrivateKeyEntry pair() throws GeneralSecurityException, IOException {
+    private static synchronized KeyStore.PrivateKeyEntry pair() throws GeneralSecurityException, IOException {
         KeyStore store = KeyStore.getInstance(STORE);
         store.load(null);
-        if (!store.containsAlias(SIGN)) {
-            boolean strong = true;
-            try { make(true); } catch (ProviderException none) {
-                strong = false;
-                make(false);
-            }
-            Report.add("made a key " + (strong ? "in the secure chip" : "in the secure part of the processor"));
+        KeyStore.PrivateKeyEntry entry = (KeyStore.PrivateKeyEntry)store.getEntry(SIGN, null);
+        if (entry == null) {
+            store.load(null);
+            entry = (KeyStore.PrivateKeyEntry)store.getEntry(SIGN, null);
         }
-        return (KeyStore.PrivateKeyEntry)store.getEntry(SIGN, null);
+        if (entry == null) throw new MissingKey();
+        return entry;
     }
 
     private static void make(boolean strong) throws GeneralSecurityException {
@@ -343,39 +270,48 @@ final class Vault {
         return out;
     }
 
-    static byte[] halves() {
+    private static byte[] point(KeyStore.PrivateKeyEntry entry) {
+        ECPublicKey open = (ECPublicKey)entry.getCertificate().getPublicKey();
+        return ByteBuffer.allocate(64).put(half(open.getW().getAffineX())).put(half(open.getW().getAffineY())).array();
+    }
+
+    private static boolean invalidated;
+
+    static synchronized byte[] halves(boolean create) throws GeneralSecurityException, IOException {
         try {
-            ECPublicKey open = (ECPublicKey)patient(Vault::pair).getCertificate().getPublicKey();
-            return ByteBuffer.allocate(64).put(half(open.getW().getAffineX())).put(half(open.getW().getAffineY())).array();
-        } catch (GeneralSecurityException | IOException | RuntimeException odd) {
-            Report.add("there is no key: " + odd);
-            return new byte[0];
+            if (invalidated) throw new MissingKey();
+            KeyStore.PrivateKeyEntry entry = pair();
+            if (create) Signature.getInstance("SHA256withECDSA").initSign(entry.getPrivateKey());
+            return point(entry);
+        } catch (GeneralSecurityException | IOException | RuntimeException error) {
+            if (!gone(error)) throw error;
+            if (!create) return new byte[0];
+            if (!store(inside("new-sign-in").getPath(), new byte[]{'1'})) throw new IOException("cannot mark previous sign-ins");
+            try { make(true); } catch (ProviderException none) { make(false); }
+            invalidated = false;
+            return point(pair());
         }
     }
 
     private static boolean timed;
 
-    static byte[] sign(byte[] text) {
+    static synchronized byte[] sign(byte[] request) throws GeneralSecurityException, IOException {
         long began = android.os.SystemClock.elapsedRealtime();
-        byte[] out = signed(text);
+        KeyStore.PrivateKeyEntry entry = pair();
+        if (request.length <= 64 || !Arrays.equals(point(entry), Arrays.copyOf(request, 64))) throw new MissingKey();
+        byte[] out;
+        try {
+            Signature pen = Signature.getInstance("SHA256withECDSA");
+            pen.initSign(entry.getPrivateKey());
+            pen.update(request, 64, request.length - 64);
+            out = pen.sign();
+        } catch (GeneralSecurityException | RuntimeException error) {
+            if (gone(error)) invalidated = true;
+            throw error;
+        }
         long took = android.os.SystemClock.elapsedRealtime() - began;
         if (!timed || took > 400) Report.add("signed in " + took + " ms");
         timed = true;
         return out;
-    }
-
-    private static byte[] signed(byte[] text) {
-        try {
-            return patient(() -> {
-                PrivateKey mine = pair().getPrivateKey();
-                Signature pen = Signature.getInstance("SHA256withECDSA");
-                pen.initSign(mine);
-                pen.update(text);
-                return pen.sign();
-            });
-        } catch (GeneralSecurityException | IOException | RuntimeException odd) {
-            Report.add("nothing was signed: " + odd);
-            return new byte[0];
-        }
     }
 }

@@ -215,9 +215,9 @@ test "the first snapshot is quick and a busy minute writes just one more" {
 
 test "an outdated computer reports the problem without asking to pair it again" {
     let b = question_bell()
-    let old = b.write("Sky", .Stuck(.OtherVersion), 1)
-    assert old.contains("\"gone\":false") && old.contains("\"quit\":true") && old.contains("Check the version")
-    assert b.write("Sky", .Stuck(.SignedOut), 0).contains("\"gone\":true")
+    let old = b.bulletin("Sky", .Stuck(.OtherVersion), 1)
+    assert !old.gone && old.quit && old.trouble.contains("Check the version")
+    assert b.bulletin("Sky", .Stuck(.SignedOut), 0).gone
 }
 
 test "detaching the screen removes old packets without interrupting an outstanding order" {
@@ -417,8 +417,102 @@ test "when the person presses the lost file again, it goes up under its name" {
         let path = ""
         let load = ""
         for c in p.s.desk.chores { if c is .Load { key: k, path: at } { load = k.clone(); path = at.clone() } }
+        assert path == "file-a@c-hill/Bay.png" && !load.is_empty()
         p.read(.Word(.Loaded { key: load, bytes: .Some([1, 2, 3]) }))
         let c = p.s.chats[i].box.chips[0]
         assert c.kept.name == "Bay.png" && c.kept.kind == "image/png"
+    }
+}
+
+test "a damaged sign-in can be set aside but a newer sign-in must be preserved" {
+    let newer: Vec<u8> = []
+    line.disk.push(mut newer, .Computer, 2, [])
+    assert (try saved_computer(newer)) is .Err(.Newer)
+    assert (try saved_computer([1, 2, 3])) is .Err(.Damaged)
+    assert (try saved_computer(line.disk.seal(.Computer, b"{"))) is .Err(.Damaged)
+    assert (try saved_computer([])) is .Ok(_)
+    assert Startup.Newer.delay(0) == 0 && Startup.Damaged.delay(0) == 0
+    assert Startup.Key.delay(0) == 1000 && Startup.Key.delay(4) == 30_000 && Startup.Storage.delay(50) == 30_000
+}
+
+test "the connection clock owns pairing even while the screen is paused" {
+    let pair = Pairing.join(2, "Hill", 700)
+    assert pair.expired(30_699).is_none() && pair.expired(30_700) is .Some(message) && message.contains("Hill")
+    assert pair.approval(25_000)
+    assert !pair.approval(80_000)
+    assert pair.due() == 115_000 && pair.expired(114_999).is_none()
+    assert pair.expired(115_000) is .Some(why) && why.contains("Approval")
+    pair = Pairing {}
+    assert pair.due() == line.NEVER && pair.expired(500_000).is_none()
+}
+
+test "a view can finish a frame after retiring a computer without reopening its handle" {
+    let w = Wire { room: "c-map", id: 8, notes: std.sync.Channel.unbounded(), orders: std.sync.Channel.unbounded() }
+    let end = End { wire: std.sync.Shared.new(move w) }
+    let handle = match move std.hot.try_box_new_shared<End>(move end) {
+        .Ok(raw) => raw
+        .Err(back) => { release(move back); assert false; return }
+    }
+    let .Some(frame) = move endpoint(handle) else { assert false; return }
+    defer release(move frame)
+    assert computer(handle) == "c-map" && identity(handle) == 8
+    disconnect(0, 0, handle)
+    disconnect(0, 0, handle)
+    assert computer(handle).is_empty() && identity(handle) == 0 && news(handle).is_empty()
+    assert std.sync.Shared.with(frame.wire) { wire => wire.id } == 8
+}
+
+test "a decision to repair is left alone by taps, presence and network changes, and a new pairing always wakes it" {
+    let waits: Vec<Startup> = [.Damaged, .Newer, .FileKey, .LostKey, .Rejected { serial: 23, message: "Invalid" }]
+    for why in waits {
+        for event in [8u64, 9u64, 10u64, 18u64, 20u64] {
+            assert (why.interests() & (1u64 << event)) == 0
+            assert (Startup.Storage.interests() & (1u64 << event)) != 0
+        }
+        assert (why.interests() & (1u64 << 19)) != 0
+        assert (why.interests() & (1u64 << 14)) != 0
+        assert ((why.interests() & 1) != 0) == (why is .Damaged)
+    }
+    assert Startup.Damaged.cannot_pair() is .Some(why) && why.contains("damaged")
+    assert Startup.Newer.cannot_pair() is .Some(why) && why.contains("Update")
+    assert Startup.FileKey.cannot_pair().is_some() && Startup.Key.cannot_pair().is_some()
+    assert Startup.LostKey.cannot_pair().is_none()
+}
+
+test "only the accepted invitation transfers its clock from the page to the connection" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let p = Page { s: sample() }
+        p.s.fingers = true
+        p.s.join_typed("hill.example", "short")
+        let .Goes { serial, .. } = p.s.far.joining else { assert false; return }
+        assert p.next_alarm() == .Some(31_000)
+        p.receive(148, std.bytes.of_str("${serial + 1}"))
+        assert p.s.far.until != 0 && p.next_alarm().is_none()
+        p.receive(148, std.bytes.of_str("$serial"))
+        assert p.s.far.until == 0 && p.next_alarm().is_none() && p.alarm == 0
+        p.receive(131, std.bytes.of_str("$serial\n${front.far.KEY_FAILED}"))
+        assert p.s.far.progress() == front.far.KEY_FAILED
+    }
+}
+
+test "an idle screen schedules the joined message and the unanswered invitation once each" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let p = Page { s: sample(), width: 360.0, height: 780.0 }
+        p.s.fingers = true
+        p.s.join_typed("hill.example", "short")
+        p.load("1\nfirst\nSummit\n\n{}\n\n\n[]")
+        assert p.s.far.joining is .Joined(_)
+        assert p.next_alarm() == .Some(5_000) && p.next_alarm().is_none()
+        p.s.time.now += 5_000
+        p.s.beat()
+        assert p.s.far.joining is .No && p.next_alarm().is_none() && p.alarm == 0
+        p.s.far.links = [front.far.Linked { id: "bay", name: "Bay" }]
+        p.s.join_linked("bay")
+        assert p.s.far.joining is .Asks { .. }
+        assert p.next_alarm() == .Some(16_000) && p.next_alarm().is_none()
+        p.s.time.now += 16_000
+        p.s.beat()
+        assert p.s.far.joining is .Failed(why) && why.contains("did not answer")
+        assert p.next_alarm().is_none() && p.alarm == 0
     }
 }
