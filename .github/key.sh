@@ -15,5 +15,5 @@ if [[ -z ${GITHUB_OUTPUT:-} ]]; then inputs; exit; fi
 name() { sha256sum | cut -c1-16; }
 {
     echo "tools=tools-$(git ls-tree HEAD package.lock tools/setup.sh tools/clang .github/{tools,unpack,dependencies,blood}.sh | name)"
-    echo "state=state-$part-$(inputs | name)"
+    echo "passed=passed-$part-$(inputs | name)"
 } >> "$GITHUB_OUTPUT"

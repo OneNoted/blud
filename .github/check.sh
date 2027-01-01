@@ -10,7 +10,8 @@ if [[ $(< ~/tools.code) != 0 ]]; then
     cat ~/tools.log
     exit 1
 fi
-mkdir -p "$state"
+fresh=
+[[ -f $state/package.lock ]] || fresh=yes
 if ! cmp -s package.lock "$state/package.lock"; then
     blood pkg fetch
     cp package.lock "$state/package.lock"
@@ -36,3 +37,6 @@ case $part in
         ;;
     *) tools/test.sh "$part" ;;
 esac
+if [[ -n $fresh || $SECONDS -gt 90 ]]; then echo "renew=true" >> "$GITHUB_OUTPUT"; fi
+mkdir -p ~/.cache/blud-passed
+date > ~/.cache/blud-passed/when
