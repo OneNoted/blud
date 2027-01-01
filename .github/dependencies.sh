@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
 task=${1:-build}
 archives=${2:-}
 if [ "$task" = media ]; then
@@ -9,8 +9,8 @@ if [ "$task" = media ]; then
 else
   set -- patchelf
 fi
-if [ -n "$archives" ] && [ -f "$archives/ready" ]; then
-  apt-get install -qq -y --no-install-recommends "$archives"/*.deb >/dev/null
+if [ -n "$archives" ] && [ -f "$archives/ready" ] && timeout 90 dpkg -i "$archives"/*.deb >/dev/null; then
+  :
 else
   if [ -n "$archives" ] && [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
     apt-get -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update -qq

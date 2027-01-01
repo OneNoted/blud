@@ -7,6 +7,7 @@ case "$1" in
     android|types) ;;
     *)
         mkdir -p "$HOME/.cache/blud-debs"
+        .github/quiet.sh
         sudo .github/dependencies.sh "$TOOLS" "$HOME/.cache/blud-debs" &
         deps=$!
         tools/setup.sh &
