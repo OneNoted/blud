@@ -802,7 +802,7 @@ public final class Blud extends Activity {
     }
 
     void stopPairing(long serial) {
-        for (Core core : Core.all()) if (core.joining == serial && core.paired == null) {
+        for (Core core : Core.all()) if (core.joining == serial && (core != Core.pending || core.paired == null)) {
             core.joining = 0;
             if (core == Core.pending) Core.drop(core.name);
             else core.post(27, serial, null);
