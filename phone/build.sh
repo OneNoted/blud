@@ -1,10 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-root=$PWD
 sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
-tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-jar=$(find "$sdk/platforms" -name android.jar | sort -V | tail -n 1)
+tools=$sdk/build-tools/36.0.0 jar=$sdk/platforms/android-37.0/android.jar
+if [ ! -d "$tools" ] || [ ! -f "$jar" ]; then
+    case ${1:-} in --ready|--stamp) echo "a release needs build-tools 36.0.0 and platform android-37.0 in $sdk" >&2; exit 1 ;; esac
+    tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+    jar=$(find "$sdk/platforms" -name android.jar | sort -V | tail -n 1)
+fi
 release=io.github.onenoted.blud
 sign() {
     : "${BLUD_KEYSTORE:?permanent signing key required}" "${BLUD_KEYSTORE_PASS:?signing password required}"
@@ -12,16 +15,34 @@ sign() {
     "$tools/apksigner" verify "$2"
     rm -f "$2.idsig"
 }
-unsigned=
+link() {
+    "$tools/aapt2" link res.zip -o "$1" -I "$jar" --manifest AndroidManifest.xml -0 ttf --min-sdk-version 28 --target-sdk-version 37 --version-name "$2" --version-code "$3" ${4:+--java "$4"} ${5:+-A "$5"}
+}
+stamp() {
+    test "$3" -gt 209
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    tar -xf "$1" -C "$work"
+    cd "$work"
+    link linked.apk "$2" "$3"
+    mkdir linked
+    unzip -q linked.apk AndroidManifest.xml resources.arsc -d linked
+    unzip -p phone.apk resources.arsc | cmp - linked/resources.arsc
+    (cd linked && zip -qX ../phone.apk AndroidManifest.xml)
+    "$tools/zipalign" -f -P 16 4 phone.apk aligned.apk
+    "$tools/aapt2" dump badging aligned.apk | head -n 1 | grep -qF "package: name='$release' versionCode='$3' versionName='$2' "
+    sign aligned.apk "$4"
+}
+ready=
 case ${1:-} in
-    --sign) sign "$2" "$3"; exit ;;
-    --unsigned) unsigned=$(readlink -f "$2"); shift 2 ;;
+    --stamp) stamp "$(readlink -f "$2")" "$3" "$4" "$(readlink -f "$5")"; exit ;;
+    --ready) ready=$(readlink -f "$2"); shift 2 ;;
 esac
 id=${BLUD_ID:-$release.next}
-if [ -n "$unsigned" ]; then id=$release; fi
+if [ -n "$ready" ]; then id=$release BLUD_VERSION=0.0.0 BLUD_BUILD=1; fi
 case "$id" in
     "$release") : "${BLUD_BUILD:?version code required}" "${BLUD_VERSION:?version name required}"
-        test "$BLUD_BUILD" -gt 209
+        test -n "$ready" || test "$BLUD_BUILD" -gt 209
         label=blud ;;
     "$release.next") label="blud next" ;;
     *) exit 2 ;;
@@ -31,14 +52,24 @@ mkdir -p "$out"
 exec 8< "$out"
 flock 8
 blood --frozen check phone
+unset BLOOD_DB
+cache=${BLOOD_CACHE_DIR:-${BLOOD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}}
+packages=${BLOOD_PKG_CACHE:-$cache/v1/pkgs}
 locked() {
     hash=$(awk -v name="\"$1\"" '$1 == "name:" { keep = $2 == name } keep && $1 == "hash:" { split($2, a, /[:"]/); print a[3]; exit }' package.lock)
     test "${#hash}" = 64
-    printf '%s/v1/pkgs/%s' "${BLOOD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}" "$hash"
+    printf '%s/%s' "$packages" "$hash"
 }
 ui=$(locked ui)
 host=$(locked ui.android)
-work=$(mktemp -d "$out/build.XXXXXXXX")
+work=$cache/blud-android/$id
+(umask 077; mkdir -p "$work")
+test ! -L "$cache/blud-android"
+test ! -L "$work"
+exec 7< "$work"
+flock 7
+find "$work" -mindepth 1 -delete
+trap 'wait; find "$work" -mindepth 1 -delete' EXIT
 mkdir -p "$work/pkg" "$work/phone/mac" "$work/phone/android" "$work/assets/fonts" "$work/classes" "$work/apk/lib/arm64-v8a"
 cp -R front line t3 package.lock "$work/"
 cp -R pkg/qr pkg/leaf pkg/page pkg/picture pkg/marks pkg/vim "$work/pkg/"
@@ -97,17 +128,20 @@ printf 'package %s; final class Measure { static final boolean ENABLED = %s, PUB
 cd "$work"
 blood pkg lock
 if [ "${1:-}" = --fast ]; then set -- --dev; else set -- --opt s; fi
-env -u BLOOD_CC ANDROID_HOME="$sdk" blood --slot phone build "$@" phone --emit cdylib --target android-arm64 -o apk/lib/arm64-v8a/libpocket.so
+env -u BLOOD_CC ANDROID_HOME="$sdk" blood --slot phone build "$@" phone --emit cdylib --target android-arm64 -o apk/lib/arm64-v8a/libpocket.so &
+native=$!
 "$tools/aapt2" compile --dir res -o res.zip
-"$tools/aapt2" link res.zip --java gen -o base.apk -I "$jar" --manifest AndroidManifest.xml -A assets -0 ttf --min-sdk-version 28 --target-sdk-version 37 --version-code "${BLUD_BUILD:-1}" --version-name "${BLUD_VERSION:-0.1}"
+link base.apk "${BLUD_VERSION:-0.1}" "${BLUD_BUILD:-1}" gen assets
 find gen "$host/java" -name '*.java' > java.inputs
 javac -source 17 -target 17 -nowarn -classpath "$jar:$reader" -d classes @java.inputs
 find classes -name '*.class' > dex.inputs
 "$tools/d8" --release --min-api 28 --lib "$jar" --output apk @dex.inputs "$reader"
+wait "$native"
 (cd apk && zip -q -0 ../base.apk lib/arm64-v8a/libpocket.so && zip -q ../base.apk classes.dex)
 "$tools/zipalign" -f -P 16 4 base.apk aligned.apk
-if [ -n "$unsigned" ]; then
-    mv aligned.apk "$unsigned"
+if [ -n "$ready" ]; then
+    mv aligned.apk phone.apk
+    tar -cf "$ready" phone.apk res.zip AndroidManifest.xml
     exit
 fi
 if [ "$id" = "$release" ]; then

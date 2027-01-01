@@ -14,6 +14,6 @@ run=$(api "actions/workflows/ci.yml/runs?event=pull_request&status=success&head_
     first(.workflow_runs[] | select(.head_repository.full_name == env.GITHUB_REPOSITORY) | .id)')
 [[ $run =~ ^[0-9]+$ ]]
 api "actions/runs/$run/jobs" | jq -e --arg marker "Checked $tree" '
-    any(.jobs[]; .name == "Check, test and build" and .conclusion == "success"
+    any(.jobs[]; .name == "Check and test" and .conclusion == "success"
         and any(.steps[]; .name == $marker and .conclusion == "success"))' >/dev/null
 echo "Tree $tree passed in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"

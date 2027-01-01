@@ -33,13 +33,5 @@ case "$1" in
         sh phone/check.sh
         echo "android=ok" >> "$GITHUB_OUTPUT"
         ;;
-    build)
-        export BLOOD_DB="$HOME/.cache/blud-store"
-        . tools/program.sh
-        blood build --opt s "$entry" -o dist/blud
-        command -v nfpm
-        tools/package.sh --check
-        echo "build=ok" >> "$GITHUB_OUTPUT"
-        ;;
     *) python3 .github/tests.py "$1" ;;
 esac

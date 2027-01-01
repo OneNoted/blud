@@ -22,4 +22,4 @@ Build with `BLUD_FRAME_LOG=1` for byte counts per action over all connections. R
 
 ## Releases
 
-`tools/release.sh --prepare VERSION` builds an unsigned APK with the published ID. Follow with `tools/release.sh --dry-run VERSION NEWS` to check packaging with a temporary key. Only the permanent signer can update an installed release. Test that upgrade on a disposable emulator with a private server and verify the computers, drafts, appearance and notification preferences survive.
+`tools/release.sh --dry-run VERSION NEWS` packs and signs the published ID with a temporary key. Releases are built with build-tools 36.0.0, platform `android-37.0` and NDK 30.0.16248370, here and on GitHub. Only the permanent signer can update an installed release. Test that upgrade on a disposable emulator with a private server and verify the computers, drafts, appearance and notification preferences survive.
