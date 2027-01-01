@@ -93,9 +93,9 @@ What would be sent is printed as `did: sends`, every request as `did: asks`. `LO
 
 - Twelve parts run side by side. `tools/test.sh list PART` names the tests of a part, and a test file that is in none or in two stops every part.
 - A part is skipped when none of its files changed since it last passed. `.github/key.sh PART` prints these files. A file that no test reads belongs into its `aside`.
-- Main keeps what the compiler remembers, and pull requests start from it. They never write it. Main renews it once a part needs more than 90 seconds, and removes the old one.
+- Main keeps what the compiler remembers, and pull requests start from it. They never write it. Main renews it once a part needs more than 90 seconds or had to download something, and removes the old one.
 - A test that runs for seconds goes into `front/long`. Its parts share one program and one state, up to 128 tests in the folder.
-- Tools come from a cache too. Only a change of `package.lock`, `tools/setup.sh` or the scripts in `.github` that install them downloads anything.
+- Nothing comes from another server on every run. Tools have a cache of their own, packages and the jars of `phone/reader.sh` and `phone/check-api.sh` lie with the state. Only a new version downloads anything. A check that needs another file keeps it under `$TMPDIR/blud-phone` and is named in `.github/check.sh`.
 
 ## Checking the phone
 

@@ -11,10 +11,11 @@ if [[ $(< ~/tools.code) != 0 ]]; then
     exit 1
 fi
 fresh=
-[[ -f $state/package.lock ]] || fresh=yes
-if ! cmp -s package.lock "$state/package.lock"; then
+names=$(cat package.lock phone/reader.sh phone/check-api.sh | sha256sum)
+if [[ $names != "$(cat "$state/names" 2> /dev/null)" ]]; then
     blood pkg fetch
-    cp package.lock "$state/package.lock"
+    echo "$names" > "$state/names"
+    fresh=yes
 fi
 case $part in
     program)

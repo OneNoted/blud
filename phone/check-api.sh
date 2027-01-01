@@ -8,10 +8,14 @@ new=${ANDROID_JAR_37:-$sdk/platforms/android-37.0/android.jar}
 work=$(mktemp -d "${TMPDIR:-${RUNNER_TEMP:-.}}/blud-api.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 if [ ! -f "$old" ] && [ -z "${ANDROID_JAR_28:-}" ]; then
-    curl -fsSL --retry 3 https://dl.google.com/android/repository/platform-28_r06.zip -o "$work/sdk.zip"
-    echo "8452dbbf9668a428abb243c4f02a943b7aa83af3cca627629a15c4c09f28e7bd  $work/sdk.zip" | sha256sum --status -c -
-    old=$work/android.jar
-    unzip -p "$work/sdk.zip" '*/android.jar' > "$old"
+    old=${TMPDIR:-$work}/blud-phone/android-28.jar
+    if [ ! -f "$old" ]; then
+        curl -fsSL --retry 3 https://dl.google.com/android/repository/platform-28_r06.zip -o "$work/sdk.zip"
+        echo "8452dbbf9668a428abb243c4f02a943b7aa83af3cca627629a15c4c09f28e7bd  $work/sdk.zip" | sha256sum --status -c -
+        mkdir -p "$(dirname "$old")"
+        unzip -p "$work/sdk.zip" '*/android.jar' > "$work/android.jar"
+        mv "$work/android.jar" "$old"
+    fi
 fi
 check() {
     javap -J-XX:TieredStopAtLevel=1 -p -s "$1" | awk -v name="$2" -v sig="$3" -v shared="$4" '
