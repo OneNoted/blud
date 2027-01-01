@@ -1,6 +1,7 @@
 namespace phone
 
 const FIRST_LOOK: u64 = 4_000_000_000_000_000
+const OLD_REQUEST: i64 = 43_200_000
 
 @derive(std.Json)
 struct Choice { label: str, value: str }
@@ -27,6 +28,7 @@ struct Event {
     read: bool = false
     dismissed: bool = false
     sending: bool = false
+    over: bool = false
     status: str = ""
     answers: Answers = Answers {}
 }
@@ -43,9 +45,7 @@ struct Bell {
     save_after: i64 = 0
     show: bool = false
     events: Vec<Event> = []
-    working: Map<str, str> = Map.new()
-    helps: Map<str, str> = Map.new()
-    rests: Map<str, str> = Map.new()
+    sessions: Map<str, t3.list.Session> = Map.new()
     seen: str = ""
     since: i64 = 0
     born: i64 = 0
@@ -58,7 +58,7 @@ struct Bell {
 fn Event.command(e: Event) -> str { "bell-${line.disk.name(e.key)}" }
 
 fn Event.press(e: Event, press: Press) -> Option<line.outbox.Item> {
-    if e.sending || e.dismissed || e.key != press.key { return .None }
+    if e.sending || e.dismissed || e.key != press.key || e.over && e.kind == "needs" { return .None }
     let id = e.command()
     let a = e.answers
     let cmd = if e.kind == "finished" {
@@ -175,66 +175,54 @@ fn Bell.visible(mut b: Bell, id: str) {
     } }
 }
 
-priv fn Bell.remove(mut b: Bell, id: str) {
-    let _ = b.working.remove(id)
-    let _ = b.helps.remove(id)
-    let _ = b.rests.remove(id)
+priv fn Bell.leave(mut b: Bell, id: str) {
+    let _ = b.sessions.remove(id)
     b.events.retain { e => e.session != id }
-}
-
-priv fn Bell.row(mut b: Bell, json: str, now: i64) {
-    let s = t3.list.session(json) ?? return
-    let _ = b.working.remove(s.id)
-    let _ = b.helps.remove(s.id)
-    let _ = b.rests.remove(s.id)
-    if s.settled { return b.remove(s.id) }
-    if !s.parent.is_empty() && s.goes_on() { b.helps.insert(s.id.clone(), s.parent.clone()) }
-    if s.state is .Working { b.working.insert(s.id.clone(), s.title.clone()) }
-    let request = ""
-    let at = s.ended
-    if s.state is .Waiting && (try std.json.Cursor.new(json).opt_field("pendingRuntimeRequest")) is .Ok(.Some(p)) {
-        request = p.str_or("id", "") ?? ""
-        at = t3.read.when(p, "createdAt") ?? 0
-        if at == 0 { at = now }
-    }
-    let kind = if !request.is_empty() { "needs" } else if s.state is .Broken { "failed" } else { "finished" }
-    if kind != "needs" && !s.parent.is_empty() { return }
-    if kind == "finished" && !(s.state is .Working) && (s.goes_on() || b.helps.values_view().any({ of => of == s.id })) {
-        b.rests.insert(s.id.clone(), json.clone())
-        return
-    }
-    let stamp = if request.is_empty() { "$at" } else { request.clone() }
-    let key = "$kind ${s.id} $stamp"
-    b.events.retain { e => e.session != s.id || e.key == key }
-    if b.events.any({ e => e.key == key }) || s.state is .Working { return }
-    if request.is_empty() && (at <= s.seen || at < b.since || at <= 0) { return }
-    if !request.is_empty() && at < b.since - 43_200_000 { return }
-    let label = if kind == "needs" { "Needs you" } else if kind == "failed" { "Failed" } else { "Finished" }
-    let last = if s.mine || kind == "needs" { "" } else { s.last.clone() }
-    let says = if last.is_empty() { label.clone() } else { "$label. $last" }
-    b.events.push(Event { key, kind: kind.clone(), title: s.title.clone(), session: s.id.clone(), request, at, says, read: kind != "needs", dismissed: b.seen == s.id })
 }
 
 fn Bell.rows(mut b: Bell, reset: bool, rows: Vec<line.list.Row>, now: i64) {
     if reset {
-        b.working.clear()
-        b.helps.clear()
-        b.rests.clear()
-        let ids: Map<str, bool> = Map.new()
-        for row in rows { if row is .Session { id, .. } { ids.insert(id.clone(), true) } }
+        b.sessions.clear()
+        let ids: Set<str> = Set.new()
+        for row in rows { if row is .Session { id, .. } { ids.insert(id.clone()) } }
         b.events.retain { e => ids.contains(e.session) }
     }
-    for row in rows { if row is .Session { json, .. } && json.contains("subagent") && (try t3.list.session(json)) is .Ok(s) && !s.parent.is_empty() && s.goes_on() { b.helps.insert(s.id.clone(), s.parent.clone()) } }
     for row in rows {
         match row {
-            .Session { json, .. } => b.row(json, now)
-            .NoSession(id) => b.remove(id)
+            .Session { json, .. } => {
+                let s = t3.list.session(json) ?? continue
+                if s.settled { b.leave(s.id) } else { b.sessions.insert(s.id.clone(), s) }
+            }
+            .NoSession(id) => b.leave(id)
             _ => {}
         }
     }
-    for json in [j.clone() for j in b.rests.values_view()] { b.row(json, now) }
+    let helped = t3.rings.helped(b.sessions)
+    for s in b.sessions.values() { b.ring(s, t3.rings.of(s, helped.contains(s.id)), now) }
     b.changed = true
     b.written = false
+}
+
+priv fn Bell.ring(mut b: Bell, s: t3.list.Session, ring: Option<t3.rings.Ring>, now: i64) {
+    let key = if ring is .Some(r) { "${r.kind.word()} ${s.id} ${r.stamp}" } else { "" }
+    let known = false
+    for e in mut b.events { if e.session == s.id {
+        e.over = e.key != key
+        known = known || !e.over
+    } }
+    let .Some(r) = ring else { return }
+    if known { return }
+    let needs = r.kind is .Needs
+    let at = if !needs { s.ended } else if s.asked > 0 { s.asked } else { now }
+    if if needs { at < b.since - OLD_REQUEST } else { at <= s.seen || at < b.since || at <= 0 } { return }
+    let label = match r.kind {
+        .Needs => "Needs you"
+        .Failed => "Failed"
+        .Finished => "Finished"
+    }
+    let last = if needs && !(s.state is .Waiting) { front.bell.calling(s) } else if needs || s.mine { "" } else { s.last.clone() }
+    b.events.retain { e => e.session != s.id || e.kind != r.kind.word() }
+    b.events.push(Event { key, kind: r.kind.word(), title: s.title.clone(), session: s.id.clone(), request: if needs { s.asks.clone() } else { "" }, at, says: if last.is_empty() { label } else { "$label. $last" }, read: !needs || s.asks.is_empty(), dismissed: b.seen == s.id })
 }
 
 fn Bell.read(mut b: Bell, id: str, items: Vec<t3.session.Item>) {
@@ -264,7 +252,7 @@ fn Bell.look(mut b: Bell) -> Option<(u64, str)> {
     if b.since == 0 || b.tickets.len() >= 3 { return .None }
     let current = b.tickets.values()
     for e in b.events {
-        if e.dismissed || e.read || e.sending || current.contains(e.key) { continue }
+        if e.dismissed || e.over || e.read || e.sending || current.contains(e.key) { continue }
         b.next += 1
         b.tickets.insert(b.next, e.key.clone())
         let id = std.json.encode(e.session)
@@ -289,11 +277,12 @@ fn Bell.found(mut b: Bell, ticket: u64, values: str) {
 
 fn Bell.write(b: Bell, name: str, state: line.Status, unsent: u64) -> str {
     let w = std.json.Writer.new()
+    let working = [s.title.clone() for s in b.sessions.values_view() if s.state is .Working]
     w.object { mut w =>
         w.field_str("name", name)
         w.field_bool("live", state is .Live)
         w.field_bool("fresh", state is .Live)
-        w.field_bool("holds", !b.working.is_empty() || unsent != 0)
+        w.field_bool("holds", !working.is_empty() || unsent != 0)
         let gone = state is .Stuck(.SignedOut) | .Stuck(.CodeSpent) | .Stuck(.NoKey) | .Stuck(.Unreachable)
         let trouble = match state {
             .Stuck(.WrongClock) => "Check the clock on this phone"
@@ -309,13 +298,13 @@ fn Bell.write(b: Bell, name: str, state: line.Status, unsent: u64) -> str {
         w.field_str("trouble", trouble)
         w.field_i64("since", b.born)
         w.field_u64("unsent", unsent)
-        w.field_u64("working", b.working.len())
+        w.field_u64("working", working.len())
         w.field_u64("looks", b.tickets.len())
-        w.field_str("titles", std.text.join(b.working.values(), ", "))
+        w.field_str("titles", std.text.join(working, ", "))
         for group in ["needs", "done"] {
             w.field_array(group) { mut w =>
                 for e in b.events {
-                    if b.since == 0 || e.dismissed || (group == "needs") != (e.kind == "needs") || (e.kind != "needs" && e.at < b.since) { continue }
+                    if b.since == 0 || e.dismissed || e.over || (group == "needs") != (e.kind == "needs") || (e.kind != "needs" && e.at < b.since) { continue }
                     if (try w.raw(std.json.encode(e))) is .Err(_) { continue }
                 }
             }
