@@ -797,12 +797,13 @@ public final class Blud extends Activity {
             view.postEvent(131, Shell.bytes(Long.toString(serial)));
             return;
         }
+        for (Core other : Core.all()) if (other.joining == serial) other.joining = 0;
         core.joining = serial;
         core.post(19, serial, Shell.bytes(value.substring(at + 1)));
     }
 
     void stopPairing(long serial) {
-        for (Core core : Core.all()) if (core.joining == serial && core.paired == null) {
+        for (Core core : Core.all()) if (core.joining == serial && (core != Core.pending || core.paired == null)) {
             core.joining = 0;
             if (core == Core.pending) Core.drop(core.name);
             else core.post(27, serial, null);
