@@ -53,6 +53,14 @@ On Arch, take [`blud-bin`](https://aur.archlinux.org/packages/blud-bin) from the
 yay -S blud-bin
 ```
 
+On NixOS, or anywhere with Nix, the flake packages the same release:
+
+```sh
+nix run github:OneNoted/blud
+```
+
+To keep it installed, add `github:OneNoted/blud` to your flake inputs and put `inputs.blud.packages.x86_64-linux.default` in your packages, or use `inputs.blud.overlays.default` for `pkgs.blud`. Nix then decides the version, so blud doesn't offer to update itself.
+
 Open it and press "Connect".
 
 Some things are drawn by programs you may already have, and blud says so when one is missing: pages, diagrams of agents and live charts by Chromium (T3 Code brings one), films by `ffmpeg`, PDF pages by `pdftoppm`. With `bubblewrap` installed they run locked away from your files and your network.
