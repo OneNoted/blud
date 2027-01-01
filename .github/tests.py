@@ -48,6 +48,10 @@ def blood(*args):
     return sorted((t["path"], t["name"]) for t in result["choices"])
 
 
+def own(name, path):
+    return any(path.startswith(root + "/") for root in groups.get(name, ["front"]))
+
+
 def split(tests):
     parts = {name: [] for name in front}
     load = dict.fromkeys(front, 0)
@@ -74,8 +78,7 @@ def expected():
         if path.startswith("front/"):
             shared.append((path, test))
         else:
-            name, = [name for name, roots in groups.items()
-                     if any(path.startswith(root + "/") for root in roots)]
+            name, = [name for name in groups if own(name, path)]
             parts[name].append((path, test))
     parts.update(split(shared))
     print(f"Blood listed {len(tests)} tests")
@@ -92,7 +95,7 @@ def run(name):
         args = groups[name]
     actual = blood("--timeout=120", *args)
     print(f"Passed {len(actual)} tests")
-    return digest(actual)
+    return digest([row for row in actual if own(name, row[0])])
 
 
 if __name__ == "__main__":

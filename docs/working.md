@@ -148,5 +148,6 @@ Nothing in the code names the next version. A build says 0.0.0, and a release wr
 - `.github/workflows/ready.yml` builds the packages of every commit on main, without a version and without a signature, and has GitHub attest them.
 - `tools/release.sh VERSION NEWS` takes the packages from `dist/ready`, or else from GitHub, and then only with proof that this workflow built them from this very commit on main. If GitHub has none, it builds them here with Podman and the Android SDK. `tools/release.sh --prepare` does that ahead of time and needs GitHub for nothing but the source of a few dependencies.
 - It refuses a commit that is not on main or whose content GitHub has not checked. `BLUD_CHECKED=COMMIT` says that you have checked it yourself.
+- If the Nix package is there, its version and hash follow right after the release, as a commit on main.
 - Everything goes into a draft, `latest.json` last. Phones and desktops see nothing until the draft is published with all of it. After a break, run the same command again.
 - `--dry-run` signs with a temporary key, leaves the files in `dist/dry-run.*` and changes nothing outside.

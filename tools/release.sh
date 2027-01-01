@@ -201,5 +201,17 @@ says "uploaded"
 git -C "$top" push -q origin "refs/tags/$tag"
 gh release edit "$tag" -R "$repo" --draft=false --latest >/dev/null
 says "phones and desktops can update"
+nix() {
+    git fetch -q origin main
+    git show origin/main:nix/package.nix > "$here/was.nix" 2>/dev/null || return 0
+    sri=sha256-$(openssl dgst -sha256 -binary "$out/blud-$version-linux-x86_64.tar.gz" | base64)
+    sed "s|^  version = \".*\";$|  version = \"$version\";|; s|^    hash = \".*\";$|    hash = \"$sri\";|" "$here/was.nix" > "$here/package.nix"
+    ! cmp -s "$here/was.nix" "$here/package.nix" || return 0
+    export GIT_INDEX_FILE="$here/index"
+    git read-tree origin/main
+    git update-index --cacheinfo "100644,$(git hash-object -w "$here/package.nix"),nix/package.nix"
+    git push -q origin "$(git commit-tree "$(git write-tree)" -p origin/main -m "Nix: blud $version"):refs/heads/main"
+}
+(cd "$top" && nix) && says "the nix package follows" || echo "nix/package.nix still has the last version" >&2
 [ -n "$asked" ] || gh workflow run packages.yml -R OneNoted/aur >/dev/null
 says "the aur repository is updating"
