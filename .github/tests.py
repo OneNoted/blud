@@ -93,7 +93,7 @@ def run(name):
         args = ["front", "--exact", *(arg for _, label in tests for arg in ("-k", label))]
     else:
         args = groups[name]
-    actual = blood("--timeout=120", *args)
+    actual = blood("--timeout=120", "--all-reaching", *args)
     print(f"Passed {len(actual)} tests")
     return digest([row for row in actual if own(name, row[0])])
 

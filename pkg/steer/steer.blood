@@ -8,7 +8,6 @@ const DATA: [str; 4] = ["at", "session", "project_id", "model_id"]
 @derive(Eq, Show, std.Json)
 pub struct Ask {
     pub words: Vec<str> = []
-    pub who: str = ""
     pub at: str = ""
     pub given: str = ""
 }
@@ -34,8 +33,6 @@ pub struct Heard { pub ok: bool, pub text: str = "", pub why: str = "", pub rows
 pub struct Trouble { pub why: str }
 
 pub fn Row.of(cells: [(str, str)], deep: u64 = 0) -> Row { Row { cells: [(c.0.clone(), c.1.clone()) for c in cells if c.1 != ""], deep } }
-
-pub fn said(words: str) -> Say { Say { note: words.clone() } }
 
 pub fn failed(why: str, rows: Vec<Row> = []) -> Say { Say { why: why.clone(), rows: rows.clone() } }
 
@@ -92,30 +89,34 @@ pub fn folder(run: str, home: str) -> str { std.path.join(if run.starts_with("/"
 
 pub fn door(folder: str, pid: u64) -> str { std.path.join(folder, "$DOOR$pid") }
 
-pub fn doors(folder: str) -> Vec<str> needs { std.sys.Fs } {
-    let all: Vec<(u64, str)> = []
-    for d in std.sys.Fs.list(folder) ?? return [] {
-        if !d.name.starts_with(DOOR) { continue }
-        let pid: Option<u64> = try std.num.parse_u64(d.name[DOOR.len()..])
-        if pid is .Some(n) { all.push((n, std.path.join(folder, d.name))) }
-    }
-    all.sort_by { a, b => b.0.cmp(a.0) }
-    [d.1.clone() for d in all]
+@derive(std.Json)
+pub struct Owner { pub pid: u64, pub path: str, pub socket: u64 }
+
+pub fn owner(record: str) -> Option<Owner> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(record) ?? return .None
+    let w = std.json.decode<Owner>(text) ?? return .None
+    if (std.sys.Fs.stat(w.path) ?? return .None).inode != w.socket { return .None }
+    .Some(w)
 }
 
 pub fn here() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("BLUD_RUN") is .Some(own) && own.starts_with("/") { return own }
     let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     let home = std.sys.Env.var("HOME") ?? "/"
-    if run == "" { for d in std.sys.Fs.list("/run/user") ?? [] { if std.sys.Fs.exists("/run/user/${d.name}/blud") ?? false { run = "/run/user/${d.name}" } } }
+    if run == "" && std.os.current_euid() is .Some(uid) && (std.sys.Fs.exists("/run/user/$uid") ?? false) { run = "/run/user/$uid" }
     folder(run, home)
 }
 
 pub struct Line { priv fd: std.os.Fd, priv got: std.bytes.Bytes }
 
-pub fn open(folder: str) -> Line needs { std.sys.Fs, std.sys.Unix } fails { Trouble } {
-    for path in doors(folder) { if move (try std.sys.Unix.connect(path)) is .Ok(fd) { return Line { fd, got: std.bytes.Bytes.new() } } }
-    fail Trouble { why: "blud is not running here" }
+pub fn open(record: str) -> Line needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Trouble } {
+    let away = Trouble { why: "blud is not running here" }
+    let .Some(w) = owner(record) else { fail away }
+    let fd = std.sys.Unix.connect(w.path) ?? fail away.clone()
+    errdefer std.sys.Net.close_quiet(move fd)
+    let peer = std.sys.Unix.peer(fd) ?? fail away.clone()
+    if w.pid > std.i32.MAX.to_u64() || peer.pid() != .Some(w.pid.to_i32()) || std.os.current_euid() != .Some(peer.uid()) { fail away }
+    Line { fd, got: std.bytes.Bytes.new() }
 }
 
 pub fn Line.close(move l: Line) needs { std.sys.Net } {
@@ -128,7 +129,8 @@ pub fn Line.ask(l: Line, a: Ask) needs { std.sys.Net } fails { Trouble } { std.s
 pub fn Line.next(mut l: Line, patience_ms: u64 = 0) -> Heard needs { std.sys.Net, std.sys.Poll } fails { Trouble } {
     let poll = std.sys.Poll.open() ?? fail Trouble { why: "this computer has no room for another connection" }
     defer { let _ = try std.sys.Poll.close(mut poll) }
-    let _ = try std.sys.Poll.register_fd(mut poll, l.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    let trouble = Trouble { why: "could not wait for blud to answer" }
+    std.sys.Poll.register_fd(mut poll, l.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail trouble.clone()
     let ready: Vec<std.sys.PollEvent> = []
     loop {
         let at = std.bytes.find_byte(l.got, 0, l.got.len(), '\n')
@@ -137,7 +139,7 @@ pub fn Line.next(mut l: Line, patience_ms: u64 = 0) -> Heard needs { std.sys.Net
             l.got.consume(at + 1)
             return Heard.read(words) ?? fail Trouble { why: "blud answered in a way this version can't read" }
         }
-        if patience_ms > 0 && (std.sys.Poll.wait(mut poll, mut ready, .Some(patience_ms * 1_000_000)) ?? 1) == 0 { fail Trouble { why: "blud does not answer" } }
+        if patience_ms > 0 && (std.sys.Poll.wait(mut poll, mut ready, .Some(patience_ms * 1_000_000)) ?? fail trouble.clone()) == 0 { fail Trouble { why: "blud does not answer" } }
         let n = std.sys.Net.recv_upto(l.fd, mut l.got, CHUNK) ?? 0
         if n == 0 { fail Trouble { why: "blud went away" } }
     }
@@ -152,6 +154,6 @@ test "an answer reads the same as text and as json" {
     assert !bad.ok && bad.why == "no such session"
 }
 
-test "a script can identify its session without sending a folder or input" {
-    assert Ask.read(r#"{"words":["me"],"who":"t1"}"#)? == Ask { words: ["me"], who: "t1" }
+test "a script cannot supply an identity" {
+    assert Ask.read(r#"{"words":["me"],"who":"t1"}"#)? == Ask { words: ["me"] }
 }

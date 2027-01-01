@@ -1,0 +1,64 @@
+namespace next.door
+
+test "the published window owns the state lock and accepts calls before the first frame" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("window")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = Address { cache: "", keeps: "", owner: std.path.join(t.path(), "window"), folder: std.path.relative(std.sys.Fs.resolve(".")?, t.path()) }
+        let .Some(w) = move first(a, "")? else { fail NotFound {} }
+        defer w.close()
+        if move std.sys.Fs.try_lock_path(a.owner)? is .Some(second) {
+            std.sys.Fs.Lock.release(move second)
+            fail NotFound {}
+        }
+        let line = steer.open(a.owner)?
+        defer line.close()
+        line.ask(steer.Ask { words: ["here"] })?
+        let fd = std.sys.Unix.accept(w.door)?
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(fd, mut got, 4096)? > 0 && steer.Ask.read(got.to_str()?)?.words == ["here"]
+    }
+}
+
+test "the same path and process number cannot redirect an old window record to a different socket" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("owner")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.relative(std.sys.Fs.resolve(".")?, t.path())
+        let pid = std.sys.Process.pid().to_u64()
+        let path = steer.door(dir, pid)
+        let door = std.sys.Unix.listen_with_mode(path, 1, 0o600)?
+        defer std.sys.Net.close_quiet(move door)
+        let owner = std.path.join(dir, "window")
+        let record = steer.Owner { pid, path: path.clone(), socket: std.sys.Fs.stat(path)?.inode }
+        std.sys.Fs.write(owner, std.bytes.of_str(std.json.encode(record)))?
+        assert steer.owner(owner).is_some()
+        std.sys.Fs.rename(path, "$path.old")?
+        let other = std.sys.Unix.listen_with_mode(path, 1, 0o600)?
+        defer std.sys.Net.close_quiet(move other)
+        assert steer.owner(owner).is_none()
+    }
+}
+
+test "commands follow the same state as the window and demo and read-only windows keep separate doors" {
+    provide { std.sys.MemFs } {
+        let options: Vec<(bool, bool, str, next.steering.Access)> = [
+            (false, false, "/state/blud/window", .Write)
+            (false, true, "/cache/blud/front/read-only/window", .Read)
+            (true, false, "/cache/blud/demo/window", .Off)
+            (true, true, "/cache/blud/demo/read-only/window", .Off)
+        ]
+        for (demo, only_read, expected, access) in options {
+            let env: Vec<(str, str)> = [("XDG_CACHE_HOME", "/cache"), ("BLUD_RUN", "/run/blud")]
+            if demo { env.push(("BLUD_DEMO", "1")) }
+            if only_read { env.push(("BLUD_READ_ONLY", "1")) }
+            let values = std.sys.EnvMap.from(env)?
+            provide { std.sys.Env.Fixed(move values) } {
+                let a = Address.of("/home", "/state")
+                let d = next.steering.Desk.of("/home", a)
+                assert a.owner == expected && d.access == access && d.folder == "/run/blud"
+            }
+        }
+    }
+}

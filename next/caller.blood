@@ -1,0 +1,78 @@
+namespace next.door
+
+const SEAT: str = "T3CODE_THREAD_ID="
+const NAMELESS: str = "an agent without a session"
+
+@derive(Eq, Show)
+priv enum Caller { Unknown, Agent(str), Person }
+
+fn Caller.ask(c: Caller, a: steer.Ask) -> front.helm.Ask {
+    let who = match c {
+        .Person => ""
+        .Agent(id) => id.clone()
+        .Unknown => NAMELESS.clone()
+    }
+    front.helm.Ask { words: a.words.clone(), who, at: a.at.clone(), given: a.given.clone() }
+}
+
+priv struct Process { parent: u64, tty: str }
+
+priv fn process(pid: u64) -> Option<Process> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? return .None
+    let fields = stat[(stat.rfind(")") ?? return .None) + 1..].trim().split(" ")
+    if fields.len() < 5 { return .None }
+    .Some(Process { parent: std.num.parse_u64(fields[1]) ?? return .None, tty: fields[4].clone() })
+}
+
+const TERMINALS: [str; 13] = ["ghostty", "alacritty", "kitty", "foot", "wezterm-gui", "xterm", "gnome-terminal-server", "kgx", "konsole", "xfce4-terminal", "ptyxis-agent", "tmux", "zellij"]
+
+priv fn terminal(pid: u64) -> bool needs { std.sys.Fs } {
+    let link = std.sys.Fs.read_link("/proc/$pid/exe") ?? return false
+    let exe = link.strip_suffix(" (deleted)") ?? link
+    if !(exe.starts_with("/usr/") || exe.starts_with("/nix/store/")) { return false }
+    let name = std.path.file_name(exe) ?? return false
+    TERMINALS[..].any({ t => name == t || name == ".$t-wrapped" })
+}
+
+priv fn launched(pid: u64) -> Option<str> needs { std.sys.Fs } {
+    let env = std.sys.Fs.read("/proc/$pid/environ") ?? return .None
+    for one in std.text.from_utf8_lossy(env).split("\0") {
+        if one.starts_with(SEAT) && one.len() > SEAT.len() { return .Some(one[SEAT.len()..].clone()) }
+    }
+    .None
+}
+
+priv fn identify(pid: u64, server: u64) -> Caller needs { std.sys.Fs } {
+    if pid < 2 || pid == server { return .Unknown }
+    let (at, child) = (pid, 0u64)
+    let (tty, typed, marked) = ("0", false, false)
+    for _ in 0..64u64 {
+        let .Some(p) = process(at) else { return .Unknown }
+        if p.parent == server && server > 1 {
+            if at != pid && launched(at) is .Some(id) { return .Agent(id) }
+            if child != pid && child > 1 && launched(child) is .Some(id) { return .Agent(id) }
+            return .Unknown
+        }
+        if at == pid { tty = p.tty.clone() }
+        marked = marked || launched(at).is_some()
+        typed = typed || at != pid && terminal(at)
+        if p.parent <= 1 { return if tty != "0" && typed && !marked && !by_agent(pid) { .Person } else { .Unknown } }
+        child = at
+        at = p.parent
+    }
+    .Unknown
+}
+
+priv fn by_agent(pid: u64) -> bool needs { std.sys.Fs } {
+    let group = std.sys.Fs.read_text("/proc/$pid/cgroup") ?? return true
+    group.is_empty() || group.contains("t3code-agents")
+}
+
+priv fn caller(fd: std.os.Fd, runtime: str) -> Caller needs { std.sys.Fs, std.sys.Unix } {
+    let peer = std.sys.Unix.peer(fd) ?? return .Unknown
+    if std.os.current_euid() != .Some(peer.uid()) { return .Unknown }
+    let .Some(pid) = peer.pid() else { return .Unknown }
+    if pid < 2 { return .Unknown }
+    let server = std.json.Cursor.new(std.sys.Fs.read(runtime) ?? []).u64_or("pid", 0) ?? 0
+    identify(pid.to_u64(), server)
+}

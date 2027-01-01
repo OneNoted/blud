@@ -202,16 +202,28 @@ git -C "$top" push -q origin "refs/tags/$tag"
 gh release edit "$tag" -R "$repo" --draft=false --latest >/dev/null
 says "phones and desktops can update"
 nix() {
-    git fetch -q origin main
-    git show origin/main:nix/package.nix > "$here/was.nix" 2>/dev/null || return 0
-    sri=sha256-$(openssl dgst -sha256 -binary "$out/blud-$version-linux-x86_64.tar.gz" | base64)
-    sed "s|^  version = \".*\";$|  version = \"$version\";|; s|^    hash = \".*\";$|    hash = \"$sri\";|" "$here/was.nix" > "$here/package.nix"
-    ! cmp -s "$here/was.nix" "$here/package.nix" || return 0
+    git fetch -q origin main || return 1
+    base=$(git rev-parse origin/main) || return 1
+    git show "$base:nix/release.json" > "$here/was.json" || return 1
+    python3 - "$version" "$out/blud-$version-linux-x86_64.tar.gz" > "$here/release.json" <<'RELEASE' || return 1
+import base64, hashlib, json, sys
+with open(sys.argv[2], "rb") as archive:
+    digest = hashlib.sha256(archive.read()).digest()
+print(json.dumps({"version": sys.argv[1], "hash": "sha256-" + base64.b64encode(digest).decode()}, indent=2))
+RELEASE
+    if cmp -s "$here/was.json" "$here/release.json"; then
+        says "the Nix package already has $version"
+        return 0
+    fi
     export GIT_INDEX_FILE="$here/index"
-    git read-tree origin/main
-    git update-index --cacheinfo "100644,$(git hash-object -w "$here/package.nix"),nix/package.nix"
-    git push -q origin "$(git commit-tree "$(git write-tree)" -p origin/main -m "Nix: blud $version"):refs/heads/main"
+    git read-tree "$base" || return 1
+    blob=$(git hash-object -w "$here/release.json") || return 1
+    git update-index --cacheinfo "100644,$blob,nix/release.json" || return 1
+    tree=$(git write-tree) || return 1
+    commit=$(git commit-tree "$tree" -p "$base" -m "Nix: blud $version") || return 1
+    git push -q origin "$commit:refs/heads/main" || return 1
+    says "the Nix package follows"
 }
-(cd "$top" && nix) && says "the nix package follows" || echo "nix/package.nix still has the last version" >&2
+(cd "$top" && nix) || stop "the release is published but the Nix package could not be updated"
 [ -n "$asked" ] || gh workflow run packages.yml -R OneNoted/aur >/dev/null
 says "the aur repository is updating"

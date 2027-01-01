@@ -1,6 +1,3 @@
-# The prebuilt Linux release, patched to run on Nix.
-# Update `version` and `hash` with each release:
-#   nix store prefetch-file --json https://github.com/OneNoted/blud/releases/download/vVERSION/blud-VERSION-linux-x86_64.tar.gz
 {
   lib,
   stdenv,
@@ -21,13 +18,16 @@
   xdg-utils,
 }:
 
+let
+  release = builtins.fromJSON (builtins.readFile ./release.json);
+in
 stdenv.mkDerivation (finalAttrs: {
   pname = "blud";
-  version = "0.53.1";
+  inherit (release) version;
 
   src = fetchurl {
     url = "https://github.com/OneNoted/blud/releases/download/v${finalAttrs.version}/blud-${finalAttrs.version}-linux-x86_64.tar.gz";
-    hash = "sha256-l0mFxBuPqFfnpRb6SMU5ZOCdMKGo+wNdAWLQKDTqgSQ=";
+    inherit (release) hash;
   };
 
   nativeBuildInputs = [
@@ -36,7 +36,6 @@ stdenv.mkDerivation (finalAttrs: {
   ];
 
   buildInputs = [
-    curl
     fontconfig
     freetype
     harfbuzz
@@ -67,6 +66,7 @@ stdenv.mkDerivation (finalAttrs: {
     makeWrapper $out/lib/blud/blud $out/bin/blud \
       --suffix PATH : ${
         lib.makeBinPath [
+          curl
           libnotify
           wl-clipboard
           xdg-utils
