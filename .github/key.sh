@@ -2,7 +2,7 @@
 set -euo pipefail
 
 part=$1
-aside='^(docs|licenses|nix)/|\.md$|^(LICENSE|flake\.(nix|lock)|get\.sh|\.git(ignore|attributes|-blame-ignore-revs))$|^\.github/workflows/ready\.yml$'
+aside='^(docs|licenses|nix)/|\.md$|^(LICENSE|flake\.(nix|lock)|get\.sh|\.git(ignore|attributes|-blame-ignore-revs))$|^\.github/(workflows/ready\.yml|superseded\.sh)$'
 aside+='|^tools/(release|package|nfpm|reports|tree|program)\.sh$|^tools/(reports/.*|nfpm\.yaml|Containerfile|.*\.py)$'
 case $part in
     android) aside+='|^(front|t3|line|wire|works|next|pkg|assets|tools)/|\.blood$' ;;
