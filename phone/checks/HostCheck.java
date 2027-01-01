@@ -59,7 +59,8 @@ public final class HostCheck extends Instrumentation {
             Core core = Core.named(room);
             runOnMainSync(() -> {
                 Core.pending = core;
-                Shell.ui(69, (long)core.id << 48, "Live\nBlue hill");
+                core.joining = 1;
+                Shell.ui(137, (long)core.id << 48, "1\nBlue hill");
             });
             waitForIdleSync();
             if (Core.pending != core || !"Blue hill".equals(core.paired)) throw new AssertionError("lost pairing between activities");
@@ -129,6 +130,8 @@ public final class HostCheck extends Instrumentation {
         if (!Blud.sizeChanged(base, next)) throw new AssertionError("display size ignored");
         Blud phone = new Blud();
         phone.view = new org.bloodlang.ui.BloodView(context);
+        phone.glass = new android.widget.FrameLayout(context);
+        if (android.os.Build.VERSION.SDK_INT >= 30) scanner(phone);
         int[] replies = {0};
         phone.choices.confirm("Drafts", "", "Set aside", null, () -> {
             replies[0]++;
@@ -137,6 +140,31 @@ public final class HostCheck extends Instrumentation {
         phone.choices.answer("1\nno");
         phone.choices.answer("3\nyes\n[]");
         if (replies[0] != 2) throw new AssertionError("lost second repair question");
+    }
+
+    private void scanner(Blud phone) {
+        Scan scan = new Scan(phone, "Scan the pairing code\nType instead\nBack\nLight on\nLight off\nWrong code\n0\n1\n2", "Inter");
+        float scale = scan.getResources().getDisplayMetrics().density;
+        for (int[] size : new int[][] {{411,914,0,31,0,48}, {914,411,32,24,48,0}, {853,946,0,32,0,47}, {946,853,48,26,18,24}}) {
+            int w = Math.round(size[0] * scale), h = Math.round(size[1] * scale);
+            var bars = android.graphics.Insets.of(Math.round(size[2] * scale), Math.round(size[3] * scale),
+                Math.round(size[4] * scale), Math.round(size[5] * scale));
+            scan.dispatchApplyWindowInsets(new android.view.WindowInsets.Builder().setInsets(android.view.WindowInsets.Type.systemBars(), bars).build());
+            scan.measure(android.view.View.MeasureSpec.makeMeasureSpec(w, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(h, android.view.View.MeasureSpec.EXACTLY));
+            scan.layout(0, 0, w, h);
+            var title = scan.getChildAt(0);
+            var camera = scan.getChildAt(1);
+            var buttons = (android.widget.LinearLayout)scan.getChildAt(2);
+            if (title.getTop() < bars.top || title.getBottom() > camera.getTop() || camera.getHeight() < 150 * scale ||
+                    buttons.getTop() < camera.getBottom() || buttons.getBottom() > h - bars.bottom ||
+                    buttons.getLeft() < bars.left || buttons.getRight() > w - bars.right) throw new AssertionError("scanner overlaps bars at " + w + "x" + h);
+            for (int i = 0; i < 3; i++) {
+                var button = (android.widget.TextView)buttons.getChildAt(i);
+                if (button.getHeight() < Math.round(48 * scale) || button.getRight() > buttons.getWidth() || button.getLayout().getEllipsisCount(0) != 0)
+                    throw new AssertionError("scanner button clipped at " + w + "x" + h);
+            }
+        }
     }
 
     private void pages(Context context) throws Exception {

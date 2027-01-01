@@ -10,12 +10,15 @@ final class Updates {
 
     boolean supported() { return Measure.PUBLISHED; }
 
-    void add(Choices.Menu menu) {
-        menu.row("download", offer == null ? "Check for updates" : "Update to " + offer.split("\n")[1], () -> {
-            if (offer == null) Newer.look(on, true); else show();
-        });
-        boolean looks = on.getSharedPreferences("newer", 0).getBoolean("looks", true);
-        menu.row("", "Check automatically", "", looks, () -> Newer.looks(on, !looks));
+    void status(org.json.JSONObject data) throws org.json.JSONException {
+        data.put("updates", supported()).put("checking", checking).put("percent", percent)
+            .put("version", offer == null ? "" : offer.split("\n")[1])
+            .put("auto", on.getSharedPreferences("newer", 0).getBoolean("looks", true));
+    }
+
+    void check() {
+        if (!supported() || checking || percent >= 0) return;
+        if (offer == null) Newer.look(on, true); else show();
     }
 
     private void show() {

@@ -8,6 +8,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
+import android.media.Ringtone;
+import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
@@ -23,11 +25,21 @@ final class Tones {
     private static final String[] kinds = { "needs", "finished", "failed" };
     private static final String[] sounds = { "chime", "bloom", "wood", "drop" };
 
+    private static Ringtone voice;
+
+    private static void hear(Context on, String sound) {
+        if (voice != null) voice.stop();
+        voice = sound.equals("off") ? null : RingtoneManager.getRingtone(on.getApplicationContext(), uri(on, sound));
+        if (voice == null) return;
+        voice.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+        voice.play();
+    }
+
     private static String label(String kind) {
         return kind.equals("needs") ? "needs you" : kind.equals("failed") ? "failed or hit a limit" : "finished";
     }
 
-    private static String choice(Context on, String kind) {
+    static String choice(Context on, String kind) {
         return Bell.prefs(on).getString(kind, sounds[Arrays.asList(kinds).indexOf(kind)]);
     }
 
@@ -119,41 +131,38 @@ final class Tones {
         }, null);
     }
 
-    private record Issue(String words, String fix) { }
+    private record Issue(String reason, String fix) { }
 
     private static Issue issue(Context on) {
         NotificationManager desk = on.getSystemService(NotificationManager.class);
-        if (!desk.areNotificationsEnabled()) return new Issue("android blocks notifications", "android");
+        if (!desk.areNotificationsEnabled()) return new Issue("android", "android");
         boolean any = false;
         for (String kind : kinds) {
             String id = forEvent(on, kind, "", "");
             if (id.isEmpty()) continue;
             any = true;
             NotificationChannel c = desk.getNotificationChannel(id);
-            if (c == null || c.getImportance() == NotificationManager.IMPORTANCE_NONE) return new Issue(label(kind) + " is blocked", id);
-            if (c.getSound() == null || c.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) return new Issue(label(kind) + " is silent", id);
-            if (c.getImportance() < NotificationManager.IMPORTANCE_HIGH) return new Issue(label(kind) + " won’t pop up", id);
+            if (c == null || c.getImportance() == NotificationManager.IMPORTANCE_NONE) return new Issue(kind + " blocked", id);
+            if (c.getSound() == null || c.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) return new Issue(kind + " silent", id);
+            if (c.getImportance() < NotificationManager.IMPORTANCE_HIGH) return new Issue(kind + " quiet", id);
         }
-        if (!any) return new Issue("all alerts are off", "finished");
-        if (!unrestricted(on)) return new Issue("battery limits can delay alerts", "battery");
-        if (!Watch.runs || Watch.refused) return new Issue("listening has stopped", "start");
-        if (!Core.road()) return new Issue("no network", "network");
-        if (desk.getCurrentInterruptionFilter() != NotificationManager.INTERRUPTION_FILTER_ALL) return new Issue("do not disturb is on", "quiet");
+        if (!any) return new Issue("off", "finished");
+        if (!unrestricted(on)) return new Issue("battery", "battery");
+        if (!Watch.runs || Watch.refused) return new Issue("start", "start");
+        if (!Core.road()) return new Issue("network", "network");
+        if (desk.getCurrentInterruptionFilter() != NotificationManager.INTERRUPTION_FILTER_ALL) return new Issue("quiet", "quiet");
         AudioManager audio = on.getSystemService(AudioManager.class);
-        if (audio.getRingerMode() != AudioManager.RINGER_MODE_NORMAL || audio.getStreamVolume(AudioManager.STREAM_NOTIFICATION) == 0) return new Issue("notification sound is off", "quiet");
-        return new Issue("notifications work", "");
+        if (audio.getRingerMode() != AudioManager.RINGER_MODE_NORMAL || audio.getStreamVolume(AudioManager.STREAM_NOTIFICATION) == 0) return new Issue("silent", "quiet");
+        return new Issue("", "");
     }
 
-    static void add(Blud on, Choices.Menu menu) {
-        for (String kind : kinds) {
-            String label = label(kind);
-            menu.row("", Character.toUpperCase(label.charAt(0)) + label.substring(1), choice(on, kind), false, () -> choose(on, kind));
-        }
-        Issue issue = issue(on);
-        if (!issue.fix.isEmpty()) menu.row("settings", Character.toUpperCase(issue.words.charAt(0)) + issue.words.substring(1), () -> fix(on));
+    static String problem(Blud on) {
+        if (Bell.asked(on)) return issue(on).reason;
+        if (Bell.prefs(on).getBoolean("denied", false) && !on.getSystemService(NotificationManager.class).areNotificationsEnabled()) return "android";
+        return "";
     }
 
-    private static void fix(Blud on) {
+    static void fix(Blud on) {
         String fix = issue(on).fix;
         switch (fix) {
             case "battery": battery(on); break;
@@ -161,37 +170,33 @@ final class Tones {
             case "network": settings(on, new Intent(Settings.ACTION_WIRELESS_SETTINGS)); break;
             case "quiet": settings(on, new Intent(Settings.ACTION_SOUND_SETTINGS)); break;
             case "start": Watch.ensure(on.getApplicationContext()); on.rung(); break;
-            case "finished": choose(on, "finished"); break;
+            case "finished": case "": break;
             default: android(on, fix);
         }
     }
 
-    private static void choose(Blud on, String key) {
+    static void choose(Blud on, String key, String sound) {
+        if (!Arrays.asList(kinds).contains(key) || !sound.equals("off") && !Arrays.asList(sounds).contains(sound)) return;
         SharedPreferences prefs = Bell.prefs(on);
         String was = choice(on, key);
-        Choices.Menu menu = on.choices.new Menu(false);
-        for (String sound : new String[] { "chime", "bloom", "wood", "drop", "off" }) {
-            menu.row("", Character.toUpperCase(sound.charAt(0)) + sound.substring(1), "", sound.equals(was), () -> {
-                SharedPreferences.Editor change = prefs.edit();
-                String before = was.equals("off") ? prefs.getString("before " + key, "") : was;
-                if (sound.equals("off")) change.putString("before " + key, before);
-                else if (!before.isEmpty()) {
-                    String old = custom(on, key);
-                    String id = old.isEmpty() ? PREFIX + key + "." + before : old;
-                    NotificationChannel c = on.getSystemService(NotificationManager.class).getNotificationChannel(id);
-                    if (c != null && personal(c, NotificationManager.IMPORTANCE_HIGH, uri(on, before))) {
-                        change.putString(key, before).apply();
-                        on.rung();
-                        if (!sound.equals(before) || !was.equals("off")) android(on, id);
-                        return;
-                    }
-                }
-                change.putString(key, sound).apply();
-                refresh(on);
-                Bell.soon(0);
+        hear(on, sound);
+        SharedPreferences.Editor change = prefs.edit();
+        String before = was.equals("off") ? prefs.getString("before " + key, "") : was;
+        if (sound.equals("off")) change.putString("before " + key, before);
+        else if (!before.isEmpty()) {
+            String old = custom(on, key);
+            String id = old.isEmpty() ? PREFIX + key + "." + before : old;
+            NotificationChannel c = on.getSystemService(NotificationManager.class).getNotificationChannel(id);
+            if (c != null && personal(c, NotificationManager.IMPORTANCE_HIGH, uri(on, before))) {
+                change.putString(key, before).apply();
                 on.rung();
-            });
+                if (!sound.equals(before) || !was.equals("off")) android(on, id);
+                return;
+            }
         }
-        menu.show();
+        change.putString(key, sound).apply();
+        refresh(on);
+        Bell.soon(0);
+        on.rung();
     }
 }

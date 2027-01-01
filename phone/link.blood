@@ -199,10 +199,32 @@ fn note(w: Wire, move n: line.Note) {
     if front.read(n) is .Some(word) { let _ = w.notes.try_send(.Word(move word)) }
 }
 
-fn pairing_failed(mut pending: bool, status: line.Status) -> bool {
-    if !pending || !(status is .Live | .Stuck(_)) { return false }
-    pending = false
-    status is .Stuck(_)
+@derive(Copy)
+struct Pairing {
+    serial: u64 = 0
+    saving: u64 = 0
+}
+
+fn invitation(i: line.pairing.Invite) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.object { mut w => i.save(mut w) }
+    w.finish()
+}
+
+fn invited(data: [u8]) -> Option<line.pairing.Invite> {
+    let i = line.pairing.Invite.load(std.json.Cursor.new(data)) ?? return .None
+    if i.addresses.is_empty() || i.code.is_empty() { return .None }
+    i.transient = true
+    .Some(i)
+}
+
+fn Pairing.writes(mut p: Pairing, ticket: u64, computer: line.Computer) {
+    if p.serial != 0 && p.saving == 0 && computer.invite is .None && computer.login is .Pass(_) { p.saving = ticket }
+}
+
+fn Pairing.failed(mut p: Pairing, id: u64, why: str) needs { Java } {
+    if p.serial != 0 { tell(131, id, "${p.serial}\n$why") }
+    p = Pairing {}
 }
 
 fn retrying(status: line.Status) -> Option<line.Cause> {
@@ -229,7 +251,7 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
     let windows: Map<str, Window> = Map.new()
     let waiting = line.NEVER.to_u64()
     let previous = ""
-    let pairing = false
+    let pairing = Pairing {}
     let retry: Option<line.Cause> = .None
     let bell = Bell { events: std.json.decode<Vec<Event>>(std.text.from_utf8_lossy(load_file("$room/bell"))) ?? [] }
     let replies = std.json.decode<Vec<Reply>>(std.text.from_utf8_lossy(load_file("$room/replies"))) ?? []
@@ -244,7 +266,10 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
                 .Dial { pipe, network, address } => tell(40, w.id | pipe, "$network ${address.host} ${address.port} ${if address.tls { "1" } else { "0" }}")
                 .Write { pipe, bytes } => { let _ = Java.tell(41, w.id | pipe, bytes) }
                 .Close(pipe) => { let _ = Java.tell(42, w.id | pipe, []) }
-                .Keep { ticket, file: f, bytes } => save(43, w.id | ticket, file(f), bytes)
+                .Keep { ticket, file: f, bytes } => {
+                    if f is .Computer { pairing.writes(ticket, l.computer) }
+                    save(43, w.id | ticket, file(f), bytes)
+                }
                 .Append { ticket, file: f, bytes } => save(44, w.id | ticket, file(f), bytes)
                 .Sign { id, text } => tell(45, w.id | id, text)
                 .Alarm(at) => alarm = at
@@ -269,7 +294,9 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
                         }
                         .Over { id, .. } if bell.tickets.contains(id) => { bell.found(id, "[]"); continue }
                         .NewAddress(ways) => tell(67, w.id, std.text.join(ways, "\n"))
-                        .WrongInvite | .Unpaired(_) => { pairing = false; tell(131, w.id, "") }
+                        .Approval => if pairing.serial != 0 { tell(136, w.id, "${pairing.serial}") }
+                        .WrongInvite => pairing.failed(w.id, front.far.trouble(.WrongComputer))
+                        .Unpaired(why) => pairing.failed(w.id, front.far.trouble(why))
                         .Item { id, state, .. } => bell.delivered(id, state)
                         .Unsaved(id) => {
                             bell.unsaved(id)
@@ -289,7 +316,14 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
         let owed = l.waiting()
         if owed != waiting { let _ = Java.tell(39, w.id | owed, []); waiting = owed; bell.changed = true }
         let status = "${l.status()}\n${l.computer.name}"
-        if pairing_failed(mut pairing, l.status()) { tell(131, w.id, "") }
+        if pairing.serial != 0 && l.status() is .NoNetwork {
+            pairing.failed(w.id, front.far.OFFLINE)
+            l.cancel_pairing(mut out)
+        }
+        if pairing.serial != 0 && l.status() is .Stuck(why) {
+            pairing.failed(w.id, if why is .NoKey { front.far.KEY_FAILED } else { front.far.trouble(why) })
+            l.cancel_pairing(mut out)
+        }
         if status != previous { tell(69, w.id, status); previous = status; bell.changed = true }
         if l.status() is .Live {
             while bell.look() is .Some(job) { l.step(now, .Order(.Hold { id: job.0, tag: "orchestration.subscribeThread", payload: job.1, once: true }), mut out) }
@@ -327,6 +361,12 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
         now = line.Now { mono: std.bytes.load_i64_le(raw, 9), wall: std.bytes.load_i64_le(raw, 17) }
         if bell.born == 0 { bell.born = now.wall }
         let data = raw[25..].to_vec()
+        if pairing.saving != 0 && n == pairing.saving && (kind == 5 || kind == 6) {
+            if kind == 5 {
+                tell(137, w.id, "${pairing.serial}\n${l.computer.name}")
+                pairing = Pairing {}
+            } else { pairing.failed(w.id, front.far.SAVE_FAILED) }
+        }
         let input: line.In = match kind {
             1 => .Opened(n)
             2 => .Closed(n)
@@ -355,8 +395,8 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
             17 => { bell.receipt(std.text.from_utf8_lossy(data), n != 0); .Tick }
             18 => { bell.visible(std.text.from_utf8_lossy(data)); .Tick }
             19 => {
-                let invite = line.pairing.read(std.text.from_utf8_lossy(data)) ?? { tell(62, w.id, "Check the pairing link"); continue }
-                pairing = true
+                pairing = Pairing { serial: n }
+                let .Some(invite) = invited(data) else { pairing.failed(w.id, front.far.BAD_LINK); continue }
                 .Order(.Pair(invite))
             }
             20 => {
@@ -377,7 +417,14 @@ priv fn listen(w: Wire, room: str) needs { Java, std.sys.Random } {
                 }
                 .Tick
             }
-            21 => .Order(.Agree(n != 0))
+            21 => {
+                if n == 0 && l.computer.invite is .Some(_) { pairing.failed(w.id, front.far.DECLINED) }
+                .Order(.Agree(n != 0))
+            }
+            27 => {
+                if pairing.serial == n { pairing = Pairing {}; l.cancel_pairing(mut out) }
+                .Tick
+            }
             22 => .Order(.Retry)
             23 => .Order(.Drop(std.text.from_utf8_lossy(data)))
             24 => { bell.received(std.text.from_utf8_lossy(data)); .Tick }

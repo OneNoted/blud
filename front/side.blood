@@ -2,6 +2,7 @@ namespace front
 
 const RESTS: u64 = 4_000_000_000
 const LINGERS: u64 = 180_000_000
+const LIFTED: u64 = 1_200_000_000
 const LASTS: u64 = 7_000_000_000
 const ARMS: u64 = 200_000_000
 const TWICE: u64 = 420_000_000
@@ -41,14 +42,26 @@ pub struct Foot {
     pub over: bool = false
 }
 
-@derive(Eq)
 pub struct Tip {
     pub text: str
     pub at: ui.Rect
     pub since: u64
+    pub gone: u64 = 0
+    pub sheet: front.sheet.Sheet
+    pub x: ui.motion.Track
+    pub y: f32
+    pub up: bool
 }
 
+@derive(Copy, Eq, Show)
+pub enum Tab { All, Working, Needs, Done }
+
 pub struct Lane {
+    pub tab: Tab = .All
+    pub wide: Vec<f32> = []
+    pub shelf: Option<bool> = .None
+    pub spread: Set<str> = Set.new()
+    pub counts: [u64; 3] = [0; 3]
     pub hand: u64 = 0
     pub left: u64 = 0
     pub held: bool = false
@@ -60,6 +73,8 @@ pub struct Lane {
     pub find: str = ""
     pub picked: Vec<str> = []
     pub anchor: str = ""
+    pub stays: str = ""
+    pub stays_at: f32 = 0.0
     pub spot: str = ""
     pub swept: u64 = 0
     pub undo: Option<Undo> = .None
@@ -73,6 +88,9 @@ pub struct Lane {
 
 @derive(Eq)
 pub enum Does {
+    Tab(Tab)
+    Fresh(str)
+    Starts { project: str, words: str }
     Settle(str)
     Near { id: str, at: ui.Rect }
     SettlePicked
@@ -88,6 +106,15 @@ pub enum Does {
     Key(ui.InputEvent)
 }
 
+pub fn Tab.holds(t: Tab, one: t3.list.Session) -> bool {
+    match t {
+        .All => true
+        .Working => one.state is .Working
+        .Needs => one.state is .Waiting || one.state is .Quiet && one.calls()
+        .Done => one.state is .Quiet && one.unread() && !one.calls()
+    }
+}
+
 pub fn Does.presses(d: Does) -> bool {
     match d {
         .Near { .. } | .Tip { .. } | .NoTip(_) | .Foot(_) | .Bar(_) | .Key(_) => false
@@ -100,15 +127,20 @@ fn list_id() -> ui.Id { ui.key("root").child("side").child("keys").child("list")
 fn keys_id() -> ui.Id { ui.key("root").child("side").child("keys") }
 
 pub fn State.on_side(mut s: State, move does: Does) needs { front.ink.Letters, front.look.Skin } {
-    if does.presses() { s.lane.tip = .None }
     match move does {
+        .Tab(tab) => {
+            s.lane.tab = if s.lane.tab == tab { .All } else { tab }
+            s.list_due = true
+        }
+        .Fresh(project) => s.begins(project, "")
+        .Starts { project, words } => s.begins(project, words)
         .Settle(id) => s.press_settle(id)
         .Near { id, at } => {
             s.hand_on(id)
             s.lane.near = true
             s.over = .None
             s.shut_peek()
-            s.tip("Settle", at)
+            s.tip(if s.known_one(id) is .Some(one) && (one.settled || one.archived) { "Bring back" } else { "Settle" }, at)
         }
         .SettlePicked => {
             let all = s.lane.picked.clone()
@@ -122,7 +154,7 @@ pub fn State.on_side(mut s: State, move does: Does) needs { front.ink.Letters, f
         .Tip { text, at } => s.tip(text, at)
         .NoTip(text) => {
             s.lane.near = false
-            if s.lane.tip is .Some(t) && t.text == text { s.lane.tip = .None }
+            if s.lane.tip is .Some(t) && t.text == text { s.drops_tip() }
         }
         .Foot(over) => {
             s.lane.foot.over = over
@@ -145,7 +177,53 @@ pub fn State.hand_on(mut s: State, id: str) {
 
 pub fn State.hand_off(mut s: State) { s.lane.left = s.time.ns }
 
-priv fn State.tip(mut s: State, text: str, at: ui.Rect) { if !(s.lane.tip is .Some(t) && t.text == text && t.at == at) { s.lane.tip = .Some(Tip { text: text.clone(), at, since: s.time.ns }) } }
+pub fn Tip.light(t: Tip, now: u64) -> f32 {
+    front.gait.held(t.since + TIPS, t.gone, now)
+}
+
+fn State.drops_tip(mut s: State) { if s.lane.tip is .Some(t) { s.lane.tip = if t.light(s.time.ns) <= 0.0 { .None } else if t.gone > 0 { .Some(t.clone()) } else { .Some(Tip { gone: s.time.ns, ..t.clone() }) } } }
+
+fn State.tip(mut s: State, text: str, at: ui.Rect) needs { front.ink.Letters } {
+    let now = s.time.ns
+    let old = s.lane.tip.clone()
+    if old is .Some(t) && t.gone == 0 && t.text == text && t.at == at || s.menu is .Some(_) { return }
+    let sheet = front.sheet.Sheet {}
+    let y: f32 = 4.0
+    for l in text.split("\n") {
+        let (words, key) = if (try l.rfind("  ")) is .Ok(k) { (l[..k].trim(), l[k + 2..].clone()) } else { (l.clone(), "") }
+        let x = sheet.line(front.ink.clip(words, .Text, 12.0, 340.0), 9.0, y, front.sheet.TINY, .Text, if y < 5.0 { .Strong } else { .Quiet })
+        if !key.is_empty() { let _ = sheet.line(key, x + 10.0, y, front.sheet.TINY, .Text, .Quiet) }
+        y += front.sheet.TINY.pitch
+    }
+    sheet.w = std.f32.ceil(sheet.w) + 9.0
+    sheet.h = y + 4.0
+    let up = at.y + at.h + sheet.h + 14.0 > s.h || at.y > s.h * 0.7
+    let x = std.f32.round(std.num.clamp(at.x + (at.w - sheet.w) / 2.0, 6.0, std.num.max(s.w - sheet.w - 6.0, 6.0)))
+    let next = Tip { text: text.clone(), at, since: now, sheet, x: ui.motion.Track.rest(x), y: if up { at.y - sheet.h - 7.0 } else { at.y + at.h + 7.0 }, up }
+    if old is .Some(t) && t.light(now) > 0.0 {
+        next.since = now.saturating_sub(TIPS + (t.light(now) * front.gait.QUICK * 1.0e6).to_u64())
+        if (t.y - next.y).abs() < 2.0 {
+            next.x = t.x
+            next.x.retarget(x, .Spring(front.gait.NEAR), now)
+        }
+    }
+    s.lane.tip = .Some(move next)
+}
+
+fn State.follow_tip(mut s: State, scene: ui.Scene<Msg>) -> bool needs { front.ink.Letters } {
+    let .Some(t) = s.lane.tip.clone() else { return false }
+    if t.gone > 0 { return false }
+    let d = scene.slab.v.decl
+    for m in d.marks {
+        let n = m.node.to_u64()
+        if m.extra != ui.engine.MARK_LABEL || m.value_len == 0 || n >= scene.slab.shown.presented.len() || scene.slab.shown.presented[n] != t.at { continue }
+        let words = std.text.from_utf8_lossy(d.bytes[m.value_at.to_u64()..(m.value_at + m.value_len).to_u64()])
+        if words == t.text { return false }
+        s.tip(words, t.at)
+        return true
+    }
+    false
+}
 
 priv fn State.free(mut s: State) {
     s.lane.hand = 0
@@ -153,13 +231,22 @@ priv fn State.free(mut s: State) {
 }
 
 pub fn State.touched(s: State) -> bool {
+    if s.fingers { return s.finger.down || s.finger.at > 0 && s.time.ns < s.finger.at + LIFTED }
     let l = s.lane
     l.hand > 0 && s.time.ns < l.hand + RESTS && (l.left == 0 || s.time.ns < l.left + LINGERS)
 }
 
 pub fn State.take_rows(mut s: State, move rows: Vec<front.list.Row>) needs { front.ink.Letters } {
     let now = s.time.ns
-    if s.fingers { for r in mut rows { r.h = std.num.max(r.h, 44.0) } }
+    if s.fingers { for r in mut rows {
+        let tall = std.num.max(r.h, if r.kid { 34.0 } else { THUMB })
+        if !r.kid && !r.back && !r.key.starts_with("part-") && r.h < tall {
+            r.lift = std.f32.floor((tall - r.h) / 2.0)
+            r.tile_y += r.lift
+            for w in mut r.sheet.words { w.base += r.lift }
+        }
+        r.h = tall
+    } }
     let was = move std.mem.take(mut s.rows)
     let find = s.find.text()
     let searches = find != s.lane.find
@@ -252,7 +339,7 @@ priv fn State.read_here(mut s: State) {
 
 pub fn State.side_moves(s: State) -> bool {
     let now = s.time.ns
-    if s.lane.tip is .Some(t) && now < t.since + TIPS + 200_000_000 { return true }
+    if s.lane.tip is .Some(t) && (t.gone > 0 || t.light(now) < 1.0 || t.x.is_active(now)) { return true }
     if s.lane.foot.life.light(now) < 1.0 && !(s.lane.foot.says is .Nothing) { return true }
     if s.lane.bar.wakes() { return true }
     if s.folded || !s.focused { return false }
@@ -301,6 +388,7 @@ priv fn State.press_settle(mut s: State, id: str) {
     s.lane.near = false
     if now < s.lane.swept + TWICE { return }
     if s.lane.on == id && now < s.lane.since + ARMS { return s.press_row(id, ui.Mods {}) }
+    if s.known_one(id) is .Some(one) && (one.settled || one.archived) { return s.takes_back(id) }
     s.put_away(id)
 }
 
@@ -524,10 +612,27 @@ priv fn State.shut_and_say(mut s: State) -> bool {
     true
 }
 
+priv fn State.stays(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let id = list_id()
+    let at = scene.eph.scroll_at(id, scene.now_ns).x
+    let moved = false
+    if at > 0.5 && s.rows.find({ r => r.key == s.lane.stays && !r.leaves() }) is .Some(r) && (r.y - s.lane.stays_at).abs() > 0.01 {
+        moved = front.roll.shift(mut scene, id, r.y - s.lane.stays_at)
+        at += r.y - s.lane.stays_at
+    }
+    s.lane.stays = ""
+    if s.rows.find({ r => r.y >= at && r.life is .Still }) is .Some(r) {
+        s.lane.stays = r.key.clone()
+        s.lane.stays_at = r.y
+    }
+    moved
+}
+
 pub fn State.follow_list(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     if s.folded { return false }
+    let kept = s.stays(mut scene)
     let (at, view_) = (s.lane.bar.at, s.lane.bar.view)
-    s.lane.bar.follow(mut scene, list_id(), std.num.max(s.h - 46.0 - 8.0 - s.foot_room() - std.f32.round(s.foot.sample(s.time.ns).x), 0.0), s.time.ns) || (s.lane.bar.at - at).abs() > 0.01 || s.lane.bar.view != view_
+    s.lane.bar.follow(mut scene, list_id(), std.num.max(s.h - 46.0 - 8.0 - s.foot_room() - std.f32.round(s.foot.sample(s.time.ns).x), 0.0), s.time.ns) || (s.lane.bar.at - at).abs() > 0.01 || s.lane.bar.view != view_ || kept
 }
 
 fn State.foot_room(s: State) -> f32 { if s.lane.foot.says is .Nothing { 0.0 } else { std.f32.round(FOOT * s.lane.foot.life.room(s.time.ns)) } }

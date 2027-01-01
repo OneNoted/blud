@@ -136,6 +136,31 @@ static void on_selection(void *data, struct wl_data_device *d, struct wl_data_of
 
 static const struct wl_data_device_listener device_own = { .data_offer = on_offer, .enter = on_enter, .leave = on_leave, .motion = on_motion, .drop = on_drop, .selection = on_selection };
 
+static const struct wl_pointer_listener *pointer_under;
+static struct wl_pointer_listener pointer_own;
+static bool fine;
+static int32_t notches;
+static double side;
+
+static void on_source(void *data, struct wl_pointer *p, uint32_t source) {
+    fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+    pointer_under->axis_source(data, p, source);
+}
+
+static void on_notch(void *data, struct wl_pointer *p, uint32_t axis, int32_t by) {
+    if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) notches += by;
+    pointer_under->axis_discrete(data, p, axis, by);
+}
+
+static void on_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t by) {
+    if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+        side += fine ? wl_fixed_to_double(by) : notches ? notches * 120.0 : wl_fixed_to_double(by) * 12.0;
+        notches = 0;
+        ring();
+    }
+    pointer_under->axis(data, p, time, axis, by);
+}
+
 int wl_proxy_add_listener(struct wl_proxy *proxy, void (**calls)(void), void *data) {
     static int (*real)(struct wl_proxy *, void (**)(void), void *);
     if (!real) *(void **)&real = dlsym(RTLD_NEXT, "wl_proxy_add_listener");
@@ -145,6 +170,14 @@ int wl_proxy_add_listener(struct wl_proxy *proxy, void (**calls)(void), void *da
         device_data = data;
         device = (struct wl_data_device *)proxy;
         return real(proxy, (void (**)(void))&device_own, data);
+    }
+    if (strcmp(kind, "wl_pointer") == 0) {
+        pointer_under = (const void *)calls;
+        pointer_own = *pointer_under;
+        if (pointer_own.axis_source) pointer_own.axis_source = on_source;
+        if (pointer_own.axis_discrete) pointer_own.axis_discrete = on_notch;
+        pointer_own.axis = on_axis;
+        return real(proxy, (void (**)(void))&pointer_own, data);
     }
     if (strcmp(kind, "wl_data_offer") == 0) {
         offer_under = (const void *)calls;
@@ -178,6 +211,12 @@ uint64_t blud_drop_turn(void) {
         size += (size_t)n;
     }
     return over;
+}
+
+uint64_t blud_drop_side(void) {
+    double by = side * 16.0;
+    side = 0;
+    return (uint64_t)fine << 32 | (uint32_t)(int32_t)(by > 2e6 ? 2e6 : by < -2e6 ? -2e6 : by);
 }
 
 uint64_t blud_drop_x(void) { return (uint64_t)(at_x > 0 ? at_x : 0); }

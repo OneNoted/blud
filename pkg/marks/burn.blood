@@ -1,11 +1,9 @@
 namespace marks
 
 const MOST: u32 = 3072
-const WIDEST: f32 = 300.0
-const INSET: f32 = 8.0
-const LETTERS: f32 = 13.0
+const LETTERS: f32 = 14.0
 
-struct Pencil { canvas: svg.Canvas, scratch: svg.RasterScratch, edge: svg.StrokeScratch, font: Vec<u8> }
+struct Pencil { canvas: svg.Canvas, scratch: svg.RasterScratch, edge: svg.StrokeScratch }
 
 priv struct Outline { path: svg.PathBuf, x: f32, y: f32, k: f32 }
 
@@ -17,14 +15,7 @@ impl text.font.OutlineSink for Outline {
     fn close(mut sink: Outline) { sink.path.close() }
 }
 
-pub fn sent(w: u32, h: u32) -> (u32, u32) {
-    let long = std.num.max(w, h)
-    if long <= MOST { return (w, h) }
-    let k = MOST.to_f32() / long.to_f32()
-    (std.num.max((w.to_f32() * k).round().to_u32(), 1), std.num.max((h.to_f32() * k).round().to_u32(), 1))
-}
-
-pub fn unit(w: u32, h: u32) -> f32 { std.num.max(std.num.max(w, h).to_f32() / 1100.0, 0.8) }
+pub fn unit(w: f32, h: f32) -> f32 { std.num.max(std.num.max(w, h) / 1100.0, 0.8) }
 
 priv fn ink(color: u32, part: f32) -> u32 { svg.pack_premul(svg.Rgba8 { r: (color >> 16).to_u8(), g: ((color >> 8) & 255).to_u8(), b: (color & 255).to_u8(), a: 255 }, part.to_f64()) }
 
@@ -37,16 +28,29 @@ priv fn wide(face: text.font.Face, words: str, size: f32) -> f32 {
 
 priv fn wrapped(face: text.font.Face, words: str) -> Vec<str> {
     let out: Vec<str> = []
-    let line = ""
-    for w in words.replace("\n", " ").split(" ") {
-        if w.is_empty() { continue }
-        let next = if line.is_empty() { w.clone() } else { "$line $w" }
-        if line.is_empty() || wide(face, next, LETTERS) <= WIDEST { line = next } else {
-            out.push(line)
-            line = w.clone()
+    for row in words.split("\n") {
+        let line = ""
+        let used: f32 = 0.0
+        for word in row.split(" ") {
+            let width = wide(face, word, LETTERS)
+            if !line.is_empty() {
+                let gap = wide(face, " ", LETTERS)
+                if used + gap + width > WIDEST {
+                    out.push(line)
+                    line = ""
+                    used = 0.0
+                } else { line.push(" "); used += gap }
+            }
+            if width <= WIDEST { line.push(word); used += width; continue }
+            for c in word.chars() {
+                let advance = if face.glyph_id(c) is .Some(g) { face.advance_width(g).to_f32() * LETTERS / face.metrics().units_per_em.to_f32() } else { 0.0 }
+                if used + advance > WIDEST { out.push(line); line = ""; used = 0.0 }
+                line.push_char(c)
+                used += advance
+            }
         }
+        out.push(line)
     }
-    if !line.is_empty() { out.push(line) }
     out
 }
 
@@ -97,12 +101,69 @@ priv fn Pencil.label(mut p: Pencil, face: text.font.Face, lines: Vec<str>, at: S
     for i in 0..lines.len() { p.write(face, lines[i], at.x + INSET * u, at.y + (LABEL * 0.5 + PITCH * i.to_f32()) * u + rise(face, LETTERS * u) * 0.5, LETTERS * u, ink(DARK, 1.0)) }
 }
 
-pub fn burn(mut p: image.Image, all: Vec<Mark>, first: u64, long: u32, font: [u8]) {
-    if all.is_empty() { return }
-    let k = std.num.max(p.w, p.h).to_f32() / std.num.max(long, 1).to_f32()
+priv fn region_of(b: Box, w: u32, h: u32) -> image.Rect {
+    let x = std.num.clamp(b.x0.floor(), 0.0, w.to_f32()).to_u32()
+    let y = std.num.clamp(b.y0.floor(), 0.0, h.to_f32()).to_u32()
+    image.Rect { x, y, w: std.num.clamp(b.x1.ceil(), x.to_f32(), w.to_f32()).to_u32() - x, h: std.num.clamp(b.y1.ceil(), y.to_f32(), h.to_f32()).to_u32() - y }
+}
+
+priv fn paste(mut p: image.Image, from: image.Image, x: u32, y: u32) {
+    let bytes = from.w.to_u64() * 4
+    for i in 0..from.h.to_u64() { p.pixels.copy_from_slice(((y.to_u64() + i) * p.w.to_u64() + x.to_u64()) * 4, from.pixels, i * bytes, bytes) }
+}
+
+priv fn prepare(mut p: image.Image, page: Paper, all: [Mark], ratio: f32) fails { image.Error } {
+    let (w, h) = (page.w(), page.h())
+    let src = region_of(page.picture.times(ratio), p.w, p.h)
+    let dst = region_of(page.picture.moved(-page.sheet.x0, -page.sheet.y0).times(page.k), w, h)
+    if src.w < 1 || src.h < 1 || dst.w < 1 || dst.h < 1 { fail .Malformed }
+    if w != p.w || h != p.h || src.w != p.w || src.h != p.h || dst.w != w || dst.h != h {
+        let from = image.resample_region(p, src, dst.w, dst.h, .Bilinear)?
+        if dst.w == w && dst.h == h { p = move from } else {
+            let pixels = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 255)
+            for i in 0..pixels.len() / 4 {
+                pixels[i * 4] = (PAPER >> 16).to_u8()
+                pixels[i * 4 + 1] = ((PAPER >> 8) & 255).to_u8()
+                pixels[i * 4 + 2] = (PAPER & 255).to_u8()
+            }
+            p = image.Image { w, h, pixels }
+            paste(mut p, from, dst.x, dst.y)
+        }
+    }
+    for m in all { if m.shape is .Blur {
+        let b = region_of(m.box().moved(-page.sheet.x0, -page.sheet.y0).times(page.k), w, h)
+        if b.w == 0 || b.h == 0 { continue }
+        let block = std.num.max(24.0 * (m.scale ?? 1.0) * page.k, 16.0).ceil().to_u32()
+        let tiny = image.resample_region(p, b, std.num.max(b.w / block, 1), std.num.max(b.h / block, 1), .Box)?
+        paste(mut p, image.resample(tiny, b.w, b.h, .Bilinear)?, b.x, b.y)
+    } }
+}
+
+pub fn burn(mut p: image.Image, all: Vec<Mark>, first: u64, natural: (u32, u32), font: [u8]) -> Paper fails { image.Error } {
+    let face = text.font.Face.from_bytes(font.to_vec()) ?? fail .Malformed
+    let (nw, nh) = (natural.0.to_f32(), natural.1.to_f32())
+    let ratio = std.num.max(p.w, p.h).to_f32() / std.num.max(nw, nh)
+    let base = std.num.max(unit(nw, nh), 0.8 / ratio)
+    let page = paper(nw, nh, all)
+    let texts = [wrapped(face, m.words) for m in all]
+    let sizes: Vec<(f32, f32)> = []
+    let number = first
+    for n in 0..all.len() {
+        let m = all[n]
+        let wide_line: f32 = 0.0
+        for l in texts[n] { wide_line = std.num.max(wide_line, wide(face, l, LETTERS)) }
+        let size = (if m.words.is_empty() { 0.0 } else { wide_line.ceil() + INSET * 2.0 }, high(texts[n].len()))
+        sizes.push(size)
+        page.include(m, size, wide(face, "$number", 12.0), m.scale ?? base)
+        if m.numbered() { number += 1 }
+    }
+    let zoom = ratio
+    if std.num.max(nw, nh) < 640.0 {
+        for m in all { if m.scale is .Some(u) && (m.numbered() || m.traces() || !m.words.is_empty()) { zoom = std.num.max(zoom, std.num.min(4.0, 1.0 / u)) } }
+    }
+    page.k = std.num.min(zoom, MOST.to_f32() / std.num.max(page.sheet.w(), page.sheet.h()))
+    prepare(mut p, page, all, ratio)?
     let (w, h) = (p.w.to_u64(), p.h.to_u64())
-    let u = unit(p.w, p.h)
-    let g = Ground.of(p.pixels, p.w, p.h, std.num.max(p.w, p.h))
     let px = std.mem.take(mut p.pixels)
     let i: u64 = 0
     while i < px.len() {
@@ -110,30 +171,35 @@ pub fn burn(mut p: image.Image, all: Vec<Mark>, first: u64, long: u32, font: [u8
         if a < 255 { for n in 0..3u64 { px[i + n] = ((px[i + n].to_u32() * a + 127) / 255).to_u8() } }
         i += 4
     }
-    let pen = Pencil { canvas: svg.Canvas { width: w, height: h, pixels: move px }, scratch: svg.raster_scratch_new(w, h), edge: svg.stroke_scratch_new(), font: font.to_vec() }
-    let here = [Mark { at: .None, from: .None, own: [q.times(k) for q in m.own], to: [q.times(k) for q in m.to], ..m.clone() } for m in all]
-    for m in here {
-        let line = m.line()
+    let pen = Pencil { canvas: svg.Canvas { width: w, height: h, pixels: move px }, scratch: svg.raster_scratch_new(w, h), edge: svg.stroke_scratch_new() }
+    for m in all {
+        if !m.traces() { continue }
+        let u = (m.scale ?? base) * page.k
+        let line = [page.on(q) for q in m.line()]
         let more = extras(m.shape, line, if m.free { 0.0 } else { 1.0 }, u)
         for l in more { pen.trace(rim_of(m.shape, l), (THICK + RIM) * u, ink(0, SHADE)) }
         pen.trace(slim(line), (THICK + RIM) * u, ink(0, SHADE))
         for l in more { pen.trace(l, THICK * u, ink(m.color(), 1.0)) }
         pen.trace(slim(line), THICK * u, ink(m.color(), 1.0))
     }
-    if (try text.font.Face.from_bytes(pen.font.clone())) is .Ok(face) {
-        let texts = [wrapped(face, m.words) for m in here]
-        let sizes: Vec<(f32, f32)> = []
-        for t in texts {
-            let most: f32 = 0.0
-            for l in t { most = std.num.max(most, wide(face, l, LETTERS)) }
-            sizes.push((most + INSET * 2.0, high(t.len())))
-        }
-        for n in 0..here.len() { if !texts[n].is_empty() { here[n].side = g.side(here, sizes, n, u) } }
-        for n in 0..here.len() {
-            if !texts[n].is_empty() { pen.label(face, texts[n], kept(here[n].seat(here[n].side, sizes[n], u), sizes[n], (p.w.to_f32(), p.h.to_f32()), u), sizes[n], u, here[n].color()) }
-            pen.name(face, "${first + n}", here[n].badge(u), u, here[n].color())
+    number = first
+    for n in 0..all.len() {
+        let m = all[n]
+        let u = m.scale ?? base
+        if !m.words.is_empty() { pen.label(face, texts[n], page.on(m.seat(m.side, sizes[n], u)), sizes[n], u * page.k, m.color()) }
+        if m.numbered() {
+            pen.name(face, "$number", page.on(m.badge(u)), u * page.k, m.color())
+            number += 1
         }
     }
     let Pencil { canvas, .. } = move pen
     p.pixels = svg.canvas_into_surface(move canvas).pixels
+    page
+}
+
+pub fn encode(move p: image.Image, all: Vec<Mark>, first: u64, natural: (u32, u32), font: [u8]) -> Option<(Vec<u8>, Paper)> {
+    let page = burn(mut p, all, first, natural, font) ?? return .None
+    let bytes = image.webp_encode(p) ?? return .None
+    if bytes.len() > 6_000_000 { bytes = image.jpeg_encode(p, 90) ?? return .None }
+    .Some((bytes, page))
 }

@@ -16,6 +16,7 @@ pub enum Seat { Box(u64), Talk(u64), Paper(u64), Sight(u64), Tree(u64), Hub(u64)
 pub struct Tap {
     pub key: Option<ui.KeyIn> = .None
     pub text: str = ""
+    pub half: Option<u64> = .None
     pub mods: ui.Mods = ui.Mods {}
     pub again: bool = false
 }
@@ -54,7 +55,6 @@ pub struct Modes {
     pub taps: Vec<Tap> = []
     pub waits_at: u64 = 0
     pub which: Option<front.which.Which> = .None
-    pub gone: Option<(front.which.Which, u64)> = .None
     pub tape: Option<(u32, Vec<Tap>)> = .None
     pub tapes: Map<u32, Vec<Tap>> = Map.new()
     pub played: u32 = 0
@@ -104,16 +104,17 @@ pub fn tap_of(ev: ui.InputEvent) -> Option<Tap> {
     match ev.kind {
         .Key { key, repeat } => .Some(Tap { key: .Some(key), mods: ev.mods, again: repeat })
         .Text { text } => if text.is_empty() { .None } else { .Some(Tap { text: text.clone(), mods: ev.mods }) }
+        .Composing { text, caret } => .Some(Tap { text: text.clone(), half: .Some(caret), mods: ev.mods })
         _ => .None
     }
 }
 
 pub fn Tap.event(t: Tap) -> ui.InputEvent {
-    let kind: ui.InputKind = if t.key is .Some(k) { .Key { key: k, repeat: t.again } } else { .Text { text: t.text.clone() } }
+    let kind: ui.InputKind = if t.key is .Some(k) { .Key { key: k, repeat: t.again } } else if t.half is .Some(caret) { .Composing { text: t.text.clone(), caret } } else { .Text { text: t.text.clone() } }
     ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, mods: t.mods, time_ns: 0 }
 }
 
-pub fn Tap.chord(t: Tap) -> Option<t3.keys.Chord> { if t.key is .Some(k) { front.stroke.heard(k, t.mods) } else { front.stroke.typed(t.text, t.mods) } }
+pub fn Tap.chord(t: Tap) -> Option<t3.keys.Chord> { if t.half is .Some(_) { .None } else if t.key is .Some(k) { front.stroke.heard(k, t.mods) } else { front.stroke.typed(t.text, t.mods) } }
 
 pub fn Tap.vim(t: Tap) -> Option<vim.Key> {
     if t.key is .None {
@@ -183,6 +184,7 @@ const TAPES: u64 = 20_000
 fn State.on_seat(s: State) -> front.modes.Seat {
     if s.keys is .List && !s.folded { return .List }
     if s.keys is .Find { return .Field }
+    if s.keys is .Brief && s.stand_of(s.focus) is .Some(i) { return if s.hub.stands[i].field.is_empty() { .Hub(i) } else { .Field } }
     let .Some(n) = s.room else { return .Nowhere }
     let .Some(l) = front.room.find(n, s.focus) else { return .Nowhere }
     match l.tab() {
@@ -335,6 +337,7 @@ pub fn State.typed(mut s: State, ev: ui.InputEvent) needs { front.ink.Letters, f
 
 fn State.takes(mut s: State, t: front.modes.Tap) needs { front.ink.Letters, front.look.Skin } {
     s.show_caret()
+    if s.copy_key(t) { return }
     if s.viewer is .Some(x) && x.open() { return s.passes(t) }
     if s.connect.card is .Some(_) { return s.connect_key(t) }
     if s.help is .Some(_) {
@@ -344,6 +347,10 @@ fn State.takes(mut s: State, t: front.modes.Tap) needs { front.ink.Letters, fron
     if s.pick is .Some(_) { return s.pick_key(t) }
     if s.colon is .Some(_) { return s.colon_key(t) }
     if s.carry is .Some(_) && t.key is .Some(.Escape) { return s.put_back() }
+    if s.brief_over != 0 && s.menu is .None && !(s.keys is .Brief) && t.key is .Some(.Escape) {
+        let leaf = s.brief_over
+        return s.turn_brief(leaf)
+    }
     if s.menu is .Some(m) && !m.typed || !s.hub.sets.binds.is_empty() { return s.passes(t) }
     if s.app_key(t) { return }
     if s.hello_key(t) { return }
@@ -361,6 +368,10 @@ fn State.passes(mut s: State, t: front.modes.Tap) needs { front.ink.Letters, fro
     if s.menu is .Some(m) && !m.typed { return s.on_menu(.Key(ev)) }
     if s.keys is .List && !s.folded { return s.list_event(ev) }
     if s.keys is .Find { return s.search(ev) }
+    if s.keys is .Brief && s.stand_of(s.focus) is .Some(i) {
+        let leaf = s.focus
+        return s.hub_event(i, leaf, ev)
+    }
     let bare = s.room is .None
     let leaf = s.focus
     let tab = if s.room is .Some(n) && front.room.find(n, leaf) is .Some(l) { l.tab() } else { return s.nowhere_key(t) }
@@ -465,6 +476,11 @@ priv fn State.waits_key(mut s: State, t: front.modes.Tap, c: t3.keys.Chord, seat
         s.vim.taps.push(t.clone())
         return true
     }
+    if c.key == "?" {
+        s.drops_way()
+        s.open_pick(.Keys)
+        return true
+    }
     let taps = s.vim.taps.clone()
     let first = s.vim.waits[0].clone()
     s.drops_way()
@@ -555,8 +571,13 @@ priv fn State.vim_yanks(mut s: State) {
     let .Some(r) = s.vim.core.taken() else { return }
     let lines: u64 = 0
     for i in 0..r.text.len() { if r.text.byte(i) == '\n' { lines += 1 } }
-    s.vim.clip = r.text.clone()
-    s.errands.push(.Copy(r.text.clone()))
+    let text = r.text.clone()
+    if s.on_seat() is .Box(i) {
+        let now = s.chats[i].pen.text()
+        text = s.packs_pen(i, r.text, now.is_empty() || now == r.text.trim_end())
+    }
+    s.vim.clip = text.clone()
+    s.errands.push(.Copy(text))
     if lines > 1 { s.vim_says("$lines lines taken") }
 }
 
@@ -573,7 +594,7 @@ fn State.lends_clip(mut s: State, lends: bool) {
 pub fn State.vim_clip(mut s: State, text: str) {
     if text.is_empty() || text == s.vim.clip { return }
     s.vim.clip = text.clone()
-    s.vim.core.set('"', vim.Register { text: text.clone(), lines: text.ends_with("\n") })
+    s.vim.core.set('"', vim.Register { text: if s.bag is .Some(b) && b.text == text { b.raw.clone() } else { text.clone() }, lines: text.ends_with("\n") })
 }
 
 priv fn State.hub_vim(mut s: State, c: t3.keys.Chord) -> bool needs { front.ink.Letters, front.look.Skin } {

@@ -69,15 +69,28 @@ priv fn run(all: Vec<str>) -> bool needs { std.sys.Process } {
     if out is .Ok(o) { o.status is .Code(0) } else { false }
 }
 
-priv fn Kit.play(k: Kit, tone: str) needs { std.sys.Process } {
-    if k.player.is_empty() || tone.is_empty() || tone == "off" { return }
+fn Kit.sings(k: Kit, tone: str) -> Vec<str> {
+    if k.player.is_empty() || tone.is_empty() || tone == "off" { return [] }
     let file = std.path.join(k.sounds, "$tone.wav")
-    let _ = match k.player {
-        "pw-play" => run(["pw-play", "--volume", SOFT, "--media-role", "Notification", file])
-        "paplay" => run(["paplay", "--volume=29000", file])
-        _ => run(["aplay", "-q", file])
+    match k.player {
+        "pw-play" => ["pw-play", "--volume", SOFT, "--media-role", "Notification", file]
+        "paplay" => ["paplay", "--volume=29000", file]
+        _ => ["aplay", "-q", file]
     }
 }
+
+priv fn start(all: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if all.is_empty() { return .None }
+    let cmd = std.sys.command(all[0])
+    for a in all[1..] { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    (try std.sys.spawn_io(cmd, options)).ok()
+}
+
+fn Kit.play(k: Kit, tone: str, mut voice: Option<std.sys.IoChild>) needs { std.sys.Process } { if move std.mem.replace(mut voice, start(k.sings(tone))) is .Some(old) { std.sys.IoChild.abort(move old) } }
 
 priv fn Kit.raise(k: Kit) needs { std.sys.Process } {
     let _ = match k.desktop {
@@ -116,33 +129,35 @@ pub fn serve(k: Kit, jobs: std.sync.Channel<Order>, ear: std.os.Fd, tell: (str, 
     let open: Vec<Rung> = []
     let owed: Vec<Order> = []
     let quiet: u64 = 0
+    let voice: Option<std.sys.IoChild> = .None
     loop {
-        if owed.is_empty() { owed.push(jobs.recv() ?? return) }
+        if owed.is_empty() { owed.push(jobs.recv() ?? break) }
         let can = Can {}
         if !k.path.is_empty() && std.sys.Clock.now() >= quiet {
             let met = try meet(k, mut can)
             if move met is .Ok(l) {
-                let _ = try talk(k, can, mut l, jobs, ear, mut open, mut owed, tell)
+                let _ = try talk(k, can, mut l, jobs, ear, mut open, mut owed, mut voice, tell)
                 l.close()
                 open.clear()
                 continue
             }
             quiet = std.sys.Clock.now() + AGAIN
         }
-        for o in move std.mem.take(mut owed) { alone(k, o) }
+        for o in move std.mem.take(mut owed) { alone(k, o, mut voice) }
     }
+    if move voice is .Some(old) { std.sys.IoChild.abort(move old) }
 }
 
-priv fn alone(k: Kit, o: Order) needs { std.sys.Process } {
+priv fn alone(k: Kit, o: Order, mut voice: Option<std.sys.IoChild>) needs { std.sys.Process } {
     match o {
         .Raise => k.raise()
-        .Do(.Ring(n)) => k.play(n.sound)
-        .Do(.Play(tone)) => k.play(tone)
+        .Do(.Ring(n)) => k.play(n.sound, mut voice)
+        .Do(.Play(tone)) => k.play(tone, mut voice)
         .Do(_) => {}
     }
 }
 
-priv fn talk(k: Kit, can: Can, mut l: bus.line.Line, jobs: std.sync.Channel<Order>, ear: std.os.Fd, mut open: Vec<Rung>, mut owed: Vec<Order>, tell: (str, str, front.bell.Act) -> ())
+priv fn talk(k: Kit, can: Can, mut l: bus.line.Line, jobs: std.sync.Channel<Order>, ear: std.os.Fd, mut open: Vec<Rung>, mut owed: Vec<Order>, mut voice: Option<std.sys.IoChild>, tell: (str, str, front.bell.Act) -> ())
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { bus.Odd } {
     let odd = bus.Odd { why: "The desktop went away" }
     let poller = std.sys.Poll.open() ?? fail odd.clone()
@@ -155,7 +170,7 @@ priv fn talk(k: Kit, can: Can, mut l: bus.line.Line, jobs: std.sync.Channel<Orde
         while jobs.try_recv() is .Ok(o) { owed.push(move o) }
         for o in move std.mem.take(mut owed) { match o {
             .Raise => k.raise()
-            .Do(.Play(tone)) => k.play(tone)
+            .Do(.Play(tone)) => k.play(tone, mut voice)
             .Do(.Count(n)) => { let _ = l.send(bus.signal("/com/onenoted/blud", DOCK, "Update", [.Text("application://$APP"), .Book([("count", .I64(n.to_i64())), ("count-visible", .Yes(n > 0))])]))? }
             .Do(.Drop(session)) => { if open.find_index({ r => r.session == session }) is .Some(i) {
                 let id = open[i].id
@@ -167,7 +182,7 @@ priv fn talk(k: Kit, can: Can, mut l: bus.line.Line, jobs: std.sync.Channel<Orde
                 open.retain { r => r.session != n.session }
                 let said = l.ask(mail(n, can, was, k.pid))?
                 if !said.body.is_empty() && said.body[0] is .U32(id) { open.push(Rung { id, from: said.from.clone(), session: n.session.clone(), stamp: n.stamp.clone() }) }
-                k.play(n.sound)
+                k.play(n.sound, mut voice)
             }
         } }
         while l.next()? is .Some(m) { heard(mut open, m, tell) }
