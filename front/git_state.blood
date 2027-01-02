@@ -13,7 +13,7 @@ pub struct Gits {
     pub review: Map<str, front.git.Target> = Map.new()
     pub copies: Map<str, front.git.Copies> = Map.new()
     pub work: Map<str, front.git.Work> = Map.new()
-    pub totals: Map<str, t3.board.Board> = Map.new()
+    pub totals: Map<str, Shown> = Map.new()
 }
 
 fn gitted(ticket: u64, note: line.Note) -> Option<Word> {
@@ -67,10 +67,14 @@ fn State.git_busy(s: State, folder: str) -> bool { s.gits.trees.get_view(folder)
 
 fn State.git_looks(mut s: State, session: str) { s.look_at_copy(s.review_folder(session)) }
 
-fn State.look_at_copy(mut s: State, folder: str) {
-    if folder.is_empty() || s.gits.asked.values_view().any({ e => e is .Fresh { folder: f, .. } && f == folder }) { return }
+fn State.look_at_copy(mut s: State, folder: str, after: Option<(front.git.Target, str)> = .None) {
+    if folder.is_empty() { return }
+    for k in [k for k in s.gits.asked.keys() if s.gits.asked.get_view(k) is .Some(.Fresh { folder: f, .. }) && f == folder] {
+        if after is .None { return }
+        let _ = s.gits.asked.remove(k)
+    }
     let version = if s.gits.trees.get_view(folder) is .Some(t) { t.version } else { 0 }
-    s.git_asks(.Fresh { folder: folder.clone(), version }, t3.git.AGAIN, t3.git.here(folder), true)
+    s.git_asks(.Fresh { folder: folder.clone(), version, after: after.clone() }, t3.git.AGAIN, t3.git.here(folder), true)
 }
 
 fn State.hear_git(mut s: State, move word: front.git.Heard) {
@@ -131,6 +135,7 @@ priv fn State.git_step(mut s: State, folder: str, step: t3.git.Step) {
                 if d.pushed && t.far is .Some(f) { t.far = .Some(t3.git.Far { tracked: true, ahead: 0, ..f.clone() }) }
                 if d.pull is .Some(p) && t.far is .Some(f) { t.far = .Some(t3.git.Far { pull: .Some(p.clone()), ..f.clone() }) }
             }
+            if !d.commit.is_empty() || !d.branch.is_empty() { s.follow_copy(folder, d.branch, d.commit) }
             let told = front.git.ended(d)
             s.git_says(folder, true, told.words, told.url)
             if !d.commit.is_empty() { s.git_kept(folder) }
@@ -139,6 +144,7 @@ priv fn State.git_step(mut s: State, folder: str, step: t3.git.Step) {
         .Failed { at, why, branch } => {
             let session = s.git_session(folder)
             let committed = at is .Some(.Push) | .Some(.Open) && s.gits.trees.get_view(folder) is .Some(t) && t.goes is .Some(g) && g.deed.commits()
+            if committed { s.follow_copy(folder, branch) }
             s.git_says(folder, false, front.git.stopped(at, why))
             if committed { s.git_kept(folder) }
             if !session.is_empty() && s.folder(session) == folder { s.names_branch(session, branch) }
@@ -189,7 +195,7 @@ priv fn State.git_told(mut s: State, e: front.git.Errand, value: str, sure: bool
         .Totals { id, rows } => {
             let b = t3.board.Board { rows: rows.clone() }
             b.sum(value)
-            s.gits.totals.insert(id.clone(), move b)
+            s.gits.totals.insert(id.clone(), Shown { board: move b, at: s.time.ns })
         }
         .Commits { folder, head, base } => {
             s.in_tree(folder) { mut t => if t.near is .Some(n) && n.head == head && n.base == base { t.commits = t3.diff.read_commits(value) } }
@@ -200,19 +206,30 @@ priv fn State.git_told(mut s: State, e: front.git.Errand, value: str, sure: bool
             let use = s.using.clone()
             if use is .Refs(id) && s.chosen(id).folder == folder { s.give(use, s.ref_items(id, if s.menu is .Some(m) { m.words() } else { "" }), true) }
         }
-        .Fresh { folder, version } => {
-            if s.gits.trees.get_view(folder) is .Some(t) && t.version != version { return }
-            if t3.git.fresh(value) is .Some((near, far)) { s.git_seen(folder, near, far) } else if why is .Some(w) && !s.git_busy(folder) { s.git_says(folder, false, w) }
+        .Fresh { folder, version, after } => {
+            let newer = s.gits.trees.get_view(folder) is .Some(t) && t.version != version
+            if t3.git.fresh(value) is .Some((near, far)) {
+                if !newer { s.git_seen(folder, near, far) }
+                if after is .Some((was, branch)) {
+                    let next = front.git.Target { branch: branch.clone(), head: near.head.clone(), ..was.clone() }
+                    if next.matches(near) { s.keep_target(was, next) }
+                }
+            } else if !newer && why is .Some(w) && !s.git_busy(folder) { s.git_says(folder, false, w) }
         }
-        .Pull(folder) => s.git_says(folder, why is .None, if why is .Some(w) { not_done(sure, "Nothing was pulled", w) } else if t3.git.pulled(value) { "Pulled" } else { "It was up to date already" })
+        .Pull(folder) => {
+            if why is .None && t3.git.pulled(value) { s.follow_copy(folder) }
+            s.git_says(folder, why is .None, if why is .Some(w) { not_done(sure, "Nothing was pulled", w) } else if t3.git.pulled(value) { "Pulled" } else { "It was up to date already" })
+        }
         .Switch { folder, session, branch } => {
             if why is .Some(w) { return s.git_says(folder, false, not_done(sure, "Still on the old branch", w)) }
             let now = t3.git.branch_now(value)
+            if now.is_empty() || now == branch { s.follow_copy(folder, branch) }
             s.git_says(folder, true, "On ${if now.is_empty() { branch.clone() } else { now.clone() }}")
             if s.folder(session) == folder { s.names_branch(session, if now.is_empty() { branch.clone() } else { now }) }
         }
         .Create { folder, session, branch } => {
             if why is .Some(w) { return s.git_says(folder, false, not_done(sure, "The branch was not made", w)) }
+            s.follow_copy(folder, branch)
             s.git_says(folder, true, "On the new branch $branch")
             if s.folder(session) == folder { s.names_branch(session, branch) }
         }
@@ -289,11 +306,13 @@ fn State.run_at(mut s: State, p: front.git.Target, deed: t3.git.Deed) {
     let .Some(t) = s.gits.trees.get_cloned(folder) else { return s.moved_copy(p) }
     let .Some(near) = t.near else { return }
     let o = t3.git.Order { id: s.name(), folder: folder.clone(), deed, branch: near.branch.clone(), session: session.clone(), project: if s.sessions.get_view(session) is .Some(one) { one.project.clone() } else { "" } }
-    if deed.commits() && s.slips.card is .Some(c) && c.kind is .Commit && c.of == folder {
+    if deed.commits() {
+        let .Some(c) = s.slips.card else { return }
+        if !(c.kind is .Commit) || c.leaves || c.session != session || c.of != folder || c.picked.is_empty() { return }
+        o.paths = [f.path.clone() for f in near.files if c.picked.contains(f.path)]
+        if o.paths.len() != c.picked.len() { return s.missing_picks(folder, near) }
         o.words = c.pen.text()
         o.apart = c.apart
-        if !c.off.is_empty() { o.paths = [f.path.clone() for f in near.files if !c.off.contains(f.path)] }
-        if !c.off.is_empty() && o.paths.is_empty() { return }
         let long = std.text.utf16_count(o.words.trim())
         if long > t3.git.LONGEST { return s.git_says(folder, false, "Nothing was committed: the message is too long. It has $long letters, T3 Code takes ${t3.git.LONGEST}") }
     }
@@ -316,6 +335,9 @@ fn State.card_at(mut s: State, p: front.git.Target) {
     let pen = front.pen.Pen {}
     pen.set(s.slips.drafts.get_cloned(folder) ?? "")
     let c = front.slip.Card { session: session.clone(), of: folder, asks: "Say what changed, or leave it to T3 Code", leaf, pen: move pen }
+    if s.gits.trees.get_view(c.of) is .Some(t) && t.near is .Some(n) {
+        for f in n.files { let _ = c.picked.insert(f.path.clone()) }
+    }
     front.slide.line(mut c.rise, 1.0, s.time.ns)
     s.slips.card = .Some(move c)
     s.keys = .Room
@@ -367,7 +389,7 @@ fn State.settle_git(mut s: State) needs { front.ink.Letters, front.look.Skin } {
         if use is .Git(id) {
             let w = s.report(id)
             let p = s.chosen(id)
-            if p.heard == 0 { s.gits.pick = .Some(s.target(id, p.folder)) }
+            if !p.known { s.gits.pick = .Some(s.target(id, p.folder)) }
             s.read_history(w)
             next = .Some(s.git_menu(id, from))
         } else if use is .Leave(id) { next = .Some(s.leave_menu(id, from)) }
@@ -484,7 +506,7 @@ priv fn State.lay_card(mut s: State, n: t3.git.Near, t: front.git.Tree, w: f32) 
     c.fork = .None
     let room = w - 2.0 * REACH
     for file in n.files {
-        let on = !c.off.contains(file.path)
+        let on = c.picked.contains(file.path)
         let row = front.sheet.Sheet {}
         row.slabs.push(front.sheet.Slab { x: 8.0, y: 6.0, w: 14.0, h: 14.0, fill: if on { .Bright } else { .Clear }, round: 4.0, edge: if on { .Bright } else { .Quiet } })
         if on { row.sign(.Check, 9.0, 7.0, .Night, 12.0) }
