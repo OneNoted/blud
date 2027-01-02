@@ -40,7 +40,6 @@ pub struct Pending {
     ticket: u64
     file: File
     bytes: Vec<u8>
-    whole: bool
 }
 
 pub struct Wrote {
@@ -107,11 +106,31 @@ pub struct Faults {
     plain: bool = false
 }
 
+pub struct Schedule<T: std.Storable + std.Discard> {
+    order: u64 = 0
+    queue: std.BinaryHeap<std.Reverse<(i64, u64)>> = std.BinaryHeap.new()
+    events: Map<u64, T> = Map.new()
+}
+
+pub fn Schedule.add<T: std.Storable>(mut q: Schedule<T>, at: i64, move e: T) {
+    q.order += 1
+    q.events.insert(q.order, move e)
+    q.queue.push(std.Reverse.new((at, q.order)))
+}
+
+pub fn Schedule.next<T: std.Storable>(q: Schedule<T>) -> i64 {
+    let .Some(time) = q.queue.peek_cloned() else { return NEVER }
+    time.into_inner().0
+}
+
+pub fn Schedule.take<T: std.Storable>(mut q: Schedule<T>) -> Option<T> {
+    let .Some(time) = q.queue.pop() else { return .None }
+    q.events.remove(time.into_inner().1)
+}
+
 pub struct World {
     now: i64 = 0
-    order: u64 = 0
-    queue: std.BinaryHeap<u64> = std.BinaryHeap.new()
-    events: Map<u64, Happening> = Map.new()
+    later: Schedule<Happening> = Schedule {}
     dice: line.dice.Dice
     server: line.mock.Server
     devices: Vec<Device> = []
@@ -130,12 +149,7 @@ const START: i64 = 1_798_113_600_000
 const SETTLES: i64 = 1_300_000
 const LONGEST_WORRY: i64 = 40_000
 
-pub fn World.at(mut w: World, delay: i64, move e: Happening) {
-    w.order += 1
-    let key = ((w.now + delay).to_u64() << 24) | w.order
-    w.events.insert(key, move e)
-    w.queue.push(std.u64.MAX - key)
-}
+pub fn World.at(mut w: World, delay: i64, move e: Happening) { w.later.add(w.now + delay, move e) }
 
 pub fn World.wall(w: World, d: u64) -> i64 { START + w.now + w.devices[d].jump }
 
@@ -158,18 +172,19 @@ priv fn invite_to(ways: Vec<str>) -> line.pairing.Invite {
         to.push("&")
         std.url.push_query(mut to, "to", w)
     }
-    line.pairing.read("blud://pair?id=${line.mock.ID}&name=acacia$to#token=${line.mock.CODE}") ?? line.pairing.Invite { addresses: [], code: "" }
+    life_invite(to)
 }
 
 pub fn World.invite(w: World) -> line.pairing.Invite { invite_to(if w.faults.plain { [HOME, PUBLIC] } else { [TAILNET, TUNNEL] }) }
 
 priv fn sample_key() -> line.proof.Key { line.proof.Key { x: [1 for _ in 0..32u64], y: [2 for _ in 0..32u64] } }
 
+
 priv fn sample_client() -> line.pass.Client { line.pass.Client { label: "blud", kind: "mobile", system: "Android", rights: ["orchestration:read"] } }
 
-pub fn World.boot(mut w: World, computer: Computer, list: Vec<u8>, outbox: Vec<u8>, mut out: Vec<Out>) -> Line {
+pub fn World.boot(mut w: World, computer: Computer, list: Vec<u8>, outbox: Vec<u8>, mut out: Vec<Out>, invite: Option<line.pairing.Invite> = .None) -> Line {
     let seed = w.dice.bytes()
-    Line.start(Setup { seed, key: sample_key(), client: sample_client(), computer: computer.clone(), list: list.clone(), outbox: outbox.clone() }, mut out)
+    Line.start(Setup { seed, invite: invite.clone(), key: sample_key(), client: sample_client(), computer: computer.clone(), list: list.clone(), outbox: outbox.clone() }, mut out)
 }
 
 pub fn World.new(seed: u64, devices: u64, minutes: i64, faults: Faults) -> World {
@@ -190,7 +205,7 @@ pub fn World.new(seed: u64, devices: u64, minutes: i64, faults: Faults) -> World
             w.server.codes.push("code-$d")
         }
         let fresh = Computer.invited(link)
-        w.devices.push(Device { line: w.boot(fresh, [], [], mut out), computer: fresh.save() })
+        w.devices.push(Device { line: w.boot(fresh, [], [], mut out, .Some(link)), computer: fresh.save() })
         w.handle(d, move out)
         w.connect(d, 0)
         w.feed(d, .Presence(.Front))
@@ -291,8 +306,7 @@ pub fn World.handle(mut w: World, d: u64, move out: Vec<Out>) {
             .Dial { pipe, network, address } => w.dial(d, pipe, network % 10, address)
             .Write { pipe, bytes } => w.send(d, pipe, move bytes)
             .Close(pipe) => w.unplug(d, pipe)
-            .Keep { ticket, file, bytes } => w.store(d, Pending { ticket, file, bytes, whole: true })
-            .Append { ticket, file, bytes } => w.store(d, Pending { ticket, file, bytes, whole: false })
+            .Keep { ticket, file, bytes } => w.store(d, Pending { ticket, file, bytes })
             .Sign { id, text } => {
                 let takes = 1 + w.dice.below(20)
                 w.at(takes, .Signs { device: d, life, id, text })
@@ -312,12 +326,12 @@ pub fn World.store(mut w: World, d: u64, move p: Pending) {
     w.at(takes - w.dice.below(29), .Stored { device: d, life: w.devices[d].life })
 }
 
-pub fn Device.put(mut d: Device, p: Pending, upto: u64) {
-    let bytes: Vec<u8> = p.bytes.view_of()[..upto].to_vec()
+pub fn Device.put(mut d: Device, p: Pending) {
+    let bytes: Vec<u8> = p.bytes.clone()
     match p.file {
         .Computer => d.computer = bytes
         .List => d.list = bytes
-        .Outbox => if p.whole { d.outbox = bytes } else { d.outbox.push_bytes(bytes) }
+        .Outbox => d.outbox = bytes
     }
 }
 
@@ -484,10 +498,10 @@ pub fn World.stored(mut w: World, d: u64) {
     if w.devices[d].pending.is_empty() { return }
     let p = w.devices[d].pending.remove(0) ?? return
     if w.faults.cuts && w.now < w.ends && w.dice.below(100) == 0 {
-        if w.dice.below(2) == 0 { w.devices[d].put(p, p.bytes.len()) }
+        if w.dice.below(2) == 0 { w.devices[d].put(p) }
         return w.feed(d, .Unkept(p.ticket))
     }
-    w.devices[d].put(p, p.bytes.len())
+    w.devices[d].put(p)
     w.feed(d, .Kept(p.ticket))
 }
 
@@ -495,8 +509,7 @@ pub fn World.kill(mut w: World, d: u64) {
     w.kills += 1
     if !w.devices[d].pending.is_empty() {
         let p = w.devices[d].pending[0].clone()
-        let upto = if p.whole { p.bytes.len() } else { w.dice.below(p.bytes.len().to_i64() + 1).to_u64() }
-        if w.dice.below(3) > 0 { w.devices[d].put(p, upto) }
+        if w.dice.below(3) > 0 { w.devices[d].put(p) }
     }
     for n in [p.n for p in w.devices[d].plugs] { w.unplug(d, n) }
     w.devices[d].pending.clear()
@@ -527,15 +540,14 @@ pub fn World.write(mut w: World, d: u64) {
     let request = open_request(row) ?? ""
     let roll = w.dice.below(100)
     let launched = "new${w.ids}"
-    let dispatch = "orchestration.dispatchCommand"
     let (tag, payload) = if !request.is_empty() && roll < 40 {
-        (dispatch, "{\"type\":\"runtime-request.respond\",\"commandId\":\"$id\",\"threadId\":\"$lane\",\"requestId\":\"$request\",\"decision\":\"accept\"}")
+        (DISPATCH_TAG, "{\"type\":\"runtime-request.respond\",\"commandId\":\"$id\",\"threadId\":\"$lane\",\"requestId\":\"$request\",\"decision\":\"accept\"}")
     } else if roll < 50 {
-        ("orchestration.launchThread", "{\"commandId\":\"$id\",\"threadId\":\"$launched\",\"projectId\":\"p1\",\"initialMessage\":{\"messageId\":\"m$id\",\"text\":\"go\"}}")
+        (LAUNCH_TAG, life_launch(id, launched))
     } else if roll < 60 {
-        (dispatch, "{\"type\":\"thread.settle\",\"commandId\":\"$id\",\"threadId\":\"$lane\"}")
+        (DISPATCH_TAG, "{\"type\":\"thread.settle\",\"commandId\":\"$id\",\"threadId\":\"$lane\"}")
     } else {
-        (dispatch, "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":\"$lane\",\"messageId\":\"m$id\",\"text\":\"hello\"}")
+        (DISPATCH_TAG, dispatch(id, lane))
     }
     let item = line.outbox.Item.of(tag, payload) ?? return
     let seen = w.devices[d].line.list.user_at(item.lane)
@@ -729,16 +741,11 @@ pub fn World.decide(mut w: World, d: u64, life: u64, id: str) {
 }
 
 pub fn World.next(mut w: World, upto: i64) -> bool {
-    let .Some(raw) = w.queue.peek_cloned() else { return false }
-    let key = std.u64.MAX - raw
-    let t = (key >> 24).to_i64()
-    if t > upto {
-        w.now = upto
-        return false
-    }
-    let _ = w.queue.pop()
+    let t = w.later.next()
+    if t == NEVER { return false }
+    if t > upto { w.now = upto; return false }
     w.now = t
-    if w.events.remove(key) is .Some(e) { w.happen(e) }
+    if w.later.take() is .Some(e) { w.happen(e) }
     true
 }
 

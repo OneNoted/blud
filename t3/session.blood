@@ -153,6 +153,7 @@ pub enum News {
     Agent(t3.crew.Agent)
     Guests(t3.guests.Share)
     Books { books: Books, fill: Option<Fill> = .None }
+    Skipped(u64)
     Other
 }
 
@@ -220,7 +221,7 @@ priv fn tool(c: std.json.Cursor) -> Deed fails { std.json.Bad } {
         return .Looked { path: picture, w: t3.read.count(size, "width")?, h: t3.read.count(size, "height")? }
     }
     let words = if c.opt_field("input")? is .Some(input) { about(input)? } else { "" }
-    if (name is "Read" | "read") && !words.is_empty() {
+    if std.text.eq_ignore_ascii_case(name, "read") && !words.is_empty() {
         let (text, from) = t3.result.file(c)?
         return .Read { path: words, text, from }
     }
@@ -339,16 +340,9 @@ priv fn shown(c: std.json.Cursor) -> Vec<t3.show.Shown> fails { std.json.Bad } {
     out
 }
 
-priv fn visual(c: std.json.Cursor) -> Option<t3.show.Visual> fails { std.json.Bad } { if c.opt_field("output")? is .Some(o) { page_in(o)? } else { .None } }
-
-priv fn page_in(o: std.json.Cursor) -> Option<t3.show.Visual> fails { std.json.Bad } {
-    if !(o.kind()? is .Object) { return .None }
-    if o.opt_field("htmlRender")? is .Some(v) && v.kind()? is .Object { return page_of(v)? }
-    for key in ["structuredContent", "result"] { if o.opt_field(key)? is .Some(inner) {
-        let found = page_in(inner)?
-        if found is .Some(_) { return found }
-    } }
-    .None
+priv fn visual(c: std.json.Cursor) -> Option<t3.show.Visual> fails { std.json.Bad } {
+    let page = t3.result.field(c, "htmlRender")?
+    if page.is_empty() { .None } else { page_of(std.json.Cursor.new(page))? }
 }
 
 priv fn page_of(v: std.json.Cursor) -> Option<t3.show.Visual> fails { std.json.Bad } {
@@ -465,31 +459,41 @@ priv fn check(c: std.json.Cursor) -> Check fails { std.json.Bad } {
 
 priv fn repository(c: std.json.Cursor) -> str fails { std.json.Bad } { if t3.read.text(c, "repositoryPath")?.is_empty() { "" } else { t3.read.text(c, "id")? } }
 
-priv fn books(p: std.json.Cursor) -> Books fails { std.json.Bad } {
-    let b = Books { spent: t3.cost.turns(p)?, attempts: t3.cost.attempts(p)? }
-    t3.read.each(p, "checkpoints") { k => b.checks.push(check(k)?) }?
-    t3.read.each(p, "checkpointScopes") { k =>
-        let one = repository(k)?
-        if !one.is_empty() { b.apart.push(one) }
-    }?
-    b
-}
-
-priv fn whole(c: std.json.Cursor) -> News fails { std.json.Bad } {
+priv fn whole(c: std.json.Cursor, mut skipped: u64) -> News fails { std.json.Bad } {
     let p = c.field("projection")?
     let items: Vec<Item> = []
     let runs: Vec<Run> = []
-    t3.read.each(p, "visibleTurnItems") { row => items.push(item(row.field("item")?)?) }?
-    t3.read.each(p, "runs") { r => runs.push(run(r)?) }?
     let fills: Vec<Fill> = []
-    t3.read.each(p, "providerTurns") { t => if fill(t)? is .Some(f) { fills.push(f) } }?
     let requests: Vec<t3.ask.Request> = []
-    t3.read.each(p, "runtimeRequests") { r => requests.push(t3.ask.request(r)?) }?
-    let notes = notes(p, runs)?
-    .Whole { items, runs, fills, requests, notes, books: books(p)?, agents: t3.crew.agents(p)?, guests: if p.opt_field("thread")? is .Some(t) && t.kind()? is .Object { t3.guests.of(t)? } else { t3.guests.Share {} }, before: if t3.read.yes(c, "hasMoreHistory")? { t3.read.text(c, "historyCursor")? } else { "" } }
+    let books = Books { attempts: t3.cost.attempts(p, mut skipped)? }
+    t3.read.entries(p, "visibleTurnItems", mut skipped) { row => try { items.push(item(row.field("item")?)?) } }?
+    t3.read.entries(p, "runs", mut skipped) { r => try { runs.push(run(r)?) } }?
+    t3.read.entries(p, "runtimeRequests", mut skipped) { r => try { requests.push(t3.ask.request(r)?) } }?
+    t3.read.entries(p, "providerTurns", mut skipped) { t =>
+        try {
+            let used = fill(t)?
+            if t3.cost.read(t)? is .Some(turn) {
+                turn.run = books.attempts.get_cloned(turn.attempt) ?? ""
+                books.spent.push(turn)
+            }
+            if used is .Some(f) { fills.push(f) }
+        }
+    }?
+    t3.read.entries(p, "checkpoints", mut skipped) { k => try { books.checks.push(check(k)?) } }?
+    t3.read.entries(p, "checkpointScopes", mut skipped) { k =>
+        try {
+            let one = repository(k)?
+            if !one.is_empty() { books.apart.push(one) }
+        }
+    }?
+    let notes = notes(p, runs, mut skipped)?
+    let agents = t3.crew.agents(p, mut skipped)?
+    let guests = if p.opt_field("thread")? is .Some(t) && t.kind()? is .Object { t3.guests.of(t, mut skipped)? } else { t3.guests.Share {} }
+    let before = if t3.read.yes(c, "hasMoreHistory")? { t3.read.text(c, "historyCursor")? } else { "" }
+    .Whole { items, runs, fills, requests, notes, books, agents, guests, before }
 }
 
-priv fn event(c: std.json.Cursor) -> News fails { std.json.Bad } {
+priv fn event(c: std.json.Cursor, mut skipped: u64) -> News fails { std.json.Bad } {
     let e = c.field("event")?
     let .Some(body) = e.opt_field("payload")? else { return .Other }
     match t3.read.text(e, "type")? {
@@ -497,7 +501,7 @@ priv fn event(c: std.json.Cursor) -> News fails { std.json.Bad } {
         "run.updated" | "run.created" => .Run(run(body)?)
         "message.updated" => if note(body, .None)? is .Some(n) { .Said(n) } else { .Other }
         "runtime-request.updated" => .Request(t3.ask.request(body)?)
-        "thread.guest-share-updated" => .Guests(t3.guests.of(body)?)
+        "thread.guest-share-updated" => .Guests(t3.guests.of(body, mut skipped)?)
         "subagent.updated" => .Agent(t3.crew.agent(body)?)
         "provider-turn.updated" => {
             let spent: Vec<t3.cost.Turn> = if t3.cost.read(body)? is .Some(t) { [t] } else { [] }
@@ -523,11 +527,28 @@ priv fn piece(c: std.json.Cursor) -> News fails { std.json.Bad } {
     .Piece { item: id, at: t3.read.count(c, "offset")?, text: t3.read.text(c, "chunk")?, done: t3.read.yes(c, "done")? }
 }
 
+pub fn batch(items: Vec<str>) -> Vec<News> {
+    let out: Vec<News> = []
+    let skipped: u64 = 0
+    for raw in items {
+        match try decode(std.json.Cursor.new(raw), mut skipped) {
+            .Ok(.Other) => {}
+            .Ok(one) => out.push(one)
+            .Err(_) => skipped += 1
+        }
+    }
+    if skipped > 0 { out.push(.Skipped(skipped)) }
+    out
+}
+
 pub fn news(json: str) -> News fails { std.json.Bad } {
-    let c = std.json.Cursor.new(json)
+    decode(std.json.Cursor.new(json), mut 0)?
+}
+
+priv fn decode(c: std.json.Cursor, mut skipped: u64) -> News fails { std.json.Bad } {
     match t3.read.text(c, "kind")? {
-        "snapshot" => whole(c)?
-        "event" => event(c)?
+        "snapshot" => whole(c, mut skipped)?
+        "event" => event(c, mut skipped)?
         "text-delta" => piece(c)?
         _ => .Other
     }
@@ -538,4 +559,55 @@ pub fn page(json: str) -> Page fails { std.json.Bad } {
     let items: Vec<Item> = []
     t3.read.each(c, "items") { row => items.push(item(row.field("item")?)?) }?
     Page { items, before: if t3.read.yes(c, "hasMoreHistory")? { t3.read.text(c, "nextCursor")? } else { "" } }
+}
+
+test "one odd update cannot hide the next or cause a second reading of the same entries" {
+    let f = line.follow.Follow.from(4)
+    let values: Vec<str> = [r#"{"kind":"text-delta","sequence":5,"id":"one","chunk":"hi"}"#,
+        r#"{"kind":"event","sequence":6,"event":{"type":"turn-item.updated","payload":{"id":"e1","type":"error","failure":"boom"}}}"#,
+        r#"{"kind":"event","sequence":7}"#]
+    let kinds = ["run.updated", "run.created", "message.updated", "runtime-request.updated", "thread.guest-share-updated", "subagent.updated", "provider-turn.updated", "run-attempt.created", "run-attempt.updated", "checkpoint.captured", "checkpoint-scope.created"]
+    for kind in kinds {
+        let at = values.len() + 5
+        values.push("{\"kind\":\"event\",\"sequence\":$at,\"event\":{\"type\":\"$kind\",\"payload\":42}}")
+    }
+    values.push(r#"{"kind":"future","sequence":19}"#)
+    values.push(r#"{"kind":"event","event":{"sequence":20,"type":"future","payload":42}}"#)
+    values.push(r#"{"kind":"event","sequence":21,"event":{"type":"run.updated","payload":{"id":"next"}}}"#)
+    values.push(r#"{"kind":"synchronized"}"#)
+    let raw = std.json.Cursor.new("[${std.text.join(values, ",")}]")
+    let .Some(items) = f.read(raw) else { return assert false }
+    let news = batch(items)
+    assert f.cursor == 21 && items.len() == 17 && news.len() == 3
+    assert news[0] is .Piece { text, .. } && text == "hi" && news[1] is .Run(r) && r.id == "next"
+    assert news[2] == .Skipped(kinds.len() + 2)
+    assert f.read(raw) == .Some([])
+    let after = r#"[{"kind":"event","sequence":22,"event":{"type":"run.created","payload":{"id":"later"}}}]"#
+    assert f.read(std.json.Cursor.new(after)) is .Some(more) && batch(more)[0] is .Run(r) && r.id == "later" && f.cursor == 22
+}
+
+test "a snapshot keeps the good entries of each collection and reports a single count" {
+    let snapshot = r#"{"kind":"snapshot","snapshotSequence":25,"projection":{
+        "visibleTurnItems":[{"item":{"id":"bad","type":"error","failure":"boom"}},{"item":{"id":"m","type":"agent_message"}},{"item":{"id":"future","type":"future"}}],
+        "runs":[{},{"id":"r","status":"queued","userMessageId":"u"}],
+        "messages":[42,{"id":"u","role":"user","text":"sent"}],
+        "runtimeRequests":[{},{"id":"ask","status":"pending"}],
+        "attempts":[42,{"id":"a","runId":"r"}],
+        "providerTurns":[42,{"id":"t","runAttemptId":"a","turnTokenUsage":{"inputTokens":2},"tokenUsage":{"usedTokens":1}}],
+        "checkpoints":[{"appRunOrdinal":1.5},{"id":"c"}],
+        "checkpointScopes":[42,{"id":"p","repositoryPath":"/project"}],
+        "subagents":[{},{"id":"child"}],
+        "thread":{"guestShare":{"messages":[42,{"id":"g","status":"pending"}]}}
+    }}"#
+    let f = line.follow.Follow.from(0)
+    let .Some(items) = f.read(std.json.Cursor.new("[$snapshot]")) else { return assert false }
+    let updates = batch(items)
+    assert f.loaded && f.cursor == 25 && updates.len() == 2 && updates[1] == .Skipped(10)
+    let .Whole { items: kept, runs, fills, requests, notes, books, agents, guests, .. } = updates[0] else { return assert false }
+    assert kept.len() == 2 && kept[0].id == "m" && kept[1].kind is .Hidden
+    assert runs.len() == 1 && runs[0].id == "r" && requests.len() == 1 && requests[0].id == "ask"
+    assert notes.len() == 1 && notes[0].item.id == "u" && agents.len() == 1 && agents[0].id == "child"
+    assert books.attempts.len() == 1 && books.spent.len() == 1 && books.spent[0].run == "r" && fills.len() == 1
+    assert books.checks.len() == 1 && books.checks[0].id == "c" && books.apart == ["p"]
+    assert guests.waits.len() == 1 && guests.waits[0].id == "g"
 }
