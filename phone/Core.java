@@ -104,6 +104,7 @@ final class Core {
         if (desks == 0) throw new OutOfMemoryError();
         on = any.getApplicationContext();
         Vault.open(on);
+        Check.ready();
         Bell.begin(on);
     }
 

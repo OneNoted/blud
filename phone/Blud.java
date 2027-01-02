@@ -273,7 +273,24 @@ public final class Blud extends Activity {
         if (loaded) intent(in);
     }
 
+    private record Incoming(String id, java.util.List<android.net.Uri> files, String text) {}
     private Incoming incoming;
+    private static native String sharedText(java.util.List<android.net.Uri> streams, java.util.List<CharSequence> many,
+            CharSequence single, android.content.ClipData items, java.util.List<android.net.Uri> files);
+    private static native boolean shareCount(int count);
+
+    private void accept(Intent in, boolean multiple) {
+        android.net.Uri stream = multiple ? null : in.getParcelableExtra(Intent.EXTRA_STREAM);
+        java.util.List<android.net.Uri> streams = multiple ? in.getParcelableArrayListExtra(Intent.EXTRA_STREAM) :
+                stream == null ? null : java.util.List.of(stream);
+        var lines = multiple ? in.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT) : null;
+        var files = new java.util.ArrayList<android.net.Uri>();
+        CharSequence single = lines == null || lines.isEmpty() ? in.getCharSequenceExtra(Intent.EXTRA_TEXT) : null;
+        String text = sharedText(streams, lines, single, in.getClipData(), files);
+        if (text == null) return;
+        incoming = new Incoming(UUID.randomUUID().toString(), files, text);
+        if (loaded) view.postEvent(102, Shell.bytes(incoming.id));
+    }
 
     private void intent(Intent in) {
         String action = in.getAction();
@@ -291,12 +308,8 @@ public final class Blud extends Activity {
                 openSession(path.get(path.size() - 1));
             }
         } else if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) {
-            try {
-                incoming = new Incoming(in);
-                if (loaded) view.postEvent(102, Shell.bytes(incoming.id));
-            } catch (RuntimeException bad) {
-                Shell.send(Shell.STORAGE, bad instanceof IllegalArgumentException ? bad.getMessage() : "Cannot read this share");
-            }
+            try { accept(in, Intent.ACTION_SEND_MULTIPLE.equals(action)); }
+            catch (RuntimeException bad) { Shell.send(Shell.STORAGE, "Cannot read this share"); }
         }
         setIntent(new Intent());
     }
@@ -772,8 +785,7 @@ public final class Blud extends Activity {
         }
         if (request != 85 || result != RESULT_OK || data == null || attachRoom == null) return;
         java.util.List<android.net.Uri> picked = selection(data);
-        if (picked.size() > Shares.MAX_FILES) { Shell.send(Shell.STORAGE, Shares.issue(picked.size(), null)); return; }
-        if (!picked.isEmpty()) receive(attachRoom, attachChat, picked, "");
+        if (!picked.isEmpty() && shareCount(picked.size())) receive(attachRoom, attachChat, picked, "");
     }
 
     static java.util.List<android.net.Uri> selection(Intent data) {
@@ -812,13 +824,7 @@ public final class Blud extends Activity {
     private void copy(String where, String path, android.net.Uri uri) {
         String name = fileName(uri);
         try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
-            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-            byte[] block = new byte[32768];
-            for (int n; (n = in.read(block)) >= 0;) {
-                if (out.size() + n > 32*1024*1024) throw new java.io.IOException();
-                out.write(block, 0, n);
-            }
-            Vault.putFile(where + "/" + path.substring(0, path.indexOf('/')), name, out.toByteArray());
+            if (in == null || !Vault.putFile(where + "/" + path.substring(0, path.indexOf('/')), name, in)) throw new java.io.IOException();
         } catch (Exception problem) { Shell.send(Shell.STORAGE, "Cannot read this file or it exceeds 32 MB"); }
         runOnUiThread(() -> {
             Blud on = Shell.active;

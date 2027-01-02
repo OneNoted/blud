@@ -107,7 +107,7 @@ public final class HostCheck extends Instrumentation {
     private void pickedFile(String room) throws Exception {
         String key = "file-map@" + room;
         String path = room + "/" + key;
-        Vault.putFile(path, "Bay.png", new byte[]{3});
+        if (!Vault.putFile(path, "Bay.png", new java.io.ByteArrayInputStream(new byte[]{3}))) throw new AssertionError("attachment");
         String old = "{}\n{\"goes\":[{\"title\":\"file\",\"left\":{\"start\":{},\"text\":\"\",\"files\":[{\"path\":\"" + key + "/file\",\"name\":\"file\"}]}}]}";
         String saved = Blud.namedFiles(old);
         org.json.JSONObject launch = new org.json.JSONObject(saved.substring(3)).getJSONArray("goes").getJSONObject(0);
