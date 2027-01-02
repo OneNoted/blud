@@ -122,7 +122,7 @@ final class Pipe {
     }
 
     static Socket picture(String host, int port, boolean tls, byte[] addresses) throws IOException {
-        if (!tls && !android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host)) throw new IOException("Cleartext disabled");
+        if (!tls && !android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host)) return null;
         java.nio.ByteBuffer pins = java.nio.ByteBuffer.wrap(addresses);
         java.util.ArrayList<InetAddress> all = new java.util.ArrayList<>();
         while (pins.hasRemaining()) {
