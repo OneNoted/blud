@@ -25,7 +25,7 @@ pub struct Frame {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Why { Missing, Unreadable, TooLarge, Binary, Folder, Closed, Silent, Invalid, Unavailable }
+pub enum Why { SessionGone, Missing, Unreadable, TooLarge, Binary, Folder, Closed, Silent, Invalid, Unavailable }
 
 pub fn failure(status: u64) -> Why {
     match status {
@@ -40,6 +40,7 @@ pub fn Why.passes(why: Why) -> bool { why is .Silent | .Unavailable }
 
 pub fn Why.words(why: Why) -> str {
     match why {
+        .SessionGone => "This session is no longer available"
         .Missing => "The file is not there"
         .Unreadable => "It cannot be read here"
         .TooLarge => "It is too large to show here"
@@ -52,12 +53,20 @@ pub fn Why.words(why: Why) -> str {
     }
 }
 
+@derive(Eq)
+pub struct Producer {
+    pub session: str
+    pub run: str
+    pub look: str
+    pub finished: u64
+}
+
 pub enum Stage {
-    Evicted
+    Evicted(u64)
     Wanted
-    Waiting
-    FromChip
-    Loading(u64)
+    FromRun(Vec<Producer>)
+    FromChip(str)
+    Loading(u64, Vec<Producer>)
     Paused(u64, Option<Why>)
     Making
     Hung(ui.ImageId)
@@ -67,6 +76,7 @@ pub enum Stage {
 pub struct Pic {
     pub thing: t3.show.Thing
     pub session: str
+    pub others: Vec<str> = []
     pub id: u64
     pub step: u32
     pub stage: Stage = .Wanted
@@ -74,7 +84,6 @@ pub struct Pic {
     pub h: u32 = 0
     pub seen: u64 = 0
     pub visible: u64 = 0
-    pub after: u64 = 0
     pub hung: u64 = 0
     pub born: u64 = 0
 }
@@ -127,7 +136,6 @@ pub struct Fresh {
 }
 
 pub struct Shelf {
-    pub hosts: Map<str, str> = Map.new()
     pub twins: Map<u64, u64> = Map.new()
     pub pics: Vec<Pic> = []
     pub sizes: Map<u64, Size> = Map.new()
@@ -143,21 +151,15 @@ pub struct Origin {
     pub host: str = ""
 }
 
-pub fn Origin.id(o: Origin, thing: t3.show.Thing) -> u64 { id_of(o.session, thing, o.host) }
-
-pub fn id_of(session: str, thing: t3.show.Thing, host: str = "") -> u64 {
-    if !host.is_empty() && thing is .Kept { .. } | .Path(_) { return std.hash.fnv1a("$host:${id_of(session, thing)}") }
-    match thing {
+pub fn Origin.id(o: Origin, thing: t3.show.Thing) -> u64 {
+    let key = match thing {
         .Kept { id, .. } => std.hash.fnv1a("kept:$id")
         .Mark { cwd, path } => std.hash.fnv1a("mark:$cwd:$path")
-        .Files | .Changes(_) | .Pull(_) | .Patch(_) | .App { .. } | .Since(_) | .Commit { .. } => std.hash.fnv1a("$session:${thing.key()}")
+        .Files | .Changes(_) | .Pull(_) | .Patch(_) | .App { .. } | .Since(_) | .Commit { .. } => std.hash.fnv1a("${o.session}:${thing.key()}")
         .Web(url) => std.hash.fnv1a("web:$url")
-        .Path(path) => std.hash.fnv1a(if path.starts_with("/") { path.clone() } else { "$session:$path" })
+        .Path(path) => std.hash.fnv1a(if path.starts_with("/") { path.clone() } else { "${o.session}:$path" })
     }
-}
-
-pub fn Shelf.id(s: Shelf, session: str, thing: t3.show.Thing) -> u64 {
-    id_of(session, thing, s.hosts.get_cloned(session) ?? "")
+    if !o.host.is_empty() && thing is .Kept { .. } | .Path(_) { std.hash.fnv1a("${o.host}:$key") } else { key }
 }
 
 priv fn Shelf.at(s: Shelf, id: u64, step: u32) -> Option<u64> { s.pics.find_index({ p => p.id == id && p.step == step }) }
@@ -168,37 +170,39 @@ priv fn Shelf.step_for(s: Shelf, id: u64, edge: f32) -> u32 {
     if s.sizes.get_view(id) is .Some(n) && std.num.max(n.w, n.h) <= step.to_u64() { picture.NATURAL } else { step }
 }
 
-pub fn Shelf.want(mut s: Shelf, session: str, thing: t3.show.Thing, edge: f32, now: u64, near: bool = true) {
+pub fn Shelf.want(mut s: Shelf, origin: Origin, thing: t3.show.Thing, edge: f32, now: u64, near: bool = true) {
     if !(thing.form() is .Picture | .Drawing || thing is .Mark { .. }) { return }
-    let id = s.id(session, thing)
+    let id = origin.id(thing)
     let step = s.step_for(id, edge)
     if s.at(id, step) is .Some(i) {
         s.pics[i].seen = now
+        if origin.session != s.pics[i].session && thing is .Path(_) | .Kept { .. } && !s.pics[i].others.contains(origin.session) {
+            s.pics[i].others.push(origin.session.clone())
+            if s.pics[i].stage is .Lost(.Missing) | .FromRun(_) { s.pics[i].stage = .Wanted }
+        }
         if near { s.pics[i].visible = now }
-        if s.pics[i].stage is .Evicted && (edge == ORIGINAL || s.pics[i].after <= now) {
+        if s.pics[i].stage is .Evicted(until) && (edge == ORIGINAL || until <= now) {
             s.pics[i].stage = .Wanted
-            s.pics[i].after = 0
         }
         return
     }
-    s.pics.push(Pic { thing: thing.clone(), session: session.clone(), id, step, seen: now, visible: if near { now } else { 0 }, born: now })
+    s.pics.push(Pic { thing: thing.clone(), session: origin.session.clone(), id, step, seen: now, visible: if near { now } else { 0 }, born: now })
 }
 
-pub fn Shelf.know(mut s: Shelf, session: str, thing: t3.show.Thing, w: u64, h: u64, bytes: u64) {
-    let id = s.id(session, thing)
+pub fn Shelf.know(mut s: Shelf, origin: Origin, thing: t3.show.Thing, w: u64, h: u64, bytes: u64) {
+    let id = origin.id(thing)
     let old = s.sizes.get_cloned(id) ?? Size { w: 0, h: 0, bytes: 0 }
     s.sizes.insert(id, Size { w: if w > 0 { w } else { old.w }, h: if h > 0 { h } else { old.h }, bytes: if bytes > 0 { bytes } else { old.bytes }, ground: old.ground })
 }
 
-pub fn Shelf.size(s: Shelf, session: str, thing: t3.show.Thing) -> Option<Size> {
-    let id = s.id(session, thing)
+pub fn Shelf.size(s: Shelf, origin: Origin, thing: t3.show.Thing) -> Option<Size> {
+    let id = origin.id(thing)
     if s.sizes.get_cloned(id) is .Some(n) { .Some(n) } else { s.sizes.get_cloned(s.twin(id)) }
 }
 
 priv fn Shelf.twin(s: Shelf, id: u64) -> u64 { s.twins.get_cloned(id) ?? id }
 
-pub fn Shelf.stands_in(mut s: Shelf, session: str, was: t3.show.Thing, now: t3.show.Thing, of: str = "") {
-    let (from, to) = (s.id(if of.is_empty() { session } else { of }, was), s.id(session, now))
+pub fn Shelf.stands_in(mut s: Shelf, from: u64, to: u64) {
     if from != to { s.twins.insert(to, s.twin(from)) }
 }
 
@@ -215,8 +219,8 @@ pub struct Layers {
     pub ground: picture.Ground = .Solid
 }
 
-pub fn Shelf.best(s: Shelf, session: str, thing: t3.show.Thing, edge: f32) -> Option<Shown> {
-    let id = s.id(session, thing)
+pub fn Shelf.best(s: Shelf, origin: Origin, thing: t3.show.Thing, edge: f32) -> Option<Shown> {
+    let id = origin.id(thing)
     let twin = s.twin(id)
     if edge != ORIGINAL && !s.pics.any({ p => p.id == id && p.stage is .Hung(_) }) { id = twin }
     let step = s.step_for(id, edge)
@@ -238,9 +242,9 @@ pub fn Shelf.best(s: Shelf, session: str, thing: t3.show.Thing, edge: f32) -> Op
     found
 }
 
-pub fn Shelf.layers(s: Shelf, session: str, thing: t3.show.Thing, edge: f32, now: u64) -> Layers {
-    let .Some(top) = s.best(session, thing, edge) else { return Layers {} }
-    let id = s.id(session, thing)
+pub fn Shelf.layers(s: Shelf, origin: Origin, thing: t3.show.Thing, edge: f32, now: u64) -> Layers {
+    let .Some(top) = s.best(origin, thing, edge) else { return Layers {} }
+    let id = origin.id(thing)
     let out = Layers { over: .Some(top.image), light: std.num.min(now.saturating_sub(top.hung).to_f32() / COMES, 1.0), ground: if s.sizes.get_cloned(id) is .Some(n) { n.ground } else { .Solid } }
     if out.light >= 1.0 { return out }
     let had: u32 = 0
@@ -274,9 +278,14 @@ pub fn Shelf.holds(s: Shelf, image: ui.ImageId, id: u64) -> bool {
     false
 }
 
-pub fn Shelf.waits(s: Shelf, session: str, thing: t3.show.Thing) -> Option<u64> {
-    let id = s.id(session, thing)
-    if s.pics.find({ p => p.id == id && !(p.stage is .Hung(_) | .Lost(_)) }) is .Some(p) { .Some(p.born) } else { .None }
+pub fn Shelf.waits(s: Shelf, origin: Origin, thing: t3.show.Thing) -> Option<u64> {
+    let id = origin.id(thing)
+    for p in s.pics {
+        if p.id != id || p.stage is .Hung(_) | .Lost(_) | .Paused(_, .Some(_)) { continue }
+        if p.stage is .FromRun(runs) && !runs.any({ r => r.session == origin.session }) { continue }
+        return .Some(p.born)
+    }
+    .None
 }
 
 pub fn Shelf.raw(mut s: Shelf, id: u64, now: u64) -> Option<Vec<u8>> {
@@ -287,6 +296,7 @@ pub fn Shelf.raw(mut s: Shelf, id: u64, now: u64) -> Option<Vec<u8>> {
 
 pub fn Shelf.keeps(mut s: Shelf, id: u64, bytes: Vec<u8>, now: u64) {
     s.raws.retain { r => r.id != id }
+    for p in mut s.pics { if p.id == id && p.stage is .FromRun(_) | .Lost(.Missing) { p.stage = .Wanted } }
     if bytes.len() > KEPT / 2 { return }
     s.raws.push(Raw { id, at: now, bytes: bytes.clone() })
     let sum: u64 = 0
@@ -297,10 +307,20 @@ pub fn Shelf.keeps(mut s: Shelf, id: u64, bytes: Vec<u8>, now: u64) {
     }
 }
 
-pub fn Shelf.lost(s: Shelf, session: str, thing: t3.show.Thing) -> Option<Why> {
-    let id = s.id(session, thing)
-    for p in s.pics { if p.id == id && p.stage is .Lost(why) | .Paused(_, .Some(why)) { return .Some(why) } }
-    .None
+pub fn Shelf.lost(s: Shelf, origin: Origin, thing: t3.show.Thing) -> Option<Why> {
+    let id = origin.id(thing)
+    let missing = false
+    for p in s.pics {
+        if p.id != id { continue }
+        if p.stage is .FromRun(runs) {
+            if runs.any({ r => r.session == origin.session }) { return .None }
+            missing = true
+        }
+        if p.stage is .Lost(why) | .Paused(_, .Some(why)) {
+            if why is .Missing { missing = true } else { return .Some(why) }
+        }
+    }
+    if missing { .Some(.Missing) } else { .None }
 }
 
 pub fn Shelf.held(s: Shelf) -> u64 {
@@ -339,8 +359,7 @@ pub fn Shelf.tidy(mut s: Shelf, now: u64) {
 }
 
 pub fn Shelf.evict(mut s: Shelf, i: u64, now: u64) {
-    s.pics[i].stage = .Evicted
-    s.pics[i].after = now + AGAIN
+    s.pics[i].stage = .Evicted(now + AGAIN)
 }
 
 pub fn Shelf.displace(mut s: Shelf, keep: u64, now: u64) -> Option<ui.ImageId> {
@@ -356,12 +375,12 @@ pub fn Shelf.displace(mut s: Shelf, keep: u64, now: u64) -> Option<ui.ImageId> {
     .Some(image)
 }
 
-pub fn Shelf.next(mut s: Shelf, now: u64) -> Option<u64> {
+pub fn Shelf.next(s: Shelf) -> Option<u64> {
     let busy: u64 = 0
-    for p in s.pics { if p.stage is .Loading(_) | .Making { busy += 1 } }
+    for p in s.pics { if p.stage is .Loading(_, _) | .Making { busy += 1 } }
     if busy >= AT_ONCE { return .None }
-    if s.pics.find_index({ p => p.stage is .Wanted && p.after <= now && p.step == picture.NATURAL }) is .Some(i) { return .Some(i) }
-    s.pics.find_index({ p => p.stage is .Wanted && p.after <= now })
+    if s.pics.find_index({ p => p.stage is .Wanted && p.step == picture.NATURAL }) is .Some(i) { return .Some(i) }
+    s.pics.find_index({ p => p.stage is .Wanted })
 }
 
 pub fn Shelf.makes(mut s: Shelf, i: u64, move bytes: Vec<u8>) {

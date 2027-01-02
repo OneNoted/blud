@@ -309,9 +309,10 @@ final class BloodEditor extends FrameLayout {
                 Token token = new Token(key, name, file);
                 text.setSpan(token, i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 if (!file.isEmpty()) Blud.thumbnail(file, bitmap -> post(() -> {
-                    if (line != this || getText().getSpanStart(token) < 0) return;
+                    int at = line == this ? getText().getSpanStart(token) : -1;
+                    if (at < 0) return;
                     token.image = bitmap;
-                    invalidate();
+                    getText().setSpan(token, at, at + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }));
             }
         }

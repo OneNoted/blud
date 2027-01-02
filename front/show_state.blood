@@ -375,16 +375,9 @@ priv fn State.see_copy(mut s: State, i: u64) {
     s.sights[i].told = .Some((.Whole, s.time.ns))
 }
 
-fn State.hopes(s: State, session: str, thing: t3.show.Thing) -> bool {
-    let .Some(c) = s.chat(session) else { return false }
-    let t = s.chats[c].talk
-    let .Some(k) = t.going() else { return false }
-    t.items.any({ i => i.run == t.runs[k].id && i.kind is .Did(.Looked { path, .. }) && thing == t3.show.Thing.Path(path.clone()) })
-}
-
 pub fn State.readies(mut s: State, session: str, thing: t3.show.Thing) {
     if !pictured(thing) || s.viewer is .Some(_) { return }
-    if s.fingers { return s.shelf.want(session, thing, front.show.ORIGINAL, s.time.ns) }
+    if s.fingers { return s.shelf.want(s.origin(session), thing, front.show.ORIGINAL, s.time.ns) }
     let (w, h) = s.natural(session, thing) ?? return
     let room = ui.Rect { x: 0.0, y: 0.0, w: std.num.max(s.w * 0.868, 60.0), h: std.num.max(s.h - 92.0, 60.0) }
     let e = front.show.Eye {}
@@ -394,7 +387,7 @@ pub fn State.readies(mut s: State, session: str, thing: t3.show.Thing) {
 
 priv fn State.ask_shelf(mut s: State) {
     let now = s.time.ns
-    while s.shelf.next(now) is .Some(i) {
+    while s.shelf.next() is .Some(i) {
         let pic = s.shelf.pics[i]
         if s.draw_chart(pic.thing.clone(), .View { id: pic.id, step: pic.step }) {
             s.shelf.pics[i].stage = .Making
@@ -416,9 +409,16 @@ priv fn State.ask_shelf(mut s: State) {
             continue
         }
         let pic = s.shelf.pics[i]
-        if thing is .Path(path) && path.starts_with(QUOTED) && s.source_of(thing) is .Path(_) {
-            s.shelf.pics[i].stage = if s.chat(pic.session) is .Some(c) && s.chats[c].box.chips.any({ k => k.path == path && k.stage is .Reading }) { .FromChip } else { .Lost(.Unreadable) }
-            continue
+        if thing is .Path(path) && path.starts_with(QUOTED) {
+            match s.quoted_file(path) {
+                .Pending(load) => {
+                    if s.desk.loads.get_cloned(load) is .Some(bytes) { s.shelf.makes(i, move bytes) }
+                    else { s.shelf.pics[i].stage = .FromChip(load) }
+                    continue
+                }
+                .Gone => { s.shelf.pics[i].stage = .Lost(.Unreadable); continue }
+                .Uploaded(file) => thing = file
+            }
         }
         let origin = s.origin(pic.session)
         let reader = Reader.Picture(pic.id, pic.step)
@@ -426,9 +426,9 @@ priv fn State.ask_shelf(mut s: State) {
     }
 }
 
-fn State.keeps_file(s: State, path: str) -> bool {
+fn State.keeps_file(s: State, session: str, path: str) -> bool {
     if path.starts_with(QUOTED) { return false }
-    path.starts_with("${s.inks.folder}/") || !s.desk.pastes.is_empty() && path.starts_with("${s.desk.pastes}/") || front.far.host(path).is_empty() && (s.chats.any({ c => c.box.chips.any({ k => k.path == path }) }) || s.parcels.any({ p => p.chips.any({ k => k.path == path }) }))
+    path.starts_with("${s.inks.folder}/") || !s.desk.pastes.is_empty() && path.starts_with("${s.desk.pastes}/") || front.far.host(path).is_empty() && (s.file_chip(session, path).is_some() || s.parcels.any({ p => p.chat == session && p.chips.any({ k => k.path == path }) }))
 }
 
 fn State.load_paper(mut s: State, i: u64) {
@@ -437,91 +437,29 @@ fn State.load_paper(mut s: State, i: u64) {
     match s.sights[i].thing.clone() {
         .Path(path) => {
             let folder = s.folder(session)
-            let ticket = s.quest(.Read, t3.show.TEXT, t3.show.ask_text(if folder.is_empty() { front.far.mark(s.host_of(session), "/") } else { folder }, path))
-            s.sights[i].paper.load = .Asked(ticket)
+            let ticket = s.quest(.Read, t3.show.TEXT, t3.show.ask_text(if folder.is_empty() { front.far.mark(s.host(session), "/") } else { folder }, path))
+            s.sights[i].paper.load = .Project(ticket)
         }
         .Mark { .. } | .Files | .Changes(_) | .Pull(_) | .Patch(_) | .Since(_) | .Commit { .. } | .App { .. } | .Web(_) => {}
         .Kept { id, name } => {
-            let ticket = s.next_ticket()
-            s.sights[i].paper.load = .Asked(ticket)
-            s.order_near(session, .Ask { ticket: .Show(ticket), tag: t3.show.ADDRESS, payload: t3.show.ask_address(session, .Kept { id, name }), repeat: true })
+            s.load_asset(s.origin(session), .Kept { id, name }, .Text(s.sights[i].paper.showing))
         }
     }
 }
 
-fn State.paper_of(s: State, ticket: u64) -> Option<u64> {
-    s.sights.find_index { x =>
-        match x.paper.load {
-            .Asked(t) | .Coming(t) => t == ticket
-            _ => false
-        }
-    }
-}
-
-pub fn State.told_address(mut s: State, ticket: u64, address: t3.show.Address) {
-    if s.current_read(ticket) is .Some(i) { return s.addressed(i, address) }
-    if s.abroad.find_index({ t => t == ticket }) is .Some(k) {
-        let _ = try s.abroad.remove(k)
-        let at = if s.far.find(s.far.from) is .Some(i) { s.far.all[i].way.clone() } else { "" }
-        return s.errands.push(if at.is_empty() { .Visit(address.path.clone()) } else { .Browse("$at${address.path}") })
-    }
-    if s.saves.asked(ticket) is .Some(i) {
-        s.saves.all[i].address = address.path.clone()
-        s.saves.all[i].stage = .Rests(s.time.ns)
-        return
-    }
-    let next = s.next_ticket()
-    if s.quote_at(ticket) is .Some(q) { s.quotes[q].ticket = next } else if s.whole_of(ticket) is .Some(i) { s.sights[i].spread.whole = .Coming(next) } else if s.paper_of(ticket) is .Some(i) { s.sights[i].paper.load = .Coming(next) } else { return }
-    let from = s.far.from.clone()
-    s.order_to(from, .Fetch(line.Errand { ticket: .Show(next), path: address.path.clone() }))
-}
-
-pub fn State.told_bytes(mut s: State, ticket: u64, move bytes: Vec<u8>, cut: bool, size: u64) needs { front.look.Skin } {
-    if s.saves.asked(ticket) is .Some(i) {
-        let now = s.time.ns
-        if s.saves.part(i, move bytes, size, now) { s.saves.all[i].stage = .Rests(now) }
-        return
-    }
-    if s.whole_of(ticket) is .Some(i) { return s.whole_came(i, move bytes, cut, size) }
-    if s.paper_of(ticket) is .Some(i) {
-        s.sights[i].paper.load = .Making
-        s.sights[i].paper.cut = cut
-        s.sights[i].paper.bytes = size
-        let id = s.shelf.id(s.sights[i].session, s.sights[i].thing)
-        s.shelf.jobs.push(.Text { id, language: t3.show.ending(s.sights[i].thing.name()), bytes: move bytes })
-        return
-    }
-    if s.quote_at(ticket) is .Some(q) {
-        return s.quote_came(q, .Some(bytes))
-    }
-    if s.current_read(ticket) is .Some(i) && s.loader.active[i].phase is .Fetching { s.deliver(i, move bytes) }
-}
-
-pub fn State.told_nothing(mut s: State, ticket: u64, why: front.show.Why) {
-    if s.current_read(ticket) is .Some(i) { return s.missed_asset(i, why) }
-    s.abroad.retain { t => t != ticket }
-    if s.saves.asked(ticket) is .Some(i) {
-        let now = s.time.ns
-        return s.saves.missed(i, why, now)
-    }
-    if s.whole_of(ticket) is .Some(i) {
-        s.sights[i].spread.whole = .Lost
-        return
-    }
-    if s.paper_of(ticket) is .Some(i) {
-        s.sights[i].paper.load = .Lost(why)
-        return
-    }
-    if s.quote_at(ticket) is .Some(q) {
-        return s.quote_came(q, .None)
-    }
+fn State.paper_loaded(mut s: State, i: u64, move bytes: Vec<u8>, cut: bool, size: u64) {
+    s.sights[i].paper.load = .Making
+    s.sights[i].paper.cut = cut
+    s.sights[i].paper.bytes = size
+    let id = s.origin(s.sights[i].session).id(s.sights[i].thing)
+    s.shelf.jobs.push(.Text { id, language: t3.show.ending(s.sights[i].thing.name()), bytes: move bytes })
 }
 
 pub fn State.told_made(mut s: State, move made: front.show.Made) {
     match move made {
         .Order { id, sort, order } => s.told_order(id, sort, move order)
         .Text { id, code, doc, book } => {
-            let .Some(i) = s.sights.find_index({ x => s.shelf.id(x.session, x.thing) == id && (x.paper.load is .Making || x.paper.again is .Some(_)) }) else { return s.told_text(id, move code) }
+            let .Some(i) = s.sights.find_index({ x => s.origin(x.session).id(x.thing) == id && (x.paper.load is .Making || x.paper.again is .Some(_)) }) else { return s.told_text(id, move code) }
             let folder = if s.sights[i].thing is .Path(path) { std.path.parent(path) ?? "" } else { "" }
             let page = move doc
             if page is .Some(d) {
@@ -546,7 +484,7 @@ pub fn State.told_made(mut s: State, move made: front.show.Made) {
             s.seek_again(i)
         }
         .Lost { id, step, why } => {
-            for i in 0..s.sights.len() { if s.sights[i].paper.load is .Making && s.shelf.id(s.sights[i].session, s.sights[i].thing) == id { s.sights[i].paper.load = .Lost(why) } }
+            for i in 0..s.sights.len() { if s.sights[i].paper.load is .Making && s.origin(s.sights[i].session).id(s.sights[i].thing) == id { s.sights[i].paper.load = .Lost(why) } }
             s.shelf.give_up(id, step, why)
             s.looks_made()
         }
@@ -576,7 +514,8 @@ fn State.lay_sight(mut s: State, i: u64, w: f32, h: f32) needs { front.ink.Lette
     let low = if s.bar_seeks(s.sights[i].leaf) { POCKET_BAR } else if s.sights[i].leaf == POPPED { 0.0 } else { BAR }
     let facts: Vec<str> = []
     if form is .Picture | .Drawing {
-        let size = s.shelf.size(session, thing)
+        let origin = s.origin(session)
+        let size = s.shelf.size(origin, thing)
         let (nw, nh) = if size is .Some(n) && n.w > 0 { (n.w, n.h) } else { s.known_size(session, thing) }
         s.sights[i].eye.sized(ui.Rect { x: 14.0, y: 4.0, w: std.num.max(w - 28.0, 40.0), h: std.num.max(h - 56.0, 40.0) }, nw.to_f32() / scale, nh.to_f32() / scale, scale)
         s.want_large(session, thing, s.sights[i].eye.clone(), now)
@@ -590,8 +529,8 @@ fn State.lay_sight(mut s: State, i: u64, w: f32, h: f32) needs { front.ink.Lette
         let text = "${std.f32.round(s.sights[i].eye.at(now).k * 100.0).to_u64()}%"
         let _ = large.line(text, std.f32.round((46.0 - front.ink.Letters.width(text, .Text, 12.0)) / 2.0), 4.0, front.sheet.TINY, .Text, .Quiet)
         s.sights[i].large = large
-        s.lay_note(i, if s.shelf.best(session, thing, 1.0) is .None && s.shelf.lost(session, thing) is .Some(why) { if thing is .Web(url) { "A picture at ${front.looks.host(url)}, not loaded" } else { why.words() } } else { "" })
-    } else if s.sights[i].thing is .App { item, .. } {
+        s.lay_note(i, if s.shelf.best(origin, thing, 1.0) is .None && s.shelf.lost(origin, thing) is .Some(why) { if thing is .Web(url) { "A picture at ${front.looks.host(url)}, not loaded" } else { why.words() } } else { "" })
+    } else if thing is .App { item, .. } {
         s.sights[i].note = front.sheet.Sheet {}
         s.wake(session)
         let pleads: f32 = if s.apps.pleas.any({ p => p.item == item }) { 40.0 } else { 0.0 }
@@ -645,7 +584,7 @@ fn noted_as(sign: front.sign.Sign, title: str, words: str) -> front.sheet.Sheet 
 }
 
 pub fn State.learns(mut s: State, session: str, thing: t3.show.Thing, w: u64, h: u64) {
-    s.shelf.know(session, thing, w, h, 0)
+    s.shelf.know(s.origin(session), thing, w, h, 0)
     s.sizes_come()
 }
 
@@ -657,8 +596,8 @@ priv fn State.sizes_come(mut s: State) {
 fn State.sizes_shown(mut s: State, c: u64) {
     if !(s.chats[c].sizes || s.chats[c].due) { return }
     s.chats[c].sizes = false
-    let id = s.chats[c].id.clone()
-    for i in mut s.chats[c].talk.items { if i.kind is .Asked { .. } { for x in mut i.shown { if x.w == 0 && s.shelf.size(id, x.thing) is .Some(n) && n.w > 0 {
+    let origin = s.origin(s.chats[c].id)
+    for i in mut s.chats[c].talk.items { if i.kind is .Asked { .. } { for x in mut i.shown { if x.w == 0 && s.shelf.size(origin, x.thing) is .Some(n) && n.w > 0 {
         x.w = n.w
         x.h = n.h
         s.chats[c].due = true
@@ -675,9 +614,11 @@ fn State.known_size(s: State, session: str, thing: t3.show.Thing) -> (u64, u64) 
 }
 
 pub fn State.want_sheet(mut s: State, session: str, sheet: front.sheet.Sheet, now: u64, view: Option<(f32, f32)> = .None) {
+    if sheet.pics.is_empty() { return }
+    let origin = s.origin(session)
     for f in sheet.pics {
-        let size = s.shelf.size(session, f.thing)
-        s.shelf.want(session, f.thing, f.edge(size, s.scale), now, view is .None || view is .Some((top, low)) && f.y + f.h >= top && f.y <= low)
+        let size = s.shelf.size(origin, f.thing)
+        s.shelf.want(origin, f.thing, f.edge(size, s.scale), now, view is .None || view is .Some((top, low)) && f.y + f.h >= top && f.y <= low)
     }
 }
 
@@ -714,8 +655,8 @@ pub fn State.settle_shown(mut s: State) needs { front.ink.Letters, front.look.Sk
         }
     }
     let (a, b) = front.list.span(s.rows, s.lane.bar.at - s.h, s.lane.bar.at + 2.0 * s.h)
-    for i in a..b { if s.rows[i].tile is .Some(t) && t.picture is .Some(p) { s.shelf.want("", p, 32.0 * s.scale, now, s.rows[i].y + s.rows[i].seen >= s.lane.bar.at && s.rows[i].y <= s.lane.bar.at + s.h) } }
-    for c in s.chats { if c.box.page.tile is .Some(t) && t.picture is .Some(p) && c.on != 0 { s.shelf.want("", p, 88.0 * s.scale, now) } }
+    for i in a..b { if s.rows[i].tile is .Some(t) && t.picture is .Some(p) { s.shelf.want(s.origin(""), p, 32.0 * s.scale, now, s.rows[i].y + s.rows[i].seen >= s.lane.bar.at && s.rows[i].y <= s.lane.bar.at + s.h) } }
+    for c in s.chats { if c.box.page.tile is .Some(t) && t.picture is .Some(p) && c.on != 0 { s.shelf.want(s.origin(""), p, 88.0 * s.scale, now) } }
     s.settle_peek()
     s.settle_viewer()
     s.settle_plates()
