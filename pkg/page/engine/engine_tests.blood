@@ -209,10 +209,123 @@ test "two browsers without walls work side by side, and leave no folder behind" 
     }
 }
 
-test "a browser may take longer to start than a page may take to draw" {
-    let m = page.Machine.new()
-    m.order(.Draw { id: 9, cut: 1, paper: page.Paper { body: [], dark: false, w: 1, h: 1 } }, 0)
-    assert m.stuck(STARTS_IN / 2) == .Some(9) && late(m, false, 0, STARTS_IN / 2) is .None && late(m, false, 0, STARTS_IN + 1) == .Some(9)
-    m.woke(STARTS_IN / 2)
-    assert late(m, true, 0, STARTS_IN / 2 + 1) is .None && late(m, true, 0, 2 * STARTS_IN) == .Some(9)
+test "the browser reports the gesture on a link in a live page" {
+    provide { std.sys.Host } {
+        let w = way()
+        let e = w.start(page.Machine.new())?
+        defer e.end()
+        e.order(.Open { id: 5, paper: paper("<a style='position:fixed;inset:0' href='https://example.org/'>Go</a>") })
+        let clicked = false
+        let sent = false
+        while !e.dead && !sent {
+            for n in move e.turn(HOLD) { match n {
+                .Shown { .. } => { if !clicked { e.order(.Touch { id: 5, touch: .Move { x: 20.0, y: 20.0, down: false } }) } }
+                .Hand { hand: true, .. } => { if !clicked {
+                    clicked = true
+                    e.order(.Touch { id: 5, touch: .Down { x: 20.0, y: 20.0, clicks: 1 } })
+                    e.order(.Touch { id: 5, touch: .Up { x: 20.0, y: 20.0, clicks: 1 } })
+                } }
+                .Link { id: 5, url: "https://example.org/" } => sent = true
+                .Lost { .. } => e.dead = true
+                _ => {}
+            } }
+        }
+        assert sent
+    }
+}
+
+test "the bridge measures activation even when the app claims a click of its own" {
+    provide { std.sys.Host } {
+        let w = way()
+        let e = w.start(page.Machine.new())?
+        defer e.end()
+        let body = r#"<button style="position:fixed;inset:0">Go</button><script>
+const c=new MessageChannel();
+parent.postMessage({t3:'t3-mcp-app-document',proof:'P'},'*',[c.port2]);
+c.port1.onmessage=e=>c.port1.postMessage({alive:e.data.alive});
+const ask=id=>parent.postMessage({jsonrpc:'2.0',method:'ui/open-link',bludActive:true,id},'*');
+let by='mouse';
+addEventListener('keydown',e=>by=e.code);
+document.querySelector('button').onclick=()=>{
+  if(by==='Space')navigator.clipboard.writeText('address');
+  ask(by);
+};
+ask('forged');
+</script>"#
+        e.order(.Open { id: 5, paper: page.Paper { body: [], w: 300, h: 200, inner: .Some(page.Inner { body: std.bytes.of_str(body), proof: "P", allow: "clipboard-write" }) } })
+        let clicks: Vec<(str, bool)> = []
+        let done = false
+        while !e.dead && !done {
+            for n in move e.turn(HOLD) { match n {
+                .Says { text, .. } => {
+                    let msg = std.json.Cursor.new(text)
+                    let id = msg.field("id")?.as_str()?
+                    clicks.push((id.clone(), msg.field("bludActive")?.as_bool()?))
+                    if id == "forged" {
+                        e.order(.Touch { id: 5, touch: .Down { x: 20.0, y: 20.0, clicks: 1 } })
+                        e.order(.Touch { id: 5, touch: .Up { x: 20.0, y: 20.0, clicks: 1 } })
+                    } else if id == "mouse" {
+                        e.order(.Touch { id: 5, touch: .Press { key: .Space, held: page.Held {} } })
+                        e.order(.Touch { id: 5, touch: .Press { key: .Enter, held: page.Held {} } })
+                    } else if id == "Enter" { done = true }
+                }
+                .Copies { text, .. } => clicks.push((text.clone(), true))
+                .Lost { .. } | .Left { .. } => e.dead = true
+                _ => {}
+            } }
+        }
+        assert clicks == [("forged", false), ("mouse", true), ("address", true), ("Space", true), ("Enter", true)]
+    }
+}
+
+priv fn silent(dir: str) -> Way needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "browser")
+    std.sys.write_text(path, "#!/bin/sh\nexec cat <&3 >/dev/null\n")?
+    let cmd = std.sys.command("chmod")
+    cmd.args = ["700", path.clone()]
+    assert std.sys.Process.run_status(cmd)?.status is .Code(0)
+    Way { engine: path, scratch: dir.clone() }
+}
+
+test "a browser that never attaches gets one startup budget even when more pages arrive" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("attach")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = silent(dir.path())?
+        provide { std.sys.Clock.Test } {
+            let e = w.start(page.Machine.new())?
+            defer e.end()
+            e.order(.Draw { id: 1, paper: paper("first"), cut: 400 })
+            std.sys.Clock.TestControl.advance(std.time.seconds(20))
+            assert e.turn(0).is_empty() && !e.dead
+            e.order(.Open { id: 2, paper: paper("second") })
+            std.sys.Clock.TestControl.advance(std.time.seconds(11))
+            assert e.turn(0).is_empty() && e.dead
+        }
+    }
+}
+
+test "silent browsers each get a turn and every waiting page hears when the last one fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("silent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = silent(dir.path())?
+        w.others.push(w.engine.clone())
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.TestControl.set_step(std.time.seconds(5))
+            assert once(w, .Draw { id: 3, paper: paper("one"), cut: 400 }) is .Lost { id: 3, why: .Broken }
+            assert std.sys.Clock.Test.reading() >= 2 * STARTUP
+            let orders = std.sync.Channel.unbounded<page.Order>()
+            defer std.sync.Channel.release(move orders)
+            let _ = orders.try_send(.Draw { id: 4, paper: paper("two"), cut: 400 })
+            let _ = orders.try_send(.Open { id: 5, paper: paper("three") })
+            let lost: Vec<u64> = []
+            let before = std.sys.Clock.Test.reading()
+            serve(w, orders) { move n =>
+                if n is .Lost { id, why: .Broken } { lost.push(id) }
+                orders.close()
+            }
+            assert lost == [4, 5] && std.sys.Clock.Test.reading() - before >= 2 * STARTUP
+        }
+    }
 }

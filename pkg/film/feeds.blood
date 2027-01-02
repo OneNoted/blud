@@ -1,0 +1,99 @@
+namespace film
+
+const QUEUED_PER_STREAM: u64 = 8 * 1024 * 1024
+
+struct Waiting {
+    all: Vec<Feed> = []
+    frames: Vec<Frame> = []
+    closed: bool = false
+    wake: Option<std.sys.Waker> = .None
+}
+
+pub struct Feeds {
+    priv waiting: std.sync.Mutex<Waiting>
+}
+
+pub fn Feeds.new() -> Feeds { Feeds { waiting: std.sync.Mutex.new(Waiting {}) } }
+
+pub fn Feeds.release(move feeds: Feeds) {
+    let q = std.sync.Mutex.into_inner(move feeds.waiting)
+    if move q.wake is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+priv fn Waiting.signal(q: Waiting) { if q.wake is .Some(w) { w.wake() } }
+
+pub fn Feeds.close(feeds: Feeds) {
+    feeds.waiting.with { mut q =>
+        q.closed = true
+        q.signal()
+    }
+}
+
+fn Feeds.listen(feeds: Feeds, mut poller: std.sys.Poller) -> bool {
+    let wake = Option<std.sys.Waker>.Some(poller.waker(std.sys.Token { raw: std.u64.MAX }) ?? return false)
+    feeds.waiting.with { mut q => std.mem.swap(mut q.wake, mut wake) }
+    if move wake is .Some(old) { std.sys.Waker.release(move old) }
+    true
+}
+
+priv fn Waiting.add(mut q: Waiting, move f: Feed) -> bool {
+    match move f {
+        .Stop(id) => {
+            q.all.retain { a => !(a is .Bytes { id: k, .. } && k == id || a is .Stop(k) && k == id) }
+            q.frames.retain { a => a.id != id }
+            q.all.push(.Stop(id))
+        }
+        .Bytes { id, key, bytes, w } => {
+            for b in CUT { bytes.push(b) }
+            if bytes.len() > QUEUED_PER_STREAM { return false }
+            if q.all.find_index({ a => a is .Bytes { id: k, .. } && id == k }) is .Some(i) {
+                let .Ok(.Bytes { key: first, bytes: held, w: wide, .. }) = move try q.all.remove(i) else { return false }
+                if !key {
+                    if held.len() + bytes.len() > QUEUED_PER_STREAM { return false }
+                    held.append_move(move bytes)
+                    q.all.push(.Bytes { id, key: first, bytes: move held, w: wide })
+                    return true
+                }
+            }
+            q.all.push(.Bytes { id, key, bytes: move bytes, w })
+        }
+    }
+    true
+}
+
+pub fn Feeds.send(feeds: Feeds, move f: Feed) -> bool {
+    let input = Option<Feed>.Some(move f)
+    feeds.waiting.with { mut q =>
+        let .Some(one) = move std.mem.take(mut input) else { return false }
+        if q.closed || !q.add(move one) { return false }
+        q.signal()
+        true
+    }
+}
+
+fn Feeds.take(feeds: Feeds, busy: u64 -> bool) -> Option<Vec<Feed>> {
+    feeds.waiting.with { mut q =>
+        if q.closed { return .None }
+        let ready: Vec<Feed> = []
+        let keep: Vec<Feed> = []
+        for f in move std.mem.take(mut q.all) {
+            if f is .Bytes { id, .. } && busy(id) {
+                keep.push(move f)
+            } else { ready.push(move f) }
+        }
+        q.all = move keep
+        .Some(move ready)
+    }
+}
+
+fn Feeds.show(feeds: Feeds, move frame: Frame) -> bool {
+    let fresh = Option<Frame>.Some(move frame)
+    feeds.waiting.with { mut q =>
+        let .Some(f) = move std.mem.take(mut fresh) else { return false }
+        let wake = q.frames.is_empty()
+        if q.frames.find_index({ old => old.id == f.id }) is .Some(i) { q.frames[i] = move f } else { q.frames.push(move f) }
+        wake
+    }
+}
+
+pub fn Feeds.pictures(feeds: Feeds) -> Vec<Frame> { feeds.waiting.with { mut q => std.mem.take(mut q.frames) } }
