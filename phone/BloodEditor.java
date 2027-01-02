@@ -3,7 +3,6 @@ package org.bloodlang.ui;
 import android.animation.ValueAnimator;
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
@@ -368,18 +367,11 @@ final class BloodEditor extends FrameLayout {
             for (int i = 0; i < text.length() && k < marks.length(); i++) {
                 if (text.charAt(i) != '\ufffc') continue;
                 JSONObject mark = marks.getJSONObject(k++);
-                String key = mark.getString("key"), name = mark.getString("name"), file = mark.getString("file");
+                String key = mark.getString("key"), name = mark.getString("name");
                 Token[] shown = text.getSpans(i, i + 1, Token.class);
-                if (shown.length == 1 && shown[0].key.equals(key) && shown[0].name.equals(name) && shown[0].file.equals(file)) continue;
+                if (shown.length == 1 && shown[0].key.equals(key) && shown[0].name.equals(name)) continue;
                 for (Token old : shown) text.removeSpan(old);
-                Token token = new Token(key, name, file);
-                text.setSpan(token, i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                if (!file.isEmpty()) Blud.thumbnail(file, bitmap -> post(() -> {
-                    int at = line == this ? getText().getSpanStart(token) : -1;
-                    if (at < 0) return;
-                    token.image = bitmap;
-                    getText().setSpan(token, at, at + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                }));
+                text.setSpan(new Token(key, name), i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
         }
 
@@ -494,24 +486,27 @@ final class BloodEditor extends FrameLayout {
     }
 
     private static final class Token extends ReplacementSpan {
-        final String key, name, file;
+        final String key, name;
         final Rect rect = new Rect();
-        Bitmap image;
-        Token(String key, String name, String file) {
+        private final RectF plate = new RectF();
+        Token(String key, String name) {
             this.key = key;
             this.name = name;
-            this.file = file;
             if (Build.VERSION.SDK_INT >= 30) setContentDescription(name);
         }
+        private static float air(Paint paint) { return paint.getTextSize() * 0.36f; }
         @Override public int getSize(Paint paint, CharSequence text, int start, int end, Paint.FontMetricsInt metrics) {
-            return Math.round(file.isEmpty() ? paint.measureText(name) : paint.getTextSize() * 1.4f);
+            return Math.round(paint.measureText(name) + 2 * air(paint));
         }
         @Override public void draw(Canvas canvas, CharSequence text, int start, int end, float x, int top, int y, int bottom, Paint paint) {
-            int w = getSize(paint, text, start, end, null);
+            int w = getSize(paint, text, start, end, null), ink = paint.getColor();
             rect.set((int) x, top, (int) x + w, bottom);
-            if (image == null) canvas.drawText(TextUtils.ellipsize(name, new android.text.TextPaint(paint), w,
-                    TextUtils.TruncateAt.END).toString(), x, y, paint);
-            else canvas.drawBitmap(image, null, rect, paint);
+            Paint.FontMetrics size = paint.getFontMetrics();
+            plate.set(x, y + size.ascent * 0.94f, x + w, y + size.descent * 0.94f);
+            paint.setColor(ink & 0xffffff | 0x1c000000);
+            canvas.drawRoundRect(plate, paint.getTextSize() * 0.34f, paint.getTextSize() * 0.34f, paint);
+            paint.setColor(ink);
+            canvas.drawText(name, x + air(paint), y, paint);
         }
     }
 }
