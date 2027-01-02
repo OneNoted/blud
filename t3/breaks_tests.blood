@@ -1,0 +1,50 @@
+namespace t3.breaks
+
+priv fn read(kind: str, rest: str) -> t3.session.Item fails { std.json.Bad } { t3.session.item(std.json.Cursor.new("{\"id\":\"i\",\"runId\":\"r\",\"status\":\"completed\",\"type\":\"$kind\"$rest}"))? }
+
+test "a handoff names the models on both sides, and accounts where no model was told" {
+    let whole = read("handoff", r#","fromProviderInstanceIds":["claudeAgent"],"toProviderInstanceId":"codex","fromModelSelections":[{"instanceId":"claudeAgent","model":"opus"}],"toModel":"astra""#)?
+    assert whole.kind is .Breaks(.Handed { from, to }) && from.len() == 1 && from[0].model == "opus" && to.maker == "codex" && to.model == "astra"
+    let old = read("handoff", r#","fromProviderInstanceIds":["claudeAgent","pi"],"toProviderInstanceId":"codex""#)?
+    assert old.kind is .Breaks(.Handed { from, to }) && [p.maker.clone() for p in from] == ["claudeAgent", "pi"] && from[0].model.is_empty() && to.model.is_empty()
+}
+
+test "a fork points to where the session came from, or to where it went on" {
+    let came = read("fork", r#","source":{"type":"run","threadId":"first","runId":"x"},"targetThreadId":"own""#)?
+    assert came.kind == .Breaks(.Forked { session: "first", away: false })
+    let went = read("fork", r#","source":{"type":"node","nodeId":"n"},"targetThreadId":"other""#)?
+    assert went.kind == .Breaks(.Forked { session: "other", away: true })
+}
+
+test "the message that carries a moved session is a mark of the move, any other message stays one" {
+    let sender = r#","linkedSender":{"environmentId":"env-2","threadId":"t"},"createdBy":"agent","text":"Go on""#
+    let moved = read("user_message", ",\"messageId\":\"thread:import:09af:continue\"$sender")?
+    assert moved.kind == .Breaks(.Moved("env-2")) && moved.text.is_empty()
+    for id in ["thread:import:09af:12", "m1"] { assert read("user_message", ",\"messageId\":\"$id\"$sender")?.kind is .Asked { .. } }
+}
+
+test "a message says what begins with it: another model, an empty context or a compaction and its reason" {
+    let plain = read("user_message", r#","text":"Hello""#)?
+    assert plain.starts == (Start {})
+    let other = read("user_message", r#","text":"Hello","freshContext":true,"modelSwitch":{"from":{"instanceId":"a","model":"one"},"to":{"instanceId":"a","model":"two"}}"#)?
+    assert other.starts.anew && other.starts.was.model == "one" && other.starts.now.model == "two" && other.starts.compacts is .None
+    for (more, why) in [("", Why.Asked), (r#","idleCompaction":"onReturn""#, .Return), (r#","idleCompaction":"beforeCacheExpires""#, .Cache), (r#","createdBy":"agent","creationSource":"server""#, .Cache)] {
+        assert read("user_message", ",\"text\":\" /Compact \"$more")?.starts.compacts == .Some(why)
+    }
+    for more in [r#","text":"/compact the table""#, r#","text":"/compact","attachments":[{"id":"a","name":"x.png"}]"#] { assert read("user_message", more)?.starts.compacts is .None }
+}
+
+priv fn put(kind: str, rest: str, order: u64) -> t3.session.News fails { std.json.Bad } { .Item(t3.session.item(std.json.Cursor.new("{\"id\":\"i$order\",\"runId\":\"r\",\"ordinal\":$order,\"status\":\"completed\",\"type\":\"$kind\"$rest}"))?) }
+
+test "a compaction takes the place of the message that asked for it, and of an earlier one of the same turn" {
+    let t = t3.talk.Talk {}
+    assert t.hear(put("user_message", ",\"text\":\"/compact\"", 1)?)
+    assert t.turns()[0].blocks == [.Break(0)]
+    assert t.hear(put("compaction", ",\"beforeTokenCount\":9000,\"afterTokenCount\":800", 2)?)
+    assert t.turns()[0].blocks == [.Break(1)]
+    assert t.hear(put("compaction", ",\"beforeTokenCount\":9000,\"afterTokenCount\":700", 3)?)
+    assert t.turns()[0].blocks == [.Break(2)]
+    assert t.hear(put("assistant_message", ",\"text\":\"Done\"", 4)?)
+    assert t.hear(put("compaction", "", 5)?)
+    assert t.turns()[0].blocks == [.Break(2), .Say(3), .Break(4)]
+}
