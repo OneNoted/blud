@@ -281,7 +281,8 @@ public final class Bell extends BroadcastReceiver {
 
     private static String testKind(Context on) {
         for (String k : new String[] { "finished", "needs", "failed" }) {
-            if (!Tones.forEvent(on, k, "", "").isEmpty()) return k;
+            String id = Tones.forEvent(on, k, "", "");
+            if (id != null && !id.isEmpty()) return k;
         }
         return "";
     }
@@ -359,6 +360,10 @@ public final class Bell extends BroadcastReceiver {
     private static void post(Context on, NotificationManager desk, String core, String tag, JSONObject e, StatusBarNotification old, String what) {
         String kind = e.optString("kind"), session = e.optString("session"), key = e.optString("key");
         String channel = Tones.forEvent(on, kind, core, session);
+        if (channel == null) {
+            refused(board, tag, SystemClock.elapsedRealtime(), false);
+            return;
+        }
         if (channel.isEmpty()) {
             if (old != null) desk.cancel(tag, EVENT);
             receipt(core, key, true);
