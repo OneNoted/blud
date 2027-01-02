@@ -282,6 +282,11 @@ final class ToolPages {
             return parts.length == 3 ? android.graphics.Color.rgb(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]), Integer.parseInt(parts[2])) : 0;
         }
 
+        private int solid(String css) {
+            String[] parts = css.replaceAll("[^0-9,]", "").split(",");
+            return parts.length == 3 ? android.graphics.Color.rgb(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]), Integer.parseInt(parts[2])) : 0;
+        }
+
         private final boolean large;
         private boolean painted;
 
