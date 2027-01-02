@@ -250,7 +250,7 @@ class Stand:
             self.pointer = None if self.phone else [x, y]
             if not self.about and x < self.side() and not (self.phone and self.page):
                 self.at += by
-            if self.fault == "scrollingPresses" and not self.about:
+            if self.fault == "scrollingPresses" and not self.about and self.rows():
                 self.wrap = not self.wrap
                 self.about = self.rows()[0]
         elif kind == "Type":

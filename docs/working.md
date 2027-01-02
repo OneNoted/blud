@@ -101,6 +101,15 @@ The phone shares what blud knows and how a conversation, a page or a picture loo
 - **A touch waits 90 ms** before it reaches what lies under it, so a scroll presses nothing (`phone.touches`).
 - `POCKET=1 SIZE=366x836 eye "world; wait 600; back; wait 600; shot"` draws it folded, `SIZE=760x850` unfolded, `SHARP=1` at twice the pixels. `click 'More places'` presses by name, `held` holds at the pointer, `back` goes back, `write 'words'` types.
 
+## Checks on GitHub
+
+- Thirteen parts run side by side. `tools/test.sh list PART` names the tests of a part, and a test file that is in none or in two stops every part.
+- A part is skipped when none of its files changed since it last passed. `.github/key.sh PART` prints these files. A file that no test reads belongs into its `aside`.
+- Main keeps what the compiler remembers, and pull requests start from it. They never write it. Every part of main starts from nothing, so what it keeps never grows and no check of main rests on an older one.
+- A test that runs for seconds goes into `front/long`. Its parts share one program and one state, up to 128 tests in the folder.
+- The checks compile every program but link only the tests. Main links them: `ready.yml` the desktop program and the phone's library, `tools.yml` the look tool and the explorer. A red `tools.yml` does not hold up a release.
+- What comes from another server lies in a second cache: tools, packages and the jars of the phone's checks. `.github/tools.sh` fetches it, and `.github/key.sh` names the files that decide its version. Anything new that a check downloads belongs there.
+
 ## Checking the phone
 
 On a disposable emulator, build with `BLUD_PHONE_CHECKS=1 TMPDIR=$scratch sh phone/build.sh --fast` and install the resulting probe. Run `adb shell am instrument -w io.github.onenoted.blud.next/.HostCheck`. The expected result is `INSTRUMENTATION_CODE: -1`. This checks the worker after a failed first read, closing before the view is ready, the edge of a tool panel, isolated pages and a lost renderer. Only the side-by-side build accepts this switch.
@@ -158,7 +167,7 @@ Apps of tool servers run in a frame of their own inside our page. `pkg/page/inne
 - Problem reports: `pkg/glass/keep.c` keeps the log of this run and writes the last signal into it, `front/report.blood` decides what may leave. Only words from `STEPS`, names from the key table, known fault lines and numbers pass. A new message needs a word in `front.report.step`.
 - Only tabs T3 Code runs on the server are streamed. Every picture is answered with an `ack` once it is drawn, that is how the server finds its pace. Android devices send H.264, which `pkg/film/live.blood` decodes with an end mark after each packet, and never with `-fflags nobuffer`, which drops the first ones.
 - `next/door` is the socket of the command `blud`, `next/call` its command line. `front/steer_see` reads names and places from what was drawn, `front/steer_words` holds the commands, `front/steer_hand` the queue and the pointer.
-- What an agent may do through `blud` is the table in `front/rights.blood` and nothing else: each request, command and setting of T3 Code has one need there (`Free`, `Others` for not its own session, `Full` for full access, `Person`), and what has none is for the person. `State.order_to` asks it for everything that leaves. `s.helm.who` names the agent only while its press or command is carried out (`acts_as`, `acted`), never in `settle`, so what the owner started goes on. A deed with a later step asks `State.may` for all of its steps before the first, and changes nothing when the answer is no. What an agent wrote into a field stays its own (`s.hub.hands`): whoever saves it, it is saved as the agent. `front/rights_tests.blood` goes through every key, button, menu, field and question as an agent, and lets T3 Code answer.
+- What an agent may do through `blud` is the table in `front/rights.blood` and nothing else: each request, command and setting of T3 Code has one need there (`Free`, `Others` for not its own session, `Full` for full access, `Person`), and what has none is for the person. `State.order_to` asks it for everything that leaves. `s.helm.who` names the agent only while its press or command is carried out (`acts_as`, `acted`), never in `settle`, so what the owner started goes on. A deed with a later step asks `State.may` for all of its steps before the first, and changes nothing when the answer is no. What an agent wrote into a field stays its own (`s.hub.hands`): whoever saves it, it is saved as the agent. `front/long/rights_tests.blood` goes through every key, button, menu, field and question as an agent, and lets T3 Code answer.
 - Waiting messages lie in `~/.local/state/blud/waiting`, one file for each computer. The cache holds only what can be fetched again.
 
 ## Fonts and icons
