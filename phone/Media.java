@@ -40,7 +40,7 @@ final class Media {
     final ToolPages apps;
     Media(Blud on) { this.on = on; apps = new ToolPages(on); }
 
-    private WebView paper(android.content.Context context, String html, CompletableFuture<Bitmap> answer) {
+    WebView paper(android.content.Context context, String html, CompletableFuture<Bitmap> answer) {
         WebView web = new WebView(context);
         WebSettings settings = web.getSettings();
         settings.setAllowFileAccess(false);
