@@ -147,7 +147,7 @@ final class BloodEditor extends FrameLayout {
         final long id, epoch;
         final boolean secret, many, forward, smooth, swipe;
         boolean applying, pending, changed, ready, took;
-        int from, to, batches, height;
+        int from, to, batches, height, swaps;
         long sent;
         String chat = "", room = "", info = "";
         float down, across;
@@ -233,7 +233,7 @@ final class BloodEditor extends FrameLayout {
 
         private void event(int op, int a, int b, byte[] payload) {
             if (line != this || applying) return;
-            owner.editorEvent(260, a, b, header(9 + payload.length).putLong(++sent).put((byte) op).put(payload).array());
+            owner.editorEvent(260, a, b, header(9 + payload.length).putLong(++sent).put((byte) (op | (swaps & 1) << 7)).put(payload).array());
         }
 
         private int bytes(int at) {
@@ -289,6 +289,7 @@ final class BloodEditor extends FrameLayout {
                 boolean takes = spec.optBoolean("took");
                 if (takes && !took && replace && !info.isEmpty()) pour(0xff000000 | spec.optInt("ghost"));
                 took = takes;
+                swaps = spec.optInt("swaps");
                 if (metadata || replace) marks(spec.getJSONArray("marks"));
                 if (replace || selection) setSelection(a, b);
                 info = next;
