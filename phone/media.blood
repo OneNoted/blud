@@ -1,5 +1,7 @@
 namespace phone
 
+const SKETCHED: u32 = 2048
+
 fn movie(room: str, thing: t3.show.Thing) -> str { "$room/media-${line.disk.name(thing.key())}" }
 
 priv fn poster(room: str, id: u64) -> str { "$room/poster-$id" }
@@ -15,6 +17,32 @@ priv fn Wire.shape(w: Wire, id: u64, move data: Vec<u8>) needs { Java, std.sys.F
     w.finish(.Plate(.Lost { id, why: .Broken }))
 }
 
+priv fn pictured(move data: Vec<u8>) -> Option<picture.Made> {
+    let n = data.find_index({ c => c == '\n' }) ?? return .None
+    (try picture.make(data[n + 1..], picture.NATURAL)).ok()
+}
+
+fn sketch(move job: front.show.Job) -> front.show.Made needs { Java } {
+    if job is .Drawing { id, step, ending: "svg", bytes } {
+        let v = page.vector(bytes, if step == picture.NATURAL { SKETCHED } else { std.num.min(step, SKETCHED) }, step == picture.NATURAL)
+        let data = std.bytes.of_str("${v.w} ${v.h} 1\n")
+        data.push_bytes(v.body)
+        if move pictured(ask(7, id, data)) is .Some(made) {
+            made.natural_w = v.natural.0
+            made.natural_h = v.natural.1
+            return .Picture { id, step, made: move made, bytes: bytes.len() }
+        }
+    }
+    let raw: Option<(u64, u32, Vec<u8>)> = if job is .Picture { id, step, bytes } | .Drawing { id, step, bytes, .. } { .Some((id, step, bytes.clone())) } else { .None }
+    let made = front.show.make(move job, DISPLAY_PIXELS)
+    if made is .Lost { .. } && raw is .Some((id, step, bytes)) {
+        let data: Vec<u8> = [0]
+        data.push_bytes(bytes)
+        if move pictured(ask(9, std.num.min(step, SKETCHED).to_u64(), data)) is .Some(own) { return .Picture { id, step, made: move own, bytes: bytes.len() } }
+    }
+    move made
+}
+
 fn Wire.media(w: Wire, move job: front.plate.Job) needs { Java, std.sys.Fs } {
     match move job {
         .Look(p) => w.finish(.Plate(.Unknown(p.id)))
@@ -25,7 +53,7 @@ fn Wire.media(w: Wire, move job: front.plate.Job) needs { Java, std.sys.Fs } {
             } else { w.finish(.Plate(.NoCut { id, k })) }
         }
         .Page(.Draw { id, paper, .. }) => {
-            let data = std.bytes.of_str("${paper.w} ${paper.h}\n")
+            let data = std.bytes.of_str("${paper.w} ${paper.h} ${paper.scale}\n")
             data.push_bytes(paper.body)
             w.shape(id, ask(7, id, data))
         }
@@ -35,6 +63,11 @@ fn Wire.media(w: Wire, move job: front.plate.Job) needs { Java, std.sys.Fs } {
             let pair: Vec<str> = [frame, content, std.json.encode(inner.reach)]
             tell(121, id, std.json.encode(pair))
         }
+        else {
+            let pair: Vec<str> = [std.text.from_utf8_lossy(paper.body), paper.mark, if front.large_page(id) { "large" } else { "" }, "page", page.phone_frame(), "${paper.w}"]
+            tell(121, id, std.json.encode(pair))
+        }
+        .Page(.Size { id, w: wide, .. }) => tell(127, id, "$wide")
         .Page(.Tell { id, text }) => tell(122, id, text)
         .Page(.Shut(id)) => tell(123, id, "")
         .Page(.Take(id)) => w.finish(.Plate(.Taken { id, bytes: ask(8, id, []) }))
@@ -47,54 +80,107 @@ fn Wire.media(w: Wire, move job: front.plate.Job) needs { Java, std.sys.Fs } {
         .Play { id, print, from, film, sound, .. } => tell(92, w.id, "$id\n$from\n$film\n$sound\n${movie(w.room, print.thing)}")
         .Hush => tell(93, w.id, "")
         .Stand { .. } => {}
+        .Tile { live, id, k, y, h, scale } => tell(128, live, "$id $k $y $h $scale")
     }
 }
 
 fn Page.web(mut p: Page, scene: ui.Scene<front.Msg>) needs { Java } {
-    p.place_apps(scene)
+    p.place_pages(scene)
     let movie = p.s.pocket_movie()
     let place = if movie && scene.rect_of(ui.key("root").child("player").child("film")) is .Some(r) { "${r.x} ${r.y} ${r.w} ${r.h}" } else { "" }
     if place != p.screen_at { tell(114, 0, place); p.screen_at = move place }
-    if !movie && !p.prompt() && p.hand.rests(p.s) && p.s.viewer is .None && p.s.menu is .None {
-        for x in p.s.panes {
-            let leaf = x.leaf
-            let .Some(i) = p.s.sight(leaf.tab()) else { continue }
-            if p.s.sights[i].thing is .App { .. } || !p.s.lives(i) || !(p.s.sights[i].paper.load is .Ready) { continue }
-            let .Some(r) = scene.rect_of(front.pocket_hold(leaf.id)) else { continue }
-            let key = p.s.sights[i].key
-            let where = "${r.x} ${r.y} ${r.w} ${r.h}"
-            if key != p.web_key || p.web_at != where {
-                let body = if key == p.web_key { "" } else { p.s.sights[i].paper.code.whole() }
-                p.web_at = where.clone()
-                p.web_key = key.clone()
-                tell(90, 0, "$where\n$body")
-            }
-            return
+}
+
+const STILLS: u64 = 120_000_000
+const RESTS: u64 = 150_000_000
+const HELD: u64 = 4_000_000_000
+
+fn Page.pages_moving(p: Page) -> bool { p.pages_moved > 0 && p.s.time.ns < p.pages_moved + (if p.s.finger.down { HELD } else { RESTS }) }
+
+fn Page.pages_wait(p: Page) -> bool { p.s.pocket_movie() || p.prompt() || !p.hand.rests(p.s) || p.s.viewer is .Some(_) || p.s.menu is .Some(_) || p.s.sure is .Some(_) || p.s.slips.card is .Some(_) || p.s.carries() }
+
+fn Page.place_pages(mut p: Page, scene: ui.Scene<front.Msg>) needs { Java } {
+    let now = p.s.time.ns
+    if p.pages_wait() {
+        if p.pages_at.is_empty() { return }
+        if p.stills is .None {
+            p.stills = .Some(now)
+            if p.s.rack.lives.all.any({ l => now.saturating_sub(l.seen) < STILLS && !p.s.rack.covers(l.source, now) }) { tell(126, 0, "") } else { p.stills = .Some(0) }
         }
+        if p.stills is .Some(at) && now < at + STILLS { return }
+        p.pages_at = ""
+        return tell(124, 0, "")
     }
-    if !p.web_key.is_empty() { p.web_key = ""; tell(90, 0, "") }
+    if p.stills is .Some(_) { for l in mut p.s.rack.lives.all { l.spot = .None } }
+    p.stills = .None
+    let rows: Vec<str> = []
+    let resting: Vec<str> = []
+    let shown: Vec<str> = []
+    let up: Vec<u64> = []
+    for l in p.s.rack.lives.all {
+        let .Some(place) = scene.surface(front.pocket_slot(l.id)) else { continue }
+        let (r, c) = (place.rect, if place.visible { place.clip } else { ui.Rect { h: 0.0, ..place.rect } })
+        let over = p.over_pages(l.key)
+        let h = std.num.max(std.num.min(c.y + c.h, if over is .Some((low, _)) { low } else { c.y + c.h }) - c.y, 0.0)
+        let row = "${l.id} ${r.x} ${r.y} ${r.w} ${r.h} ${c.x} ${c.y} ${c.w} $h"
+        if over is .Some((_, .Some(q))) { row.push(" ${q.x} ${q.y} ${q.w} ${q.h}") }
+        let ready = p.s.pages_move && p.lifted.contains(l.id) || p.s.rack.covers(l.source, now)
+        if ready { up.push(l.id) }
+        resting.push(if ready { "${l.id} ~" } else { row.clone() })
+        shown.push(if ready { "$row ~" } else { row.clone() })
+        rows.push(move row)
+    }
+    let at = std.text.join(rows, "\n")
+    if at != p.pages_were && !p.pages_were.is_empty() && !p.pages_at.is_empty() { p.pages_moved = now }
+    p.pages_were = at.clone()
+    p.s.pages_move = p.pages_moving()
+    p.lifted = if p.s.pages_move { move up } else { [] }
+    at = std.text.join(if p.s.pages_move { move resting } else { move shown }, "\n")
+    if p.pages_at != at { tell(124, 0, at); p.pages_at = move at }
 }
 
-fn Page.place_apps(mut p: Page, scene: ui.Scene<front.Msg>) needs { Java } {
-    let placements: Vec<str> = []
-    if !p.s.pocket_movie() && !p.prompt() && p.hand.rests(p.s) && p.s.viewer is .None && p.s.menu is .None && p.s.sure is .None && p.s.slips.card is .None {
-        for app in p.s.apps.all { if app.live != 0 && scene.surface(front.pocket_slot(app.live)) is .Some(place) && place.visible {
-            let r = place.rect
-            let c = place.clip
-            placements.push("${app.live} ${r.x} ${r.y} ${r.w} ${r.h} ${c.x} ${c.y} ${c.w} ${c.h}")
-        } }
-    }
-    let at = std.text.join(placements, "\n")
-    if p.apps_at != at { tell(124, 0, at); p.apps_at = move at }
+priv fn Page.over_pages(p: Page, key: str) -> Option<(f32, Option<ui.Rect>)> {
+    for x in p.s.panes { if x.leaf.tab() is .Talk(id) && p.s.chat(id) is .Some(i) && (key.starts_with("in:$id ") || key.starts_with("app:")) {
+        let c = p.s.chats[i]
+        let room = x.at.h - front.chat.STRIP
+        let (left, top) = (p.edges.left + x.at.x, p.edges.top + x.at.y + x.at.h - room)
+        let round = p.s.latest_at(c, room)
+        return .Some((top + room - c.low(), if c.away { .Some(ui.Rect { x: left + round.x - 1.0, y: top + round.y - 1.0, w: round.w + 2.0, h: round.h + 2.0 }) } else { .None }))
+    } }
+    .None
 }
 
-fn Page.relay(mut p: Page, data: [u8]) needs { front.look.Skin } {
+priv fn real(data: [u8], at: u64) -> f32 { f32.from_bits(std.bytes.load_u32_le(data, at)) }
+
+fn Page.tiled(mut p: Page, data: [u8]) needs { front.ink.Letters, front.look.Skin } {
+    if data.len() < 16 { return }
+    let (id, k) = (std.bytes.load_u64_le(data, 0), std.bytes.load_u32_le(data, 8))
+    let (w, h) = (std.bytes.load_u16_le(data, 12).to_u32(), std.bytes.load_u16_le(data, 14).to_u32())
+    if w == 0 || h == 0 || data.len() != 16 + w.to_u64() * h.to_u64() * 4 { return p.s.hear(.Plate(.NoCut { id, k })) }
+    p.s.hear(.Plate(.Cut { id, k, made: picture.Made { w, h, natural_w: w, natural_h: h, pixels: data[16..].to_vec() } }))
+}
+
+fn Page.stilled(mut p: Page, data: [u8]) {
+    if data.len() < 28 { return }
+    let id = std.bytes.load_u64_le(data, 0)
+    let (x, y, k) = (real(data, 8), real(data, 12), real(data, 24))
+    let (w, h) = (std.bytes.load_u16_le(data, 20).to_u32(), std.bytes.load_u16_le(data, 22).to_u32())
+    if w == 0 || h == 0 || k <= 0.0 || data.len() != 28 + w.to_u64() * h.to_u64() * 4 { return }
+    let .Some(i) = p.s.rack.lives.nth(id) else { return }
+    p.s.rack.lives.all[i].spot = .Some(ui.Rect { x, y, w: w.to_f32() / k, h: h.to_f32() / k })
+    p.s.rack.lives.all[i].fresh = .Some(picture.Made { w, h, natural_w: w, natural_h: h, pixels: data[28..].to_vec() })
+}
+
+fn Page.relay(mut p: Page, data: [u8]) needs { front.ink.Letters, front.look.Skin } {
     let all = std.text.from_utf8_lossy(data)
     let end = all.find("\n") ?? return
     let id = std.num.parse_u64(all[..end]) ?? return
     let word = all[end + 1..].clone()
     if word == "touch" { return p.s.pocket_touch(id) }
+    if word == "paints" { if p.s.rack.lives.nth(id) is .Some(i) { p.s.rack.lives.all[i].paints += 1 }; return }
+    if word == "quote" { return p.s.page_quotes(id) }
     let event = std.json.Cursor.new(word)
+    if (try event.opt_str("method")) is .Ok(.Some(_)) { return p.s.hear(.Plate(.App { id, word: .Says(word) })) }
     if (try event.field("says")) is .Ok(said) {
         if (try said.raw()) is .Ok(raw) { p.s.app_says(id, .Says(std.text.from_utf8_lossy(raw))) }
     } else if (try event.opt_str("copies")) is .Ok(.Some(text)) { p.s.app_says(id, .Copies(text)) }
