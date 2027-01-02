@@ -1,0 +1,140 @@
+namespace front.git
+
+@derive(Eq, Show)
+pub struct Target {
+    pub id: str
+    pub home: str
+    pub folder: str
+    pub root: str
+    pub branch: str
+    pub head: str
+    pub heard: u64
+}
+
+@derive(Eq, Show)
+pub enum Action {
+    Run(t3.git.Order)
+    Pull
+    Switch { name: str, make: bool }
+    Copy(str)
+}
+
+pub fn Target.matches(p: Target, n: t3.git.Near) -> bool {
+    n.repository && n.root == p.root && n.head == p.head && n.branch == p.branch && !n.head.is_empty() && !n.branch.is_empty() && n.root.starts_with("/") && (front.far.bare(p.folder) == n.root || p.folder == p.home && front.far.bare(p.home).starts_with("${n.root}/"))
+}
+
+pub fn same_files(a: t3.git.Near, b: t3.git.Near) -> bool {
+    a.dirty == b.dirty && a.count == b.count && a.added == b.added && a.gone == b.gone && (if !a.digest.is_empty() && !b.digest.is_empty() { a.digest == b.digest } else { !a.omitted && !b.omitted && a.files == b.files })
+}
+
+namespace front
+
+fn State.target(s: State, id: str, folder: str) -> front.git.Target {
+    let p = front.git.Target { id: id.clone(), home: s.folder(id), folder: folder.clone(), root: "", branch: "", head: "", heard: 0 }
+    if s.gits.trees.get_view(folder) is .Some(t) && t.near is .Some(n) {
+        p.heard = t.heard
+        p.root = n.root.clone()
+        p.branch = n.branch.clone()
+        p.head = n.head.clone()
+    }
+    move p
+}
+
+fn State.chosen(s: State, id: str) -> front.git.Target {
+    if s.gits.pick is .Some(p) && p.id == id { p.clone() } else { s.target(id, s.last_copy(id)) }
+}
+
+fn State.review_folder(s: State, id: str) -> str {
+    if s.gits.review.get_view(id) is .Some(p) { p.folder.clone() } else { s.folder(id) }
+}
+
+fn State.review_target(s: State, id: str) -> front.git.Target {
+    s.gits.review.get_cloned(id) ?? s.target(id, s.folder(id))
+}
+
+fn State.select_review(mut s: State, p: front.git.Target) {
+    if s.review_folder(p.id) != p.folder {
+        if s.slips.card is .Some(c) && c.session == p.id && c.kind is .Commit { s.shut_card() }
+        s.files.sets.retain { c => c.session != p.id || c.of.is_empty() && c.turn != t3.show.LOOSE }
+        s.sights.retain { x => x.session != p.id || !(x.thing is .Changes(t3.show.LOOSE) | .Commit { .. } | .Since(_)) }
+        s.files.looking = Looking {}
+        s.room_due = true
+    }
+    s.gits.review.insert(p.id.clone(), p.clone())
+}
+
+fn State.current_copy(s: State, p: front.git.Target) -> bool {
+    if !s.sessions.contains(p.id) || s.folder(p.id) != p.home || s.host(p.id) != front.far.host(p.folder) || !(s.status_at(s.host(p.id)) is .Live) { return false }
+    if p.folder != p.home {
+        let .Some(c) = s.gits.copies.get_view(p.home) else { return false }
+        if c.failed || !c.all.any({ b => b.name == p.branch && b.away == front.far.bare(p.folder) }) { return false }
+    }
+    s.gits.trees.get_view(p.folder) is .Some(t) && t.heard == p.heard && t.near is .Some(n) && p.matches(n)
+}
+
+fn State.moved_copy(mut s: State, p: front.git.Target) {
+    s.git_says(p.folder, false, "The copy changed or could not be checked. Choose it again.")
+    s.gits.renew = true
+}
+
+fn State.check_copy(mut s: State, p: front.git.Target, move action: front.git.Action) {
+    if s.git_busy(p.folder) { return }
+    if !s.current_copy(p) { return s.moved_copy(p) }
+    s.in_tree(p.folder) { mut t =>
+        t.said = .None
+        t.goes = .Some(front.git.Going { words: "Checking ${p.branch}", session: p.id.clone() })
+    }
+    if p.folder != p.home {
+        s.git_asks(.Locate { p: p.clone(), action: move action, cursor: 0 }, t3.find.BRANCHES, t3.find.copies(p.home, 0))
+    } else { s.verify_copy(p, move action) }
+}
+
+fn State.verify_copy(mut s: State, p: front.git.Target, move action: front.git.Action) {
+    s.git_asks(.Verify { p: p.clone(), action: move action }, t3.git.AGAIN, t3.git.here(p.folder))
+}
+
+fn State.located(mut s: State, p: front.git.Target, action: front.git.Action, cursor: u64, value: str) {
+    let refs = t3.find.read_branches(value)
+    if !refs.repository || !s.current_copy(p) { return s.moved_copy(p) }
+    if refs.all.any({ b => !b.far && b.name == p.branch && b.away == front.far.bare(p.folder) }) { return s.verify_copy(p, action.clone()) }
+    if refs.next is .Some(next) && next > cursor {
+        return s.git_asks(.Locate { p: p.clone(), action: action.clone(), cursor: next }, t3.find.BRANCHES, t3.find.copies(p.home, next))
+    }
+    s.moved_copy(p)
+    s.read_copies(p.home)
+}
+
+fn State.verified(mut s: State, p: front.git.Target, action: front.git.Action, value: str) {
+    let .Some((n, far)) = t3.git.fresh(value) else { return s.moved_copy(p) }
+    if !s.current_copy(p) { return s.moved_copy(p) }
+    if !p.matches(n) || !(s.gits.trees.get_view(p.folder) is .Some(t) && t.near is .Some(old) && front.git.same_files(old, n)) {
+        s.git_seen(p.folder, n, far)
+        return s.moved_copy(p)
+    }
+    let folder = p.folder.clone()
+    let session = p.id.clone()
+    let g = front.git.Going { words: "", session: session.clone() }
+    match action {
+        .Run(o) => {
+            g.hold = s.next_ticket()
+            g.deed = o.deed
+            g.writes = o.deed.commits() && o.words.trim().is_empty()
+            g.words = if g.writes { "T3 Code writes the message" } else { front.git.begins(o.deed) }
+            s.order(.Hold { id: .Git(g.hold), tag: t3.git.RUN, payload: t3.git.run(o), once: true })
+        }
+        .Pull => {
+            g.words = "Pulling"
+            s.git_asks(.Pull(folder.clone()), t3.git.PULL, t3.git.here(folder))
+        }
+        .Switch { name, make } => {
+            g.words = if make { "Making the branch" } else { "Changing the branch" }
+            if make { s.git_asks(.Create { folder: folder.clone(), session: session.clone(), branch: name.clone() }, t3.git.CREATE, t3.git.create(folder, name)) }
+            else { s.git_asks(.Switch { folder: folder.clone(), session: session.clone(), branch: name.clone() }, t3.git.SWITCH, t3.git.switch(folder, name)) }
+        }
+        .Copy(name) => {
+            g.words = "Making the copy"
+            s.git_asks(.Copy { folder: folder.clone(), session: session.clone() }, t3.git.COPY, t3.git.copy(folder, p.branch, name))
+        }
+    }
+    s.in_tree(folder) { mut t => t.goes = .Some(g.clone()) }
+}
