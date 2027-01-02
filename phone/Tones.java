@@ -15,15 +15,12 @@ import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
 
-import java.util.Arrays;
-import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.Objects;
-import java.util.Set;
+import java.util.List;
 
 final class Tones {
-    private static final String PREFIX = "bell.2.", THREAD = "thread:";
     private static final String[] kinds = { "needs", "finished", "failed" };
-    private static final String[] sounds = { "chime", "bloom", "wood", "drop" };
 
     private static Ringtone voice;
 
@@ -35,73 +32,48 @@ final class Tones {
         voice.play();
     }
 
-    private static String label(String kind) {
-        return kind.equals("needs") ? "needs you" : kind.equals("failed") ? "failed or hit a limit" : "finished";
-    }
+    static native String choice(Context on, String kind);
+    static native String forEvent(Context on, String kind, String core, String session);
+    static native void choose(Blud on, String key, String sound);
+    private static native void reconcile(Context on, List<String> threads, List<String> ids);
 
-    static String choice(Context on, String kind) {
-        return Bell.prefs(on).getString(kind, sounds[Arrays.asList(kinds).indexOf(kind)]);
+    private static String read(Context on, String key) {
+        return Bell.prefs(on).getString(key, null);
     }
 
     private static Uri uri(Context on, String sound) {
         return Uri.parse("android.resource://" + on.getPackageName() + "/raw/" + sound);
     }
 
-    private static boolean personal(NotificationChannel c, int importance, Uri sound) {
-        return c.getImportance() != importance || !Objects.equals(c.getSound(), sound)
+    private static int check(Context on, String id, String expected, boolean low) {
+        NotificationChannel c = on.getSystemService(NotificationManager.class).getNotificationChannel(id);
+        if (c == null) return 0;
+        int importance = low ? NotificationManager.IMPORTANCE_LOW : NotificationManager.IMPORTANCE_HIGH;
+        Uri sound = expected.isEmpty() ? Settings.System.DEFAULT_NOTIFICATION_URI : uri(on, expected);
+        boolean personal = c.getImportance() != importance || !Objects.equals(c.getSound(), sound)
                 || (Build.VERSION.SDK_INT >= 29 && c.hasUserSetImportance())
                 || (Build.VERSION.SDK_INT >= 30 && c.hasUserSetSound());
+        return personal ? 2 : 1;
     }
 
-    private static String custom(Context on, String kind) {
-        if (kind.equals("failed")) return "";
-        String old = kind.equals("needs") ? "needs" : "done";
-        NotificationManager desk = on.getSystemService(NotificationManager.class);
-        NotificationChannel c = desk.getNotificationChannel(old);
-        if (c == null) return "";
-        int importance = old.equals("needs") ? NotificationManager.IMPORTANCE_HIGH : NotificationManager.IMPORTANCE_LOW;
-        if (personal(c, importance, Settings.System.DEFAULT_NOTIFICATION_URI)) return old;
-        desk.deleteNotificationChannel(old);
-        return "";
+    private static void create(Context on, String id, String label, String sound) {
+        NotificationChannel c = new NotificationChannel(id, label, NotificationManager.IMPORTANCE_HIGH);
+        c.setSound(uri(on, sound), new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+        c.enableVibration(true);
+        on.getSystemService(NotificationManager.class).createNotificationChannel(c);
     }
 
-    private static String channel(Context on, String kind, String sound) {
-        String id = PREFIX + kind + "." + sound;
-        NotificationManager desk = on.getSystemService(NotificationManager.class);
-        if (desk.getNotificationChannel(id) == null) {
-            NotificationChannel c = new NotificationChannel(id, label(kind) + " · " + sound, NotificationManager.IMPORTANCE_HIGH);
-            c.setSound(uri(on, sound), new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
-            c.enableVibration(true);
-            desk.createNotificationChannel(c);
-        }
-        return id;
-    }
-
-    static String forEvent(Context on, String kind, String core, String session) {
-        String sound = choice(on, kind);
-        String thread = Bell.prefs(on).getString(THREAD + core + "\n" + session, "default");
-        if (sound.equals("off") || thread.equals("mute")) return "";
-        String old = custom(on, kind);
-        if (!old.isEmpty()) return old;
-        String base = channel(on, kind, sound);
-        if (thread.equals("default")) return base;
-        NotificationChannel c = on.getSystemService(NotificationManager.class).getNotificationChannel(base);
-        if (personal(c, NotificationManager.IMPORTANCE_HIGH, uri(on, sound))) return base;
-        return channel(on, kind, thread);
+    private static void remove(Context on, String id) {
+        on.getSystemService(NotificationManager.class).deleteNotificationChannel(id);
     }
 
     static void refresh(Context on) {
-        Set<String> used = new HashSet<>();
-        for (String kind : kinds) used.add(forEvent(on, kind, "", ""));
+        List<String> threads = new ArrayList<>(), ids = new ArrayList<>();
         Bell.prefs(on).getAll().forEach((key, sound) -> {
-            if (key.startsWith(THREAD) && !sound.equals("mute")) for (String kind : kinds) used.add(PREFIX + kind + "." + sound);
+            if (key.startsWith("thread:") && sound instanceof String name) threads.add(name);
         });
-        NotificationManager desk = on.getSystemService(NotificationManager.class);
-        for (NotificationChannel c : desk.getNotificationChannels()) {
-            String id = c.getId();
-            if (!id.startsWith(PREFIX) || used.contains(id)) continue;
-            if (!personal(c, NotificationManager.IMPORTANCE_HIGH, uri(on, id.substring(id.lastIndexOf('.') + 1)))) desk.deleteNotificationChannel(id);
-        }
+        for (NotificationChannel c : on.getSystemService(NotificationManager.class).getNotificationChannels()) ids.add(c.getId());
+        reconcile(on, threads, ids);
     }
 
     private static void settings(Activity on, Intent to) {
@@ -139,6 +111,7 @@ final class Tones {
         boolean any = false;
         for (String kind : kinds) {
             String id = forEvent(on, kind, "", "");
+            if (id == null) return new Issue("android", "android");
             if (id.isEmpty()) continue;
             any = true;
             NotificationChannel c = desk.getNotificationChannel(id);
@@ -175,28 +148,16 @@ final class Tones {
         }
     }
 
-    static void choose(Blud on, String key, String sound) {
-        if (!Arrays.asList(kinds).contains(key) || !sound.equals("off") && !Arrays.asList(sounds).contains(sound)) return;
-        SharedPreferences prefs = Bell.prefs(on);
-        String was = choice(on, key);
-        hear(on, sound);
-        SharedPreferences.Editor change = prefs.edit();
-        String before = was.equals("off") ? prefs.getString("before " + key, "") : was;
-        if (sound.equals("off")) change.putString("before " + key, before);
-        else if (!before.isEmpty()) {
-            String old = custom(on, key);
-            String id = old.isEmpty() ? PREFIX + key + "." + before : old;
-            NotificationChannel c = on.getSystemService(NotificationManager.class).getNotificationChannel(id);
-            if (c != null && personal(c, NotificationManager.IMPORTANCE_HIGH, uri(on, before))) {
-                change.putString(key, before).apply();
-                on.rung();
-                if (!sound.equals(before) || !was.equals("off")) android(on, id);
-                return;
-            }
+    private static void apply(Blud on, String key, String preview, String selected, String remember, String settings) {
+        hear(on, preview);
+        SharedPreferences.Editor change = Bell.prefs(on).edit();
+        if (remember != null) change.putString("before " + key, remember);
+        change.putString(key, selected).apply();
+        if (settings == null) {
+            refresh(on);
+            Bell.refresh();
         }
-        change.putString(key, sound).apply();
-        refresh(on);
-        Bell.refresh();
         on.rung();
+        if (settings != null && !settings.isEmpty()) android(on, settings);
     }
 }

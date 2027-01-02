@@ -11,7 +11,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.MotionEvent;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import android.view.View;
 import android.widget.FrameLayout;
 import org.bloodlang.ui.BloodView;
@@ -39,80 +38,36 @@ public final class Blud extends Activity {
     final Choices choices = new Choices(this);
     private String pendingNote;
     int mode;
-    private float downX, downY;
-    private int gesture;
-    private boolean taken, pressing, carrying, inTool;
-    void carry() {
-        if (!pressing || taken) { ride(2, 0, 0); return; }
-        carrying = true;
+    private long touches;
+    private static native long openTouches();
+    private static native void closeTouches(long handle);
+    private native void lift(long handle);
+    private native boolean motion(long handle, MotionEvent event, int action, int fingers, float x, float y, int width,
+            float density, float scale, int slop, long elapsed, int mode, boolean scanning, boolean inTool);
+
+    void carry() { lift(touches); }
+    private final Runnable held = () -> view.postEvent(97, null);
+    private void touchEvent(int code, byte[] payload) { view.postEvent(code, payload); }
+
+    private void hold(boolean start) {
+        view.removeCallbacks(held);
+        if (start) view.postDelayed(held, android.view.ViewConfiguration.getLongPressTimeout());
     }
 
-    private void ride(int action, float x, float y) {
-        float unit = view.getResources().getDisplayMetrics().density;
-        view.postEvent(116, ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).put((byte)action).putFloat(x / unit).putFloat(y / unit).array());
+    private void interrupt(MotionEvent event) {
+        MotionEvent cancel = MotionEvent.obtain(event);
+        cancel.setAction(MotionEvent.ACTION_CANCEL);
+        try { super.dispatchTouchEvent(cancel); }
+        finally { cancel.recycle(); }
     }
-    private final Runnable held = () -> view.postEvent(97, null);
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
         if (view == null || storageDialog != null) return super.dispatchTouchEvent(event);
         int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) inTool = media.apps.contains(event);
-        if (inTool) return super.dispatchTouchEvent(event);
-        float x = event.getX(), y = event.getY();
-        float unit = getResources().getDisplayMetrics().density;
-        if (action == MotionEvent.ACTION_DOWN) {
-            if (carrying) ride(2, 0, 0);
-            carrying = false;
-            pressing = true;
-            gesture = scanning ? 0 : mode == 6 ? (x < view.getWidth() / 2f ? 5 : 0) : mode;
-            downX = x;
-            downY = y;
-            taken = false;
-            if (!scanning && view != null) view.postDelayed(held, android.view.ViewConfiguration.getLongPressTimeout());
-        }
-        float dx = x - downX, dy = y - downY;
-        if (view != null && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL || event.getPointerCount() > 1 || Math.hypot(dx, dy) > android.view.ViewConfiguration.get(this).getScaledTouchSlop())) view.removeCallbacks(held);
-        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) pressing = false;
-        if (carrying) {
-            if (!taken) {
-                MotionEvent cancel = MotionEvent.obtain(event);
-                cancel.setAction(MotionEvent.ACTION_CANCEL);
-                super.dispatchTouchEvent(cancel);
-                cancel.recycle();
-                taken = true;
-            }
-            int next = action == MotionEvent.ACTION_CANCEL || event.getPointerCount() > 1 ? 2 : action == MotionEvent.ACTION_UP ? 1 : 0;
-            ride(next, dx, dy);
-            if (next != 0) { carrying = false; gesture = 3; }
-            return true;
-        }
-        if (!taken && event.getPointerCount() > 1) gesture = 0;
-        if (action == MotionEvent.ACTION_MOVE && gesture != 0 && !taken) {
-            if (gesture == 5) {
-                if (Math.abs(dy) > 10 * unit && Math.abs(dx) <= Math.abs(dy)) gesture = 0;
-                else if (Math.abs(dx) > 10 * unit && Math.abs(dx) > Math.abs(dy)) taken = true;
-            } else if (gesture == 1 || gesture == 2) {
-                if (Math.abs(dy) > 10 * unit && Math.abs(dx) < Math.abs(dy) * 1.4f) gesture = 0;
-                else if (Math.abs(dx) > 14 * unit && Math.abs(dx) > Math.abs(dy) * 1.4f && (gesture == 1 ? dx < 0 : dx > 0)) taken = true;
-            }
-            if (taken) {
-                MotionEvent cancel = MotionEvent.obtain(event);
-                cancel.setAction(MotionEvent.ACTION_CANCEL);
-                super.dispatchTouchEvent(cancel);
-                cancel.recycle();
-            }
-        }
-        if (!taken) return super.dispatchTouchEvent(event);
-        if (gesture == 5) {
-            byte end = (byte)(action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL ? 1 : 0);
-            view.postEvent(126, ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN).put(end).putFloat(dx / view.getResources().getDisplayMetrics().density).array());
-        } else if (gesture != 3) {
-            float travel = dx / Math.max(1, view.getWidth());
-            if (action == MotionEvent.ACTION_UP && event.getEventTime() - event.getDownTime() < 260 && Math.abs(dx) > 40 * unit) travel = Math.signum(dx);
-            view.postEvent(action == MotionEvent.ACTION_UP ? 82 : action == MotionEvent.ACTION_CANCEL ? 83 : 81,
-                ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(travel).array());
-        }
-        return true;
+        return motion(touches, event, action, event.getPointerCount(), event.getX(), event.getY(), view.getWidth(),
+                getResources().getDisplayMetrics().density, view.getResources().getDisplayMetrics().density,
+                android.view.ViewConfiguration.get(this).getScaledTouchSlop(), event.getEventTime() - event.getDownTime(),
+                mode, scanning, action == MotionEvent.ACTION_DOWN && media.apps.contains(event)) || super.dispatchTouchEvent(event);
     }
 
     @Override public void onCreate(Bundle state) {
@@ -126,6 +81,8 @@ public final class Blud extends Activity {
         System.loadLibrary("pocket");
         Meter.start("launch");
         Core.ready(this);
+        touches = openTouches();
+        if (touches == 0) throw new OutOfMemoryError();
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
         if (!prefs.getBoolean("imported", false) && Vault.inside("prefs.json").isFile()) {
@@ -196,6 +153,8 @@ public final class Blud extends Activity {
         }
         if (storageDialog != null) storageDialog.dismiss();
         media.close();
+        closeTouches(touches);
+        touches = 0;
         super.onDestroy();
     }
 

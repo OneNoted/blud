@@ -1,0 +1,179 @@
+namespace phone
+
+@derive(Copy, Eq)
+enum Swipe { None, Back, Table }
+
+@derive(Copy, Eq)
+enum Contact { Idle, Web, Pending, Sliding, Lifted, Carrying, Consumed }
+
+@derive(Copy, Eq)
+enum TouchAction { Down, Move, Up, Cancel, Other }
+
+@derive(Copy, Eq)
+enum TouchArea { Page, Camera, Web }
+
+@derive(Copy)
+struct Finger {
+    action: TouchAction
+    x: f32
+    y: f32
+    width: f32
+    density: f32 = 1.0
+    scale: f32 = 1.0
+    slop: f32 = 8.0
+    elapsed: u64 = 0
+    fingers: u32 = 1
+}
+
+@derive(Copy)
+struct Touches {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    swipe: Swipe = .None
+    contact: Contact = .Idle
+    waiting: bool = false
+}
+
+@derive(Copy, Eq)
+enum Hold { Same, Start, Clear }
+
+@derive(Copy)
+enum TouchMessage {
+    None
+    Page { action: TouchAction, travel: f32 }
+    Table { end: bool, by: f32 }
+    Carry { action: TouchAction, x: f32, y: f32 }
+}
+
+struct Handled {
+    hold: Hold = .Same
+    taken: bool = false
+    cancel: bool = false
+    message: TouchMessage = .None
+}
+
+fn Touches.lift(mut t: Touches) -> TouchMessage {
+    if t.contact != .Pending { return .Carry { action: .Cancel, x: 0.0, y: 0.0 } }
+    t.contact = .Lifted
+    .None
+}
+
+fn Touches.claim(mut t: Touches, x: f32, y: f32) -> bool {
+    match t.swipe {
+        .Table => {
+            if y.abs() > 10.0 && x.abs() <= y.abs() { t.swipe = .None }
+            else if x.abs() > 10.0 && x.abs() > y.abs() { return true }
+        }
+        .Back => {
+            if y.abs() > 10.0 && x.abs() < y.abs() * 1.4 { t.swipe = .None }
+            else if x > 14.0 && x > y.abs() * 1.4 { return true }
+        }
+        .None => {}
+    }
+    false
+}
+
+fn Touches.move_finger(mut t: Touches, e: Finger, mode: u32, area: TouchArea = .Page) -> Handled {
+    let reply = Handled {}
+    if e.action == .Down {
+        if t.contact == .Carrying || t.contact == .Lifted { reply.message = .Carry { action: .Cancel, x: 0.0, y: 0.0 } }
+        t.contact = if area == .Web { .Web } else { .Pending }
+        t.x = e.x
+        t.y = e.y
+        t.swipe = if area != .Page { .None } else { match mode {
+            2 => .Back
+            5 => .Table
+            6 => if e.x < e.width / 2.0 { .Table } else { .None }
+            _ => .None
+        } }
+        t.waiting = area == .Page && e.fingers == 1
+        reply.hold = if t.waiting { .Start } else { .Clear }
+        return move reply
+    }
+    if t.contact == .Web || t.contact == .Idle { return move reply }
+    let dx = e.x - t.x
+    let dy = e.y - t.y
+    let end = e.action == .Cancel || e.action == .Up
+    if t.waiting && (end || e.fingers > 1 || dx * dx + dy * dy > e.slop * e.slop) {
+        reply.hold = .Clear
+        t.waiting = false
+    }
+    if t.contact == .Pending {
+        if e.fingers > 1 { t.swipe = .None }
+        if e.action == .Move && t.claim(dx / e.density, dy / e.density) {
+            t.contact = .Sliding
+            reply.cancel = true
+        }
+    }
+    reply.taken = t.contact != .Pending
+    if t.contact == .Lifted || t.contact == .Carrying {
+        reply.cancel = t.contact == .Lifted
+        let action: TouchAction = if e.fingers > 1 || e.action == .Cancel { .Cancel } else if end { .Up } else { .Move }
+        reply.message = .Carry { action, x: dx / e.scale, y: dy / e.scale }
+        t.contact = if action == .Move { .Carrying } else { .Consumed }
+    } else if t.contact == .Sliding {
+        match t.swipe {
+            .Table => reply.message = .Table { end, by: dx / e.scale }
+            .Back => {
+                let fling = e.action == .Up && e.elapsed < 260 && dx.abs() > 40.0 * e.density
+                let travel = if fling { if dx < 0.0 { -1.0 } else { 1.0 } } else { dx / std.num.max(1.0, e.width) }
+                reply.message = .Page { action: e.action, travel }
+            }
+            .None => {}
+        }
+    }
+    if end { t.contact = .Idle }
+    move reply
+}
+
+fn TouchMessage.post(m: TouchMessage, on: u64) needs { Java } fails { AndroidError } {
+    let bytes: Vec<u8> = []
+    let code: u64 = match m {
+        .None => return
+        .Page { action, travel } => {
+            bytes.push_u32_le(travel.to_bits())
+            match action { .Up => 82, .Cancel => 83, _ => 81 }
+        }
+        .Table { end, by } => {
+            bytes.push_byte(if end { 1 } else { 0 })
+            bytes.push_u32_le(by.to_bits())
+            126
+        }
+        .Carry { action, x, y } => {
+            bytes.push_byte(match action { .Up => 1, .Cancel => 2, _ => 0 })
+            bytes.push_u32_le(x.to_bits())
+            bytes.push_u32_le(y.to_bits())
+            116
+        }
+    }
+    let payload = Java.bytes(bytes)
+    if payload == 0 { fail .Transfer }
+    defer Java.drop(payload)
+    let _ = invoke(.TouchEvent, on, [code, payload])?
+}
+
+@export("Java_io_github_onenoted_blud_Blud_openTouches")
+pub fn open_touches(_env: u64, _class: u64) -> u64 { std.hot.try_box_new(Touches {}).ok() ?? 0 }
+
+@export("Java_io_github_onenoted_blud_Blud_closeTouches")
+pub fn close_touches(_env: u64, _class: u64, handle: u64) { if handle != 0 { let _ = std.hot.try_box_drop<Touches>(handle) } }
+
+@export("Java_io_github_onenoted_blud_Blud_lift")
+pub fn lift_touch(_env: u64, on: u64, handle: u64) needs { Java } {
+    if handle == 0 { return }
+    let msg = std.hot.with_box_mut<Touches, TouchMessage>(handle) { mut t => t.lift() }
+    msg.post(on) ?? return
+}
+
+@export("Java_io_github_onenoted_blud_Blud_motion")
+pub fn touch_motion(_env: u64, on: u64, handle: u64, raw: u64, kind: u32, fingers: u32, x: f32, y: f32, width: u32, density: f32, scale: f32, slop: u32, elapsed: u64, mode: u32, scanning: bool, tool: bool) -> bool needs { Java } {
+    if handle == 0 { return false }
+    let action: TouchAction = match kind { 0 => .Down, 1 => .Up, 2 => .Move, 3 => .Cancel, _ => .Other }
+    let event = Finger { action, fingers, x, y, width: width.to_f32(), density, scale, slop: slop.to_f32(), elapsed }
+    let area: TouchArea = if tool { .Web } else if scanning { .Camera } else { .Page }
+    let result = std.hot.with_box_mut<Touches, Handled>(handle) { mut t => t.move_finger(event, mode, area) }
+    if result.hold != .Same { let _ = invoke(.TouchHold, on, [if result.hold == .Start { 1 } else { 0 }]) ?? return false }
+    if result.cancel { let _ = invoke(.TouchCancel, on, [raw]) ?? return false }
+    result.message.post(on) ?? return result.taken
+    result.taken
+}
