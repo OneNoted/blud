@@ -35,7 +35,7 @@ printf '<resources><string name="label">blud</string></resources>\n' > "$out/res
 "$tools/aapt2" link "$out/res.zip" --java "$out/app" -o "$out/app.apk" -I "$jar" --manifest AndroidManifest.xml --min-sdk-version 28 --target-sdk-version 37
 "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$out/app.apk" | grep -Eq ':launchMode\([^)]*\)=(0x0*)?2$'
 printf 'package io.github.onenoted.blud; final class Measure { static final boolean ENABLED=false, PUBLISHED=false; }\n' > "$out/app/Measure.java"
-find "$ui" "$out/app" -name '*.java' > "$out/app.list"
+find "$ui" "$out/app" -name '*.java' ! -name BloodEditor.java > "$out/app.list"
 javac -J-XX:TieredStopAtLevel=1 --release 17 -nowarn -cp "$jar:$reader" -d "$out/app" ./*.java checks/HostCheck.java checks/VaultCheck.java @"$out/app.list" &
 app=$!
 find checks/pipe -name '*.java' > "$out/stubs.list"

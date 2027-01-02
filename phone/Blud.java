@@ -784,6 +784,42 @@ public final class Blud extends Activity {
         return "file";
     }
 
+    public static void inputFault(Throwable error) { Shell.fault("Keyboard", error); }
+
+    public static void thumbnail(String key, java.util.function.Consumer<android.graphics.Bitmap> show) {
+        files.execute(() -> {
+            byte[] data = Vault.cached(key);
+            android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, options);
+            if (options.outWidth < 1 || options.outHeight < 1) return;
+            options.inJustDecodeBounds = false;
+            options.inSampleSize = 1;
+            while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > 144) options.inSampleSize *= 2;
+            show.accept(android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, options));
+        });
+    }
+
+    public static boolean keyboardImage(BloodView sender, String where, String chat, android.view.inputmethod.InputContentInfo image, boolean grant) {
+        Blud on = Shell.active;
+        return on != null && on.view == sender && on.takeImage(where, chat, image, grant);
+    }
+
+    private boolean takeImage(String where, String chat, android.view.inputmethod.InputContentInfo image, boolean grant) {
+        if (find(where) == null) return false;
+        try {
+            if (grant) image.requestPermission();
+        } catch (RuntimeException denied) { inputFault(denied); return false; }
+        try {
+            receive(where, chat, java.util.List.of(image.getContentUri()), "");
+            return true;
+        } finally {
+            if (grant) files.execute(() -> {
+                try { image.releasePermission(); } catch (RuntimeException denied) { inputFault(denied); }
+            });
+        }
+    }
+
     private void receive(String where, String chat, java.util.Collection<android.net.Uri> uris, String text) {
         if (find(where) == null) return;
         JSONArray parts = new JSONArray().put(chat).put(text);

@@ -77,6 +77,7 @@ cp phone/*.blood "$work/phone/"
 native_id=$(printf '%s' "$id" | tr . /)
 sed -i "s|io/github/onenoted/blud|$native_id|g;s|Java_io_github_onenoted_blud_|Java_$(printf %s "$id" | tr . _)_|g" "$work"/phone/*.blood
 cp phone/host.c "$work/phone/"
+if [ "$id" = "$release.next" ] && [ "${BLUD_EMULATOR:-0}" = 1 ]; then cat phone/checks/emulator.c >> "$work/phone/host.c"; fi
 sed "s/io\.github\.onenoted\.blud/$id/g" phone/AndroidManifest.xml > "$work/AndroidManifest.xml"
 cp "$ui"/ui_*.h "$work/phone/"
 cp "$ui/mac/ui_types.h" "$work/phone/mac/"
@@ -133,7 +134,7 @@ env -u BLOOD_CC ANDROID_HOME="$sdk" blood --slot phone build "$@" phone --emit c
 native=$!
 "$tools/aapt2" compile --dir res -o res.zip
 link base.apk "${BLUD_VERSION:-0.1}" "${BLUD_BUILD:-1}" gen assets
-find gen "$host/java" -name '*.java' > java.inputs
+find gen "$host/java" -name '*.java' ! -path "$host/java/*/BloodEditor.java" > java.inputs
 javac -source 17 -target 17 -nowarn -classpath "$jar:$reader" -d classes @java.inputs
 find classes -name '*.class' > dex.inputs
 "$tools/d8" --release --min-api 28 --lib "$jar" --output apk @dex.inputs "$reader"

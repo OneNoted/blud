@@ -16,6 +16,8 @@ Omit `--fast` for the optimized arm64 build. Both use `io.github.onenoted.blud.n
 
 ## Device checks
 
+An emulator on an x86 computer translates the app, and Blood takes it for an x86 program: nothing can be saved ([the lookup](https://github.com/anomalyco/blood/blob/v0.0.30/std/os/poll.blood#L295-L368)). Build with `BLUD_EMULATOR=1` for it. Only the app for trying things out accepts this.
+
 Pair with a private T3 Code environment. Fold and unfold with a draft open, share a picture, interrupt a send, restart, reconnect and check the server received it once. Try a question from the lock screen.
 
 Build with `BLUD_FRAME_LOG=1` for byte counts per action over all connections. Run `sh phone/frames.sh start`, then `sh phone/frames.sh read` before and after each gesture and across an idle interval. Finish with `sh phone/frames.sh stop`. Compare presentation histograms on the same SurfaceView.
