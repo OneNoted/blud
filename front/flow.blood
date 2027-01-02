@@ -102,6 +102,7 @@ pub struct Row {
     pub rail: bool = false
     pub waits: bool = false
     pub begins: bool = false
+    pub estimated: bool = false
     pub life: Life = .Still
     pub turned: u64 = 0
     pub line: str = ""
@@ -186,7 +187,26 @@ pub struct Clock {
     pub zone: i64 = 0
 }
 
+@derive(Copy)
+pub enum Reading {
+    All
+    Around { top: f32, height: f32 }
+    Between { first: u64, last: u64 }
+}
+
+fn Reading.includes(read: Reading, r: Row, index: Map<u64, u64>) -> bool {
+    match read {
+        .All => true
+        .Around { top, height } => r.y + HEAD + r.seen >= top - 2.0 * height && r.y + HEAD <= top + 3.0 * height
+        .Between { first, last } => {
+            let i = index.get_cloned(r.key) ?? return true
+            first <= i && i <= last
+        }
+    }
+}
+
 pub struct Flow {
+    pub estimated: bool = false
     pub read_stamp: u64 = 7
     index: Map<u64, u64> = Map.new()
     pub fixed: u64 = 0
@@ -200,6 +220,22 @@ pub struct Flow {
     pub rests: bool = false
     pub at: u64 = 0
     pub wakes: u64 = 0
+}
+
+pub fn Flow.missing(f: Flow, want: Reading) -> bool {
+    if !f.estimated { return false }
+    match want {
+        .All => return true
+        .Between { first, last } => { for i in first..=last { if f.rows[i].estimated { return true } } }
+        .Around { top, height } => {
+            let (a, b) = f.span(top - height, top + 2.0 * height)
+            for i in a..b {
+                let r = f.rows[i]
+                if r.estimated && r.y + HEAD + r.seen >= top - height && r.y + HEAD <= top + 2.0 * height { return true }
+            }
+        }
+    }
+    false
 }
 
 pub fn Flow.find(f: Flow, key: u64) -> Option<u64> {
@@ -294,8 +330,12 @@ pub fn Flow.place(mut f: Flow, now: u64) {
 }
 
 priv struct Loom {
+    reading: Reading = .All
+    early: bool = false
+    estimated: u64 = 0
     read_stamp: u64 = 7
     old: Map<u64, Row>
+    index: Map<u64, u64>
     near: Option<Set<u64>> = .None
     first: bool
     now: u64
@@ -372,7 +412,23 @@ priv fn stage(s: t3.session.Stage) -> u64 {
     }
 }
 
+priv fn Loom.later(mut l: Loom, key: u64, gap: f32) -> bool {
+    if l.reading is .All { return false }
+    let h: f32 = 0.0
+    if !l.first {
+        let .Some(o) = l.old.get_view(key) else { return false }
+        if !o.estimated || l.reading.includes(o, l.index) { return false }
+        h = o.h
+        let _ = l.old.remove(key)
+    } else if !l.early { return false }
+    l.rows.push(Row { key, gap: gap + l.space, estimated: true, h, stamp: 0 })
+    l.space = 0.0
+    l.estimated += 1
+    true
+}
+
 priv fn Loom.weave(mut l: Loom, move r: Row, make: () -> Cloth) needs { front.ink.Letters } {
+    if l.later(r.key, r.gap) { return }
     let says = r.stamp
     let now = l.now
     let old = l.old.remove(r.key)
@@ -392,7 +448,7 @@ priv fn Loom.weave(mut l: Loom, move r: Row, make: () -> Cloth) needs { front.in
     let parts: Option<front.sheet.Sheet> = .None
     if move old is .Some(o) {
         if o.life is .Opens { .. } | .Born(_) { next.life = o.life } else if o.life is .Shuts { .. } { next.life = .Opens { at: now, from: o.room(now) } }
-        rewraps = o.says == says && o.stamp != stamp
+        rewraps = o.estimated || o.says == says && o.stamp != stamp
         writes = writes || o.writes
         if !l.clock.still && !rewraps { next.veil = o.veil }
         next.was = o.was.clone()
@@ -402,7 +458,7 @@ priv fn Loom.weave(mut l: Loom, move r: Row, make: () -> Cloth) needs { front.in
         shown = o.tall(now)
         high = o.h
         if o.scene == next.scene && o.window is .Some(w) { slide = .Some(w.clone()) }
-        if o.stamp == stamp {
+        if !o.estimated && o.stamp == stamp {
             if o.size is .Some((at, _)) && front.gait.part(at, now, TURN) < 1.0 { next.slit = std.mem.take(mut o.slit) }
             let h = o.h
             let window = o.window.clone()
@@ -650,6 +706,7 @@ priv fn reach(bits: Vec<front.deed.Bit>, told: Told, x: f32, width: f32) -> (f32
 }
 
 priv fn Loom.strip(mut l: Loom, t: t3.talk.Talk, all: Vec<u64>, key: u64, move act: Act, open: bool, live: bool, move told: Told, run: str, seen: Vec<front.show.Shot> = []) needs { front.ink.Letters } {
+    if l.later(key, 0.0) { return }
     let width = l.width
     let last = t.items[all[all.len() - 1]]
     let lost = last.stage is .Failed
@@ -816,6 +873,7 @@ priv fn coded_stamp(all: Set<u64>) -> u64 {
 }
 
 priv fn Loom.said(mut l: Loom, i: t3.session.Item, x: f32, tone: front.look.Tone, gap: f32) needs { front.ink.Letters } {
+    if l.later(key_of(7, i.id), gap) { return }
     let width = l.width
     let coded = l.coded.clone()
     let looks = l.looks.clone()
@@ -878,6 +936,7 @@ priv fn Loom.block(mut l: Loom, t: t3.talk.Talk, folds: Folds, b: t3.talk.Block,
     match b {
         .Ask(i) => {
             let item = t.items[i]
+            if l.later(ask_key(item.id), 18.0) { l.space = 18.0; return }
             let open = !(folds.at(item.id, .Shut) is .Shut)
             let zone = l.clock.zone
             let apart = item.kind is .Asked { by: .Agent(_), .. }
@@ -1085,16 +1144,18 @@ priv fn Loom.preparing(mut l: Loom, t: t3.talk.Talk, made: t3.prep.Prep) needs {
     l.weave(move row) { => plain(front.prep.lines(p, width)) }
 }
 
-pub fn weave(move was: Flow, now: u64, t: t3.talk.Talk, folds: Folds, waiting: Vec<Waits>, width: f32, clock: Clock, count: u64 = 1_000_000_000, near: Option<Set<u64>> = .None, crew: Vec<front.crew.Mate> = [], asks: Vec<front.ask.Held> = [], can: front.under.Can = front.under.Can {}, prep: Option<t3.prep.Prep> = .None, band: Option<front.limits.Band> = .None, jobs: Vec<t3.list.Job> = [], guests: Vec<front.waits.Guest> = [], names: Map<str, str> = Map.new()) -> Flow needs { front.ink.Letters } {
+pub fn weave(move was: Flow, now: u64, t: t3.talk.Talk, folds: Folds, waiting: Vec<Waits>, width: f32, clock: Clock, count: u64 = 1_000_000_000, near: Option<Set<u64>> = .None, crew: Vec<front.crew.Mate> = [], asks: Vec<front.ask.Held> = [], can: front.under.Can = front.under.Can {}, prep: Option<t3.prep.Prep> = .None, band: Option<front.limits.Band> = .None, jobs: Vec<t3.list.Job> = [], guests: Vec<front.waits.Guest> = [], names: Map<str, str> = Map.new(), reading: Reading = .All) -> Flow needs { front.ink.Letters } {
     let had = [r.key for r in was.rows]
     let (before, moved, lead) = (was.at, was.moves, was.lead)
     let old: Map<u64, Row> = Map.new()
     for r in move was.rows { old.insert(r.key, move r) }
-    let l = Loom { old: move old, near: near.clone(), first: had.is_empty(), now, width, clock, asks: asks.clone(), coded: folds.coded.clone(), looks: folds.looks.clone(), pressed: folds.pressed, names: names.clone() }
+    let l = Loom { reading, old: move old, index: move was.index, near: near.clone(), first: had.is_empty(), now, width, clock, asks: asks.clone(), coded: folds.coded.clone(), looks: folds.looks.clone(), pressed: folds.pressed, names: names.clone() }
     let turns = t.turns_to(count)
     let today = front.word.day(clock.now, clock.zone)
     let day: i64 = 0
+    let early = if l.first && reading is .Around { height, .. } { turns.len().saturating_sub((height / 80.0).to_u64() + 2) } else { 0 }
     for n in 0..turns.len() {
+        l.early = n < early
         let turn = turns[n]
         let last = n + 1 == turns.len()
         let its = front.word.day(turn.began, clock.zone)
@@ -1157,6 +1218,7 @@ pub fn weave(move was: Flow, now: u64, t: t3.talk.Talk, folds: Folds, waiting: V
         }
         if answer is .Some(a) && turn.blocks[a] is .Say(i) {
             let item = t.items[i]
+            if l.later(key_of(13, item.id), 5.0) { continue }
             let time = if item.ended > 0 { front.word.clock(item.ended, clock.zone) } else { "" }
             let held = front.show.held_in(t.items, turn)
             let bill = front.spend.bill(t, turn, can.prices)
@@ -1236,7 +1298,13 @@ pub fn weave(move was: Flow, now: u64, t: t3.talk.Talk, folds: Folds, waiting: V
     l.asked_for(asks, t, folds, count)
     l.waiting(waiting, band is .Some(_))
     l.guests(guests)
-    let out = Flow { read_stamp: l.read_stamp, rows: move l.rows, made: l.made, at: before, moves: moved, wakes: l.wakes, lead }
+    if l.first && l.estimated > 0 {
+        let total: f32 = 0.0
+        for r in l.rows { if !r.estimated { total += r.h } }
+        let mean = std.num.max(24.0, std.f32.round(total / std.num.max(1u64, l.rows.len() - l.estimated).to_f32()))
+        for r in mut l.rows { if r.estimated { r.h = mean } }
+    }
+    let out = Flow { estimated: l.estimated > 0, read_stamp: l.read_stamp, rows: move l.rows, made: l.made, at: before, moves: moved, wakes: l.wakes, lead }
     out.blend(had, l.old, now)
     out.place(now)
     out
