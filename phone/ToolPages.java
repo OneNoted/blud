@@ -76,6 +76,21 @@ final class ToolPages {
             if (panels.get(id) == this) on.view.postEvent(121, Shell.bytes(id + "\n" + value));
         }
 
+        private float tapX, tapY;
+        private boolean tap;
+
+        void taps(MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) { tapX = event.getX(); tapY = event.getY(); tap = true; }
+            else if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL ||
+                    Math.hypot(event.getX() - tapX, event.getY() - tapY) > ViewConfiguration.get(on).getScaledTouchSlop()) tap = false;
+            if (action == MotionEvent.ACTION_UP && tap && event.getEventTime() - event.getDownTime() < ViewConfiguration.getLongPressTimeout()) word("tap");
+        }
+
+        void said(String value, int most) {
+            if (panels.get(id) == this && value != null && value.length() <= most) on.view.postEvent(154, Shell.bytes(id + "\n" + value));
+        }
+
         void send(String value) {}
 
         void wide(String value) {}
@@ -158,8 +173,7 @@ final class ToolPages {
             port = pair[0];
             port.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
                 @Override public void onMessage(WebMessagePort endpoint, WebMessage message) {
-                    String value = message.getData();
-                    if (value != null && value.length() <= 300000) word(value);
+                    said(message.getData(), 300000);
                 }
             });
             setWebViewClient(new WebViewClient() {
@@ -197,6 +211,7 @@ final class ToolPages {
         private boolean app(Uri uri) { return uri.buildUpon().clearQuery().build().toString().equals(ORIGIN + "/app"); }
 
         @Override public boolean onTouchEvent(MotionEvent event) {
+            taps(event);
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN || event.getActionMasked() == MotionEvent.ACTION_UP) word("touch");
             return super.onTouchEvent(event);
         }
@@ -245,13 +260,13 @@ final class ToolPages {
             setOverScrollMode(View.OVER_SCROLL_NEVER);
             addJavascriptInterface(new Object() {
                 @android.webkit.JavascriptInterface public void says(String value) {
-                    if (value != null) post(() -> { word(value); changed(); });
+                    if (value != null) post(() -> { said(value, 33554432); changed(); });
                 }
                 @android.webkit.JavascriptInterface public void holds(int value) { holds = value; }
             }, "bludPhone");
             setWebViewClient(new WebViewClient() {
                 @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) {
-                    if (request.isForMainFrame() && request.hasGesture()) word("{\"jsonrpc\":\"2.0\",\"method\":\"ui/open-link\",\"params\":{\"url\":" + org.json.JSONObject.quote(request.getUrl().toString()) + "}}");
+                    if (request.isForMainFrame() && request.hasGesture()) said("{\"jsonrpc\":\"2.0\",\"method\":\"ui/open-link\",\"params\":{\"url\":" + org.json.JSONObject.quote(request.getUrl().toString()) + "}}", 300000);
                     return true;
                 }
                 @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
@@ -335,9 +350,10 @@ final class ToolPages {
                 if (lets(event)) return false;
                 holds = -1;
                 boolean ours = super.dispatchTouchEvent(event);
-                if (ours) { down = MotionEvent.obtain(event); word("touch"); }
+                if (ours) { down = MotionEvent.obtain(event); taps(event); word("touch"); }
                 return ours;
             }
+            taps(event);
             if (handed) {
                 pass(event);
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) forget();
