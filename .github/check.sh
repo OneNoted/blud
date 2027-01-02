@@ -25,6 +25,10 @@ case $part in
         pdftoppm -v
         tools/test.sh rest
         ;;
+    level)
+        blood build --dev look.main -o dist/eye
+        sh tools/check-level.sh dist/eye
+        ;;
     prove) XDG_CACHE_HOME=$HOME/.cache/blud-tools tools/explore/run.sh prove ;;
     *) tools/test.sh "$part" ;;
 esac
