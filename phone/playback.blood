@@ -3,7 +3,11 @@ namespace phone
 @derive(Copy, Eq)
 enum PlayerState { Empty, Loading, Ready }
 
+@derive(Copy, Eq)
+enum Listening { Silent, Free, Held, Interrupted }
+
 struct Playback {
+    audio: Listening = .Silent
     state: PlayerState = .Empty
     id: u64 = 0
     at: u64 = 0
@@ -18,6 +22,8 @@ struct Playback {
 enum PlayerAction {
     Load { key: str, video: bool }
     Place(ui.Rect)
+    Request
+    Abandon
     Start
     Pause
     Seek(u64)
@@ -47,35 +53,52 @@ fn Playback.fit(p: Playback) -> Option<ui.Rect> {
     .Some(ui.Rect { x: box.x + std.f32.floor((box.w - w) / 2.0), y: box.y + std.f32.floor((box.h - h) / 2.0), w, h })
 }
 
+fn Playback.still(p: Playback) -> bool { p.paused || p.audio == .Interrupted }
+
 priv fn Playback.position(p: Playback, mut out: Vec<PlayerAction>) {
     if p.state != .Ready { return }
-    out.push(.Tick { id: p.id, paused: p.paused, delay: if p.visible && !p.paused { 250 } else { 0 } })
+    let paused = p.still()
+    out.push(.Tick { id: p.id, paused, delay: if p.visible && !paused { 250 } else { 0 } })
 }
 
-priv fn Playback.resume(p: Playback, mut out: Vec<PlayerAction>) {
-    if p.state == .Ready && p.visible && !p.paused { out.push(.Start); p.position(mut out) }
+priv fn Playback.resume(mut p: Playback, mut out: Vec<PlayerAction>) {
+    if p.state != .Ready || !p.visible || p.still() { return }
+    if p.audio == .Free { p.audio = .Held; out.push(.Request) }
+    out.push(.Start)
+    p.position(mut out)
+}
+
+priv fn Playback.quiet(mut p: Playback, mut out: Vec<PlayerAction>) {
+    if p.audio is .Held | .Interrupted { p.audio = .Free; out.push(.Abandon) }
 }
 
 priv fn Playback.pause(mut p: Playback, mut out: Vec<PlayerAction>) {
+    if p.paused { return }
     p.paused = true
-    if p.state != .Ready { return }
-    out.push(.Pause)
-    p.position(mut out)
+    if p.state == .Ready {
+        out.push(.Pause)
+        p.quiet(mut out)
+        p.position(mut out)
+    }
     if !p.video { out.push(.Notify { code: 115, id: p.id }) }
 }
 
 priv fn Playback.stop(mut p: Playback, mut out: Vec<PlayerAction>) {
+    p.quiet(mut out)
     if p.state != .Empty { out.push(.Release) }
     p = Playback { screen: p.screen }
 }
 
 enum PlayerInput {
-    Play { id: u64, from: u64, video: bool, key: str }
+    Play { id: u64, from: u64, video: bool, sound: bool, key: str }
     Screen(Option<ui.Rect>)
     Prepared { width: f32, height: f32 }
     Surface(bool)
     Tick
     Background
+    Interrupted
+    Gained
+    Lost
     Size { width: f32, height: f32 }
     Finished
     Failed
@@ -88,10 +111,10 @@ fn player_input(code: u32, id: u64, text: str, density: f32, width: f32, height:
     match code {
         92 => {
             let args = text.split("\n")
-            if args.len() != 4 { return .None }
+            if args.len() != 5 { return .None }
             let ticket = std.num.parse_u64(args[0]) ?? return .None
             let from = std.num.parse_u64(args[1]) ?? 0
-            .Some(.Play { id: ticket, from, video: args[2] == "true", key: args[3].clone() })
+            .Some(.Play { id: ticket, from, video: args[2] == "true", sound: args[3] == "true", key: args[4].clone() })
         }
         93 => .Some(.Stop)
         114 => .Some(.Screen(video_box(text, density)))
@@ -107,6 +130,11 @@ fn player_input(code: u32, id: u64, text: str, density: f32, width: f32, height:
         6 => .Some(.Size { width, height })
         7 => .Some(.Finished)
         8 => .Some(.Failed)
+        9 => match id.to_i32() {
+            1 => .Some(.Gained)
+            -2 | -3 => .Some(.Interrupted)
+            _ => .Some(.Lost)
+        }
         _ => .None
     }
 }
@@ -115,12 +143,13 @@ fn Playback.advance(mut p: Playback, event: PlayerInput) -> Vec<PlayerAction> {
     let out: Vec<PlayerAction> = []
     if p.state == .Empty && !(event is .Play { .. } || event is .Screen(_)) { return out }
     match event {
-        .Play { id, from, video, key } => {
+        .Play { id, from, video, sound, key } => {
             p.stop(mut out)
             p.id = id
             p.at = std.num.min(from, 2147483647)
             p.state = .Loading
             p.video = video
+            p.audio = if sound { .Free } else { .Silent }
             p.visible = !video
             out.push(.Load { key: key.clone(), video })
         }
@@ -140,11 +169,22 @@ fn Playback.advance(mut p: Playback, event: PlayerInput) -> Vec<PlayerAction> {
             }
         }
         .Surface(visible) => {
+            if visible == p.visible { return out }
             p.visible = visible
-            if visible { p.resume(mut out) } else if p.state == .Ready { out.push(.Pause) }
+            if visible { p.resume(mut out) } else if p.state == .Ready { out.push(.Pause); p.quiet(mut out) }
         }
         .Tick => p.position(mut out)
         .Background => p.pause(mut out)
+        .Interrupted => if p.audio == .Held {
+            p.audio = .Interrupted
+            out.push(.Pause)
+            p.position(mut out)
+        }
+        .Gained => if p.audio == .Interrupted {
+            p.audio = .Held
+            p.resume(mut out)
+        }
+        .Lost => if p.audio is .Held | .Interrupted { p.pause(mut out) }
         .Finished | .Failed => {
             out.push(.Notify { code: 91, id: p.id })
             p.stop(mut out)
@@ -152,7 +192,11 @@ fn Playback.advance(mut p: Playback, event: PlayerInput) -> Vec<PlayerAction> {
         }
         .Stop => p.stop(mut out)
         .Toggle(id) => if p.id == id {
-            if p.paused { p.paused = false; p.resume(mut out) } else { p.pause(mut out) }
+            if p.still() {
+                p.quiet(mut out)
+                p.paused = false
+                p.resume(mut out)
+            } else { p.pause(mut out) }
         }
         .Seek { id, at } => if p.id == id {
             p.at = std.num.min(at, 2147483647)
@@ -169,7 +213,7 @@ priv fn playback_message(media: u64, code: u64, delay: u64, text: str) needs { J
     let _ = invoke(.PlayerNote, media, [code, delay, bytes])?
 }
 
-priv fn PlayerAction.apply(a: PlayerAction, media: u64, player: u64) needs { Java } fails { AndroidError } {
+priv fn PlayerAction.apply(a: PlayerAction, media: u64, player: u64) -> bool needs { Java } fails { AndroidError } {
     match a {
         .Load { key, video } => {
             let path = string(key)
@@ -180,6 +224,8 @@ priv fn PlayerAction.apply(a: PlayerAction, media: u64, player: u64) needs { Jav
         .Place(r) => {
             let _ = invoke(.PlayerPlace, media, [pixels(r.x), pixels(r.y), pixels(std.num.max(1.0, r.w)), pixels(std.num.max(1.0, r.h))])?
         }
+        .Request => return invoke(.PlayerFocus, media, [])? != 0
+        .Abandon => { let _ = invoke(.PlayerQuiet, media, [])? }
         .Start => { let _ = invoke(.PlayerStart, player, [])? }
         .Pause => if invoke(.Playing, player, [])? != 0 { let _ = invoke(.PlayerPause, player, [])? }
         .Seek(at) => { let _ = invoke(.PlayerSeek, player, [at, 3])? }
@@ -191,6 +237,7 @@ priv fn PlayerAction.apply(a: PlayerAction, media: u64, player: u64) needs { Jav
         .Release => { let _ = invoke(.PlayerStop, media, [])? }
         .Failed => tell(53, 0, "Cannot play this file")
     }
+    true
 }
 
 @export("Java_io_github_onenoted_blud_Media_createPlayer")
@@ -206,10 +253,13 @@ pub fn player_event(_env: u64, media: u64, handle: u64, code: u32, id: u64, raw:
     let .Some(event) = player_input(code, id, text, density, natural(width.to_u64()).to_f32(), natural(height.to_u64()).to_f32()) else { return }
     let actions = std.hot.with_box_mut<Playback, Vec<PlayerAction>>(handle) { mut p => p.advance(event) }
     for action in actions {
-        if (try action.apply(media, player)) is .Err(_) {
-            let cleanup = std.hot.with_box_mut<Playback, Vec<PlayerAction>>(handle) { mut p => p.advance(.Failed) }
-            for step in cleanup { step.apply(media, player) ?? continue }
-            return
+        let next: PlayerInput = match try action.apply(media, player) {
+            .Ok(true) => continue
+            .Ok(false) => .Lost
+            .Err(_) => .Failed
         }
+        let cleanup = std.hot.with_box_mut<Playback, Vec<PlayerAction>>(handle) { mut p => p.advance(next) }
+        for step in cleanup { let _ = try step.apply(media, player) }
+        return
     }
 }
