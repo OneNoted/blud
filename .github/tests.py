@@ -5,13 +5,13 @@ import subprocess
 import sys
 
 targets = """
-front t3 wire line next works phone pkg/bus pkg/cell pkg/clip pkg/eye pkg/film pkg/glass
+front hand t3 wire line next works phone pkg/bus pkg/cell pkg/clip pkg/eye pkg/film pkg/glass
 pkg/leaf pkg/marks pkg/page pkg/picture pkg/qr pkg/seal pkg/steer pkg/vim
 """.split()
 groups = {
     "network": ["t3", "wire", "line"],
     "desktop": ["next", "works"],
-    "phone": ["phone"],
+    "phone": ["hand", "phone"],
     "browser": ["pkg/page"],
     "packages": [root for root in targets if root.startswith("pkg/") and root != "pkg/page"],
 }

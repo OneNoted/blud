@@ -10,7 +10,7 @@ struct Desk {
 }
 
 fn Page.save(p: Page) -> str {
-    let desk = Desk { session: p.s.here(), reading: p.reading }
+    let desk = Desk { session: p.s.here(), reading: p.hand.reads() }
     "${std.json.encode(desk)}\n${p.s.drafts()}"
 }
 
@@ -64,9 +64,9 @@ fn Page.load(mut p: Page, data: str) {
     if parts.len() > 7 { p.more(parts[7]) }
     if parts.len() > 5 { p.restore_words("", desk, parts[5]) }
     if parts.len() > 6 && !parts[6].is_empty() { p.s.inks_saved(parts[6]) }
-    p.reading = desk.reading || !parts[3].is_empty()
     if !desk.host.is_empty() && p.s.far.find(desk.host) is .Some(_) { p.s.far.whose.insert(desk.session.clone(), desk.host.clone()) }
-    if !chat.is_empty() { p.s.open(chat) }
+    if !chat.is_empty() && (desk.reading || !parts[3].is_empty()) { p.s.open(chat) } else { p.s.rests = true }
+    p.hand.meets(mut p.s)
     p.sync()
     p.fit()
 }
@@ -87,7 +87,7 @@ fn Page.receive(mut p: Page, code: i32, data: [u8]) needs { front.ink.Letters, f
         p.s.join_failed(serial, if value.is_empty() { front.far.SAVE_FAILED } else { value })
     }
     if code == 141 { p.s.phone_settings(std.text.from_utf8_lossy(data)) }
-    if code == 145 && p.s.pocket_page("settings") { p.slide(true) }
+    if code == 145 { let _ = p.s.pocket_page("settings") }
     if code == 144 {
         let result = std.text.from_utf8_lossy(data)
         p.s.scanned(result)
@@ -95,7 +95,6 @@ fn Page.receive(mut p: Page, code: i32, data: [u8]) needs { front.ink.Letters, f
     }
     if code == 139 {
         p.s.pocket_invite(std.text.from_utf8_lossy(data))
-        p.slide(true)
     }
     if code == 87 {
         let look = std.text.from_utf8_lossy(data).split("\n")
@@ -116,7 +115,7 @@ fn Page.receive(mut p: Page, code: i32, data: [u8]) needs { front.ink.Letters, f
     if code == 113 {
         let note = std.text.from_utf8_lossy(data)
         let at = note.find("\n") ?? 0
-        if at == 0 { p.nav.label = "" } else { p.nav.tell(note[at + 1..].clone(), note[..at].clone(), p.s.wide) }
+        if at == 0 { p.hand.nav.label = "" } else { p.hand.nav.tell(note[at + 1..].clone(), note[..at].clone(), p.s.wide) }
     }
     if code == 121 { p.relay(data) }
     if code == 120 && data.len() >= 12 {
@@ -137,19 +136,18 @@ fn Page.receive(mut p: Page, code: i32, data: [u8]) needs { front.ink.Letters, f
         p.s.told_report(if result.is_empty() { .None } else { .Some(result) })
     }
     if code == 99 { p.s.hear(.Copied(!data.is_empty())) }
-    if code == 96 { p.s.pocket_label(std.text.from_utf8_lossy(data)); p.dirty = true }
     if code == 115 && p.s.rack.reel is .Some(r) && "${r.id}" == std.text.from_utf8_lossy(data) { p.s.rack.pause() }
     if code == 114 {
         let clock = std.text.from_utf8_lossy(data).split(" ")
         if clock.len() == 3 && p.s.rack.reel is .Some(r) && r.going && clock[0] == "${r.id}" {
             let id = r.id
-            p.nav.paused = if clock[2] == "true" { id } else { 0 }
+            p.hand.nav.paused = if clock[2] == "true" { id } else { 0 }
             p.s.hear(.Plate(.At { id, at: std.num.parse_u64(clock[1]) ?? 0 }))
         }
     }
     if code == 91 {
         let id = std.num.parse_u64(std.text.from_utf8_lossy(data)) ?? 0
-        if id == p.nav.paused { p.nav.paused = 0 }
+        if id == p.hand.nav.paused { p.hand.nav.paused = 0 }
         p.s.hear(.Plate(.Ended(id)))
     }
     if code == 135 { p.rescale = true }
@@ -163,13 +161,11 @@ fn Page.receive(mut p: Page, code: i32, data: [u8]) needs { front.ink.Letters, f
         }
     }
     if code == 102 {
-        p.nav.share = std.text.from_utf8_lossy(data)
-        p.clear_search()
+        p.hand.nav.share = std.text.from_utf8_lossy(data)
         p.s.shut_menu()
+        p.s.shut_pick()
         p.s.gaze_away()
-        p.s.pocket_list()
-        p.nav.scope = "list"
-        p.slide(false)
+        p.hand.goes_home(p.s.time.ns)
     }
     if code == 103 {
         let parts = std.json.decode<Vec<str>>(std.text.from_utf8_lossy(data)) ?? return
@@ -216,7 +212,7 @@ fn Page.read(mut p: Page, move note: Packet, from: str = "") needs { front.ink.L
             let .Some(i) = p.s.chat(r.session) else { return }
             if !p.s.chats[i].box.aside.any({ a => a.id == r.id }) {
                 p.s.chats[i].box.aside.insert(0, front.box.Put { id: r.id.clone(), text: r.text.clone(), at: p.s.time.now }) ?? ()
-                p.nav.tell("Your notification reply was put aside in this session", "OK", p.s.wide)
+                p.hand.nav.tell("Your notification reply was put aside in this session", "OK", p.s.wide)
             }
             p.returned.push((from.clone(), r.id.clone()))
             p.dirty = true
@@ -249,117 +245,82 @@ fn Page.press(mut p: Page, move msg: front.Msg) needs { front.ink.Letters, front
         .Term { leaf, act: .Does(.Find) } => p.writes.requested = front.pocket_seek_id(leaf, true)
         _ => {}
     }
-    let sharing = false
     if msg is .Send(_) { tell(88, 0, "send") }
-    if msg is .Plus(_) { tell(88, 0, "new") }
+    if msg is .Palm(.New) { tell(88, 0, "new") }
     if msg is .Grab { what: .Thing { .. }, event } && event.kind is .Up { .. } { tell(88, 0, "view") }
     if msg is .Ask { press: .Own, .. } { p.focus = true }
-    if msg is .Folds { tell(88, 0, "list") }
+    let was = p.s.tab_here()
     match move msg {
-        .Talk { chat, row, event } => p.talk(chat, row, event)
         .Mirror { leaf, act: .Does(.Choose) } => {
             let request = p.s.pocket_picker(leaf)
             if !request.is_empty() { tell(117, 0, request) }
         }
-        .Turn(.Past) => p.s.turn_page(.Past)
-        .Turn(page) => if p.s.pocket_page(page.word()) { p.slide(true); tell(88, 0, "page") }
-        .Folds => if !p.split() { p.slide(!p.reading) }
-        .Grab { what: .Row(id), event } => if p.row(id, event) {
-            sharing = !p.nav.share.is_empty()
-            tell(88, 0, "open")
-            p.slide(true)
-            p.choose(id)
-            tell(73, 0, "")
-        }
-        .Grab { what: .Tab { tab: .Talk(id), .. }, event } => { let _ = p.row(id, event) }
-        .Grab { what: .Thing { chat, thing, line, from }, event } => if event.kind is .Up { .. } { p.s.inspect(chat, thing, line, from) }
-        .Grab { what: .Session { id, .. }, event } => if event.kind is .Up { .. } { p.choose(id) }
         .Plate { chat, act: .Outside(thing) } if front.plate.sort_of(thing) is .Some(.Paper) => p.outside_pdf(chat, thing)
         .See { leaf, act: .Outside } => {
             if p.s.sights.find_index({ x => x.leaf == leaf && x.thing.form() is .Paper }) is .Some(i) {
                 p.outside_pdf(p.s.sights[i].session, p.s.sights[i].thing)
             } else { front.on(mut p.s, .See { leaf, act: .Outside }) }
         }
-        .Afar(.Computers(_)) => if p.s.pocket_page("computers") { p.slide(true) }
         .Hub { does: .Press { act: .Around(.Machine(.Rename(host))), .. }, .. } => p.writes.requested = p.s.pocket_computer_id("alias-$host")
         .Hub { does: .Press { act: .Around(.Machine(.Scan)), .. }, .. } => tell(142, 0, p.s.scan_words())
-        .Hub { leaf, does: .Press { act, .. } } => {
-            let finds = act is .Brief(.Pocket(key)) && key == "find"
-            p.s.on_hub(leaf, .Press { act, from: p.pressed })
-            if finds { p.finds() }
+        .Pocket(key) => p.does(key)
+        .Palm(.Back) => p.back()
+        .Palm(.Tool(key)) => {
+            p.s.shut_menu()
+            p.does(key)
         }
-        .Pocket(key) => {
-            if key.starts_with("pair-again-") && p.s.pocket_page("computers") {
-                p.s.does_hub(.Computers, .Around(.Machine(.Rejoin(key[11..].clone()))), p.pressed)
-                p.slide(true)
-            }
-            if key.starts_with("type-web-") {
-                let form: Vec<str> = ["Type on the page", "", "many", "", "Done"]
-                p.form(key, std.json.encode(form))
-            }
-            if key == "filters" { p.s.pocket_filters(p.search.value) }
-            if key.starts_with("filter-") {
-                let value = key[7..].clone()
-                if p.nav.scope == "all" { p.nav.scope = "list" }
-                p.search.set(value.clone(), value.len(), value.len())
-                p.s.pocket_search(p.nav.scope, value)
-                if value.ends_with(":") { p.s.pocket_filters(value) }
-            }
-            if key == "find" { p.finds() }
-            if key == "previous" || key == "next" { p.focus = true }
-            if key.starts_with("key-") { p.key(key[4..]) }
-            p.s.pocket_action(key, p.writing)
-            if key == "cancel-share" { tell(102, 0, p.nav.share); p.nav.share = ""; p.clear_search() }
-            if key == "clear" { p.clear_search() }
-            if key.starts_with("scope-") { p.nav.scope = key[6..].clone(); p.s.pocket_search(p.nav.scope, p.search.value) }
-            if key.starts_with("hit-") && p.s.pocket_hit(std.num.parse_u64(key[4..]) ?? 0) { p.clear_search(); p.slide(true) }
-            if p.s.pocket_page(key) { p.slide(true); tell(88, 0, "page") }
-            if key == "notice" { tell(113, 1, "") }
-            if key == "attach" && p.connected != 0 { tell(85, identity(p.handle(p.s.host_of(p.writing))), p.writing) }
-            if key == "label" && p.connected != 0 { tell(96, identity(p.connected), p.s.inks.pen.said.text()) }
-            if key == "files" { p.s.open_files(p.writing) }
-            if key == "changes" { p.s.open_last_changes(p.writing) }
-            if key == "leave" { p.back() }
+        .Palm(.New) => if p.connected == 0 { let _ = p.s.pocket_page("computers") } else {
+            p.hand.on(mut p.s, .Palm(.New))
+            p.focus = true
         }
-        .Back => p.past(false)
-        .Side(.Archived) => p.past(true)
-        .Plus(_) => if p.connected != 0 { sharing = !p.nav.share.is_empty(); p.s.pocket_plus(); p.s.pocket_start(""); p.slide(true); p.focus = true } else if p.s.pocket_page("computers") { p.slide(true) }
         .Send(id) => {
             if p.connected == 0 { return }
             p.pen()
             p.s.send(id)
             if p.s.saves_words { tell(73, 0, "") }
         }
-        .Opens { use, from } => {
-            p.filter.set("", 0, 0)
-            from.x -= p.edges.left
-            from.y -= p.edges.top
-            front.on(mut p.s, .Opens { use, from })
-        }
-        .Menu(said) => {
-            let was = p.s.tab_here()
-            front.on(mut p.s, .Menu(said))
-            if p.s.tab_here() != was { p.slide(true); p.focus = p.s.tab_here() is .Some(.Blank(_)) }
-            if !p.filter.value.is_empty() && p.s.menu is .Some(m) && m.words().is_empty() { p.filter.set("", 0, 0) }
-        }
-        other => front.on(mut p.s, move other)
+        other => p.hand.on(mut p.s, move other)
+    }
+    p.hand.meets(mut p.s)
+    let now = p.s.tab_here()
+    if now != was {
+        if now is .Some(.Blank(_)) { p.focus = true }
+        tell(88, 0, if now is .Some(.Talk(_)) { "open" } else if now is .Some(.Page(_)) { "page" } else { "list" })
     }
     p.sync()
     p.fit()
-    if sharing && p.reading && p.s.menu is .None && p.connected != 0 && !p.writing.is_empty() {
-        let handle = p.handle(p.s.host_of(p.writing))
-        if handle != 0 {
-            tell(102, identity(handle), "${p.nav.share}\n${p.writing}")
-            p.nav.share = ""
-            p.clear_search()
-        }
-    }
+    p.shares()
 }
 
-fn Page.past(mut p: Page, archived: bool) needs { front.ink.Letters, Java } {
-    p.s.opens_past("", archived)
-    p.slide(true)
-    tell(88, 0, "page")
+priv fn Page.shares(mut p: Page) needs { Java } {
+    if p.hand.nav.share.is_empty() || !p.hand.reads() || p.s.menu is .Some(_) || p.connected == 0 || p.writing.is_empty() { return }
+    let handle = p.handle(p.s.host_of(p.writing))
+    if handle == 0 { return }
+    tell(102, identity(handle), "${p.hand.nav.share}\n${p.writing}")
+    p.hand.nav.share = ""
+}
+
+priv fn Page.does(mut p: Page, key: str) needs { front.ink.Letters, front.look.Skin, Java } {
+    if key.starts_with("type-web-") {
+        let form: Vec<str> = ["Type on the page", "", "many", "", "Done"]
+        return p.form(key, std.json.encode(form))
+    }
+    if key.starts_with("key-") { return p.key(key[4..]) }
+    if p.s.pocket_page(key) { return }
+    if key.starts_with("pair-again-") {
+        if p.s.pocket_page("computers") { p.s.does_hub(.Computers, .Around(.Machine(.Rejoin(key[11..].clone()))), ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) }
+        return
+    }
+    match key {
+        "find" => p.finds()
+        "previous" | "next" => p.focus = true
+        "notice" => tell(113, 1, "")
+        "attach" => if p.connected != 0 { tell(85, identity(p.handle(p.s.host_of(p.writing))), p.writing) }
+        "files" => p.s.open_files(p.writing)
+        "changes" => p.s.open_last_changes(p.writing)
+        _ => {}
+    }
+    p.s.pocket_action(key, p.writing)
 }
 
 fn Page.shared(mut p: Page, body: str) {
@@ -402,7 +363,7 @@ fn Page.flush(mut p: Page) needs { Java, front.ink.Letters, front.look.Skin } {
                 let orders: Vec<line.In> = [move order]
                 issue(p.handle(computer), p.s.parcels, mut orders)
             }
-            .Pair => if p.s.pocket_page("computers") { p.slide(true) }
+            .Pair => { let _ = p.s.pocket_page("computers") }
             .Join { serial, invite } => {
                 let key = p.s.pair_host(invite.environment)
                 tell(77, serial, "$key\n${invitation(invite)}")
@@ -425,7 +386,8 @@ fn Page.flush(mut p: Page) needs { Java, front.ink.Letters, front.look.Skin } {
         }
     }
     p.work(move clips)
-    let seen = if p.reading || p.split() { p.s.here() } else { "" }
+    if !p.unshared.is_empty() { tell(102, 0, std.mem.take(mut p.unshared)) }
+    let seen = if p.hand.reads() { p.s.here() } else { "" }
     if seen != p.visible { let here = p.handle(p.s.host_of(seen))
         if here != 0 { tell(72, identity(here), seen) }
         p.visible = seen }

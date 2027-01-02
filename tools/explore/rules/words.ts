@@ -191,7 +191,7 @@ const inside = (s: Scene, from: string, id: string) => {
 const inScroll = (s: Scene, from: string, id: string) => inside(s, from, id);
 
 export function newsIsSilent({ was, is, did }: Moment): Found {
-  if (!did.World || is.state.said.length > 0) return [];
+  if (!did.World || is.state.said.length > 0 || is.state.held) return [];
   const found: Found = [];
   const before = new Map(was.state.world.sessions.map((s) => [s.id, s.state]));
   for (const s of is.state.world.sessions) {

@@ -43,6 +43,11 @@ fn State.study(mut s: State, i: u64) {
         s.inks.sheets[i].stage = .Reading
         return
     }
+    if s.fingers && s.shelf.raw(s.shelf.id(chat, thing), s.time.ns) is .Some(bytes) {
+        s.inks.jobs.push(.Study { id, name, from: .Bytes(bytes) })
+        s.inks.sheets[i].stage = .Reading
+        return
+    }
     let real = s.source_of(thing)
     if real is .Path(path) && path.starts_with(QUOTED) { return }
     let ticket = s.next_ticket()
@@ -58,6 +63,15 @@ pub fn State.pen_on(mut s: State, place: front.easel.Place, chat: str, thing: t3
     s.pen_off()
     s.inks.pen = front.easel.Pen { sheet: id.clone(), on: true, place }
     let .Some(i) = s.sheet_by(id) else { return }
+    if s.fingers && place is .View {
+        s.inks.pen.before = .Some(front.easel.Before {
+            all: s.inks.sheets[i].all.clone()
+            past: std.mem.take(mut s.inks.sheets[i].past)
+            next: std.mem.take(mut s.inks.sheets[i].next)
+            waits: s.inks.sheets[i].waits.clone()
+        })
+        s.eyeing { mut v => v.hidden = false }
+    }
     if s.inks.sheets[i].stage is .Lost { s.inks.sheets[i].stage = .Wanted }
     s.study(i)
 }
@@ -70,7 +84,33 @@ fn State.turn_pen(mut s: State, i: u64, leaf: u64) needs { front.look.Skin } {
 pub fn State.pen_off(mut s: State) {
     if s.inks.pen.busy() { s.pen_lifts() }
     s.say_words()
+    if move std.mem.take(mut s.inks.pen.before) is .Some(old) && s.sheet_by(s.inks.pen.sheet) is .Some(i) {
+        let one = s.inks.sheets[i]
+        if old.all != one.all || !old.waits.is_empty() || !one.waits.is_empty() { s.marks_changed(i) }
+    }
     s.inks.pen = front.easel.Pen {}
+}
+
+fn State.cancel_drawing(mut s: State) {
+    let .Some(old) = move std.mem.take(mut s.inks.pen.before) else { return }
+    if s.sheet_by(s.inks.pen.sheet) is .Some(i) {
+        s.inks.sheets[i].all = move old.all
+        s.inks.sheets[i].past = move old.past
+        s.inks.sheets[i].next = move old.next
+        s.inks.sheets[i].waits = move old.waits
+        for w in mut s.inks.sheets[i].waits { w.asked = false }
+        s.inks.sheets[i].turns.clear()
+        s.inks.sheets[i].gone.clear()
+        s.inks.sheets[i].told = 0
+    }
+    s.inks.pen = front.easel.Pen {}
+}
+
+pub fn State.back_picture(mut s: State) {
+    if s.viewer is .Some(x) && x.more { s.eyeing { mut v => v.more = false } }
+    else if s.inks.pen.editing { s.say_words() }
+    else if s.draws(.View) { s.cancel_drawing() }
+    else { s.gaze_away() }
 }
 
 fn State.eye_at(s: State, place: front.easel.Place) -> Option<front.show.Eye> {
@@ -145,6 +185,7 @@ fn State.pen_presses(mut s: State, x: f32, y: f32) {
     }
     let .Some((at, zoom)) = s.pen_spot(x, y) else { return }
     let touched = s.pen_touches(x, y)
+    if s.fingers && s.inks.pen.mode is .Draw(.Text) && !(touched is .Some((_, .Words))) { touched = .None }
     s.inks.pen.calm = s.inks.pen.editing
     s.say_words()
     if touched is .Some((id, hold)) {
@@ -233,7 +274,7 @@ priv fn State.add_mark(mut s: State, i: u64, move m: marks.Mark, fresh: bool) {
     s.inks.sheets[i].names += 1
     let id = s.inks.sheets[i].names
     m.id = id
-    let edit = fresh && m.shape is .Text | .Number
+    let edit = fresh && (m.shape is .Text || !s.fingers && m.shape is .Number)
     s.inks.sheets[i].all.push(move m)
     s.marks_changed(i)
     s.pen_picks(id)
@@ -365,7 +406,7 @@ fn State.mark_action(mut s: State, act: front.easel.Action) {
     if act is .Delete { return s.rub_out(id) }
     let .Some(i) = s.sheet_by(s.inks.pen.sheet) else { return }
     if act is .Label {
-        if s.inks.sheets[i].find(id) is .Some(k) && !(s.inks.sheets[i].all[k].shape is .Blur | .Crop) { s.inks.pen.editing = true }
+        if s.inks.sheets[i].find(id) is .Some(k) && (s.fingers || !(s.inks.sheets[i].all[k].shape is .Blur | .Crop)) { s.inks.pen.editing = true }
         return
     }
     s.say_words()
@@ -438,6 +479,7 @@ fn State.pen_types(mut s: State, text: str) -> bool {
 }
 
 fn State.marks_changed(mut s: State, i: u64) {
+    if s.inks.pen.before is .Some(_) && s.inks.pen.sheet == s.inks.sheets[i].id { return }
     s.inks.saves_at = .Some(s.time.ns)
     let one = s.inks.sheets[i]
     let (chat, chip) = (one.chat.clone(), one.chip.clone())
@@ -571,7 +613,7 @@ pub fn State.hear_inks(mut s: State, move made: front.easel.Made) {
             s.inks.sheets[i].moved(move mark, now)
             s.inks.saves_at = .Some(now)
         }
-        .Burnt { key: "clip", name, bytes, .. } => if bytes.is_empty() { s.copied_picture(false) } else { s.errands.push(.CopyPicture { name, path: "", bytes: move bytes }) }
+        .Burnt { key, name, bytes, .. } if key == CLIP || key == "open" => if bytes.is_empty() { s.copied_picture(false) } else { s.errands.push(.CopyPicture { name, path: "", bytes: move bytes, open: key == "open" }) }
         .Burnt { key, name, bytes, .. } if key.starts_with(SAVES) => s.save_burnt(key, name, move bytes)
         .Burnt { id, key, name, bytes, page } => {
             let .Some(i) = s.sheet_by(id) else { return }
@@ -762,7 +804,7 @@ priv fn State.count_chips(mut s: State) needs { front.ink.Letters } {
 pub fn State.settle_inks(mut s: State) needs { front.ink.Letters } {
     if s.inks.sheets.is_empty() && !s.inks.pen.on && s.clips.waiting.is_empty() { return }
     s.pen_follows()
-    if !s.clips.waiting.is_empty() && s.burn_marks(s.clips.waiting.clone(), CLIP) is .Some(done) {
+    if !s.clips.waiting.is_empty() && s.burn_marks(s.clips.waiting.clone(), if s.clips.open { "open" } else { CLIP }) is .Some(done) {
         s.clips.waiting = ""
         if !done { s.copied_picture(false) }
     }
@@ -772,7 +814,7 @@ pub fn State.settle_inks(mut s: State) needs { front.ink.Letters } {
     s.count_chips()
     for i in 0..s.inks.sheets.len() {
         if !(s.inks.sheets[i].stage is .Ready) {
-            if s.inks.pen.sheet == s.inks.sheets[i].id { s.study(i) }
+            if s.inks.pen.sheet == s.inks.sheets[i].id { s.study(i); s.lay_tags(i) }
             continue
         }
         for n in 0..s.inks.sheets[i].waits.len() {
@@ -786,10 +828,17 @@ pub fn State.settle_inks(mut s: State) needs { front.ink.Letters } {
     s.lay_label()
     if s.viewer is .Some(x) && x.open() && !x.both && !s.inks.pen.busy() && !(x.hand is .Pans) && s.sheet_at(x.session, x.thing()) is .Some(i) {
         let one = s.inks.sheets[i]
-        if one.w > 0.0 && one.h > 0.0 {
-            let b = one.page(one.w, one.h).sheet
+        if one.w > 0.0 && one.h > 0.0 || s.fingers {
+            let b = one.page(x.eye.nw * x.eye.scale, x.eye.nh * x.eye.scale).sheet
+            let label: Option<marks.Box> = if s.fingers && s.inks.pen.editing && s.inks.pen.pick is .Some(id) && one.find(id) is .Some(n) {
+                let m = one.all[n]
+                .Some(m.label(one.size_of(n), one.unit(m)))
+            } else { .None }
             let now = s.time.ns
-            s.eyeing { mut v => v.eye.include(b, now) }
+            s.eyeing { mut v =>
+                v.eye.include(b, now)
+                if label is .Some(at) { v.eye.reveal(at, now) }
+            }
         }
     }
 }
@@ -866,7 +915,7 @@ fn State.pen_hears(mut s: State, place: front.easel.Place, inside: bool, ev: ui.
     match ev.kind {
         .Down { button, .. } => {
             if !(button is .Left) || holds { return false }
-            s.inks.pen.beside = !inside && s.inks.pen.mode is .Smart
+            s.inks.pen.beside = !s.fingers && !inside && s.inks.pen.mode is .Smart
             s.pen_presses(ev.x, ev.y)
         }
         .Move => s.pen_moves(ev.x, ev.y)

@@ -71,7 +71,7 @@ flock 7
 find "$work" -mindepth 1 -delete
 trap 'wait; find "$work" -mindepth 1 -delete' EXIT
 mkdir -p "$work/pkg" "$work/phone/mac" "$work/phone/android" "$work/assets/fonts" "$work/classes" "$work/apk/lib/arm64-v8a"
-cp -R front line t3 package.lock "$work/"
+cp -R front hand line t3 package.lock "$work/"
 cp -R pkg/qr pkg/leaf pkg/page pkg/picture pkg/marks pkg/vim "$work/pkg/"
 cp phone/*.blood "$work/phone/"
 native_id=$(printf '%s' "$id" | tr . /)
@@ -83,7 +83,7 @@ cp "$ui/mac/ui_types.h" "$work/phone/mac/"
 cp -R "$host/AndroidApp.h" "$host/host" "$work/phone/android/"
 cat > "$work/workspace.blood" <<'BLOOD'
 Workspace {
-    members: ["phone", "front", "line", "t3", "pkg/qr", "pkg/leaf", "pkg/page", "pkg/picture", "pkg/marks", "pkg/vim"]
+    members: ["phone", "front", "hand", "line", "t3", "pkg/qr", "pkg/leaf", "pkg/page", "pkg/picture", "pkg/marks", "pkg/vim"]
     grants: [
         Grant { via: ["ui.terminal", "pty"], source: .Blood, allow_ffi: true }
         Grant { via: ["ui.terminal", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

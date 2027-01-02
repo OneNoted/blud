@@ -1,43 +1,12 @@
 namespace phone
 
-fn Page.slide(mut p: Page, read: bool) {
-    if p.split() {
-        p.reading = read
-        p.turning = false
-        p.fit()
-        return
-    }
-    if !p.turning { p.edge = ui.motion.Track.rest(if p.reading { 0.0 } else { 1.0 }) }
-    p.reading = read
-    p.turning = true
-    front.slide.line(mut p.edge, if read { 0.0 } else { 1.0 }, p.s.time.ns)
-    p.fit()
-    p.dirty = true
-}
-
 @derive(Copy)
 enum Gesture { Moves, Ends, Cancel }
 
-fn Page.drag(mut p: Page, by: f32, action: Gesture) {
-    if p.s.pocket_movie() || p.prompt() || p.split() || p.s.viewer is .Some(_) || p.s.menu is .Some(_) || p.s.room is .None { return }
-    let from = if p.reading { 0.0 } else { 1.0 }
-    let at = std.num.clamp(from + by, 0.0, 1.0)
-    if action is .Moves {
-        p.turning = true
-        p.dragging = true
-        p.edge = ui.motion.Track.rest(at)
-        p.fit()
-        return
-    }
-    p.dragging = false
-    p.slide(if action is .Ends && (at - from).abs() > 0.22 { !p.reading } else { p.reading })
-}
-
-fn Page.steady(mut p: Page, reduced: bool) {
-    if p.turning && !p.dragging && (reduced || !p.edge.is_active(p.s.time.ns) || p.split()) {
-        p.turning = false
-        p.fit()
-    }
+fn Page.drag(mut p: Page, by: f32, action: Gesture) needs { front.ink.Letters } {
+    if !p.hand.free(p.s) && !p.hand.dragging { return }
+    if !p.hand.drags(p.s, by, !(action is .Moves), action is .Ends) && action is .Ends { p.back() }
+    p.fit()
 }
 
 fn Page.pinches(mut p: Page, ev: ui.engine.HostEvent) {
@@ -51,108 +20,28 @@ fn Page.pinches(mut p: Page, ev: ui.engine.HostEvent) {
     }
 }
 
-fn Page.row(mut p: Page, id: str, event: ui.InputEvent) -> bool {
-    match event.kind {
-        .Down { .. } => {
-            p.held = false
-            p.holding = .Some((id.clone(), ui.Rect { x: event.rect.x + event.x - p.edges.left, y: event.rect.y + event.y - p.edges.top, w: 0.0, h: 0.0 }))
-        }
-        .Cancel | .Leave => p.holding = .None
-        .Up { .. } => {
-            p.holding = .None
-            return !p.held
-        }
-        _ => {}
+pub fn holds(mut p: Page, mut w: ui.Scene<front.Msg>, t_ns: u64) needs { front.ink.Letters, front.look.Skin } {
+    if p.prompt() || p.s.pocket_movie() || !p.hand.free(p.s) { return }
+    if std.mem.take(mut p.pressing) is .Some(down) {
+        route(mut p, mut w, down)
+        for msg in move std.mem.take(mut p.pending) { p.hand.on(mut p.s, move msg) }
     }
-    false
-}
-
-fn Page.free(p: Page) -> bool { !p.turning && p.s.menu is .None && p.s.viewer is .None }
-
-fn Page.long_press(mut p: Page) -> bool needs { front.ink.Letters, front.look.Skin } {
-    if std.mem.take(mut p.touched) is .Some((id, row, event)) {
-        if !p.free() || !p.s.pocket_waiting(id, row) { return false }
-        p.ride = .Some((id, row, event))
-        return true
-    }
-    let .Some((id, from)) = std.mem.take(mut p.holding) else { return false }
-    if !p.free() || !p.s.sessions.contains(id) { return false }
-    p.held = true
-    if !p.reading || p.split() && from.x < p.s.wide {
-        p.ride = .Some((id.clone(), 0, ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, rect: from, x: 0.0, y: 0.0, mods: ui.Mods {}, time_ns: p.s.time.ns }))
-    }
-    p.s.open_about(.Session(id), from)
-    true
-}
-
-fn Page.talk(mut p: Page, id: str, row: u64, ev: ui.InputEvent) needs { front.ink.Letters, front.look.Skin } {
-    if ev.kind is .Down { .. } {
-        p.held = false
-        p.touched = .Some((id.clone(), row, ev.clone()))
-    }
-    if ev.kind is .Cancel | .Up { .. } { p.touched = .None }
-    if !p.held && !p.s.pocket_waiting(id, row) { front.on(mut p.s, .Talk { chat: id.clone(), row, event: ev.clone() }) }
-    else if !p.held && ev.kind is .Up { .. } && p.ride is .None {
-        let start = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, ..ev }
-        front.on(mut p.s, .Talk { chat: id.clone(), row, event: start })
-        front.on(mut p.s, .Talk { chat: id.clone(), row, event: ev.clone() })
-    }
-}
-
-fn Page.rides(mut p: Page, action: u8, dx: f32, dy: f32) needs { front.ink.Letters, front.look.Skin } {
-    let .Some((id, row, ev)) = p.ride.clone() else { return }
-    if action == 0 && !p.riding {
-        if dx * dx + dy * dy < 64.0 { return }
-        p.riding = true
-        p.s.shut_menu()
-        if row == 0 { front.on(mut p.s, .Grab { what: .Row(id.clone()), event: ev.clone() }) }
-        else { front.on(mut p.s, .Talk { chat: id.clone(), row, event: ev.clone() }) }
-    }
-    if p.riding {
-        ev.kind = if action == 0 { .Move } else if action == 1 { .Up { button: .Left } } else { .Cancel }
-        ev.x += dx
-        ev.y += dy
-        if row == 0 { let _ = p.s.drags(ev.rect.x + ev.x, ev.rect.y + ev.y, ev.kind) }
-        else { front.on(mut p.s, .Talk { chat: id, row, event: ev }) }
-    }
-    if action != 0 { p.riding = false; p.ride = .None; p.held = false }
-}
-
-fn Page.at_menu(mut p: Page) needs { front.ink.Letters } {
-    let .Some(m) = std.mem.take(mut p.s.menu) else { return }
-    let at = m.key == "this-phone" || m.key == "look" || m.key == "pocket-chip" || m.key == "pocket-filters" || m.key == "pocket-actions" || p.s.using is .Turn { .. } | .Parcel(_) | .Git(_) | .Terms(_) | .Webs(_) | .Choice(_) | .About(_) | .Against(_) | .Bases(_) | .Commits(_)
-    if m.line != 44.0 { m.line = 44.0; m.due = true }
-    let list = m.key != "pocket-actions" && at && (if p.split() { m.from.x < p.s.wide } else { !p.reading })
-    let left = if p.split() && !list { p.s.wide } else { 0.0 }
-    let across = if p.split() && list { p.s.wide } else { p.s.w - left }
-    let low = if list { p.s.h } else { std.num.max(p.s.h - front.room.GAP - p.draft.height - 44.0, 72.0) }
-    m.from.y = if at { std.num.clamp(m.from.y, 0.0, low) } else { low }
-    m.widest = std.num.min(m.widest, across - 16.0)
-    m.least = std.num.min(m.least, m.widest)
-    m.up = !at || m.from.y > low / 2.0
-    m.settle(across, low)
-    let right = m.from.x + m.from.w / 2.0 > left + across / 2.0
-    m.box.x = std.num.clamp(if right { m.from.x + m.from.w - m.box.w } else { m.from.x }, left + 8.0, std.num.max(left + 8.0, left + across - m.box.w - 8.0))
-    let y = if m.up { m.from.y - m.box.h - 6.0 } else { m.from.y + 6.0 }
-    m.box.y = std.num.clamp(y, 4.0, std.num.max(4.0, low - m.box.h - 6.0))
-    p.s.menu = .Some(move m)
-}
-
-fn filter_id() -> ui.Id { front.menu_id().child("query") }
-
-fn Page.clear_search(mut p: Page) needs { front.ink.Letters } {
-    p.search.set("", 0, 0)
-    p.s.pocket_search("all", "")
-    p.nav.scope = "all"
+    let ride = p.hand.ride.clone()
+    w.input(mut p, .Cancel)
+    ui.ios.cancel(mut w)
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] { route(mut p, mut w, ui.engine.HostEvent { kind, mods: 1u32 << ui.engine.BUTTON_SHIFT, a: p.spot_x, b: p.spot_y, t_ns }) }
+    p.hand.ride = if ride is .Some(r) { .Some(r.clone()) } else { .None }
 }
 
 fn Page.back(mut p: Page) needs { front.ink.Letters } {
-    p.dragging = false
     if p.prompt() { p.answer("no"); return }
     if p.s.pocket_movie() { p.s.rack.pause(); return }
-    if p.s.viewer is .Some(_) { p.s.gaze_away(); return }
-    if p.s.menu is .Some(_) { p.s.shut_menu(); return }
-    if !p.s.folded && !p.search.value.is_empty() { p.clear_search(); return }
-    if p.s.pocket_leave() && p.s.room is .Some(_) { p.turning = false; return }
-    p.slide(false)
+    if p.hand.trail.is_empty() && !p.hand.nav.share.is_empty() && p.s.menu is .None && p.s.pick is .None {
+        p.unshared = std.mem.take(mut p.hand.nav.share)
+        return
+    }
+    let _ = p.hand.back(mut p.s)
+    p.fit()
 }
+
+fn Page.can_back(p: Page) -> bool { p.prompt() || p.s.pocket_movie() || !p.hand.nav.share.is_empty() || p.hand.can_back(p.s) }

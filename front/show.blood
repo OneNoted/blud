@@ -2,6 +2,7 @@ namespace front.show
 
 const AT_ONCE: u64 = 6
 const TRIES: u64 = 4
+pub const ORIGINAL: f32 = 0.0
 const ROOM: u64 = 67_108_864
 const MANY: u64 = 160
 const LINGER: u64 = 20_000_000_000
@@ -29,6 +30,7 @@ pub struct Frame {
 pub enum Why { Missing, Unreadable, TooLarge, Binary, Folder, Closed, Silent }
 
 pub enum Stage {
+    Evicted
     Wanted
     Asked(u64)
     Coming(u64)
@@ -127,6 +129,7 @@ pub fn Shelf.id(s: Shelf, session: str, thing: t3.show.Thing) -> u64 {
 priv fn Shelf.at(s: Shelf, id: u64, step: u32) -> Option<u64> { s.pics.find_index({ p => p.id == id && p.step == step }) }
 
 priv fn Shelf.step_for(s: Shelf, id: u64, edge: f32) -> u32 {
+    if edge == ORIGINAL { return picture.NATURAL }
     let step = picture.step(edge)
     if s.sizes.get_view(id) is .Some(n) && std.num.max(n.w, n.h) <= step.to_u64() { picture.NATURAL } else { step }
 }
@@ -137,6 +140,10 @@ pub fn Shelf.want(mut s: Shelf, session: str, thing: t3.show.Thing, edge: f32, n
     let step = s.step_for(id, edge)
     if s.at(id, step) is .Some(i) {
         s.pics[i].seen = now
+        if s.pics[i].stage is .Evicted && (edge == ORIGINAL || s.pics[i].after <= now) {
+            s.pics[i].stage = .Wanted
+            s.pics[i].after = 0
+        }
         return
     }
     s.pics.push(Pic { thing: thing.clone(), session: session.clone(), id, step, seen: now, born: now })
@@ -175,17 +182,18 @@ pub struct Layers {
 
 pub fn Shelf.best(s: Shelf, session: str, thing: t3.show.Thing, edge: f32) -> Option<Shown> {
     let id = s.id(session, thing)
-    if !s.pics.any({ p => p.id == id && p.stage is .Hung(_) }) { id = s.twin(id) }
+    let twin = s.twin(id)
+    if edge != ORIGINAL && !s.pics.any({ p => p.id == id && p.stage is .Hung(_) }) { id = twin }
     let step = s.step_for(id, edge)
     let found: Option<Shown> = .None
     let had: u32 = 0
     for p in s.pics {
         let .Hung(image) = p.stage else { continue }
-        if p.id != id { continue }
+        if p.id != id && !(edge == ORIGINAL && p.id == twin) { continue }
         if p.step == step { return .Some(Shown { image, step, hung: p.hung }) }
         let long = std.num.max(p.w, p.h)
-        let enough = long.to_f32() >= edge
-        let before = had.to_f32() >= edge
+        let enough = edge != ORIGINAL && long.to_f32() >= edge
+        let before = edge != ORIGINAL && had.to_f32() >= edge
         let nearer = if found is .None { true } else if enough && before { long < had } else if enough != before { enough } else { long > had }
         if nearer {
             found = .Some(Shown { image, step: p.step, hung: p.hung })
@@ -242,7 +250,7 @@ pub fn Shelf.raw(mut s: Shelf, id: u64, now: u64) -> Option<Vec<u8>> {
     .Some(s.raws[k].bytes.clone())
 }
 
-priv fn Shelf.keeps(mut s: Shelf, id: u64, bytes: Vec<u8>, now: u64) {
+pub fn Shelf.keeps(mut s: Shelf, id: u64, bytes: Vec<u8>, now: u64) {
     s.raws.retain { r => r.id != id }
     if bytes.len() > KEPT / 2 { return }
     s.raws.push(Raw { id, at: now, bytes: bytes.clone() })
@@ -295,10 +303,29 @@ pub fn Shelf.tidy(mut s: Shelf, now: u64) {
     }
 }
 
+pub fn Shelf.evict(mut s: Shelf, i: u64, now: u64) {
+    s.pics[i].stage = .Evicted
+    s.pics[i].after = now + AGAIN
+}
+
+pub fn Shelf.displace(mut s: Shelf, keep: u64, now: u64) -> Option<ui.ImageId> {
+    let oldest: Option<u64> = .None
+    for i in 0..s.pics.len() {
+        let p = s.pics[i]
+        if p.id == keep || !(p.stage is .Hung(_)) { continue }
+        if oldest is .None || oldest is .Some(k) && p.seen < s.pics[k].seen { oldest = .Some(i) }
+    }
+    let i = oldest?
+    let .Hung(image) = s.pics[i].stage else { return .None }
+    s.evict(i, now)
+    .Some(image)
+}
+
 pub fn Shelf.next(mut s: Shelf, now: u64) -> Option<u64> {
     let busy: u64 = 0
     for p in s.pics { if p.stage is .Asked(_) | .Coming(_) | .Making { busy += 1 } }
     if busy >= AT_ONCE { return .None }
+    if s.pics.find_index({ p => p.stage is .Wanted && p.after <= now && p.step == picture.NATURAL }) is .Some(i) { return .Some(i) }
     s.pics.find_index({ p => p.stage is .Wanted && p.after <= now })
 }
 
@@ -442,11 +469,11 @@ priv fn reads(bytes: [u8]) -> bool {
     true
 }
 
-pub fn make(move job: Job) -> Made {
+pub fn make(move job: Job, budget: f64 = picture.MOST_KEPT) -> Made {
     match move job {
         .Picture { id, step, bytes } | .Drawing { id, step, bytes, .. } => {
             let size = bytes.len()
-            match move try picture.make(bytes, step) {
+            match move try picture.make(bytes, step, budget) {
                 .Ok(made) => .Picture { id, step, made: move made, bytes: size }
                 .Err(why) => .Lost { id, step, why: reason(why) }
             }

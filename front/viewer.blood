@@ -18,7 +18,7 @@ const LEAST: f32 = 680.0
 const SAID: u64 = 1_300_000_000
 
 @derive(Eq)
-pub enum Gaze { To(u64), Step(i64), Pen, Mark(front.easel.Action), Read, Back(bool), Both, Side, Reply, Copy, Save, Path, Outside, Real, Shut, Hand(ui.InputEvent) }
+pub enum Gaze { To(u64), Step(i64), Pen, More, Cancel, Done, Mark(front.easel.Action), Read, Back(bool), Both, Side, Reply, Remove(str), Copy, Save, Path, Outside, Real, Shut, Hand(ui.InputEvent) }
 
 @derive(Copy, Eq)
 pub struct Home {
@@ -31,6 +31,7 @@ pub struct Home {
 pub enum Hand {
     Free
     Down { x: f32, y: f32, inside: bool }
+    Pulls(f32)
     Pans
     Cuts
     Swipes { x: f32, base: f32, track: Vec<(u64, f32, f32)> }
@@ -69,6 +70,9 @@ pub struct Viewer {
     pub was: Option<(u64, front.show.Eye)> = .None
     pub leap: Option<(u64, ui.motion.Track)> = .None
     pub hand: Hand = .Free
+    pub hidden: bool = false
+    pub more: bool = false
+    pub pull: ui.motion.Track = ui.motion.Track.rest(0.0)
     pub sweep: Sweep = Sweep {}
     pub both: bool = false
     pub cut: ui.motion.Track = ui.motion.Track.rest(1.0)
@@ -137,16 +141,20 @@ pub fn Sweep.turns(mut w: Sweep, dx: f32, precise: bool, now: u64) -> i64 {
 pub fn Viewer.nearness(x: Viewer, now: u64) -> f32 { std.num.min(std.num.max(x.near.sample(now).x, 0.0), 1.0) }
 
 pub fn Viewer.moves(x: Viewer, now: u64) -> bool {
-    x.near.is_active(now) || x.roll.is_active(now) || x.film.is_active(now) || x.eye.moves(now) || x.cut.is_active(now) || x.waits is .Some(_) || (x.leap is .Some(l) && l.1.is_active(now)) || (x.was is .Some(w) && w.1.moves(now))
+    x.leaves || x.pull.is_active(now) || x.near.is_active(now) || x.roll.is_active(now) || x.film.is_active(now) || x.eye.moves(now) || x.cut.is_active(now) || x.waits is .Some(_) || (x.leap is .Some(l) && l.1.is_active(now)) || (x.was is .Some(w) && w.1.moves(now))
 }
 
 pub fn Viewer.calm(x: Viewer, now: u64) -> bool { x.hand is .Free | .Down { .. } && !x.near.is_active(now) && !x.roll.is_active(now) && !x.eye.moves(now) }
 
-pub fn Viewer.lies(x: Viewer, now: u64) -> ui.Rect { front.show.lies(x.eye.at(now), x.eye.nw, x.eye.nh) }
+pub fn Viewer.lies(x: Viewer, now: u64) -> ui.Rect {
+    let r = front.show.lies(x.eye.at(now), x.eye.nw, x.eye.nh)
+    r.y += x.pull.sample(now).x
+    r
+}
 
 pub fn Viewer.flies(x: Viewer, large: ui.Rect, now: u64) -> (ui.Rect, ui.Rect, f32, f32) {
     let k = x.nearness(now)
-    let round: f32 = 9.0
+    let round: f32 = if x.eye.fill { 0.0 } else { 9.0 }
     if k >= 1.0 { return (large, large, round, 1.0) }
     if x.home is .Some(h) { return (front.show.mixed(h.at, large, k), front.show.mixed(h.seen, large, k), h.round + (round - h.round) * k, 1.0) }
     let small = 0.94 + 0.06 * k
@@ -167,9 +175,10 @@ pub fn State.eye_for(s: State, x: Viewer, i: u64) -> front.show.Eye {
         return e
     }
     e.enlarge = true
+    e.fill = s.fingers
     let size = s.natural(x.session, x.all[i])
     let (w, h) = size ?? (960.0 * s.scale, 600.0 * s.scale)
-    e.sized(x.room(s.w, s.h), w / s.scale, h / s.scale, s.scale)
+    e.sized(if s.fingers { s.ink_room(false) } else { x.room(s.w, s.h) }, w / s.scale, h / s.scale, s.scale)
     e
 }
 
@@ -183,13 +192,17 @@ pub fn State.gaze_at(mut s: State, session: str, thing: t3.show.Thing, from: ui.
     let now = s.time.ns
     s.drop_over(over_key(session, thing))
     let all = s.among(session, thing)
+    if s.fingers && pictured(thing) {
+        s.shelf.want(session, thing, front.show.ORIGINAL, now)
+        all.retain { t => pictured(t) }
+    }
     all.retain { t => t.key() == thing.key() || s.shelf.lost(session, t) is .None }
     if all.is_empty() { all = [thing.clone()] }
     let nth = all.find_index({ t => t.key() == thing.key() }) ?? 0
     s.lets_all_go()
     let near = ui.motion.Track.rest(0.0)
     if s.viewer is .Some(old) && (old.open() || old.thing().key() == thing.key()) { near = old.near }
-    swift(mut near, 1.0, FLIES, now)
+    swift(mut near, 1.0, if s.fingers { front.gait.QUICK } else { FLIES }, now)
     let x = Viewer { session: session.clone(), all, nth, near, roll: ui.motion.Track.rest(nth.to_f32()), from, plays: plays(thing) }
     x.eye = s.eye_for(x, nth)
     if at is .Some(r) {
@@ -198,7 +211,7 @@ pub fn State.gaze_at(mut s: State, session: str, thing: t3.show.Thing, from: ui.
     }
     x.film = ui.motion.Track.rest(x.film_goal(s.w, 0.0))
     s.viewer = .Some(move x)
-    if s.sheet_at(session, thing) is .Some(i) && s.inks.sheets[i].path(s.inks.folder) == thing.key() { s.pen_on(.View, session, thing) }
+    if !s.fingers && s.sheet_at(session, thing) is .Some(i) && s.inks.sheets[i].path(s.inks.folder) == thing.key() { s.pen_on(.View, session, thing) }
     s.over = .None
     s.cursor = .Default
 }
@@ -215,7 +228,7 @@ pub fn State.gaze_away(mut s: State) {
         x.drops(0.0, now)
         x.plays = false
         if plays(x.thing()) { s.rack.pause() }
-        swift(mut x.near, 0.0, LANDS_IN, now)
+        swift(mut x.near, 0.0, if s.fingers { front.gait.QUICK } else { LANDS_IN }, now)
         s.cursor = .Default
     }
     s.viewer = .Some(move x)
@@ -248,7 +261,7 @@ priv fn Viewer.turn(mut x: Viewer, to: u64, eye: front.show.Eye, w: f32, now: u6
         x.roll = ui.motion.Track.rest(to.to_f32())
     } else {
         x.leap = .None
-        x.roll.retarget(to.to_f32(), TURNS, now, FINE)
+        x.roll.retarget(to.to_f32(), if x.eye.fill { .Spring(front.gait.NEAR) } else { TURNS }, now, FINE)
     }
     x.nth = to
     x.eye = eye.clone()
@@ -262,6 +275,7 @@ priv fn Viewer.turn(mut x: Viewer, to: u64, eye: front.show.Eye, w: f32, now: u6
 
 pub fn State.gaze(mut s: State, act: Gaze) needs { front.ink.Letters, front.look.Skin } {
     let now = s.time.ns
+    if !(act is .Hand(_) | .More) && s.viewer is .Some(v) && v.more { s.eyeing { mut v => v.more = false } }
     let .Some(x) = s.viewer else { return }
     if x.leaves { return }
     let thing = x.thing()
@@ -270,6 +284,12 @@ pub fn State.gaze(mut s: State, act: Gaze) needs { front.ink.Letters, front.look
         .To(i) => s.gaze_to(i.to_i64())
         .Step(by) => s.gaze_to(x.nth.to_i64() + by)
         .Shut => s.gaze_away()
+        .More => s.eyeing { mut v => v.more = !v.more }
+        .Cancel => s.cancel_drawing()
+        .Done => {
+            s.gaze_away()
+            if !s.holds(session) { s.open(session) }
+        }
         .Pen => {
             s.pair(false)
             if s.draws(.View) { s.pen_off() } else { s.pen_on(.View, session, thing) }
@@ -284,6 +304,10 @@ pub fn State.gaze(mut s: State, act: Gaze) needs { front.ink.Letters, front.look
                 x.waits = .Some(now)
             }
         }
+        .Remove(key) => {
+            s.gaze_away()
+            s.on_box(session, .Drop(key.clone()))
+        }
         .Reply => {
             s.gaze_away()
             s.reply_with(session, thing)
@@ -295,7 +319,7 @@ pub fn State.gaze(mut s: State, act: Gaze) needs { front.ink.Letters, front.look
             if thing is .Path(path) { s.errands.push(.Copy(path.clone())) }
             s.eyeing { mut x => x.told = now }
         }
-        .Outside => s.outside(session, thing)
+        .Outside => if s.fingers && pictured(thing) { s.copy_picture(session, thing, true) } else { s.outside(session, thing) }
         .Real => s.eyeing { mut x =>
             let (cx, cy) = x.eye.mid()
             if x.eye.fitted { x.eye.real(cx, cy, now) } else { x.eye.whole(now) }
@@ -335,7 +359,11 @@ priv fn State.gaze_hand(mut s: State, ev: ui.InputEvent) needs { front.ink.Lette
     let (inside, own) = if s.viewer is .Some(x) { (x.eye.on(ev.x, ev.y, now), !(x.hand is .Pans | .Swipes { .. } | .Cuts) && !x.both) } else { return }
     if ev.kind is .Wheel { dx, dy, precise } { if !s.draws(.View) || !s.inks.pen.busy() { s.gaze_wheel(dx, dy, precise, ev) }; return }
     if s.viewer is .Some(x) && !x.pictured() { return if !s.swipes(ev) { s.card_hand(inside, ev) } }
-    if own && s.pen_hears(.View, inside, ev) { return s.eyeing { mut x => x.hand = .Free } }
+    if s.fingers && s.viewer is .Some(v) && v.more {
+        if ev.kind is .Down { .. } { s.eyeing { mut v => v.more = false; v.hand = .Free } }
+        return
+    }
+    if own && (!s.fingers || s.draws(.View)) && s.pen_hears(.View, inside, ev) { return s.eyeing { mut x => x.hand = .Free } }
     if s.swipes(ev) { return }
     let .Some(x) = s.viewer else { return }
     match ev.kind {
@@ -357,7 +385,7 @@ priv fn State.gaze_hand(mut s: State, ev: ui.InputEvent) needs { front.ink.Lette
                 if clicks == 2 && inside {
                     x.eye.twice(ev.x, ev.y, now)
                     x.hand = .Free
-                } else if inside && !x.eye.fitted {
+                } else if inside && !x.eye.fitted && !x.eye.fill {
                     x.eye.grab(ev.x, ev.y, now)
                     x.hand = .Pans
                 }
@@ -375,7 +403,8 @@ priv fn State.gaze_hand(mut s: State, ev: ui.InputEvent) needs { front.ink.Lette
             }
             .Down { inside: was, .. } => {
                 s.eyeing { mut x => x.hand = .Free }
-                if !was && !inside { s.gaze_away() }
+                if s.fingers { s.eyeing { mut v => v.hidden = !v.hidden } }
+                else if !was && !inside { s.gaze_away() }
             }
             _ => s.eyeing { mut x => x.hand = .Free }
         }
@@ -422,8 +451,30 @@ priv fn State.swipes(mut s: State, ev: ui.InputEvent) -> bool {
         (.Down { x: from_x, y: from_y, .. }, .Move) => {
             let (dx, dy) = (ev.x - from_x, ev.y - from_y)
             if (dx * dx + dy * dy).sqrt() < AWAY_FROM { return false }
+            if x.eye.fill && !x.eye.fitted {
+                s.eyeing { mut v =>
+                    v.eye.grab(from_x, from_y, now)
+                    v.eye.pull(ev.x, ev.y, now)
+                    v.hand = .Pans
+                }
+                return true
+            }
+            if x.eye.fill && dy > dx.abs() {
+                let origin = from_y - x.pull.sample(now).x
+                s.eyeing { mut v => v.hand = .Pulls(origin); v.pull = ui.motion.Track.rest(ev.y - origin) }
+                return true
+            }
             let on = x.many() && x.eye.fitted && !x.both && dx.abs() > dy.abs() * 1.1
             s.eyeing { mut x => x.hand = if on { .Swipes { x: from_x + AWAY_FROM * dx.signum(), base: x.ends(x.roll.sample(now).x, 1.0 / GIVES), track: [(now, ev.x, ev.y)] } } else { .Free } }
+        }
+        (.Pulls(from), .Move) => s.eyeing { mut v => v.pull = ui.motion.Track.rest(std.num.max(0.0, ev.y - from)) }
+        (.Pulls(_), .Up { .. } | .Cancel) => {
+            let close = !(ev.kind is .Cancel) && x.pull.sample(now).x >= std.num.min(s.h * PULLED, 96.0)
+            s.eyeing { mut v =>
+                v.hand = .Free
+                if !close { swift(mut v.pull, 0.0, front.gait.QUICK, now) }
+            }
+            if close { s.gaze_away() }
         }
         (.Swipes { x: from, base, track }, .Move) => {
             let all = track.clone()
@@ -523,7 +574,7 @@ pub fn State.settle_viewer(mut s: State) needs { front.ink.Letters, front.look.S
     if x.waits is .Some(since) && now > since + 250_000_000 {
         x.waits = .None
         x.leaves = true
-        swift(mut x.near, 0.0, LANDS_IN, now)
+        swift(mut x.near, 0.0, if s.fingers { front.gait.QUICK } else { LANDS_IN }, now)
     }
     if x.told > 0 && now > x.told + SAID { x.told = 0 }
     if x.leap is .Some(l) && !l.1.is_active(now) { x.leap = .None }
@@ -534,8 +585,8 @@ pub fn State.settle_viewer(mut s: State) needs { front.ink.Letters, front.look.S
     if card { facts = s.settle_card(mut x) } else {
         let size = s.natural(x.session, thing)
         let (nw, nh) = size ?? (960.0 * s.scale, 600.0 * s.scale)
-        x.eye.sized(x.room(s.w, s.h), nw / s.scale, nh / s.scale, s.scale)
-        s.want_large(x.session, thing, x.eye, now)
+        x.eye.sized(if s.fingers { s.ink_room(s.draws(.View), x.more) } else { x.room(s.w, s.h) }, nw / s.scale, nh / s.scale, s.scale)
+        if s.fingers { s.shelf.want(x.session, thing, front.show.ORIGINAL, now) } else { s.want_large(x.session, thing, x.eye, now) }
         if x.both { facts.push("and ${x.all[x.other()].name()}") } else if size is .Some(n) {
             facts.push("${n.0.to_u64()} × ${n.1.to_u64()}")
             if s.shelf.size(x.session, thing) is .Some(h) && h.bytes > 0 { facts.push(weight(h.bytes)) }
@@ -543,16 +594,20 @@ pub fn State.settle_viewer(mut s: State) needs { front.ink.Letters, front.look.S
         }
     }
     if card || s.shelf.best(x.session, thing, 1.0) is .Some(_) { for i in [x.other(), x.nth + 1, std.num.max(x.nth, 1) - 1] { if i < x.all.len() && i != x.nth {
-        let e = s.eye_for(x, i)
-        s.want_large(x.session, x.all[i], e, now)
+        if s.fingers { s.shelf.want(x.session, x.all[i], 384.0, now) } else { s.want_large(x.session, x.all[i], s.eye_for(x, i), now) }
     } } }
-    if x.many() {
+    if x.many() && !s.fingers {
         let (from, to) = x.film_seen(s.w, x.film.target())
         let scale = s.scale
         for i in from..to {
             s.shelf.want(x.session, x.all[i], 124.0 * scale, now)
             if bare_plate(x.all[i], SHOT.w, SHOT.h) is .Some(p) && p.sort is .Film | .Paper && s.rack.best(x.session, p, scale) is .None { s.rack.want(x.session, p, scale, 0.0, SHOT.h, false, now) }
         }
+    }
+    if s.fingers && !card {
+        x.note = if s.shelf.best(x.session, thing, 1.0) is .None && s.shelf.lost(x.session, thing) is .Some(why) { noted(thing, why_words(why)) } else { front.sheet.Sheet {} }
+        s.viewer = .Some(move x)
+        return
     }
     let ways = if s.draws(.View) { Option<(bool, bool)>.Some(s.pen_ways()) } else { Option<(bool, bool)>.None }
     let copy: Option<(front.sign.Sign, front.look.Tone, str)> = if !card { .Some(s.copy_words(thing)) } else if s.sight_on_card(x) is .Some(i) && s.sights[i].paper.load is .Ready { .Some(if s.sights[i].told is .Some((.Whole, _)) { (.Check, .Done, "Copied") } else { (.Copy, .Quiet, "Copy all") }) } else { .None }
@@ -609,7 +664,7 @@ priv fn Viewer.lay(mut x: Viewer, move facts: Vec<str>, lost: Option<front.show.
 }
 
 pub fn State.follow_viewer(mut s: State, scene: ui.Scene<Msg>) -> bool {
-    let .Some(x) = s.viewer else { return false }
+    let .Some(x) = s.viewer else { return scene.rect_of(viewer_id()) is .Some(_) }
     let now = s.time.ns
     let id = s.shelf.id(x.session, x.thing())
     let twin = if x.leaves && s.flies_to(x.session, x.thing()) is .Some(to) { to.1 } else { id }
@@ -637,6 +692,11 @@ pub fn State.follow_viewer(mut s: State, scene: ui.Scene<Msg>) -> bool {
         let at = x.lands(r)
         found = .Some(Home { id: x.from, at, seen: at, round: 8.0 })
     }
+    if s.fingers && found is .Some(h) && scene.rect_of(viewer_id()) is .Some(origin) {
+        let at = ui.Rect { x: h.at.x - origin.x, y: h.at.y - origin.y, ..h.at }
+        let seen = ui.Rect { x: h.seen.x - origin.x, y: h.seen.y - origin.y, ..h.seen }
+        found = .Some(Home { at, seen, ..h })
+    }
     let before = if x.home is .Some(h) { h.id } else { ui.NO_KEY }
     let after = if found is .Some(h) { h.id } else { ui.NO_KEY }
     if found is .None && (x.leaves || x.waits is .Some(_) || x.from == ui.NO_KEY && before == ui.NO_KEY) { return false }
@@ -656,7 +716,12 @@ pub fn State.hides(s: State, place: ui.Id) -> bool { s.viewer is .Some(x) && x.h
 
 pub fn State.viewer_moves(s: State) -> bool { s.viewer is .Some(x) && x.moves(s.time.ns) }
 
-fn State.ink_room(s: State, drawing: bool) -> ui.Rect {
-    let bottom: f32 = if !drawing { 0.0 } else if s.fingers || s.w < 480.0 { 103.0 } else { 60.0 }
+fn State.ink_room(s: State, drawing: bool, more: bool = false) -> ui.Rect {
+    if s.fingers {
+        let top: f32 = if drawing { 56.0 } else { 0.0 }
+        let bottom: f32 = if !drawing { 0.0 } else if more { 128.0 } else { 68.0 }
+        return ui.Rect { x: 0.0, y: top, w: s.w, h: std.num.max(s.h - top - bottom, 1.0) }
+    }
+    let bottom: f32 = if !drawing { 0.0 } else if s.w < 480.0 { 103.0 } else { 60.0 }
     ui.Rect { x: 0.0, y: 59.0, w: s.w, h: std.num.max(1.0, s.h - bottom - 59.0) }
 }

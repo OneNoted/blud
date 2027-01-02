@@ -215,7 +215,7 @@ export const listed = (s: Scene): Node[] =>
     .sort((a, b) => a.at[1] - b.at[1]);
 
 export const narrowed = (s: Scene) =>
-  s.state.world.search !== "" || s.state.nodes.some((n) => n.on && n.role !== "row" && /^\d+$/.test(n.name));
+  s.state.world.search !== "" || s.state.nodes.some((n) => n.on && n.role !== "row" && /^\d+( need you| working| new)?$/.test(n.name));
 
 export const heading = (n: Node) => n.role === "row" && !n.session && !!n.project;
 

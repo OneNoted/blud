@@ -90,9 +90,6 @@ public final class Blud extends Activity {
             if (gesture == 5) {
                 if (Math.abs(dy) > 10 * unit && Math.abs(dx) <= Math.abs(dy)) gesture = 0;
                 else if (Math.abs(dx) > 10 * unit && Math.abs(dx) > Math.abs(dy)) taken = true;
-            } else if (gesture == 3 && dy > 64 * unit && dy > Math.abs(dx) * 1.6f) {
-                view.postEvent(84, null);
-                taken = true;
             } else if (gesture == 1 || gesture == 2) {
                 if (Math.abs(dy) > 10 * unit && Math.abs(dx) < Math.abs(dy) * 1.4f) gesture = 0;
                 else if (Math.abs(dx) > 14 * unit && Math.abs(dx) > Math.abs(dy) * 1.4f && (gesture == 1 ? dx < 0 : dx > 0)) taken = true;
@@ -147,6 +144,7 @@ public final class Blud extends Activity {
         } else startView();
     }
 
+    private static final float HAND = 1.12f;
     private Configuration display;
 
     private void startView() {
@@ -156,7 +154,7 @@ public final class Blud extends Activity {
         Configuration metrics = new Configuration(display);
         float size = 1f + getPreferences(MODE_PRIVATE).getInt("steps", 0) * .05f;
         float room = Math.min(display.screenWidthDp, display.screenHeightDp) / 262f;
-        float factor = Math.max(.75f, Math.min(room, Math.max(.7f, metrics.fontScale) * size));
+        float factor = Math.max(.75f, Math.min(room, Math.max(.7f, metrics.fontScale) * size * HAND));
         metrics.densityDpi = Math.round(metrics.densityDpi * factor);
         view = new BloodView(new android.view.ContextThemeWrapper(createConfigurationContext(metrics), android.R.style.Theme_Material_NoActionBar));
         view.setId(1);
@@ -674,13 +672,6 @@ public final class Blud extends Activity {
         int flag = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         View decor = getWindow().getDecorView();
         decor.setSystemUiVisibility(dark ? decor.getSystemUiVisibility() & ~flag : decor.getSystemUiVisibility() | flag);
-    }
-
-    void mark(String words) {
-        String computer = room;
-        choices.form("Label", "", "text", words, "Done", value -> {
-            if (room.equals(computer)) view.postEvent(96, Shell.bytes(value));
-        }, null);
     }
 
     void rename(String change) {
