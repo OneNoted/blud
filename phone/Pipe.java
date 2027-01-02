@@ -121,6 +121,26 @@ final class Pipe {
         }
     }
 
+    static Socket picture(String host, int port, boolean tls, byte[] addresses) throws IOException {
+        if (!tls && !android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host)) throw new IOException("Cleartext disabled");
+        java.nio.ByteBuffer pins = java.nio.ByteBuffer.wrap(addresses);
+        java.util.ArrayList<InetAddress> all = new java.util.ArrayList<>();
+        while (pins.hasRemaining()) {
+            byte[] raw = new byte[pins.get()];
+            pins.get(raw);
+            all.add(InetAddress.getByAddress(raw));
+        }
+        Socket socket = reach(null, all.toArray(new InetAddress[0]), port);
+        try {
+            if (tls) socket = secure(socket, host, port);
+            socket.setSoTimeout(PATIENCE);
+            return socket;
+        } catch (IOException | RuntimeException failure) {
+            shut(socket);
+            throw failure;
+        }
+    }
+
     static Socket reach(Network on, String host, int port) throws IOException {
         String name = host.startsWith("[") && host.endsWith("]") ? host.substring(1, host.length() - 1) : host;
         return reach(on, on == null ? InetAddress.getAllByName(name) : on.getAllByName(name), port);

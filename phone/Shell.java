@@ -135,15 +135,15 @@ final class Shell {
     private static final java.util.concurrent.Executor web = java.util.concurrent.Executors.newFixedThreadPool(2);
     private static native byte[] request(int code, long id, byte[] data);
 
-    private static java.net.HttpURLConnection openRequest(String url, boolean upload, String header, String value) throws java.io.IOException {
+    private static java.net.HttpURLConnection openReport(String url) throws java.io.IOException {
         java.net.HttpURLConnection connection = (java.net.HttpURLConnection)new java.net.URL(url).openConnection();
-        connection.setInstanceFollowRedirects(!upload);
+        connection.setInstanceFollowRedirects(false);
         connection.setUseCaches(false);
         connection.setConnectTimeout(10000);
         connection.setReadTimeout(15000);
-        connection.setRequestProperty(header, value);
-        connection.setDoOutput(upload);
-        if (upload) connection.setRequestMethod("POST");
+        connection.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
+        connection.setDoOutput(true);
+        connection.setRequestMethod("POST");
         return connection;
     }
 
