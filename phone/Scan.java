@@ -261,7 +261,7 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
         try {
             String id = pick(all);
             if (mine != round) return;
-            if (id == null) { broke(mine, "no camera"); return; }
+            if (id == null) { broke(mine); return; }
             post(() -> {
                 if (mine != round) return;
                 fit();
@@ -276,18 +276,17 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
                     camera = opened;
                     look(mine);
                 }
-                @Override public void onDisconnected(CameraDevice gone) { gone.close(); broke(mine, "disconnected"); }
+                @Override public void onDisconnected(CameraDevice gone) { gone.close(); broke(mine); }
                 @Override public void onError(CameraDevice gone, int why) {
                     gone.close();
-                    broke(mine, "error " + why);
+                    broke(mine);
                 }
             }, hand);
-        } catch (CameraAccessException | SecurityException | IllegalArgumentException bad) { broke(mine, bad.toString()); }
+        } catch (CameraAccessException | SecurityException | IllegalArgumentException bad) { broke(mine); }
     }
 
-    private void broke(int mine, String why) {
+    private void broke(int mine) {
         if (mine != round) return;
-        Report.add("camera: " + why);
         post(() -> { if (shown == this && round == mine) fails("broken"); });
     }
 
@@ -348,9 +347,9 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
                     session = ready;
                     repeat(mine);
                 }
-                @Override public void onConfigureFailed(CameraCaptureSession none) { broke(mine, "no session"); }
+                @Override public void onConfigureFailed(CameraCaptureSession none) { broke(mine); }
             }, hand);
-        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException bad) { broke(mine, bad.toString()); }
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException bad) { broke(mine); }
     }
 
     private void repeat(int mine) {
@@ -358,7 +357,7 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
         try {
             if (flash) request.set(CaptureRequest.FLASH_MODE, lit ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
             session.setRepeatingRequest(request.build(), null, hand);
-        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException bad) { broke(mine, bad.toString()); }
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException bad) { broke(mine); }
     }
 
     private void read(int mine, ImageReader from) {

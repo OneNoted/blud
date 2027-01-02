@@ -1,0 +1,98 @@
+namespace phone
+
+enum Request { Report(str), Image(str) }
+
+fn request(code: u32, text: str) -> Option<Request> {
+    let part = try text.split_once("\n")
+    if code == 119 {
+        let .Ok(data) = part else { return .None }
+        if data.before == front.report.ADDRESS && !data.after.is_empty() { return .Some(.Report(data.after.clone())) }
+    } else if code == 120 && part is .Err(_) && !text.contains("\r") {
+        let first = text.split_once("://") ?? return .None
+        let scheme = std.text.lower(first.before)
+        if scheme == "http" || scheme == "https" { return .Some(.Image(text.clone())) }
+    }
+    .None
+}
+
+fn receipt_code(body: [u8]) -> str {
+    let text = (std.bytes.to_str(body) ?? return "").trim()
+    if text.len() != 7 || text.byte(3) != '-' { return "" }
+    for i in 0..7 {
+        if i == 3 { continue }
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') { return "" }
+    }
+    text
+}
+
+priv fn response_body(input: u64, max: u64) -> Vec<u8> needs { Java } fails { AndroidError, FetchError } {
+    let body: Vec<u8> = []
+    chunks(input) { bytes =>
+        if bytes.len() > max - body.len() { return false }
+        body.push_bytes(bytes)
+        true
+    }?
+    move body
+}
+
+priv fn Request.fetch(r: Request) -> (u32, Vec<u8>) needs { Java } fails { AndroidError, FetchError } {
+    let address = string(match r { .Report(_) => front.report.ADDRESS, .Image(url) => url.clone() })
+    if address == 0 { fail AndroidError.Transfer }
+    defer Java.drop(address)
+    let report = r is .Report(_)
+    let header = string(if report { "Content-Type" } else { "Accept" })
+    defer Java.drop(header)
+    let value = string(if report { "text/plain; charset=utf-8" } else { "image/*" })
+    defer Java.drop(value)
+    if header == 0 || value == 0 { fail AndroidError.Transfer }
+    let conn = invoke(.OpenRequest, 0, [address, if report { 1 } else { 0 }, header, value])?
+    if conn == 0 { fail FetchError.Network }
+    defer Java.drop(conn)
+    defer { let _ = invoke(.Disconnect, conn, []) ?? 0 }
+    if r is .Report(text) {
+        let data = Java.bytes(std.bytes.of_str(text))
+        if data == 0 { fail AndroidError.Transfer }
+        defer Java.drop(data)
+        let out = invoke(.Output, conn, [])?
+        if out == 0 { fail FetchError.Network }
+        defer Java.drop(out)
+        let done = try invoke(.Write, out, [data])
+        let _ = invoke(.CloseOutput, out, [])?
+        if done is .Err(why) { fail why }
+    }
+    let status = invoke(.Response, conn, [])?.to_u32()
+    if status != (if report { 201 } else { 200 }) { return (status, []) }
+    let input = invoke(.Input, conn, [])?
+    if input == 0 { fail FetchError.Network }
+    defer Java.drop(input)
+    defer { let _ = invoke(.CloseInput, input, []) ?? 0 }
+    let body = response_body(input, if report { 256 } else { 16 * 1024 * 1024 })?
+    (status, move body)
+}
+
+fn response(code: u32, id: u64, status: u32, body: [u8]) -> Vec<u8> {
+    if code == 119 {
+        if status != 201 { return [] }
+        return std.bytes.of_str(receipt_code(body))
+    }
+    let out: Vec<u8> = []
+    out.push_u64_le(id)
+    out.push_u32_le(status)
+    if status == 200 { out.push_bytes(body) }
+    move out
+}
+
+@export("Java_io_github_onenoted_blud_Shell_request")
+pub fn web_request(_env: u64, _class: u64, code: u32, id: u64, input: u64) -> u64 needs { Java } {
+    let raw = array(input) ?? []
+    let job = request(code, std.text.from_utf8_lossy(raw))
+    let (status, body): (u32, Vec<u8>) = if job is .Some(j) { j.fetch() ?? (0, []) } else { (0u32, []) }
+    Java.bytes(response(code, id, status, body))
+}
+
+@export("Java_io_github_onenoted_blud_Blud_webBytes")
+pub fn web_bytes(_env: u64, _class: u64, input: u64) -> u64 needs { Java } {
+    if input == 0 { return 0 }
+    Java.bytes(response_body(input, 50 * 1024 * 1024) ?? [])
+}

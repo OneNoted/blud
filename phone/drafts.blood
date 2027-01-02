@@ -1,0 +1,168 @@
+namespace phone
+
+struct AfterSave { core: u64, event: u64, bytes: Vec<u8> }
+enum DeskChange { Write(Vec<u8>), Wait(AfterSave) }
+
+struct PendingDesk {
+    ticket: u64 = 0
+    body: Vec<u8> = []
+    dirty: bool = false
+    known: bool = false
+    failures: u64 = 0
+    waiting: Vec<AfterSave> = []
+}
+
+struct Desks {
+    next: u64 = 0
+    files: Map<str, PendingDesk> = Map.new()
+}
+
+enum DeskResult { Stop, Retry(u64), Saved(Vec<AfterSave>) }
+
+fn Desks.change(mut d: Desks, key: str, move job: DeskChange) -> u64 {
+    let entry = d.files.remove(key) ?? PendingDesk {}
+    match move job {
+        .Write(bytes) => {
+            if !entry.known || entry.body != bytes {
+                entry.body = move bytes
+                entry.known = true
+                entry.dirty = true
+            }
+        }
+        .Wait(after) => entry.waiting.push(move after)
+    }
+    let start: u64 = 0
+    if entry.ticket == 0 && (entry.dirty || !entry.waiting.is_empty()) {
+        d.next += 1
+        entry.ticket = d.next
+        start = d.next
+    }
+    d.files.insert(key.clone(), move entry)
+    start
+}
+
+fn Desks.pending(d: Desks, key: str, ticket: u64) -> Option<Vec<u8>> {
+    let e = d.files.get_view(key)?
+    if e.dirty && (ticket == 0 || ticket == e.ticket) { .Some(e.body.clone()) } else { .None }
+}
+
+fn Desks.finish(mut d: Desks, key: str, ticket: u64, body: Option<Vec<u8>>, saved: bool) -> DeskResult {
+    let .Some(entry) = move d.files.remove(key) else { return .Stop }
+    let result: DeskResult = if ticket != entry.ticket || ticket == 0 { DeskResult.Stop }
+    else if !saved {
+        let delay = std.num.min(30u64, 1u64 << std.num.min(entry.failures, 5).to_u32())
+        entry.failures += 1
+        .Retry(delay)
+    } else if entry.dirty && !(body is .Some(bytes) && bytes == entry.body) {
+        entry.failures = 0
+        .Retry(0)
+    } else {
+        entry.failures = 0
+        entry.dirty = false
+        entry.ticket = 0
+        .Saved(std.mem.take(mut entry.waiting))
+    }
+    d.files.insert(key.clone(), move entry)
+    move result
+}
+
+fn Desks.unplanned(mut d: Desks, key: str, ticket: u64) {
+    let .Some(entry) = move d.files.remove(key) else { return }
+    if entry.ticket == ticket { entry.ticket = 0 }
+    d.files.insert(key.clone(), move entry)
+}
+
+fn Desks.forget(mut d: Desks, room: str) {
+    let _ = d.files.remove("$room/desk")
+    let _ = d.files.remove("$room/sheets")
+}
+
+@export("Java_io_github_onenoted_blud_Core_makeDesks")
+pub fn make_desks(_env: u64, _class: u64) -> u64 { std.hot.try_box_new_shared(Desks {}).ok() ?? 0 }
+
+@export("Java_io_github_onenoted_blud_Core_readDesk")
+pub fn pending_desk(_env: u64, _class: u64, handle: u64, key: u64) -> u64 needs { Java } {
+    let name = words(key) ?? return 0
+    std.hot.with_box<Desks, u64>(handle) { d =>
+        let .Some(body) = d.pending(name, 0) else { return 0 }
+        Java.bytes(body)
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Core_forgetDesk")
+pub fn forget_desk(_env: u64, _class: u64, handle: u64, room: u64) needs { Java } {
+    let name = words(room) ?? return
+    std.hot.with_box_mut<Desks, ()>(handle) { mut d => d.forget(name) }
+}
+
+priv fn schedule_desk(name: str, ticket: u64, seconds: u64) needs { Java } fails { AndroidError } {
+    let key = string(name)
+    if key == 0 { fail .Transfer }
+    defer Java.drop(key)
+    let _ = invoke(.DeskLater, 0, [key, ticket, seconds])?
+}
+
+@export("Java_io_github_onenoted_blud_Core_editDesk")
+pub fn edit_desk(_env: u64, _class: u64, handle: u64, room: u64, core: u32, code: u32, data: u64) -> bool needs { Java } {
+    let name = words(room) ?? return false
+    let bytes = array(data) ?? return false
+    let key = if code == 78 { "$name/sheets" } else { "$name/desk" }
+    let command: DeskChange = match code {
+        76 | 78 => DeskChange.Write(move bytes)
+        129 | 130 => .Wait(AfterSave { core: core.to_u64(), event: if code == 129 { 23 } else { 24 }, bytes: move bytes })
+        _ => return false
+    }
+    let next = Option.Some(move command)
+    let ticket = std.hot.with_box_mut<Desks, u64>(handle) { mut d =>
+        let .Some(job) = move std.mem.take(mut next) else { return 0 }
+        d.change(key, move job)
+    }
+    if ticket == 0 || (try schedule_desk(key, ticket, 0)) is .Ok(_) { return true }
+    std.hot.with_box_mut<Desks, ()>(handle) { mut d => d.unplanned(key, ticket) }
+    false
+}
+
+priv fn writing(handle: u64, key: str, ticket: u64) -> Option<Vec<u8>> needs { Java } {
+    if !Java.monitor(.DeskLater, true) { return .None }
+    defer { let _ = Java.monitor(.DeskLater, false) }
+    std.hot.with_box<Desks, Option<Vec<u8>>>(handle) { d => d.pending(key, ticket) }
+}
+
+priv fn written(handle: u64, key: str, ticket: u64, body: Option<Vec<u8>>, saved: bool) -> DeskResult needs { Java } {
+    if !Java.monitor(.DeskLater, true) { return .Stop }
+    defer { let _ = Java.monitor(.DeskLater, false) }
+    std.hot.with_box_mut<Desks, DeskResult>(handle) { mut d => d.finish(key, ticket, body, saved) }
+}
+
+priv fn unplanned(handle: u64, key: str, ticket: u64) needs { Java } {
+    if !Java.monitor(.DeskLater, true) { return }
+    defer { let _ = Java.monitor(.DeskLater, false) }
+    std.hot.with_box_mut<Desks, ()>(handle) { mut d => d.unplanned(key, ticket) }
+}
+
+@export("Java_io_github_onenoted_blud_Core_saveDesk")
+pub fn save_desk(_env: u64, _class: u64, handle: u64, name: u64, ticket: u64) {
+    provide { Java, std.sys.Host } {
+        let key = words(name) ?? return
+        let body = writing(handle, key, ticket)
+        let saved = if body is .Some(data) { cache(key, data) } else { true }
+        match move written(handle, key, ticket, body, saved) {
+            .Stop => {}
+            .Retry(seconds) => {
+                if seconds == 1 { tell(53, 0, "Cannot save changes on this phone. Retrying.") }
+                if (try schedule_desk(key, ticket, seconds)) is .Err(_) {
+                    unplanned(handle, key, ticket)
+                    tell(53, 0, "Cannot save changes on this phone.")
+                }
+            }
+            .Saved(jobs) => {
+                for job in jobs {
+                    let bytes = Java.bytes(job.bytes)
+                    if bytes == 0 { continue }
+                    defer Java.drop(bytes)
+                    let _ = invoke(.DeskReady, 0, [job.core, job.event, bytes]) ?? continue
+                }
+            }
+        }
+    }
+}

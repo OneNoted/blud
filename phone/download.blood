@@ -5,32 +5,136 @@ fn Page.source_host(p: Page, path: str) -> str {
     ""
 }
 
-priv fn Wire.part(w: Wire, id: u64, bytes: [u8], of: u64 = 0) -> bool needs { Java } {
-    let count = ask(21, id, bytes)
-    if count.len() != 8 { return false }
-    w.finish(.Saved(.Going { id, done: std.bytes.load_u64_le(count, 0), of }))
+struct Destination { uri: u64, output: u64, written: u64 = 0 }
+
+struct Transfers {
+    open: Map<u64, Destination> = Map.new()
+    closed: bool = false
+}
+
+priv fn close_stream(stream: u64) -> bool needs { Java } { (try invoke(.CloseOutput, stream, [])) is .Ok(_) }
+
+priv fn Destination.open(name: str) -> Destination needs { Java } fails { AndroidError } {
+    let title = string(name)
+    if title == 0 { fail .Transfer }
+    defer Java.drop(title)
+    let local = invoke(.CreateFile, 0, [title])?
+    if local == 0 { fail .Transfer }
+    defer Java.drop(local)
+    let uri = Java.hold(local)
+    if uri == 0 {
+        let _ = invoke(.DiscardFile, 0, [local])?
+        fail .Transfer
+    }
+    let stream = invoke(.OpenFile, 0, [uri]) ?? 0
+    let output = if stream == 0 { 0 } else { Java.hold(stream) }
+    defer Java.drop(stream)
+    if output == 0 {
+        defer Java.release(uri)
+        if stream != 0 { let _ = close_stream(stream) }
+        let _ = invoke(.DiscardFile, 0, [uri])?
+        fail .Transfer
+    }
+    Destination { uri, output }
+}
+
+priv fn Destination.finish(move d: Destination, commit: bool) -> Option<str> needs { Java } {
+    defer Java.release(d.uri)
+    defer Java.release(d.output)
+    let closed = close_stream(d.output)
+    if closed && commit && (try invoke(.PublishFile, 0, [d.uri])) is .Ok(text) && text != 0 {
+        defer Java.drop(text)
+        if (try words(text)) is .Ok(path) { return .Some(path.clone()) }
+    }
+    let _ = invoke(.DiscardFile, 0, [d.uri]) ?? return .None
+    .None
+}
+
+service SavedFiles {
+    fn read(path: str) -> Vec<u8>
+    fn create(name: str) -> Option<Destination>
+    fn write(target: Destination, bytes: [u8]) -> bool
+    fn finish(move target: Destination, commit: bool) -> Option<str>
+}
+
+layer MediaFiles: SavedFiles needs { Java, std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> { load_file(path) }
+    fn create(name: str) -> Option<Destination> { (try Destination.open(name)).ok() }
+    fn write(target: Destination, bytes: [u8]) -> bool {
+        let body = Java.bytes(bytes)
+        if body == 0 { return false }
+        defer Java.drop(body)
+        (try invoke(.Write, target.output, [body])) is .Ok(_)
+    }
+    fn finish(move target: Destination, commit: bool) -> Option<str> { target.finish(commit) }
+}
+
+fn Transfers.stop(mut t: Transfers) needs { SavedFiles } {
+    t.closed = true
+    let ids = [id for id in t.open.keys_view()]
+    for id in ids { t.drop(id) }
+}
+
+priv fn Transfers.drop(mut t: Transfers, id: u64) needs { SavedFiles } {
+    if move t.open.remove(id) is .Some(d) { let _ = SavedFiles.finish(move d, false) }
+}
+
+priv fn Transfers.open_file(mut t: Transfers, id: u64, name: str) -> bool needs { SavedFiles } {
+    t.drop(id)
+    let d = SavedFiles.create(name) ?? return false
+    t.open.insert(id, move d)
     true
 }
 
-priv fn Wire.done(w: Wire, id: u64) -> bool needs { Java } {
-    let path = std.text.from_utf8_lossy(ask(22, id, []))
-    if path.is_empty() { return false }
-    w.finish(.Saved(.Kept { id, path }))
-    true
+priv fn Transfers.write(mut t: Transfers, id: u64, bytes: [u8]) -> Option<u64> needs { SavedFiles } {
+    let d = t.open.remove(id) ?? return .None
+    if !SavedFiles.write(d, bytes) { let _ = SavedFiles.finish(move d, false); return .None }
+    d.written += bytes.len()
+    let count = d.written
+    t.open.insert(id, move d)
+    .Some(count)
+}
+
+priv fn Transfers.done(mut t: Transfers, id: u64) -> Option<str> needs { SavedFiles } {
+    let d = t.open.remove(id)?
+    SavedFiles.finish(move d, true)
+}
+
+fn Transfers.run(mut t: Transfers, room: str, move job: front.save.Job) -> Vec<front.save.Made> needs { SavedFiles } {
+    if t.closed { return [] }
+    let failed = match move job {
+        .Copy { id, name, from } => {
+            let body = SavedFiles.read(local(room, from))
+            if !body.is_empty() && t.open_file(id, name) && t.write(id, body).is_some() && move t.done(id) is .Some(path) {
+                return [.Going { id, done: body.len(), of: body.len() }, .Kept { id, path }]
+            }
+            id
+        }
+        .Open { id, name } => { if t.open_file(id, name) { return [] }; id }
+        .Part { id, bytes } => {
+            if t.write(id, bytes) is .Some(done) { return [.Going { id, done, of: 0 }] }
+            id
+        }
+        .Close(id) => {
+            if move t.done(id) is .Some(path) { return [.Kept { id, path }] }
+            id
+        }
+        .Drop(id) => { t.drop(id); return [] }
+    }
+    t.drop(failed)
+    [.Lost { id: failed, why: .Room }]
 }
 
 fn Wire.download(w: Wire, move job: front.save.Job) needs { Java, std.sys.Fs } {
-    let failed = match move job {
-        .Copy { id, name, from } => {
-            let body = load_file(local(w.room, from))
-            if !body.is_empty() && !ask(20, id, std.bytes.of_str(name)).is_empty() && w.part(id, body, body.len()) && w.done(id) { return }
-            id
+    let pending = Option.Some(move job)
+    provide { MediaFiles } {
+        let result: Vec<front.save.Made> = std.sync.Mutex.with(w.transfers) { mut t =>
+            let .Some(j) = move std.mem.take(mut pending) else { return [] }
+            t.run(w.room, move j)
         }
-        .Open { id, name } => { if !ask(20, id, std.bytes.of_str(name)).is_empty() { return }; id }
-        .Part { id, bytes } => { if w.part(id, bytes) { return }; id }
-        .Close(id) => { if w.done(id) { return }; id }
-        .Drop(id) => { let _ = ask(23, id, []); return }
+        for done in move result {
+            if done is .Kept { path, .. } { tell(105, w.id, path) }
+            w.finish(.Saved(move done))
+        }
     }
-    let _ = ask(23, failed, [])
-    w.finish(.Saved(.Lost { id: failed, why: .Room }))
 }

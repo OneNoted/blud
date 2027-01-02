@@ -65,7 +65,7 @@ final class Pipe {
             if (over) throw new IOException("no longer wanted");
             long reached = SystemClock.elapsedRealtime();
             line = tls ? secure(plain, host, port) : plain;
-            Report.add("line " + n + " made, " + (tls ? ((SSLSocket)line).getSession().getProtocol() : "plain") + ", " + (reached - asked) + " ms to reach it, " + (SystemClock.elapsedRealtime() - reached) + " ms for encryption");
+            Report.note(2, n, reached - asked, SystemClock.elapsedRealtime() - reached, 0, tls ? ((SSLSocket)line).getSession().getProtocol() : "plain");
             Thread pen = new Thread(this::send, "pipe out " + n);
             pen.start();
             core.post(Core.OPENED, n, null);
@@ -78,7 +78,7 @@ final class Pipe {
             }
         } catch (IOException | RuntimeException bad) {
             kind = Wire.kind(bad);
-            if (!over) Report.add("line " + n + " ended after " + (SystemClock.elapsedRealtime() - asked) + " ms, kind " + kind + ", " + bad.getClass().getName());
+            if (!over) Report.note(3, n, SystemClock.elapsedRealtime() - asked, kind, 0, bad.getClass().getName());
         }
         boolean told = over;
         over = true;
