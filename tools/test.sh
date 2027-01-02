@@ -16,7 +16,7 @@ list() {
         long-6) long vim_rough ;;
         front-1) printf '%s\n' front/[a-m]*_tests.blood ;;
         front-2) printf '%s\n' front/[n-z]*_tests.blood ;;
-        phone) echo phone ;;
+        phone) printf '%s\n' hand phone ;;
         explore) echo tools/look/explore ;;
         rest) printf '%s\n' t3 wire line next works; find pkg -name '*_tests.blood' | cut -d/ -f1,2 | sort -u ;;
         *) usage ;;

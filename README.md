@@ -71,9 +71,9 @@ Just looking? `BLUD_DEMO=1 blud` opens it with made-up sessions and doesn't need
 
 ### On your phone
 
-<img src="docs/phone.webp" alt="The Android app on an unfolded phone, the list on the left and a conversation on the right">
+<img src="docs/phone.webp" alt="The Android app on an unfolded phone, the sessions on the left and a conversation on the right">
 
-The Android app has the same list, conversations, questions, pictures and pen in one hand, and two halves on an unfolded phone. It needs Android 9 and an arm64 phone with Vulkan 1.1. Download the `.apk` from the [latest release](https://github.com/OneNoted/blud/releases/latest), then choose "Connect a phone" in blud's search and scan the code. Later versions come through the app itself. It works at home, over Tailscale or with T3 Connect, and is made for bad connections.
+The Android app is made for one hand: your sessions, one press to the next thing and Back to the one before, menus that come up from below, and two halves on an unfolded phone. Conversations, questions, pictures and the pen are the same as on the desktop. It needs Android 9 and an arm64 phone with Vulkan 1.1. Download the `.apk` from the [latest release](https://github.com/OneNoted/blud/releases/latest), then choose "Connect a phone" in blud's search and scan the code. Later versions come through the app itself. It works at home, over Tailscale or with T3 Connect, and is made for bad connections.
 
 ## For agents
 
@@ -139,4 +139,4 @@ BLOOD_CC="$PWD/vendor/wgpu/bin/clang" blood build --opt s next.main -o dist/blud
 BLUD_FONTS=assets/fonts dist/blud
 ```
 
-blud is written in [Blood](https://blood-lang.org), and small packages do the work. [front](front) keeps the state and draws: start with [state.blood](front/state.blood) and [view.blood](front/view.blood). [t3](t3) says what T3 Code says, [line](line) stays connected or finds its way back and is shared with the [phone](phone), [works](works) turns files into pictures, and [pkg](pkg) holds the parts that know nothing of blud, such as the pen, the Vim engine and the page sandbox. [docs/working.md](docs/working.md) says how to work on it.
+blud is written in [Blood](https://blood-lang.org), and small packages do the work. [front](front) keeps the state and draws: start with [state.blood](front/state.blood) and [view.blood](front/view.blood). [t3](t3) says what T3 Code says, [line](line) stays connected or finds its way back and is shared with the [phone](phone), whose own interface is in [hand](hand), [works](works) turns files into pictures, and [pkg](pkg) holds the parts that know nothing of blud, such as the pen, the Vim engine and the page sandbox. [docs/working.md](docs/working.md) says how to work on it.

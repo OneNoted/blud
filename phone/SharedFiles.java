@@ -40,8 +40,9 @@ public final class SharedFiles extends ContentProvider {
     }
 
     private static void release(Clip old) {
-        if (old == null) return;
-        if (document == old) document = null;
+        if (old == null || document != old) return;
+        document = null;
+        if (old.file == null) return;
         try { old.file.close(); } catch (IOException ignored) {}
     }
 
@@ -52,22 +53,29 @@ public final class SharedFiles extends ContentProvider {
                 tmp = on.media.copy(key);
                 ParcelFileDescriptor file = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY);
                 Clip next = new Clip(on, null, file, "application/pdf", "Document.pdf");
-                on.runOnUiThread(() -> {
-                    if (on.isDestroyed() || on.isFinishing()) { release(next); return; }
-                    release(document);
-                    document = next;
-                    try {
-                        on.startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(next.uri, next.type)
-                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
-                        on.view.postDelayed(() -> release(next), 120000);
-                    } catch (RuntimeException unavailable) {
-                        release(next);
-                        on.note("No app could open this document");
-                    }
-                });
+                on.runOnUiThread(() -> view(on, next));
             } catch (IOException failed) { Shell.send(Shell.STORAGE, "Cannot open this document"); }
             finally { if (tmp != null) tmp.delete(); }
         });
+    }
+
+    static void picture(Blud on, byte[] png) {
+        if (png == null || png.length == 0) { on.note("Could not open this picture"); return; }
+        view(on, new Clip(on, png, null, "image/png", "Picture.png"));
+    }
+
+    private static void view(Blud on, Clip next) {
+        release(document);
+        document = next;
+        if (on.isDestroyed() || on.isFinishing()) { release(next); return; }
+        try {
+            on.startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(next.uri, next.type)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+            on.view.postDelayed(() -> release(next), 120000);
+        } catch (RuntimeException unavailable) {
+            release(next);
+            on.note("No app could open this file");
+        }
     }
 
     static boolean copy(Blud on, byte[] png) {

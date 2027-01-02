@@ -103,7 +103,6 @@ final class Shell {
                 case 116 -> on.carry();
                 case 104 -> Downloads.show(on, value);
                 case 102 -> on.share(n, value);
-                case 96 -> { if (which(n) != null) on.mark(value); }
                 case 94 -> { if (which(n) != null) on.choices.confirm("Open this PDF in another app?", "The app you choose will be able to read it.", "Open", () -> SharedFiles.open(on, value), null); }
                 case 80 -> on.mode = (int)n;
                 case 85 -> { if (which(n) != null) on.attach(which(n).name, value); }
@@ -181,10 +180,12 @@ final class Shell {
         if (code == 14) return android.os.Build.VERSION.SDK_INT;
         if (code == 118 && active != null) history(0, data);
         else if ((code == 119 || code == 120) && active != null) dispatch(active, code, n, data);
-        else if (code == 99) {
+        else if (code == 99 || code == 96) {
             main.post(() -> {
                 Blud on = active;
-                if (on != null && which(n) != null) on.view.postEvent(99, SharedFiles.copy(on, data) ? new byte[] {1} : null);
+                if (on == null || which(n) == null) return;
+                if (code == 96) SharedFiles.picture(on, data);
+                else on.view.postEvent(99, SharedFiles.copy(on, data) ? new byte[] {1} : null);
             });
         }
         else if (code == 133) {

@@ -64,7 +64,7 @@ export function aPressDoesNothing({ was, is, did }: Moment): Found {
   if (!left(did)) return [];
   const n = target(was, did);
   if (!n || !pressable(n) || n.off) return [];
-  if (n.on && n.role !== "switch" && n.role !== "button") return [];
+  if (n.on && n.role !== "switch") return [];
   if (is.lines !== was.lines || !quiet(is.state)) return [];
   if (moved(was, is) || (n.role === "button" && below(was, n.id).some(pressable))) return [];
   return [[`${n.role} ${plain(n.name)}`, `Pressing ${called(n)} changes nothing and says nothing.`]];

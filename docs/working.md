@@ -7,7 +7,7 @@ What the code cannot tell you. For everything else: `blood map front/state.blood
 | Once | `tools/setup.sh`, then `export BLOOD_CC="$PWD/vendor/wgpu/bin/clang" BLOOD_CACHE_MAX_GB=40 BLOOD_JOBS=12 BLOOD_JOBSERVER_SLOTS=12`. A changed value throws results away |
 | After an edit | `blood check front` |
 | The part you change | `blood test front/parcel_tests.blood` |
-| Before a commit | `blood check`, `blood test front t3 wire line next works phone` and the packages you touched |
+| Before a commit | `blood check`, `blood test front t3 wire line next works hand phone` and the packages you touched |
 | See it | `blood build --dev look.main -o dist/eye`, then [the look tool](#looking-at-it) |
 | Run it | `blood build --dev next.main -o dist/blud`, `BLUD_FONTS=assets/fonts dist/blud`. `BLUD_DEMO=1` opens made-up sessions |
 | Phone | `TMPDIR=$scratch sh phone/build.sh --fast`, `sh phone/check.sh` |
@@ -22,7 +22,7 @@ One `blood test` per checkout at a time, a second one cancels the first. A new f
 
 ## How it is put together
 
-`next` opens the window and starts everything. `front` keeps the state and draws. `t3` says what T3 Code says. `line` stays connected, keeps what has not been sent yet and decides about several computers, with no rights of its own, so the phone uses it too. `wire` carries its bytes. `works` turns the front's jobs (`front.plate.Job`) into pictures. `phone` is the Android app around the same `front`. `pkg` knows nothing of blud.
+`next` opens the window and starts everything. `front` keeps the state and draws. `t3` says what T3 Code says. `line` stays connected, keeps what has not been sent yet and decides about several computers, with no rights of its own, so the phone uses it too. `wire` carries its bytes. `works` turns the front's jobs (`front.plate.Job`) into pictures. `hand` is what the phone shows instead of the desktop's window: its own way through the app, its bar, sheets and search, drawn from the same `front`. `phone` is the Android app around both. `pkg` knows nothing of blud.
 
 - Text and rows are laid out in `State.settle`, before drawing. `draw` only paints, parents before children. Two children with the same name in one parent are drawn once.
 - Colours come from the service `front.look.Skin`, letter widths from `front.ink.Letters`. A test provides both.
@@ -89,6 +89,18 @@ What would be sent is printed as `did: sends`, every request as `did: asks`. `LO
 - A fault that is known and waits for its repair goes into `rules/known.json` as `{"rule": "...", "key": "..."}`, both as printed. Take it out with the repair, never to make a run pass.
 - A rule that complains wrongly is repaired in the rule. Look at the picture first.
 - `EXPLORE_SEED` starts at another seed, `EXPLORE_JOBS` sets how many run at once (4), `BLUD_EXPLORE` takes a driver that is built already.
+
+## The phone's own interface
+
+The phone shares what blud knows and how a conversation, a page or a picture looks. It does not share the desktop's layout: no panes, tabs, menus at the pointer or tools beside each other.
+
+- **One way in, one way back.** `hand.Hand.trail` is the list of steps from the sessions to what is on screen. Opening something adds a step, Back takes one away, and the sessions are always the first. A file, a terminal or a browser has its conversation before it. Unfolded, the last two steps stand side by side, and what is chosen in the list takes the place of the right half. Folding keeps the half that was used last. What closes a tab or leaves a session writes it into `State.left`, and the trail drops those steps.
+- **Inside a page** Back leads to its list first. A page says with `front.hub.crumb` that it shows one thing out of a list. The desktop draws that as a button, the phone uses its own header.
+- **Everything that can be chosen comes in a sheet from below** (`hand/sheet.blood`), also what the desktop shows in a menu. Only what is suggested while writing stands above the box, because a sheet would take the keyboard away. Holding something opens what can be done with it, `front/about.blood` and `front/about_list.blood` say what that is.
+- **A finger needs 44 units.** `front/reach.blood` moves rows apart and widens touch areas where a page is laid out for a phone. Lay out for the eye and leave the finger to it.
+- **A touch waits 90 ms** before it reaches what lies under it, so a scroll presses nothing (`phone.touches`).
+- **The text field is Android's, the text is Blood's.** `phone/field.blood` gives the native field what the pen holds and hears what was typed. A hidden field that is met again starts empty and the first letter takes the place of the old value, so no old secret reaches a keyboard app.
+- `POCKET=1 SIZE=366x836 eye "world; wait 600; back; wait 600; shot"` draws it folded, `SIZE=760x850` unfolded, `SHARP=1` at twice the pixels. `click 'More places'` presses by name, `held` holds at the pointer, `back` goes back, `write 'words'` types.
 
 ## Checks on GitHub
 

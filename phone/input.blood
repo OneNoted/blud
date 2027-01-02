@@ -1,105 +1,145 @@
 namespace phone
 
-struct Writing {
-    line: Option<front.PocketField> = .None
-    editor: ui.android.Editor = ui.android.Editor {}
-    requested: ui.Id = ui.Id.none()
-    room: f32 = 0.0
+priv fn Page.finish_reply(mut p: Page) {
+    if p.fields.active is .Some(.Reply(chat)) && p.s.chat(chat) is .Some(i) { p.s.chats[i].pen.edit(.Finish) }
 }
 
-priv fn input_action(f: front.PocketField) -> ui.ReturnKey { if f.keyboard is .Message { .Newline } else if !f.next.is_none() { .Next } else { .Done } }
-
-fn Writing.id(w: Writing) -> ui.Id { if w.line is .Some(f) { f.id } else { ui.Id.none() } }
-
 fn Page.finish_input(mut p: Page) needs { front.ink.Letters } {
-    if std.mem.take(mut p.writes.line) is .Some(f) {
+    p.finish_reply()
+    if p.s.pocket_field(p.fields.id()) is .Some(f) {
         p.s.pocket_end_input(f)
-        p.writes.editor.value.zeroize()
         p.dirty = true
     }
+    p.s.end_field()
+    p.fields.clear()
+}
+
+fn Page.covered(p: Page) -> bool { p.prompt() || p.s.sure is .Some(_) || p.s.menu is .Some(m) && !m.typed }
+
+fn Page.rests_input(mut p: Page, mut w: ui.Scene<front.Msg>, ev: ui.engine.HostEvent) needs { front.ink.Letters } {
+    if p.fields.id().is_none() || p.fields.id() != ui.engine.a11y_event_id(ev) { return }
+    p.finish_input()
+    w.input(mut p, .Focus { id: ui.Id.none() })
+    w.invalidate()
 }
 
 fn Page.start_input(mut p: Page, id: ui.Id) -> bool needs { front.ink.Letters } {
     let .Some(f) = p.s.pocket_field(id) else { return false }
     p.finish_input()
     p.s.pocket_start_input(f)
-    let editor = ui.android.Editor {
-        keyboard: f.keyboard, action: input_action(f), placeholder: f.hint.clone(), face: f.face.slot(), size: f.size
-        line_height: 20.0, swipe_dismiss: true, follow_caret: true, revision: p.writes.editor.revision
-    }
-    if f.field is .Cell { chat, item, n } {
-        let .Some(text) = p.s.pocket_request(chat, item, n) else { return false }
-        let end = text.len()
-        editor.set(move text, 0, end)
-    } else {
-        let .Some(pen) = p.s.pen_of(f.field) else { return false }
-        if f.key.starts_with("alias-") { editor.set(pen.text(), 0, pen.view_of().len()) }
-        else { editor.set(pen.text(), pen.from, pen.at) }
-    }
-    p.writes.editor = move editor
-    p.writes.line = .Some(move f)
-    p.writes.room = p.s.h
-    true
+    if !p.s.press_field(f.field) { return false }
+    if f.key.starts_with("alias-") { p.s.select_name(f.field) }
+    p.fields.follows(p.s, id)
+    p.fields.visible = .Some((p.s.h, f.y, f.h))
+    p.fields.id() == id
 }
 
 fn Page.input_event(mut p: Page, ev: ui.engine.HostEvent, data: [u8]) -> bool needs { front.ink.Letters, front.look.Skin } {
-    let .Some(f) = p.writes.line else { return false }
-    if !p.writes.editor.receive(f.id, ev, data) { return false }
-    if ev.kind == ui.android.EV_EDIT {
-        p.s.pocket_wrote(f, p.writes.editor.value, p.writes.editor.selection)
-        p.dirty = true
-    }
+    if !p.fields.hears(mut p.s, ev, data) { return false }
+    if ev.kind == ui.android.EV_EDIT { p.dirty = true }
     true
 }
 
 fn Page.reader_input(mut p: Page, mut w: ui.Scene<front.Msg>, id: ui.Id, data: [u8]) needs { front.ink.Letters, front.look.Skin } {
-    if p.prompt() || p.s.menu is .Some(_) || !w.slab.v.fields.any({ x => x.id == id }) || p.s.pocket_field(id) is .None { return }
+    if !w.slab.v.fields.any({ x => x.id == id && !x.read_only }) { return }
     w.input(mut p, .Focus { id })
-    if w.focused() != id || p.writes.id() != id && !p.start_input(id) { return }
-    let .Some(f) = p.writes.line else { return }
+    p.focus_input(mut w)
+    if p.fields.id() != id || id.is_none() { return }
+    let .Some(f) = p.fields.active else { return }
+    let .Some(pen) = p.s.pen_of(f) else { return }
+    let end = pen.typed().text.len()
     let text = std.text.from_utf8_lossy(data)
-    let end = text.len()
-    p.writes.editor.set(move text, end, end)
-    p.s.pocket_wrote(f, p.writes.editor.value, p.writes.editor.selection)
+    p.s.types(f, [.Finish, .Replace { from: 0, to: end, text: move text }])
+    p.fields.clear()
+    p.focus_input(mut w)
     p.dirty = true
     w.invalidate()
 }
 
 fn Page.submit_input(mut p: Page, mut w: ui.Scene<front.Msg>, data: [u8]) needs { front.ink.Letters, front.look.Skin } {
-    let .Some(f) = p.writes.line else { return }
-    if data.len() < 16 || std.bytes.load_u64_le(data, 0) != f.id.bits || std.bytes.load_u64_le(data, 8) != p.writes.editor.revision { return }
-    let next = if p.writes.editor.action is .Next { f.next } else { ui.Id.none() }
-    p.s.pocket_submit(f)
-    p.finish_input()
-    if next.is_none() { w.input(mut p, .Focus { id: next }) } else {
-        if p.s.pocket_field(next) is .Some(target) && target.field is .Line(_) { p.s.pocket_start_input(target) }
-        p.writes.requested = next
+    if !p.fields.accepts(data) { return }
+    let .Some(field) = p.fields.active else { return }
+    if p.s.field_now() != .Some(field.clone()) { return }
+    match field {
+        .Prompt => p.answer("yes")
+        .Shell(_) => p.key("Enter")
+        .Menu => p.s.pocket_enter()
+        .Pick | .Reply(_) => {}
+        _ => {
+            let .Some(f) = p.s.pocket_field(p.fields.id()) else { return }
+            let next = if p.fields.view_of_pen.action is .Next { f.next } else { ui.Id.none() }
+            p.s.pocket_submit(f)
+            p.finish_input()
+            w.input(mut p, .Focus { id: next })
+            if !next.is_none() { let _ = p.start_input(next) }
+        }
     }
     w.invalidate()
 }
 
-fn Page.focus_input(mut p: Page, mut w: ui.Scene<front.Msg>) needs { front.ink.Letters } {
-    if !p.writes.requested.is_none() {
-        let id = p.writes.requested
-        p.writes.requested = ui.Id.none()
-        w.input(mut p, .Focus { id })
-    }
-    let id = w.focused()
-    if id != p.writes.id() && !p.s.finger.down {
-        p.finish_input()
-        if !id.is_none() && !p.prompt() && p.s.menu is .None && w.slab.v.fields.any({ x => x.id == id }) && p.start_input(id) { w.invalidate() }
-    }
-    if p.writes.line is .Some(f) && !p.s.finger.down {
-        let .Some(current) = p.s.pocket_field(f.id) else { p.finish_input(); return }
-        if current.field != f.field || current.key != f.key || current.leaf != f.leaf { p.finish_input(); return }
-        if p.writes.room != p.s.h || current.y != f.y || current.h != f.h {
-            p.s.pocket_reveal(current)
-            p.writes.room = p.s.h
+priv fn Page.target(p: Page, w: ui.Scene<front.Msg>, f: front.Field) -> ui.Id {
+    match f {
+        .Reply(_) => {
+            let id = p.field()
+            if w.focused() == id || p.fields.calls || p.fields.active is .Some(.Reply(_) | .Menu | .Hunt | .Pick) { return id }
         }
-        p.writes.editor.keyboard = current.keyboard
-        p.writes.editor.action = input_action(current)
-        p.writes.editor.rgb = p.s.palette.strong
-        p.writes.editor.hint_rgb = p.s.palette.faint
-        p.writes.line = .Some(move current)
+        .Menu => if w.focused() == filter_id() || p.s.using is .Turn { turn: .Name, .. } { return filter_id() }
+        .Prompt => if !p.hand.nav.card.mode.is_empty() { return p.prompt_id(1) }
+        .Shell(_) => return p.command_id()
+        .Pick => return search_id()
+        .Hunt => return front.pocket_hunt_id(p.s.focus)
+        .Label => return p.s.picture_field()
+        .Line(i) => {
+            let x = p.s.hub.stands[i]
+            if x.inputs.find({ one => one.key == x.field }) is .Some(one) { return one.id }
+        }
+        _ => for one in w.slab.v.fields {
+            if p.s.pocket_field(one.id) is .Some(at) && at.field == f { return one.id }
+        }
     }
+    ui.Id.none()
+}
+
+fn Page.focus_input(mut p: Page, mut w: ui.Scene<front.Msg>) needs { front.ink.Letters } {
+    let focused = w.focused()
+    if p.s.finger.down { return }
+    if p.s.tab_here() is .Some(.Blank(n)) && p.fields.met != n {
+        p.fields.met = n
+        p.fields.calls = true
+    }
+    if !p.covered() && p.s.pick is .None && focused != p.fields.id() && !focused.is_none() {
+        if focused == p.command_id() {
+            p.finish_input()
+            let _ = p.s.press_field(.Shell(p.s.pocket_shell()))
+        } else if focused == p.field() {
+            p.finish_input()
+            p.s.reply_here()
+        } else if p.s.pocket_field(focused) is .Some(_) {
+            let _ = p.start_input(focused)
+        }
+    }
+    let active = p.s.field_now()
+    if !p.fields.id().is_none() && p.fields.active != active { p.finish_reply() }
+    let id = if active is .Some(field) { p.target(w, field) } else { ui.Id.none() }
+    if id.is_none() || !w.slab.v.fields.any({ x => x.id == id && !x.read_only }) {
+        if p.covered() && !p.prompt() {
+            p.fields.slot = ui.Id.none()
+        } else if p.fields.active is .Some(_) {
+            p.finish_input()
+            w.invalidate()
+        }
+        return
+    }
+    let .Some(field) = active else { return }
+    if id != focused {
+        w.input(mut p, .Focus { id })
+        w.invalidate()
+    }
+    if w.focused() != id { p.fields.clear(); return }
+    if p.s.pocket_field(id) is .Some(f) && p.fields.visible != .Some((p.s.h, f.y, f.h)) {
+        p.s.pocket_reveal(f)
+        p.fields.visible = .Some((p.s.h, f.y, f.h))
+    }
+    let room = if field is .Reply(chat) { p.s.host_of(chat) } else { "" }
+    p.fields.follows(p.s, id, p.hint(field), if room.is_empty() { p.primary } else { room }, p.hand.nav.card.mode)
 }

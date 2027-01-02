@@ -90,9 +90,6 @@ public final class Blud extends Activity {
             if (gesture == 5) {
                 if (Math.abs(dy) > 10 * unit && Math.abs(dx) <= Math.abs(dy)) gesture = 0;
                 else if (Math.abs(dx) > 10 * unit && Math.abs(dx) > Math.abs(dy)) taken = true;
-            } else if (gesture == 3 && dy > 64 * unit && dy > Math.abs(dx) * 1.6f) {
-                view.postEvent(84, null);
-                taken = true;
             } else if (gesture == 1 || gesture == 2) {
                 if (Math.abs(dy) > 10 * unit && Math.abs(dx) < Math.abs(dy) * 1.4f) gesture = 0;
                 else if (Math.abs(dx) > 14 * unit && Math.abs(dx) > Math.abs(dy) * 1.4f && (gesture == 1 ? dx < 0 : dx > 0)) taken = true;
@@ -147,6 +144,7 @@ public final class Blud extends Activity {
         } else startView();
     }
 
+    private static final float HAND = 1.12f;
     private Configuration display;
 
     private void startView() {
@@ -156,7 +154,7 @@ public final class Blud extends Activity {
         Configuration metrics = new Configuration(display);
         float size = 1f + getPreferences(MODE_PRIVATE).getInt("steps", 0) * .05f;
         float room = Math.min(display.screenWidthDp, display.screenHeightDp) / 262f;
-        float factor = Math.max(.75f, Math.min(room, Math.max(.7f, metrics.fontScale) * size));
+        float factor = Math.max(.75f, Math.min(room, Math.max(.7f, metrics.fontScale) * size * HAND));
         metrics.densityDpi = Math.round(metrics.densityDpi * factor);
         view = new BloodView(new android.view.ContextThemeWrapper(createConfigurationContext(metrics), android.R.style.Theme_Material_NoActionBar));
         view.setId(1);
@@ -691,13 +689,6 @@ public final class Blud extends Activity {
         decor.setSystemUiVisibility(dark ? decor.getSystemUiVisibility() & ~flag : decor.getSystemUiVisibility() | flag);
     }
 
-    void mark(String words) {
-        String computer = room;
-        choices.form("Label", "", "text", words, "Done", value -> {
-            if (room.equals(computer)) view.postEvent(96, Shell.bytes(value));
-        }, null);
-    }
-
     void rename(String change) {
         String[] parts = change.split("\n", 2);
         if (parts.length != 2) return;
@@ -807,6 +798,42 @@ public final class Blud extends Activity {
             }
         } catch (RuntimeException unavailable) { }
         return "file";
+    }
+
+    public static void inputFault(Throwable error) { Shell.fault("Keyboard", error); }
+
+    public static void thumbnail(String key, java.util.function.Consumer<android.graphics.Bitmap> show) {
+        files.execute(() -> {
+            byte[] data = Vault.cached(key);
+            android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, options);
+            if (options.outWidth < 1 || options.outHeight < 1) return;
+            options.inJustDecodeBounds = false;
+            options.inSampleSize = 1;
+            while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > 144) options.inSampleSize *= 2;
+            show.accept(android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, options));
+        });
+    }
+
+    public static boolean keyboardImage(BloodView sender, String where, String chat, android.view.inputmethod.InputContentInfo image, boolean grant) {
+        Blud on = Shell.active;
+        return on != null && on.view == sender && on.takeImage(where, chat, image, grant);
+    }
+
+    private boolean takeImage(String where, String chat, android.view.inputmethod.InputContentInfo image, boolean grant) {
+        if (find(where) == null) return false;
+        try {
+            if (grant) image.requestPermission();
+        } catch (RuntimeException denied) { inputFault(denied); return false; }
+        try {
+            receive(where, chat, java.util.List.of(image.getContentUri()), "");
+            return true;
+        } finally {
+            if (grant) files.execute(() -> {
+                try { image.releasePermission(); } catch (RuntimeException denied) { inputFault(denied); }
+            });
+        }
     }
 
     private void receive(String where, String chat, java.util.Collection<android.net.Uri> uris, String text) {

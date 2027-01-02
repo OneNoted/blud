@@ -8,7 +8,7 @@ only=.
 case $part in
     prove) only='^tools/(explore|look)/|^\.github/' aside='^$' ;;
     program) ;;
-    long-* | front-*) aside+='|^(next|works|wire)/|^tools/.*\.blood$|^phone/.*\.(java|blood)$|^phone/res/' ;;
+    long-* | front-*) aside+='|^(hand|next|works|wire)/|^tools/.*\.blood$|^phone/.*\.(java|blood)$|^phone/res/' ;;
     phone | explore) aside+='|^phone/.*\.java$|^phone/res/' ;;
     *) aside+='|^phone/.*\.(java|blood)$|^phone/res/' ;;
 esac
