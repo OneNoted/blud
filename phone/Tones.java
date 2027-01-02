@@ -196,7 +196,7 @@ final class Tones {
         }
         change.putString(key, sound).apply();
         refresh(on);
-        Bell.soon(0);
+        Bell.refresh();
         on.rung();
     }
 }

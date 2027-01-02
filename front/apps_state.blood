@@ -1,7 +1,6 @@
 namespace front
 
 const APPS: u64 = 9_500_000_000_000_000_000
-const TOUCHED: u64 = 5_000_000_000
 const SAYS_BYE: u64 = 2_000_000_000
 const LAST: u64 = 170_000_000_000
 const ASKS_AGAIN: u64 = 2_000_000_000
@@ -31,6 +30,9 @@ pub struct Plea {
     pub wish: AppWish
 }
 
+@derive(Copy)
+pub enum Gesture { Available, Copied, Spent }
+
 pub struct AppRun {
     pub item: str
     pub session: str
@@ -41,7 +43,7 @@ pub struct AppRun {
     pub tall: f32 = front.apps.FIRST
     pub leaf: u64 = 0
     pub tool: str = ""
-    pub pressed: u64 = 0
+    pub gesture: Gesture = .Spent
     pub seen: u64 = 0
     pub after: u64 = 0
     pub tries: u64 = 0
@@ -139,6 +141,10 @@ pub fn State.want_app(mut s: State, session: str, item: str, w: f32, h: f32, lea
     let scale = s.scale
     let name = live_name(item)
     let here = s.rack.lives.of(name)
+    if s.resizing() {
+        if here is .Some(k) { s.rack.lives.all[k].seen = now }
+        return
+    }
     if s.apps.all[r].stage is .Runs && here is .None { s.app_restarts(r) }
     if s.apps.all[r].stage is .Ready {
         let around = s.app_around(r, w, h)
@@ -300,13 +306,22 @@ priv fn State.app_pleads(mut s: State, r: u64, n: u64, move wish: AppWish) {
     }
 }
 
-priv fn State.app_touched(s: State, r: u64) -> bool { s.apps.all[r].pressed > 0 && s.time.ns.saturating_sub(s.apps.all[r].pressed) < TOUCHED }
+priv fn AppRun.consume(mut a: AppRun) -> bool {
+    if a.gesture is .Spent { return false }
+    a.gesture = .Spent
+    true
+}
 
 pub fn State.app_says(mut s: State, live: u64, word: front.apps.Word) needs { front.look.Skin } {
     let .Some(r) = s.apps.all.find_index({ x => x.live == live && live > 0 }) else { return }
     match word {
         .Left(missing) => s.app_ends(r, .Left(missing))
-        .Copies(text) => { if s.app_touched(r) && s.apps.all[r].app.allow.contains("clipboard-write") { s.errands.push(.Copy(text.clone())) } }
+        .Copies(text) => {
+            if s.apps.all[r].gesture is .Available && s.apps.all[r].app.allow.contains("clipboard-write") {
+                s.apps.all[r].gesture = .Copied
+                s.errands.push(.Copy(text.clone()))
+            }
+        }
         .Says(text) => {
             let all = s.apps.all[r].host.hear(text)
             s.app_tells(r, all)
@@ -322,15 +337,14 @@ priv fn State.app_wants(mut s: State, r: u64, w: front.apps.Want) {
         .Tool { n, name, arguments } => s.app_asks(r, .Info { n, name: name.clone(), arguments: arguments.clone() }, t3.apps.INFO, t3.apps.info(session, item, name), true)
         .Read { n, uri } => s.app_asks(r, .Reply(n), t3.apps.READ, t3.apps.resource(session, item, uri), true)
         .Context { n, content, facts } => s.app_asks(r, .Reply(n), t3.apps.CONTEXT, t3.apps.context(session, item, session, content, facts), false)
-        .Link { n, url } => {
-            if !s.app_touched(r) { return s.app_refuses(r, n, "Links open only from a click in the app.") }
-            s.apps.all[r].pressed = 0
+        .Link { n, url, active } => {
+            if !active || !s.apps.all[r].consume() { return s.app_refuses(r, n, "Links open only from a click in the app.") }
             s.errands.push(.Browse(url.clone()))
             s.app_gives(r, n, "{}")
         }
         .Say { n, text } => s.app_pleads(r, n, .Say(text.clone()))
         .Save { n, files } => s.app_pleads(r, n, .Save(files.clone()))
-        .Mode { n, full } => s.app_turns(r, n, full)
+        .Mode { n, full, active } => s.app_turns(r, n, full, active)
         .Size(h) => { if s.apps.all[r].leaf == 0 && front.apps.tall(h) != s.apps.all[r].tall {
             s.apps.all[r].tall = front.apps.tall(h)
             s.apps.grown.insert(item, s.apps.all[r].tall.to_u64())
@@ -363,12 +377,12 @@ priv fn State.app_opens(mut s: State, r: u64) {
     s.open_thing(session, s.app_thing(r))
 }
 
-priv fn State.app_turns(mut s: State, r: u64, n: u64, full: bool) {
+priv fn State.app_turns(mut s: State, r: u64, n: u64, full: bool, active: bool) {
     let session = s.apps.all[r].session.clone()
     let waits = s.chat(session) is .Some(c) && s.chats[c].asked() is .Some(_)
     let now = s.apps.all[r].leaf > 0
     if full && !now {
-        if !s.app_touched(r) || waits || s.full || s.menu is .Some(_) || s.viewer is .Some(_) || s.pick is .Some(_) || s.sure is .Some(_) { return s.app_gives(r, n, "{\"mode\":\"inline\"}") }
+        if !active || !s.apps.all[r].consume() || waits || s.full || s.menu is .Some(_) || s.viewer is .Some(_) || s.pick is .Some(_) || s.sure is .Some(_) { return s.app_gives(r, n, "{\"mode\":\"inline\"}") }
         s.app_opens(r)
         let focus = s.focus
         s.fill(focus)
@@ -401,7 +415,11 @@ pub fn State.on_app(mut s: State, chat: str, item: str, act: AppDoes) {
 fn State.app_feels(mut s: State, item: str, ev: ui.InputEvent) {
     let .Some(r) = s.apps.at(item) else { return }
     let .Some(k) = s.app_live(item) else { return }
-    if ev.kind is .Down { .. } | .Up { .. } | .Key { .. } | .Text { .. } { s.apps.all[r].pressed = s.time.ns }
+    match ev.kind {
+        .Down { button: .Left, .. } | .Key { key: .Enter | .Space, .. } => s.apps.all[r].gesture = .Available
+        .Key { .. } | .Text { .. } | .Cancel | .Leave => s.apps.all[r].gesture = .Spent
+        _ => {}
+    }
     s.cursor = if s.rack.lives.all[k].hand && !(ev.kind is .Leave) { .Pointer } else { .Default }
     if s.rack.lives.all[k].touch(ev) is .Some(o) { s.rack.jobs.push(.Page(move o)) }
 }

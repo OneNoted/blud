@@ -3,7 +3,6 @@ namespace page
 pub const ADDRESS: str = "http://page.localhost/page"
 const POLICY: str = "sandbox allow-scripts allow-forms allow-popups"
 const PATIENCE: u64 = 9_000_000_000
-const PRESSED: u64 = 1_500_000_000
 const AHEAD: u64 = 3000
 
 pub struct Paper {
@@ -20,7 +19,7 @@ pub struct Paper {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Key { Enter, Tab, Escape, Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown }
+pub enum Key { Enter, Space, Tab, Escape, Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown }
 
 @derive(Copy, Eq, Show)
 pub struct Held {
@@ -88,6 +87,9 @@ pub fn News.id(n: News) -> u64 {
 @derive(Copy, Eq, Show)
 priv enum Wait { Context, Target, Session, Ready, Measure, Cut(u32), Still, Take, Hand, Copy, Where }
 
+@derive(Copy)
+priv enum Load { Attaching, Loading(u64), Loaded }
+
 priv struct View {
     id: u64
     paper: Paper
@@ -99,9 +101,7 @@ priv struct View {
     cuts: Vec<Vec<u8>> = []
     tall: u32 = 0
     reached: bool = false
-    pressed: u64 = 0
-    since: u64
-    done: bool = false
+    load: Load = .Attaching
     asks: bool = false
     due: Option<(f32, f32)> = .None
     spot: Option<(f32, f32)> = .None
@@ -120,6 +120,7 @@ pub struct Machine {
     priv views: Vec<View> = []
     priv waits: Map<u64, (u64, Wait)> = Map.new()
     priv n: u64 = 0
+    pub attached: bool = false
     pub out: Vec<std.bytes.Bytes> = []
     pub news: Vec<News> = []
 }
@@ -156,10 +157,10 @@ pub fn Machine.busy(m: Machine) -> bool { !m.views.is_empty() }
 
 pub fn Machine.lives(m: Machine) -> bool { m.views.any({ v => v.live }) }
 
-pub fn Machine.order(mut m: Machine, move o: Order, now: u64) {
+pub fn Machine.order(mut m: Machine, move o: Order) {
     match move o {
-        .Draw { id, paper, cut } => m.begin(View { id, paper: move paper, cut, live: false, since: now })
-        .Open { id, paper } => m.begin(View { id, paper: move paper, cut: 0, live: true, since: now })
+        .Draw { id, paper, cut } => m.begin(View { id, paper: move paper, cut, live: false })
+        .Open { id, paper } => m.begin(View { id, paper: move paper, cut: 0, live: true })
         .Size { id, w, h, scale } => {
             let .Some(i) = m.at(id) else { return }
             m.views[i].paper.w = w
@@ -170,7 +171,7 @@ pub fn Machine.order(mut m: Machine, move o: Order, now: u64) {
             m.measures(i)
             m.watch(i)
         }
-        .Touch { id, touch } => m.touch(id, touch, now)
+        .Touch { id, touch } => m.touch(id, touch)
         .Shows { id, yes } => {
             let .Some(i) = m.at(id) else { return }
             m.views[i].hidden = !yes
@@ -226,21 +227,26 @@ priv fn Machine.lose(mut m: Machine, id: u64, why: Trouble) {
     m.news.push(.Lost { id, why })
 }
 
-pub fn Machine.stuck(m: Machine, now: u64) -> Option<u64> {
-    for v in m.views { if !v.done && now.saturating_sub(v.since) > PATIENCE { return .Some(v.id) } }
-    .None
+pub fn Machine.expire(mut m: Machine, now: u64) {
+    let late = [v.id for v in m.views if v.load is .Loading(start) && now.saturating_sub(start) > PATIENCE]
+    for id in late { m.lose(id, .Slow) }
 }
 
-pub fn Machine.woke(mut m: Machine, now: u64) { for i in 0..m.views.len() { m.views[i].since = now } }
-
-pub fn Machine.first(m: Machine) -> Option<u64> { if m.views.is_empty() { .None } else { .Some(m.views[0].id) } }
-
-pub fn Machine.leave(move m: Machine, without: Option<u64>, now: u64) -> Machine {
+pub fn Machine.reissue(move m: Machine) -> Machine {
     let next = Machine { news: move m.news }
     for v in move m.views {
-        if without is .Some(w) && w == v.id { next.news.push(.Lost { id: v.id, why: .Slow }) } else { next.begin(View { id: v.id, cut: v.cut, live: v.live, since: now, paper: move v.paper }) }
+        if v.load is .Loaded {
+            next.news.push(.Lost { id: v.id, why: .Broken })
+        } else {
+            next.begin(View { id: v.id, cut: v.cut, live: v.live, load: v.load, hidden: v.hidden, paper: move v.paper })
+        }
     }
     next
+}
+
+pub fn Machine.failed(move m: Machine, why: Trouble) -> Vec<News> {
+    for v in m.views { m.news.push(.Lost { id: v.id, why }) }
+    move m.news
 }
 
 priv fn Machine.measures(mut m: Machine, i: u64) {
@@ -266,6 +272,7 @@ priv fn Machine.load(mut m: Machine, i: u64) {
     let session = m.views[i].session.clone()
     let (dark, live) = (m.views[i].paper.dark, m.views[i].live)
     let _ = m.send(session, "Page.enable")
+    if live && m.views[i].paper.inner is .None { let _ = m.send(session, "Network.enable") }
     let _ = m.send(session, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}")
     m.measures(i)
     if !live { let _ = m.send(session, "Emulation.setDefaultBackgroundColorOverride", "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}") }
@@ -308,7 +315,7 @@ priv fn decoded(c: std.json.Cursor) -> Option<Vec<u8>> {
     (try std.enc.base64_decode_vec(raw, .Standard)).ok()
 }
 
-priv fn Machine.answered(mut m: Machine, id: u64, wait: Wait, c: std.json.Cursor) fails { std.json.Bad } {
+priv fn Machine.answered(mut m: Machine, id: u64, wait: Wait, c: std.json.Cursor, now: u64) fails { std.json.Bad } {
     let .Some(i) = m.at(id) else { return }
     match wait {
         .Context => {
@@ -323,13 +330,16 @@ priv fn Machine.answered(mut m: Machine, id: u64, wait: Wait, c: std.json.Cursor
         }
         .Session => {
             m.views[i].session = c.field("sessionId")?.as_str()?
+            if m.views[i].session.is_empty() { return m.lose(id, .Broken) }
+            m.attached = true
+            if m.views[i].load is .Attaching { m.views[i].load = .Loading(now) }
             m.load(i)
         }
         .Ready => m.go(i)
         .Measure => {
             let tall = try { c.field("result")?.field("value")?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
             m.views[i].tall = std.num.clamp(tall, 0.0, 100_000.0).to_u32()
-            if m.views[i].live { m.views[i].done = true } else { m.cut_next(i) }
+            if m.views[i].live { m.views[i].load = .Loaded } else { m.cut_next(i) }
         }
         .Cut(k) => {
             let .Some(png) = decoded(c) else { return m.lose(id, .Broken) }
@@ -372,7 +382,7 @@ priv fn Machine.feel(mut m: Machine, i: u64, x: f32, y: f32) {
 
 priv fn Machine.feels_again(mut m: Machine, i: u64) { if m.views[i].spot is .Some(p) { m.feel(i, p.0, p.1) } }
 
-priv fn Machine.paused(mut m: Machine, i: u64, c: std.json.Cursor, now: u64) fails { std.json.Bad } {
+priv fn Machine.paused(mut m: Machine, i: u64, c: std.json.Cursor) fails { std.json.Bad } {
     if m.inner_paused(i, c)? { return }
     let request = quoted(c.field("requestId")?.as_str()?)
     let url = c.field("request")?.field("url")?.as_str()?
@@ -391,13 +401,12 @@ priv fn Machine.paused(mut m: Machine, i: u64, c: std.json.Cursor, now: u64) fai
         return
     }
     let _ = m.send(session, "Fetch.failRequest", "{\"requestId\":$request,\"errorReason\":\"AccessDenied\"}")
-    if whole { m.leads(i, url, now) } else { m.views[i].reached = true }
+    if !whole { m.views[i].reached = true }
 }
 
-priv fn Machine.leads(mut m: Machine, i: u64, url: str, now: u64) {
+priv fn Machine.leads(mut m: Machine, i: u64, url: str) {
     let web = url.starts_with("https://") || url.starts_with("http://")
-    if !m.views[i].live || !web || url.starts_with(ADDRESS) || m.views[i].pressed == 0 || now.saturating_sub(m.views[i].pressed) > PRESSED { return }
-    m.views[i].pressed = 0
+    if !m.views[i].live || !web || url.starts_with(ADDRESS) || m.views[i].paper.inner is .Some(_) { return }
     let id = m.views[i].id
     m.news.push(.Link { id, url: url.clone() })
 }
@@ -410,7 +419,7 @@ priv fn Machine.heard(mut m: Machine, line: [u8], now: u64) fails { std.json.Bad
     let c = std.json.Cursor.new(line)
     if c.opt_u64("id")? is .Some(n) {
         let .Some((id, wait)) = m.waits.remove(n) else { return }
-        if c.opt_field("result")? is .Some(result) { return m.answered(id, wait, result) catch { std.json.Bad { .. } => m.lose(id, .Broken) } }
+        if c.opt_field("result")? is .Some(result) { return m.answered(id, wait, result, now) catch { std.json.Bad { .. } => m.lose(id, .Broken) } }
         if wait is .Hand { if m.at(id) is .Some(i) { m.views[i].asks = false } } else if !(wait is .Still | .Take | .Copy | .Where) { m.lose(id, .Broken) }
         return
     }
@@ -420,14 +429,19 @@ priv fn Machine.heard(mut m: Machine, line: [u8], now: u64) fails { std.json.Bad
     let id = m.views[i].id
     let params = c.field("params")?
     match method {
-        "Fetch.requestPaused" => m.paused(i, params, now)?
+        "Fetch.requestPaused" => m.paused(i, params)?
+        "Network.requestWillBeSent" => {
+            if params.bool_or("hasUserGesture", false)? && params.opt_str("type")? == .Some("Document") && params.opt_str("frameId")? == .Some(m.views[i].target.clone()) {
+                m.leads(i, params.field("request")?.field("url")?.as_str()?)
+            }
+        }
         "Emulation.virtualTimeBudgetExpired" => {
             if m.views[i].live { return }
             let ground = m.views[i].paper.ground.clone()
             m.ask(id, .Measure, session, "Runtime.evaluate", measure(ground))
         }
         "Page.loadEventFired" => { if m.views[i].live {
-            m.views[i].done = true
+            m.views[i].load = .Loaded
             let at = m.views[i].paper.at
             if at > 0 { let _ = m.send(session, "Runtime.evaluate", "{\"timeout\":300,\"expression\":\"scrollTo({top:$at,behavior:'instant'})\"}") }
         } }
@@ -443,7 +457,7 @@ priv fn Machine.heard(mut m: Machine, line: [u8], now: u64) fails { std.json.Bad
         }
         "Runtime.executionContextCreated" => m.born(i, params)?
         "Runtime.bindingCalled" => m.called(i, params)?
-        "Page.windowOpen" => m.leads(i, params.field("url")?.as_str()?, now)
+        "Page.windowOpen" => { if params.bool_or("userGesture", false)? { m.leads(i, params.field("url")?.as_str()?) } }
         "Inspector.targetCrashed" => m.lose(id, .Broken)
         _ => {}
     }
@@ -467,6 +481,7 @@ priv fn bits(h: Held) -> u32 { (if h.alt { 1 } else { 0 }) + (if h.ctrl { 2 } el
 priv fn named(k: Key) -> (str, u32, str) {
     match k {
         .Enter => ("Enter", 13, "\r")
+        .Space => ("Space", 32, " ")
         .Tab => ("Tab", 9, "")
         .Escape => ("Escape", 27, "")
         .Backspace => ("Backspace", 8, "")
@@ -487,7 +502,7 @@ priv fn Machine.mouse(mut m: Machine, i: u64, kind: str, x: f32, y: f32, more: s
     let _ = m.send(session, "Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"x\":${num(x)},\"y\":${num(y)}$more}")
 }
 
-priv fn Machine.touch(mut m: Machine, id: u64, t: Touch, now: u64) {
+priv fn Machine.touch(mut m: Machine, id: u64, t: Touch) {
     let .Some(i) = m.at(id) else { return }
     if m.views[i].session.is_empty() || !m.views[i].live { return }
     let session = m.views[i].session.clone()
@@ -497,21 +512,19 @@ priv fn Machine.touch(mut m: Machine, id: u64, t: Touch, now: u64) {
             m.feel(i, x, y)
         }
         .Down { x, y, clicks } => {
-            m.views[i].pressed = now
             m.mouse(i, "mousePressed", x, y, ",\"button\":\"left\",\"buttons\":1,\"clickCount\":$clicks")
         }
         .Up { x, y, clicks } => {
-            m.views[i].pressed = now
             m.mouse(i, "mouseReleased", x, y, ",\"button\":\"left\",\"clickCount\":$clicks")
             m.feel(i, x, y)
         }
         .Wheel { x, y, dx, dy } => m.mouse(i, "mouseWheel", x, y, ",\"deltaX\":${num(dx)},\"deltaY\":${num(dy)}")
         .Press { key, held } => {
-            if key is .Enter { m.views[i].pressed = now }
             let (name, code, text) = named(key)
-            let words = if text.is_empty() { "" } else { ",\"text\":${quoted(text)}" }
-            let same = "\"key\":\"$name\",\"code\":\"$name\",\"windowsVirtualKeyCode\":$code,\"modifiers\":${bits(held)}"
-            let _ = m.send(session, "Input.dispatchKeyEvent", "{\"type\":\"${if text.is_empty() { "rawKeyDown" } else { "keyDown" }}\",$same$words}")
+            let value = if key is .Space { " " } else { name }
+            let words = if text.is_empty() || key is .Space && held.ctrl { "" } else { ",\"text\":${quoted(text)}" }
+            let same = "\"key\":\"$value\",\"code\":\"$name\",\"windowsVirtualKeyCode\":$code,\"modifiers\":${bits(held)}"
+            let _ = m.send(session, "Input.dispatchKeyEvent", "{\"type\":\"${if words.is_empty() { "rawKeyDown" } else { "keyDown" }}\",$same$words}")
             let _ = m.send(session, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$same}")
         }
         .Chord { letter, held } => {

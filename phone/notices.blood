@@ -1,0 +1,348 @@
+namespace phone
+
+struct Bulletin {
+    name: str = ""
+    live: bool = false
+    holds: bool = false
+    quit: bool = false
+    gone: bool = false
+    trouble: str = ""
+    since: i64 = 0
+    working: u64 = 0
+    needs: u64 = 0
+    unsent: u64 = 0
+    titles: str = ""
+    settled: bool = false
+    events: Vec<Alert> = []
+}
+
+@derive(std.Json, Eq)
+struct Caption { head: str, text: str }
+
+@derive(std.Json)
+struct Button { act: str, label: str }
+
+@derive(std.Json)
+struct Alert {
+    key: str
+    kind: str
+    session: str
+    at: i64
+    title: str
+    state: str
+    text: str
+    actions: Vec<Button> = []
+    read: bool = true
+    known: bool = false
+}
+
+fn Event.alert(e: Event) -> Alert {
+    let a = e.answers
+    let at = e.says.find(". ") ?? e.says.len()
+    let text = if !e.status.is_empty() { e.status.clone() } else if !a.words.is_empty() { a.words.clone() }
+        else if at < e.says.len() { e.says[at + 2..].clone() } else { e.says.clone() }
+    let out = Alert { key: e.key.clone(), kind: e.kind.clone(), session: e.session.clone(), at: e.at, title: e.title.clone(), state: e.says[..at].clone(), text, read: e.read, known: e.known }
+    if !e.status.is_empty() { return out }
+    if a.buttons { out.actions = [Button { act: "decline", label: "decline" }, Button { act: "accept", label: "approve" }] }
+    for i in 0..a.options.len() {
+        if out.actions.len() >= 3 { break }
+        out.actions.push(Button { act: "pick$i", label: a.options[i].label.clone() })
+    }
+    if (e.kind == "finished" || a.reply) && out.actions.len() < 3 { out.actions.push(Button { act: "reply", label: "reply" }) }
+    if out.actions.len() < 3 { out.actions.push(Button { act: "open", label: "open" }) }
+    out
+}
+
+priv fn was(one: Bulletin, named: bool, clock: i64 -> str) -> str {
+    let at = if one.since > 0 { " at ${clock(one.since)}" } else { "" }
+    if named {
+        let work = if one.working > 0 { "${one.working} working" } else { "${one.needs} waiting for you" }
+        return "${one.name} had $work$at"
+    }
+    if one.working == 1 { return "1 was working$at" }
+    if one.working > 0 { return "${one.working} were working$at" }
+    "${one.needs} needed you$at"
+}
+
+priv fn quiet(all: [Bulletin], clock: i64 -> str) -> Caption {
+    let working: u64 = 0
+    let needs: u64 = 0
+    let unsent: u64 = 0
+    let since = std.i64.MAX
+    let titles: Vec<str> = []
+    let silent: Vec<str> = []
+    let before: Vec<u64> = []
+    let head: Vec<str> = []
+    for i in 0..all.len() {
+        let one: view Bulletin = all[i]
+        if !one.holds { continue }
+        unsent += one.unsent
+        if !one.trouble.is_empty() {
+            if !silent.contains(one.trouble) { silent.push(one.trouble.clone()) }
+            if one.working + one.needs > 0 { before.push(i) }
+            continue
+        }
+        working += one.working
+        needs += one.needs
+        if !one.titles.is_empty() { titles.push(one.titles.clone()) }
+        if !one.live && one.since > 0 { since = std.num.min(since, one.since) }
+    }
+    if working > 0 { head.push("$working working") }
+    if needs > 0 { head.push(if needs == 1 { "1 needs you" } else { "$needs need you" }) }
+    if head.is_empty() { head = std.mem.take(mut silent) }
+    if head.is_empty() { head.push(if unsent > 0 { "$unsent waiting to be sent" } else { "looking after your agents" }) }
+    else if unsent > 0 { head.push("$unsent unsent") }
+    for i in before { silent.push(was(all[i], before.len() > 1, clock)) }
+    if since < std.i64.MAX { silent.push("as of ${clock(since)}") }
+    for title in move titles { silent.push(move title) }
+    Caption { head: std.text.join(head, ", "), text: std.text.join(silent, ", ") }
+}
+
+priv fn lost(one: Bulletin, clock: i64 -> str) -> Option<Caption> {
+    if one.gone { return .Some(Caption { head: "${one.name} no longer knows this phone", text: "connect it again with a new link to hear from your agents" }) }
+    if !one.quit || one.working + one.needs == 0 { return .None }
+    .Some(Caption { head: one.trouble.clone(), text: "${was(one, false, clock)}. blud looks again now and then" })
+}
+
+priv fn owner(tag: str) -> str {
+    let start = (tag.find(" ") ?? return "") + 1
+    let end = tag.find_from(" ", start) ?? return ""
+    tag[start..end].clone()
+}
+
+priv fn clear_notice(tag: str, fresh: bool, live: bool, reading: bool) -> bool {
+    if tag.starts_with("lost ") { live } else { reading || fresh }
+}
+
+priv fn delivery(core: str, jobs: Map<i32, str>) -> i32 {
+    for id in jobs.keys_view() { if jobs.get_view(id) is .Some(name) && name == core { return id } }
+    let id: i32 = 1000
+    while jobs.contains(id) { id += 1 }
+    id
+}
+
+@export("Java_io_github_onenoted_blud_Check_numberFor")
+pub fn number_for(_env: u64, _class: u64, name: u64, list: u64) -> i32 needs { Java } {
+    let core = words(name) ?? return -1
+    let entries = std.json.decode<Map<str, str>>(words(list) ?? return -1) ?? return -1
+    let jobs: Map<i32, str> = Map.new()
+    for (key, value) in entries.entries() {
+        let id = std.num.parse_i64(key) ?? return -1
+        jobs.insert(id.to_i32(), value.clone())
+    }
+    delivery(core, jobs)
+}
+
+struct Board {
+    rooms: Map<str, Bulletin> = Map.new()
+    losses: Map<str, str> = Map.new()
+    posting: Map<str, Posting> = Map.new()
+    scheduled: i64 = std.i64.MAX
+}
+
+@derive(std.Json)
+struct Notice {
+    core: str
+    event: Alert
+    tag: str
+    what: str = ""
+    post: bool = false
+    receipt: bool = false
+}
+
+@derive(std.Json)
+struct Loss { core: str, gone: bool, show: bool, caption: Caption }
+
+@derive(std.Json)
+struct Display {
+    events: Vec<Notice> = []
+    lost: Vec<Loss> = []
+    after: i64 = 0
+}
+
+const CHECK_POST: i64 = 500
+const WAIT_POST: i64 = 30_000
+
+enum DeliveryState { Ready, Disabled, Posted(i64), Seen, Refused(i64) }
+
+struct Posting {
+    state: DeliveryState = .Ready
+    what: str = ""
+    seen: bool = false
+}
+
+fn Posting.plan(mut p: Posting, mut item: Notice, active: bool, current: bool, now: i64) -> i64 {
+    item.receipt = active && !item.event.known && !p.seen
+    p.seen = p.seen || active || item.event.known
+    if p.state is .Disabled { return 0 }
+    if current || !active && p.seen {
+        p.state = .Seen
+        return 0
+    }
+    if p.what == item.what {
+        match p.state {
+            .Posted(until) | .Refused(until) if now < until => return until - now
+            .Posted(_) => { p.state = .Refused(now + WAIT_POST); return WAIT_POST }
+            _ => {}
+        }
+    }
+    item.post = true
+    p.what = item.what.clone()
+    p.state = .Posted(now + CHECK_POST)
+    CHECK_POST
+}
+
+fn Board.plan(mut b: Board, mut display: Display, up: Map<str, str>, now: i64) {
+    let pending: Map<str, Posting> = Map.new()
+    for item in mut display.events {
+        let known = item.event.known
+        item.event.known = false
+        item.what = std.json.encode(item.event)
+        item.event.known = known
+        let old = up.get_view(item.tag)
+        let active = old.is_some()
+        let current = old is .Some(value) && value == item.what
+        let posting = b.posting.remove(item.tag) ?? Posting {}
+        let after = posting.plan(mut item, active, current, now)
+        if after > 0 && (display.after == 0 || after < display.after) { display.after = after }
+        pending.insert(item.tag.clone(), move posting)
+    }
+    b.posting = move pending
+}
+
+fn Board.channels(mut b: Board) {
+    b.posting.for_each_mut { _, mut p => if p.state is .Disabled { p.state = .Ready } }
+}
+
+fn Board.schedule(mut b: Board, when: i64) -> bool {
+    if when >= b.scheduled { return false }
+    b.scheduled = when
+    true
+}
+
+fn Board.refused(mut b: Board, tag: str, now: i64, disabled: bool = false) {
+    let posting = b.posting.remove(tag) ?? return
+    posting.state = if disabled { .Disabled } else { .Refused(now + WAIT_POST) }
+    b.posting.insert(tag.clone(), move posting)
+}
+
+priv fn stamp_at(context: u64, when: i64) -> str needs { Java } fails { AndroidError } {
+    let clock = invoke(.Clock, 0, [context])?
+    defer Java.drop(clock)
+    let date = invoke(.Time, 0, [when.to_u64()])?
+    defer Java.drop(date)
+    let rendered = invoke(.Format, clock, [date])?
+    defer Java.drop(rendered)
+    words(rendered)?
+}
+
+fn Board.display(mut b: Board, names: bool, locked: bool, seen: bool, visible: str, clock: i64 -> str) -> Display {
+    let display = Display {}
+    b.rooms.for_each { room, info =>
+        for event in info.events {
+            if seen && !locked && visible == "$room\n${event.session}" { continue }
+            let shown = event.clone()
+            if !names && locked {
+                shown.title = "blud"
+                shown.state = ""
+                shown.text = "unlock to read"
+                shown.actions.clear()
+            }
+            display.events.push(Notice { core: room.clone(), tag: "event $room ${event.key}", event: move shown })
+        }
+        if info.live { let _ = b.losses.remove(room) }
+        if lost(info, clock) is .Some(caption) {
+            let kind = if info.gone { "gone" } else { "silent" }
+            let show = !seen && b.losses.lookup(room) != .Some(kind.clone())
+            if show { b.losses.insert(room.clone(), kind) }
+            display.lost.push(Loss { core: room.clone(), gone: info.gone, show, caption: if names { caption.clone() } else { Caption { head: "blud lost a connection", text: "open blud to check" } } })
+        }
+    }
+    display
+}
+
+fn publish(id: u64, move bulletin: Bulletin) needs { Java } {
+    let .Ok(handle) = std.hot.try_box_new_shared(move bulletin) else { return }
+    if (try invoke(.Publish, 0, [id >> 48, handle])) != .Ok(1) { let _ = std.hot.try_box_drop<Bulletin>(handle) }
+}
+
+@export("Java_io_github_onenoted_blud_Bell_create")
+pub fn make_board(_env: u64, _class: u64) -> u64 { std.hot.try_box_new_shared(Board {}).ok() ?? 0 }
+
+@export("Java_io_github_onenoted_blud_Bell_update")
+pub fn update_board(_env: u64, _class: u64, board: u64, key: u64, item: u64) -> u32 needs { Java } {
+    let .Some(info) = std.hot.try_box_into_inner<Bulletin>(item) else { return 0 }
+    let room = words(key) ?? return 0
+    let bits = (if info.holds { 1u32 } else { 0 }) | (if info.quit { 2u32 } else { 0 }) | (if info.gone { 4u32 } else { 0 }) | (if info.settled { 8u32 } else { 0 })
+    let .Some(b) = std.hot.try_box_take<Board>(board) else { return 0 }
+    b.rooms.insert(room, move info)
+    let _ = std.hot.try_box_put(board, move b)
+    bits
+}
+
+@export("Java_io_github_onenoted_blud_Bell_remove")
+pub fn forget_notice(_env: u64, _class: u64, board: u64, key: u64) needs { Java } {
+    let name = words(key) ?? ""
+    std.hot.with_box_mut<Board, ()>(board) { mut b =>
+        if name.is_empty() { b = Board {} } else {
+            let _ = b.rooms.remove(name)
+            let _ = b.losses.remove(name)
+        }
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Bell_summary")
+pub fn summary(_env: u64, _class: u64, board: u64, context: u64, hidden: bool) -> u64 needs { Java } {
+    let .Some(b) = std.hot.try_box_take<Board>(board) else { return 0 }
+    let said = if hidden { Caption { head: "blud is listening", text: "" } } else {
+        quiet(b.rooms.values_view()) { at => stamp_at(context, at) ?? "" }
+    }
+    let _ = std.hot.try_box_put(board, move b)
+    string("${said.head}\n${said.text}")
+}
+
+@export("Java_io_github_onenoted_blud_Bell_display")
+pub fn render_notices(_env: u64, _class: u64, board: u64, context: u64, names: bool, locked: bool, seen: bool, reading: u64, active: u64, now: i64) -> u64 needs { Java } {
+    let up = std.json.decode<Map<str, str>>(words(active) ?? return 0) ?? return 0
+    let visible = words(reading) ?? return 0
+    let .Some(b) = std.hot.try_box_take<Board>(board) else { return 0 }
+    let out = b.display(names, locked, seen, visible) { at => stamp_at(context, at) ?? "" }
+    b.plan(mut out, up, now)
+    let _ = std.hot.try_box_put(board, move b)
+    string(std.json.encode(out))
+}
+
+@export("Java_io_github_onenoted_blud_Bell_cancel")
+pub fn cancel_notice(_env: u64, _class: u64, board: u64, tag: u64, computer: u64, session: u64, reading: u64) -> bool needs { Java } {
+    let id = words(tag) ?? return false
+    let room = owner(id)
+    if room.is_empty() { return false }
+    if computer != 0 { return room == (words(computer) ?? "") }
+    let chat = words(session) ?? ""
+    let open = !chat.is_empty() && (words(reading) ?? "") == "$room\n$chat"
+    std.hot.with_box<Board, bool>(board) { b =>
+        let live = b.rooms.get_view(room) is .Some(one) && one.live
+        clear_notice(id, live, live, open)
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Bell_refused")
+pub fn refused(_env: u64, _class: u64, board: u64, key: u64, now: i64, disabled: bool) needs { Java } {
+    let tag = words(key) ?? return
+    std.hot.with_box_mut<Board, ()>(board) { mut b => b.refused(tag, now, disabled) }
+}
+
+@export("Java_io_github_onenoted_blud_Bell_channelsChanged")
+pub fn changed_channels(_env: u64, _class: u64, board: u64) {
+    std.hot.with_box_mut<Board, ()>(board) { mut b => b.channels() }
+}
+
+@export("Java_io_github_onenoted_blud_Bell_schedule")
+pub fn schedule_check(_env: u64, _class: u64, board: u64, when: i64) -> bool {
+    std.hot.with_box_mut<Board, bool>(board) { mut b => b.schedule(when) }
+}
+
+@export("Java_io_github_onenoted_blud_Bell_woke")
+pub fn check_started(_env: u64, _class: u64, board: u64) {
+    std.hot.with_box_mut<Board, ()>(board) { mut b => b.scheduled = std.i64.MAX }
+}

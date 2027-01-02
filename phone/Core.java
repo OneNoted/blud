@@ -13,7 +13,6 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -29,11 +28,9 @@ import java.util.concurrent.atomic.AtomicLong;
 final class Core {
     static { System.loadLibrary("pocket"); }
 
-    static final int OPENED = 1, CLOSED = 2, SENT = 3, HEARD = 4, KEPT = 5, UNKEPT = 6, SIGNED = 7, NETWORK = 8, PRESENCE = 9, STIR = 10, TICK = 11, PRESS = 12, STOP = 14, RINGS = 15, CLOCK = 16, RECEIPT = 17, VISIBLE = 18;
-    private static final int NEXT = 1, LOAD = 2, KEY = 3;
+    static final int OPENED = 1, CLOSED = 2, SENT = 3, HEARD = 4, KEPT = 5, UNKEPT = 6, SIGNED = 7, NETWORK = 8, PRESENCE = 9, STIR = 10, TICK = 11, PRESS = 12, STOP = 14, RINGS = 15, CLOCK = 16, RECEIPT = 17, VISIBLE = 18, UNSIGNED = 28;
     static final int FRONT = 0, BEHIND = 1, AWAY = 2;
     private static final long FULL = 8_388_608, LINGER = 8_000;
-    private static final int WINDOWS = 40;
     private static final Map<Integer, Core> all = new ConcurrentHashMap<>();
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static final ExecutorService keys = Executors.newSingleThreadExecutor();
@@ -43,10 +40,10 @@ final class Core {
     static Context on;
     static Core pending;
     String paired;
-    long joining;
+    volatile long joining;
     static volatile boolean seen;
     private static volatile boolean rings;
-    private static volatile String visible = "";
+    static volatile String visible = "";
     private static int last;
     private static boolean watched;
     private static long shift;
@@ -75,7 +72,7 @@ final class Core {
 
     private static native long begin(int id, byte[] room);
 
-    static native void run(long far, int id, byte[] room);
+    static native void run(long far);
 
     static native void end(long near);
 
@@ -125,15 +122,26 @@ final class Core {
         return pending == null;
     }
 
-    static synchronized void drop(String name) {
-        for (Core one : new ArrayList<>(all.values())) if (one.name.equals(name)) {
-            if (pending == one) pending = null;
-            all.remove(one.id);
-            for (Pipe pipe : one.pipes.values()) pipe.close();
-            one.over = true;
-            one.post(STOP, 0, null);
-            end(one.near);
+    private static void stop(Core one) {
+        if (pending == one) pending = null;
+        all.remove(one.id);
+        for (Pipe pipe : one.pipes.values()) pipe.close();
+        one.over = true;
+        one.post(STOP, 0, null);
+        end(one.near);
+    }
+
+    static synchronized void retire() {
+        for (Core one : all()) {
+            stop(one);
+            desks.forget(one.name);
+            Bell.forget(on, one.name);
+            Check.delivered(on, one.name);
         }
+    }
+
+    static synchronized void drop(String name) {
+        for (Core one : all()) if (one.name.equals(name)) stop(one);
         Bell.forget(on, name);
         Check.delivered(on, name);
         desks.forget(name);
@@ -149,11 +157,13 @@ final class Core {
         try {
             Vault.put(name, bytes);
             return true;
-        } catch (GeneralSecurityException | IOException | RuntimeException bad) {
-            Report.add("not saved: " + bad);
+        } catch (IOException | RuntimeException bad) {
+            Shell.fault("Vault.put", bad);
             return false;
         }
     }
+
+    static Core byId(int id) { return all.get(id); }
 
     static Core named(String name) {
         for (Core one : all.values()) if (one.name.equals(name)) return one;
@@ -176,7 +186,7 @@ final class Core {
             main.postDelayed(Core::hold, LINGER + 50);
         }
         hold();
-        Bell.soon(0);
+        if (now) Bell.refresh(); else Bell.soon(0);
         if (rings) Check.glance();
         focus();
     }
@@ -226,29 +236,78 @@ final class Core {
         post(PRESENCE, next, null);
     }
 
-    private int backoff;
+    private volatile boolean starting = true;
+    private boolean repaired, changed;
+    private long interests;
 
-    synchronized boolean retryStorage() {
-        if (over) return false;
-        if (backoff == 0) Shell.send(Shell.STORAGE, "Storage unavailable. Trying again.");
-        try { wait(Math.min(30000, 1000L << Math.min(backoff++, 5))); }
-        catch (InterruptedException stopped) { return !over; }
-        return !over;
+    static byte[] invitation(int id) {
+        Core one = byId(id);
+        if (one == null) return null;
+        News event = one.waitingInvite();
+        return event == null ? new byte[0] : ByteBuffer.allocate(8 + event.data.length).order(ByteOrder.LITTLE_ENDIAN).putLong(event.n).put(event.data).array();
+    }
+
+    private News waitingInvite() {
+        for (News event : news)
+            if (event.kind == 19 && event.n != 0 && event.n == joining) return event;
+        return null;
+    }
+
+    static long storageWait(int id, long delay, long interests, long rejected) {
+        Core one = byId(id);
+        if (one == null) return 0;
+        synchronized (one) {
+            long until = SystemClock.elapsedRealtime() + delay;
+            one.interests = interests;
+            try {
+                while (!one.over) {
+                    if (one.repaired && (interests & 1) != 0) {
+                        one.repaired = false;
+                        return -1;
+                    }
+                    News invitation = one.waitingInvite();
+                    if (invitation != null && invitation.n != rejected) return invitation.n;
+                    long left = until - SystemClock.elapsedRealtime();
+                    if (one.changed || delay != 0 && left <= 0) return -1;
+                    try { one.wait(delay == 0 ? 0 : left); }
+                    catch (InterruptedException interrupted) { if (one.over) return 0; }
+                }
+                return 0;
+            } finally {
+                one.interests = 0;
+                one.changed = false;
+            }
+        }
+    }
+
+    synchronized void retryStorage() {
+        repaired = true;
+        notifyAll();
     }
 
     void post(int kind, long n, byte[] data) {
-        if (kind == STOP || kind == 22 || kind == 20 && n != 0) synchronized (this) { notifyAll(); }
+        if (kind == STOP) synchronized (heavy) { heavy.notifyAll(); }
         if (data != null) heavy.addAndGet(data.length);
         news.add(new News(kind, n, data));
+        if (starting) synchronized (this) {
+            if ((interests & (1L << kind)) != 0) {
+                changed = kind != 19 && kind != STOP;
+                notifyAll();
+            }
+        }
     }
 
     void breathe() throws IOException {
-        while (heavy.get() > FULL) try { Thread.sleep(5); } catch (InterruptedException stop) { throw new IOException(stop); }
+        synchronized (heavy) {
+            while (!over && heavy.get() > FULL) try { heavy.wait(); } catch (InterruptedException stop) { throw new IOException(stop); }
+            if (over) throw new IOException("closed");
+        }
     }
 
     void gone(long n) { pipes.remove(n); }
 
     private byte[] next(long until) {
+        starting = false;
         News got = null;
         while (got == null) {
             long left = until == Long.MAX_VALUE ? Long.MAX_VALUE : until - SystemClock.elapsedRealtime();
@@ -259,35 +318,29 @@ final class Core {
                     got = left == Long.MAX_VALUE ? news.take() : news.poll(left, TimeUnit.MILLISECONDS);
                     wakes.incrementAndGet();
                 }
-            } catch (InterruptedException stop) { got = new News(STOP, 0, null); }
+            } catch (InterruptedException stop) { if (over) got = new News(STOP, 0, null); }
         }
         byte[] data = got.data == null ? new byte[0] : got.data;
-        heavy.addAndGet(-data.length);
+        long before = heavy.getAndAdd(-data.length);
+        if (before > FULL && before - data.length <= FULL) synchronized (heavy) { heavy.notifyAll(); }
+        if (got.kind == 19 && (got.n == 0 || got.n != joining)) {
+            got = new News(STIR, 0, null);
+            data = new byte[0];
+        }
         return ByteBuffer.allocate(25 + data.length).order(ByteOrder.LITTLE_ENDIAN).put((byte)got.kind).putLong(got.n)
                 .putLong(SystemClock.elapsedRealtime()).putLong(System.currentTimeMillis()).put(data).array();
     }
 
-    static byte[] ask(int code, long n, byte[] data) {
-        switch (code) {
-            case NEXT: {
-                Core one = all.get((int)n);
-                if (one != null && one.born > 0) {
-                    Report.add("line " + one.id + " ready after " + (SystemClock.elapsedRealtime() - one.born) + " ms");
-                    one.born = 0;
-                }
-                return one == null || one.over ? new byte[] { STOP } : one.next(ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).getLong());
-            }
-            case LOAD: return Vault.load(new String(data, StandardCharsets.UTF_8), n != 0);
-            case KEY: return n == 0 ? Vault.halves() : Vault.sign(data);
-            default: return new byte[0];
+    static byte[] next(int id, long until) {
+        Core one = byId(id);
+        if (one != null && one.born > 0) {
+            Report.add("line " + one.id + " ready after " + (SystemClock.elapsedRealtime() - one.born) + " ms");
+            one.born = 0;
         }
+        return one == null || one.over ? new byte[] { STOP } : one.next(until);
     }
 
-    static void spawn(long far, byte[] asked) {
-        String[] parts = new String(asked, StandardCharsets.UTF_8).split("\n", 2);
-        int id = Integer.parseInt(parts[0]);
-        new Thread(() -> run(far, id, parts[1].getBytes(StandardCharsets.UTF_8)), "core " + id).start();
-    }
+    static void spawn(long far) { new Thread(() -> run(far), "core").start(); }
 
     private static int cut(byte[] data) {
         int at = 0;
@@ -313,7 +366,15 @@ final class Core {
         if (one != null) one.close();
     }
 
-    void sign(long n, byte[] text) { keys.execute(() -> post(SIGNED, n, Vault.sign(text))); }
+    void sign(long n, byte[] text) {
+        keys.execute(() -> {
+            try { post(SIGNED, n, Vault.sign(text)); }
+            catch (java.security.GeneralSecurityException | IOException | RuntimeException error) {
+                Shell.fault("Vault.sign", error);
+                post(UNSIGNED, n, new byte[] { (byte)(Vault.gone(error) ? 1 : 0) });
+            }
+        });
+    }
 
     void keep(long ticket, byte[] asked, boolean adds) {
         int at = cut(asked);
@@ -323,7 +384,7 @@ final class Core {
 
     private void save() {
         Job first = jobs.poll();
-        if (first == null) return;
+        if (first == null || over) return;
         List<Job> done = new ArrayList<>();
         done.add(first);
         if (first.adds) for (Job more; (more = jobs.peek()) != null && more.adds && more.name.equals(first.name); ) done.add(jobs.poll());
@@ -334,9 +395,9 @@ final class Core {
                 for (Job one : done) parts.add(one.bytes);
                 Vault.add(first.name, parts);
             } else Vault.put(first.name, first.bytes);
-            if (first.name.contains("/s-")) Vault.thin(name, WINDOWS);
-        } catch (GeneralSecurityException | IOException | RuntimeException bad) {
-            Report.add("not saved: " + bad);
+            if (first.name.contains("/s-")) Vault.thin(name, true);
+        } catch (IOException | RuntimeException bad) {
+            Shell.fault(first.adds ? "Vault.add" : "Vault.put", bad);
             fine = false;
         }
         for (Job one : done) if (one.ticket != 0) post(fine ? KEPT : UNKEPT, one.ticket, null);
@@ -411,7 +472,6 @@ final class Core {
             case Shell.CORE_SIGN: one.sign(rest, data); break;
             case Shell.CORE_OWES: one.owes((int)rest); break;
             case Shell.CORE_STIR: one.post(STIR, 0, null); break;
-            case Shell.CORE_BELL: Bell.ring(one, new String(data, StandardCharsets.UTF_8)); break;
         }
         return true;
     }
