@@ -1,11 +1,14 @@
 package org.bloodlang.ui;
 
+import android.animation.ValueAnimator;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
@@ -21,6 +24,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
+import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -142,8 +146,8 @@ final class BloodEditor extends FrameLayout {
     private final class Line extends EditText {
         final long id, epoch;
         final boolean secret, many, forward, smooth, swipe;
-        boolean applying, pending, changed, ready;
-        int from, to, batches, height;
+        boolean applying, pending, changed, ready, took;
+        int from, to, batches, height, swaps;
         long sent;
         String chat = "", room = "", info = "";
         float down, across;
@@ -229,7 +233,7 @@ final class BloodEditor extends FrameLayout {
 
         private void event(int op, int a, int b, byte[] payload) {
             if (line != this || applying) return;
-            owner.editorEvent(260, a, b, header(9 + payload.length).putLong(++sent).put((byte) op).put(payload).array());
+            owner.editorEvent(260, a, b, header(9 + payload.length).putLong(++sent).put((byte) (op | (swaps & 1) << 7)).put(payload).array());
         }
 
         private int bytes(int at) {
@@ -282,6 +286,10 @@ final class BloodEditor extends FrameLayout {
                 chat = spec.optString("chat");
                 room = spec.optString("room");
                 if (replace) setText(new String(state, start, infoAt - start, UTF_8));
+                boolean takes = spec.optBoolean("took");
+                if (takes && !took && replace && !info.isEmpty()) pour(0xff000000 | spec.optInt("ghost"));
+                took = takes;
+                swaps = spec.optInt("swaps");
                 if (metadata || replace) marks(spec.getJSONArray("marks"));
                 if (replace || selection) setSelection(a, b);
                 info = next;
@@ -294,6 +302,27 @@ final class BloodEditor extends FrameLayout {
                 }
                 if (hasFocus()) ime.updateSelection(this, a, b, left, right);
             } finally { applying = false; }
+        }
+
+        private void pour(int ghost) {
+            if (!ValueAnimator.areAnimatorsEnabled()) return;
+            ValueAnimator flow = ValueAnimator.ofFloat(0, 1).setDuration(460);
+            flow.setInterpolator(new DecelerateInterpolator(1.4f));
+            setLayerType(LAYER_TYPE_SOFTWARE, null);
+            flow.addUpdateListener(now -> {
+                float k = now.getAnimatedFraction() < 1 ? (float) now.getAnimatedValue() : 1;
+                if (k >= 1 || line != this) {
+                    getPaint().setShader(null);
+                    setLayerType(LAYER_TYPE_NONE, null);
+                } else {
+                    float wide = Math.max(getWidth(), 1), band = Math.max(wide * 0.35f, 60), lag = wide * 0.3f;
+                    float slope = lag / Math.max(getLineHeight(), 1), head = k * (wide + band + lag * getLineCount());
+                    float a = (head - band) / (1 + slope * slope), b = head / (1 + slope * slope);
+                    getPaint().setShader(new LinearGradient(a, a * slope, b, b * slope, getCurrentTextColor(), ghost, Shader.TileMode.CLAMP));
+                }
+                invalidate();
+            });
+            flow.start();
         }
 
         private void marks(JSONArray marks) throws JSONException {

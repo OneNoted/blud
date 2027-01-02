@@ -14,6 +14,9 @@ struct FieldInfo {
     marks: Vec<FieldMark> = []
     start: i64 = -1
     end: i64 = -1
+    took: bool = false
+    swaps: u64 = 0
+    ghost: u32 = 0
 }
 
 struct Fields {
@@ -29,6 +32,9 @@ struct Fields {
     met: u64 = 0
     veiled: bool = false
     brings: bool = false
+    rows: u64 = 1
+    swaps: u64 = 0
+    shift: u64 = 0
 }
 
 fn Fields.clear(mut a: Fields) { a = Fields { epoch: a.epoch + 1, reply_height: a.reply_height, met: a.met } }
@@ -37,12 +43,20 @@ fn Fields.id(a: Fields) -> ui.Id { a.slot }
 
 const LINE: f32 = 22.0
 
+const MOST: u64 = 5
+const SPARE_ROOM: f32 = 8.0
+const LEAST_TOLD: f32 = 44.0
+
+fn told_lines(height: f32) -> u64 { if height <= LEAST_TOLD { 1 } else { std.num.clamp(std.f32.round((height - SPARE_ROOM) / LINE).to_u64(), 1, MOST) } }
+
 fn lines(many: u64, z: front.size.Size) -> f32 { many.to_f32() * LINE + 2.0 * z.within(LINE) }
 
 fn Fields.height(a: Fields, f: front.Field, z: front.size.Size) -> f32 {
-    let now = if a.active == .Some(f.clone()) { a.view_of_pen.height } else if f is .Reply(_) { a.reply_height } else { 0.0 }
-    std.num.max(now, z.touch())
+    if f is .Reply(_) { return std.num.max(a.reply_height, z.written(1)) }
+    if a.active == .Some(f.clone()) { std.num.max(lines(a.rows, z), z.touch()) } else { z.touch() }
 }
+
+priv fn ghost(s: front.State) -> u32 { front.look.blend(s.palette.pill, s.palette.body, front.guess.LIGHT) }
 
 priv fn field_style(s: front.State, f: front.Field, hint: str, many: bool, height: f32) -> ui.android.Editor {
     let size: f32 = if f is .Find | .Pick | .Prompt { 15.0 } else if f is .Reply(_) { 16.0 } else { 14.0 }
@@ -51,8 +65,8 @@ priv fn field_style(s: front.State, f: front.Field, hint: str, many: bool, heigh
         placeholder: hint.clone(), size, height, face: if f is .Shell(_) { 20 } else { 16 }
         keyboard: if hides { .Password } else if many { .Message } else { .Text }
         action: if many { .Newline } else if f is .Find | .Pick | .Menu { .Search } else { .Done }
-        rgb: s.palette.body, hint_rgb: s.palette.quiet
-        max_height: lines(if f is .Prompt { 4 } else { 5 }, front.size.of(s))
+        rgb: s.palette.body, hint_rgb: if f is .Reply(id) && !s.pocket_guess(id).is_empty() { ghost(s) } else { s.palette.quiet }
+        max_height: 20.0 * LINE
         swipe_dismiss: many && !(f is .Prompt), follow_caret: many
     }
 }
@@ -80,16 +94,21 @@ fn Fields.declare(a: Fields, s: front.State, mut v: ui.View<front.Msg>, f: front
         } else { e.set(move t.text, t.anchor, t.caret) }
     }
     e.revision = a.epoch
-    e.declare(mut v, key, hint, ui.Style { pad: front.sheet.lifted(style.pad, e.size), ..style })
+    if e.display().is_empty() { e.rgb = e.hint_rgb }
+    let look = v.style(ui.Style { color: .Some(ui.Color.from_rgb(e.rgb, 1.0)), pad: front.sheet.lifted(style.pad, e.size), ..style })
+    let font = ui.Font { line_height: e.line_height, ..ui.Font.sized(e.size, e.face) }
+    v.platform_field_with_hint(key, hint, e.placeholder, e.display(), e.selection, e.revision, many, ui.FieldSpec { h: .Fixed(e.height), font: .Some(font), style: look })
 }
 
-priv fn extra(s: front.State, f: front.Field, room: str, half: Option<(u64, u64)>) -> str {
-    let info = FieldInfo {}
+priv fn extra(s: front.State, f: front.Field, room: str, half: Option<(u64, u64)>, swaps: u64) -> str {
+    let info = FieldInfo { swaps }
     if half is .Some((a, b)) { info.start = a.to_i64(); info.end = b.to_i64() }
     if f is .Reply(chat) && s.chat(chat) is .Some(i) {
         info.chat = chat.clone()
         info.room = room.clone()
         let c = s.chats[i]
+        info.took = !c.box.took.is_empty() && !s.instant()
+        info.ghost = ghost(s)
         for m in t3.find.mentions(c.pen.view_of()) {
             if c.box.chips.find({ chip => chip.key == m.mark }) is .Some(chip) {
                 let file = if chip.is_picture() && !room.is_empty() { local(room, chip.path) } else { "" }
@@ -132,7 +151,7 @@ fn Fields.follows(mut a: Fields, s: front.State, id: ui.Id, hint: str = "", room
     e.set(move t.text, t.anchor, t.caret)
     e.revision = a.epoch
     a.slot = id
-    a.info = extra(s, f, room, t.half)
+    a.info = extra(s, f, room, t.half, a.swaps)
     a.active = .Some(move f)
     a.view_of_pen = move e
 }
@@ -149,6 +168,8 @@ fn Fields.write(a: Fields, surface: ui.android.Surface<front.Msg>, mut out: [u8]
     size
 }
 
+priv fn moved(at: u64, by: u64) -> u64 { if at == 0 { 0 } else { at + by } }
+
 fn Fields.accepts(a: Fields, data: [u8]) -> bool {
     !a.slot.is_none() && data.len() >= 16 && std.bytes.load_u64_le(data, 0) == a.slot.bits && std.bytes.load_u64_le(data, 8) == a.epoch
 }
@@ -157,27 +178,35 @@ fn Fields.hears(mut a: Fields, mut s: front.State, ev: ui.engine.HostEvent, data
     if !a.accepts(data) { return false }
     let .Some(f) = a.active else { return false }
     if s.field_now() != .Some(f.clone()) { return false }
-    if ev.kind == ui.android.EV_EDITOR_HEIGHT { return a.view_of_pen.receive(a.slot, ev, data) }
+    if ev.kind == ui.android.EV_EDITOR_HEIGHT {
+        if !a.view_of_pen.receive(a.slot, ev, data) { return false }
+        a.rows = told_lines(a.view_of_pen.height)
+        return true
+    }
     if ev.kind != ui.android.EV_EDIT || data.len() < 25 || ev.a < 0 || ev.b < 0 { return false }
     let sequence = std.bytes.load_u64_le(data, 16)
     if sequence != a.received + 1 { return false }
-    let op = data[24].to_u32()
+    let op = data[24].to_u32() & 127
     a.brings = false
     if a.veiled && op != 's' && op != 'm' {
         a.veiled = false
         if s.pen_of(f) is .Some(p) { s.types(f, [.Replace { from: 0, to: p.text().len(), text: "" }]) }
     }
-    let (from, to) = (ev.a.to_u64(), ev.b.to_u64())
+    let shift = if data[24].to_u64() >> 7 == a.swaps & 1 { 0 } else { a.shift }
+    let (from, to) = (moved(ev.a.to_u64(), shift), moved(ev.b.to_u64(), shift))
     if op == 's' || op == 'm' {
         if data.len() != 33 { return false }
-        let x = std.bytes.load_u32_le(data, 25).to_u64()
-        let y = std.bytes.load_u32_le(data, 29).to_u64()
+        let x = moved(std.bytes.load_u32_le(data, 25).to_u64(), shift)
+        let y = moved(std.bytes.load_u32_le(data, 29).to_u64(), shift)
         let marked: front.pen.Edit = if x >= y { .Finish } else if op == 'm' { .Mark { from: x, to: y } } else { .Region { from: x, to: y } }
         s.types(f, [.Select { anchor: from, caret: to }, marked])
     } else {
         let raw = std.text.from_utf8_lossy(data[25..])
         if op == 'o' {
             if f is .Reply(chat) { s.pocket_action("chip-menu-$raw", chat) }
+        } else if op == 'r' && raw == " " && f is .Reply(chat) && s.takes_suggestion(chat) {
+            a.swaps += 1
+            a.shift = if s.pen_of(f) is .Some(p) { p.text().len().saturating_sub(1) } else { 0 }
         } else if op == 'r' {
             s.types(f, [.Replace { from, to, text: move raw }])
         } else {
