@@ -76,6 +76,10 @@ final class ToolPages {
             if (panels.get(id) == this) on.view.postEvent(121, Shell.bytes(id + "\n" + value));
         }
 
+        void said(String value, int most) {
+            if (panels.get(id) == this && value != null && value.length() <= most) on.view.postEvent(154, Shell.bytes(id + "\n" + value));
+        }
+
         void send(String value) {}
 
         void wide(String value) {}
@@ -158,8 +162,7 @@ final class ToolPages {
             port = pair[0];
             port.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
                 @Override public void onMessage(WebMessagePort endpoint, WebMessage message) {
-                    String value = message.getData();
-                    if (value != null && value.length() <= 300000) word(value);
+                    said(message.getData(), 300000);
                 }
             });
             setWebViewClient(new WebViewClient() {
@@ -239,13 +242,13 @@ final class ToolPages {
             setOverScrollMode(View.OVER_SCROLL_NEVER);
             addJavascriptInterface(new Object() {
                 @android.webkit.JavascriptInterface public void says(String value) {
-                    if (value != null) post(() -> { word(value); changed(); });
+                    if (value != null) post(() -> { said(value, 33554432); changed(); });
                 }
                 @android.webkit.JavascriptInterface public void holds(int value) { holds = value; }
             }, "bludPhone");
             setWebViewClient(new WebViewClient() {
                 @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) {
-                    if (request.isForMainFrame() && request.hasGesture()) word("{\"jsonrpc\":\"2.0\",\"method\":\"ui/open-link\",\"params\":{\"url\":" + org.json.JSONObject.quote(request.getUrl().toString()) + "}}");
+                    if (request.isForMainFrame() && request.hasGesture()) said("{\"jsonrpc\":\"2.0\",\"method\":\"ui/open-link\",\"params\":{\"url\":" + org.json.JSONObject.quote(request.getUrl().toString()) + "}}", 300000);
                     return true;
                 }
                 @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
