@@ -1,16 +1,17 @@
 namespace phone
 
-enum Request { Report(str), Image(str) }
+enum Request { Report(str), Image(front.looks.Order) }
 
 fn request(code: u32, text: str) -> Option<Request> {
     let part = try text.split_once("\n")
     if code == 119 {
         let .Ok(data) = part else { return .None }
         if data.before == front.report.ADDRESS && !data.after.is_empty() { return .Some(.Report(data.after.clone())) }
-    } else if code == 120 && part is .Err(_) && !text.contains("\r") {
-        let first = text.split_once("://") ?? return .None
-        let scheme = std.text.lower(first.before)
-        if scheme == "http" || scheme == "https" { return .Some(.Image(text.clone())) }
+    } else if code == 120 {
+        let job = std.json.decode<front.looks.Order>(text) ?? return .None
+        if job.url.contains("\r") || job.url.contains("\n") { return .None }
+        let first = job.url.split_once("://") ?? return .None
+        if std.text.lower(first.before) is "http" | "https" { return .Some(.Image(move job)) }
     }
     .None
 }
@@ -36,39 +37,85 @@ priv fn response_body(input: u64, max: u64) -> Vec<u8> needs { Java } fails { An
     move body
 }
 
-priv fn Request.fetch(r: Request) -> (u32, Vec<u8>) needs { Java } fails { AndroidError, FetchError } {
-    let address = string(match r { .Report(_) => front.report.ADDRESS, .Image(url) => url.clone() })
+priv fn write_request(out: u64, body: [u8]) needs { Java } fails { AndroidError } {
+    let data = Java.bytes(body)
+    if data == 0 { fail AndroidError.Transfer }
+    defer Java.drop(data)
+    let _ = invoke(.Write, out, [data])?
+}
+
+priv fn report(text: str) -> (u32, Vec<u8>) needs { Java } fails { AndroidError, FetchError } {
+    let address = string(front.report.ADDRESS)
     if address == 0 { fail AndroidError.Transfer }
     defer Java.drop(address)
-    let report = r is .Report(_)
-    let header = string(if report { "Content-Type" } else { "Accept" })
-    defer Java.drop(header)
-    let value = string(if report { "text/plain; charset=utf-8" } else { "image/*" })
-    defer Java.drop(value)
-    if header == 0 || value == 0 { fail AndroidError.Transfer }
-    let conn = invoke(.OpenRequest, 0, [address, if report { 1 } else { 0 }, header, value])?
+    let conn = invoke(.OpenReport, 0, [address])?
     if conn == 0 { fail FetchError.Network }
     defer Java.drop(conn)
     defer { let _ = invoke(.Disconnect, conn, []) ?? 0 }
-    if r is .Report(text) {
-        let data = Java.bytes(std.bytes.of_str(text))
-        if data == 0 { fail AndroidError.Transfer }
-        defer Java.drop(data)
-        let out = invoke(.Output, conn, [])?
-        if out == 0 { fail FetchError.Network }
-        defer Java.drop(out)
-        let done = try invoke(.Write, out, [data])
-        let _ = invoke(.CloseOutput, out, [])?
-        if done is .Err(why) { fail why }
-    }
+    let out = invoke(.Output, conn, [])?
+    if out == 0 { fail FetchError.Network }
+    defer Java.drop(out)
+    let done = try write_request(out, text)
+    let _ = invoke(.CloseOutput, out, [])?
+    if done is .Err(why) { fail why }
     let status = invoke(.Response, conn, [])?.to_u32()
-    if status != (if report { 201 } else { 200 }) { return (status, []) }
+    if status != 201 { return (status, []) }
     let input = invoke(.Input, conn, [])?
     if input == 0 { fail FetchError.Network }
     defer Java.drop(input)
     defer { let _ = invoke(.CloseInput, input, []) ?? 0 }
-    let body = response_body(input, if report { 256 } else { 16 * 1024 * 1024 })?
-    (status, move body)
+    (status, response_body(input, 256)?)
+}
+
+fn pins(addresses: Vec<std.sys.IpAddr>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for ip in addresses {
+        match ip {
+            .V4(a) => { out.push(4); out.push_bytes(a.octets()) }
+            .V6(a) => { out.push(16); out.push_bytes(a.octets()) }
+        }
+    }
+    out
+}
+
+priv fn picture(a: line.route.Address, path: str, addresses: Vec<std.sys.IpAddr>) -> Option<line.http.Reply> needs { Java } {
+    let host = string(a.host.replace("[", "").replace("]", ""))
+    if host == 0 { return .None }
+    defer Java.drop(host)
+    let approved = Java.bytes(pins(addresses))
+    if approved == 0 { return .None }
+    defer Java.drop(approved)
+    let conn = invoke(.PictureSocket, 0, [host, a.port.to_u64(), if a.tls { 1 } else { 0 }, approved]) ?? return .None
+    if conn == 0 { return .None }
+    defer Java.drop(conn)
+    defer { let _ = invoke(.CloseSocket, conn, []) ?? 0 }
+    let out = invoke(.SocketOut, conn, []) ?? return .None
+    if out == 0 { return .None }
+    defer Java.drop(out)
+    let data = line.http.request("GET", a.authority(), path, [("Accept", "image/*"), ("Accept-Encoding", "identity"), ("Connection", "close")], []) ?? return .None
+    write_request(out, data) ?? return .None
+    let input = invoke(.SocketIn, conn, []) ?? return .None
+    if input == 0 { return .None }
+    defer Java.drop(input)
+    let reader = line.http.Reader.new(16 * 1024 * 1024)
+    reader.loose = true
+    let reply: Option<line.http.Reply> = .None
+    let end: Option<()> = try chunks(input) { part =>
+        reader.take(part)
+        reply = reader.next() ?? return false
+        reply.is_none()
+    }
+    if end is .Some(_) { reader.ended() } else { move reply }
+}
+
+priv fn Request.fetch(r: Request) -> (u32, Vec<u8>) needs { Java, std.sys.Dns } {
+    match r {
+        .Report(text) => report(text) ?? (0, [])
+        .Image(o) => {
+            let .Some(reply) = move o.follow({ a, path, addresses => picture(a, path, addresses) }) else { return (0, []) }
+            (reply.status.to_u32(), move reply.body)
+        }
+    }
 }
 
 fn response(code: u32, id: u64, status: u32, body: [u8]) -> Vec<u8> {
@@ -84,11 +131,13 @@ fn response(code: u32, id: u64, status: u32, body: [u8]) -> Vec<u8> {
 }
 
 @export("Java_io_github_onenoted_blud_Shell_request")
-pub fn web_request(_env: u64, _class: u64, code: u32, id: u64, input: u64) -> u64 needs { Java } {
-    let raw = array(input) ?? []
-    let job = request(code, std.text.from_utf8_lossy(raw))
-    let (status, body): (u32, Vec<u8>) = if job is .Some(j) { j.fetch() ?? (0, []) } else { (0u32, []) }
-    Java.bytes(response(code, id, status, body))
+pub fn web_request(_env: u64, _class: u64, code: u32, id: u64, input: u64) -> u64 {
+    provide { std.sys.Host, Java } {
+        let raw = array(input) ?? []
+        let job = request(code, std.text.from_utf8_lossy(raw))
+        let (status, body): (u32, Vec<u8>) = if job is .Some(j) { j.fetch() } else { (0u32, []) }
+        Java.bytes(response(code, id, status, body))
+    }
 }
 
 @export("Java_io_github_onenoted_blud_Blud_webBytes")
