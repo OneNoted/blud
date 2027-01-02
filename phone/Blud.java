@@ -69,9 +69,15 @@ public final class Blud extends Activity {
         finally { cancel.recycle(); }
     }
 
+    void restarts(MotionEvent first) {
+        motion(touches, first, MotionEvent.ACTION_DOWN, 1, first.getX(), first.getY(), view.getWidth(), getResources().getDisplayMetrics().density,
+                view.getResources().getDisplayMetrics().density, android.view.ViewConfiguration.get(this).getScaledTouchSlop(), 0, mode, scanning, false);
+    }
+
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
         if (view == null || storageDialog != null) return super.dispatchTouchEvent(event);
         int action = event.getActionMasked();
+        media.apps.follows(event, android.view.ViewConfiguration.get(this).getScaledTouchSlop());
         return motion(touches, event, action, event.getPointerCount(), event.getX(), event.getY(), view.getWidth(),
                 getResources().getDisplayMetrics().density, view.getResources().getDisplayMetrics().density,
                 android.view.ViewConfiguration.get(this).getScaledTouchSlop(), event.getEventTime() - event.getDownTime(),

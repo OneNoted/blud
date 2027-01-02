@@ -95,7 +95,6 @@ final class Shell {
                         on.forget = null;
                     }
                 }
-                case 90 -> on.media.page(value);
                 case 92, 93 -> { if (which(n) != null) on.media.event(code, n, value); }
                 case 107 -> on.allowDownloads();
                 case 106 -> on.applyLook(value);
@@ -108,7 +107,7 @@ final class Shell {
                 case 151 -> on.soften((int)n);
                 case 113 -> on.choices.dismiss(n == 1);
                 case 114, 115 -> on.media.event(code, n, value);
-                case 121, 122, 123, 124 -> on.media.apps.receive(code, Long.toUnsignedString(n), value);
+                case 121, 122, 123, 124, 126, 127, 128 -> on.media.apps.receive(code, Long.toUnsignedString(n), value);
                 case 125 -> on.forgetComputer(value.isEmpty() ? on.room : value);
                 case 117 -> on.chooseWebFile(value);
                 case 116 -> on.carry();

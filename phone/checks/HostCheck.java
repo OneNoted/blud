@@ -197,6 +197,9 @@ public final class HostCheck extends Instrumentation {
         if (!ToolPages.inside(bounds, clip, 50, 25, down)) throw new AssertionError("tool swipe in offset window");
         down.offsetLocation(-21, -10);
         if (ToolPages.inside(bounds, clip, 50, 25, down)) throw new AssertionError("tool swipe outside the visible panel");
+        if (ToolPages.keeps(-1, 30, 0) || ToolPages.keeps(0, 0, 30)) throw new AssertionError("a page that cannot scroll kept a swipe");
+        if (!ToolPages.keeps(16, 0, 30) || !ToolPages.keeps(2, -30, 4) || !ToolPages.keeps(8, 0, -30)) throw new AssertionError("a page lost the swipe it scrolls with");
+        if (ToolPages.keeps(2, 30, 4) || ToolPages.keeps(3, 2, 30)) throw new AssertionError("a page kept a swipe in a direction where it ends");
         down.recycle();
         CompletableFuture<Bitmap> card = new CompletableFuture<>();
         CompletableFuture<String> first = new CompletableFuture<>();

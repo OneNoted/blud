@@ -32,7 +32,6 @@ import java.util.concurrent.TimeUnit;
 
 final class Media {
     private final Blud on;
-    private WebView live;
     private MediaPlayer player;
     private SurfaceView movie;
     private static final int PREPARED = 1, SHOWN = 2, HIDDEN = 3, TICK = 4, BACKGROUND = 5, SIZE = 6, FINISHED = 7, FAILED = 8, FOCUS = 9;
@@ -60,40 +59,17 @@ final class Media {
                         new java.io.ByteArrayInputStream(Shell.bytes(ToolPages.isolated(html))));
             }
             @Override public void onPageFinished(WebView w, String url) {
-                if (answer != null) w.postOnAnimation(() -> { if (!answer.isDone()) answer.complete(draw(w)); });
+                w.postVisualStateCallback(0, new WebView.VisualStateCallback() {
+                    @Override public void onComplete(long request) { if (!answer.isDone()) answer.complete(draw(w)); }
+                });
             }
             @Override public boolean onRenderProcessGone(WebView w, android.webkit.RenderProcessGoneDetail detail) {
-                if (w == live) hide();
-                if (answer != null) answer.complete(null);
+                answer.complete(null);
                 return true;
             }
         });
         web.loadUrl("https://paper.invalid/");
         return web;
-    }
-
-    private void hide() {
-        if (live == null) return;
-        on.glass.removeView(live);
-        live.destroy();
-        live = null;
-    }
-
-    void page(String data) {
-        if (data.isEmpty()) { hide(); return; }
-        String[] parts = data.split("\n", 2);
-        String[] sizes = parts[0].split(" ");
-        int[] box = new int[4];
-        float ratio = on.view.getResources().getDisplayMetrics().density;
-        for (int i = 0; i < 4; i++) box[i] = Math.round(ratio * Float.parseFloat(sizes[i]));
-        FrameLayout.LayoutParams rect = new FrameLayout.LayoutParams(Math.max(1, box[2]), Math.max(1, box[3]), Gravity.TOP | Gravity.START);
-        rect.leftMargin = box[0];
-        rect.topMargin = box[1];
-        if (!parts[1].isEmpty()) hide();
-        if (live == null) {
-            live = paper(on, parts[1], null);
-            on.glass.addView(live, rect);
-        } else live.setLayoutParams(rect);
     }
 
     private static Bitmap draw(WebView web) {
@@ -106,20 +82,39 @@ final class Media {
     private Bitmap card(String data) throws Exception {
         CompletableFuture<Bitmap> answer = new CompletableFuture<>();
         on.runOnUiThread(() -> {
-            if (data == null) { answer.complete(draw(live)); return; }
             if (on.isDestroyed()) { answer.complete(null); return; }
             String[] parts = data.split("\n", 2);
             String[] sizes = parts[0].split(" ");
-            int w = Math.min(1400, Math.max(1, Integer.parseInt(sizes[0]) * 2));
-            int h = Math.min(2048, Math.max(1, Integer.parseInt(sizes[1]) * 2));
-            WebView web = paper(on, parts[1], answer);
-            web.setInitialScale(200);
+            float scale = Float.parseFloat(sizes[2]);
+            int w = Math.min(4096, Math.max(1, Math.round(Integer.parseInt(sizes[0]) * scale)));
+            int h = Math.min(4096, Math.max(1, Math.round(Integer.parseInt(sizes[1]) * scale)));
+            float zoom = scale / on.getResources().getDisplayMetrics().density;
+            WebView web = paper(on, "<meta name=\"viewport\" content=\"width=" + sizes[0] + ",initial-scale=" + zoom + ",minimum-scale=" + zoom + "\">" + parts[1], answer);
+            web.getSettings().setUseWideViewPort(true);
+            web.setBackgroundColor(0);
             web.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
             web.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
             web.layout(0, 0, w, h);
-            answer.whenComplete((image, problem) -> on.view.post(web::destroy));
+            on.glass.addView(web, 0, new FrameLayout.LayoutParams(w, h));
+            answer.whenComplete((image, problem) -> on.view.post(() -> { on.glass.removeView(web); web.destroy(); }));
         });
         try { return answer.get(6, TimeUnit.SECONDS); } finally { answer.complete(null); }
+    }
+
+    private Bitmap taken(long id) throws Exception {
+        CompletableFuture<Bitmap> answer = new CompletableFuture<>();
+        on.runOnUiThread(() -> { if (on.isDestroyed()) answer.complete(null); else apps.take(Long.toUnsignedString(id), answer::complete); });
+        return answer.get(3, TimeUnit.SECONDS);
+    }
+
+    private static Bitmap opened(byte[] raw, int most) throws IOException {
+        java.nio.ByteBuffer bytes = java.nio.ByteBuffer.wrap(raw, 1, raw.length - 1).slice();
+        return android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(bytes), (decoder, info, source) -> {
+            decoder.setAllocator(android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE);
+            int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+            double k = Math.min(1, Math.min((double)most / Math.max(w, h), Math.sqrt(3145728.0 / ((double)w * h))));
+            decoder.setTargetSize(Math.max(1, (int)(w * k)), Math.max(1, (int)(h * k)));
+        });
     }
 
     File copy(String key) throws IOException {
@@ -148,7 +143,9 @@ final class Media {
     byte[] read(int code, long n, byte[] raw) {
         File temporary = null;
         try {
-            if (code == 7 || code == 8) return encode(card(code == 7 ? Shell.text(raw) : null), code == 7, 0, false, 0);
+            if (code == 7) return encode(card(Shell.text(raw)), true, 0, false, 0);
+            if (code == 8) return encode(taken(n), false, 0, false, 0);
+            if (code == 9 && raw.length > 0 && raw[0] == 0) return encode(opened(raw, (int)n), true, 0, false, 0);
             String[] parts = Shell.text(raw).split("\n", 2);
             temporary = copy(parts[1]);
             try (ParcelFileDescriptor file = ParcelFileDescriptor.open(temporary, ParcelFileDescriptor.MODE_READ_ONLY)) {
@@ -345,7 +342,6 @@ final class Media {
         release();
         closePlayer(playback);
         playback = 0;
-        hide();
         on.view.removeCallbacks(finish);
         finish.run();
     }
