@@ -1,7 +1,49 @@
 namespace phone
 
-@derive(Copy, Eq)
-enum Swipe { None, Back, Table }
+@derive(Copy, Eq, Show)
+enum Swipe { None, Back, Table, Row }
+
+@derive(Copy, Eq, Show)
+struct Claims {
+    left: Swipe = .None
+    right: Swipe = .None
+    half: u32 = 0
+}
+
+const SWIPES: [Swipe; 4] = [.None, .Back, .Table, .Row]
+
+priv fn Swipe.bits(w: Swipe) -> u32 { match w { .None => 0, .Back => 1, .Table => 2, .Row => 3 } }
+
+fn Claims.word(c: Claims) -> u32 { c.left.bits() | c.right.bits() << 2 | std.num.min(c.half, 0xffff) << 4 }
+
+fn Claims.of(word: u32) -> Claims { Claims { left: SWIPES[(word & 3).to_u64()], right: SWIPES[(word >> 2 & 3).to_u64()], half: word >> 4 } }
+
+fn Claims.at(c: Claims, x: f32) -> Swipe { if x < c.half.to_f32() { c.left } else { c.right } }
+
+@derive(Copy)
+struct Pace {
+    from: f32 = 0.0
+    since: u64 = 0
+    last: f32 = 0.0
+    at: u64 = 0
+}
+
+const RECENT: u64 = 40
+const RESTED: u64 = 100
+
+fn Pace.goes(mut p: Pace, x: f32, at: u64) {
+    if at >= p.at + RECENT || p.at == 0 {
+        p.from = if p.at == 0 { x } else { p.last }
+        p.since = if p.at == 0 { at } else { p.at }
+        p.last = x
+        p.at = at
+    }
+}
+
+fn Pace.ends(p: Pace, x: f32, at: u64) -> f32 {
+    if at <= p.since || at > p.at + RESTED { return 0.0 }
+    (x - p.from) * 1000.0 / (at - p.since).to_f32()
+}
 
 @derive(Copy, Eq)
 enum Contact { Idle, Web, Pending, Sliding, Lifted, Carrying, Consumed }
@@ -29,6 +71,8 @@ struct Finger {
 struct Touches {
     x: f32 = 0.0
     y: f32 = 0.0
+    took: f32 = 0.0
+    pace: Pace = Pace {}
     swipe: Swipe = .None
     contact: Contact = .Idle
     waiting: bool = false
@@ -42,6 +86,7 @@ enum TouchMessage {
     None
     Page { action: TouchAction, travel: f32 }
     Table { end: bool, by: f32 }
+    Row { action: TouchAction, x: f32, y: f32, by: f32, pace: f32 }
     Carry { action: TouchAction, x: f32, y: f32 }
 }
 
@@ -60,7 +105,7 @@ fn Touches.lift(mut t: Touches) -> TouchMessage {
 
 fn Touches.claim(mut t: Touches, x: f32, y: f32) -> bool {
     match t.swipe {
-        .Table => {
+        .Table | .Row => {
             if y.abs() > 10.0 && x.abs() <= y.abs() { t.swipe = .None }
             else if x.abs() > 10.0 && x.abs() > y.abs() { return true }
         }
@@ -73,19 +118,18 @@ fn Touches.claim(mut t: Touches, x: f32, y: f32) -> bool {
     false
 }
 
-fn Touches.move_finger(mut t: Touches, e: Finger, mode: u32, area: TouchArea = .Page) -> Handled {
+const FLICK: f32 = 500.0
+const TURNED: f32 = 300.0
+
+fn Touches.move_finger(mut t: Touches, e: Finger, claims: Claims, area: TouchArea = .Page) -> Handled {
     let reply = Handled {}
     if e.action == .Down {
         if t.contact == .Carrying || t.contact == .Lifted { reply.message = .Carry { action: .Cancel, x: 0.0, y: 0.0 } }
         t.contact = if area == .Web { .Web } else { .Pending }
         t.x = e.x
         t.y = e.y
-        t.swipe = if area != .Page { .None } else { match mode {
-            2 => .Back
-            5 => .Table
-            6 => if e.x < e.width / 2.0 { .Table } else { .None }
-            _ => .None
-        } }
+        t.pace = Pace {}
+        t.swipe = if area == .Page { claims.at(e.x) } else { .None }
         t.waiting = area == .Page && e.fingers == 1
         reply.hold = if t.waiting { .Start } else { .Clear }
         return move reply
@@ -102,6 +146,7 @@ fn Touches.move_finger(mut t: Touches, e: Finger, mode: u32, area: TouchArea = .
         if e.fingers > 1 { t.swipe = .None }
         if e.action == .Move && t.claim(dx / e.density, dy / e.density) {
             t.contact = .Sliding
+            t.took = e.x
             reply.cancel = true
         }
     }
@@ -115,13 +160,20 @@ fn Touches.move_finger(mut t: Touches, e: Finger, mode: u32, area: TouchArea = .
         match t.swipe {
             .Table => reply.message = .Table { end, by: dx / e.scale }
             .Back => {
-                let fling = e.action == .Up && e.elapsed < 260 && dx.abs() > 40.0 * e.density
-                let travel = if fling { if dx < 0.0 { -1.0 } else { 1.0 } } else { dx / std.num.max(1.0, e.width) }
+                let pace = if e.action == .Up { t.pace.ends(e.x, e.elapsed) / e.density } else { 0.0 }
+                let fling = pace > FLICK || e.action == .Up && e.elapsed < 260 && dx.abs() > 40.0 * e.density
+                let travel = if pace < -TURNED { 0.0 } else if fling { if dx < 0.0 { -1.0 } else { 1.0 } } else { dx / std.num.max(1.0, e.width) }
                 reply.message = .Page { action: e.action, travel }
+            }
+            .Row => {
+                let action: TouchAction = if e.action == .Cancel { .Cancel } else if e.action == .Up { .Up } else { .Move }
+                let pace = if action == .Up { t.pace.ends(e.x, e.elapsed) / e.scale } else { 0.0 }
+                reply.message = .Row { action, x: t.x / e.scale, y: t.y / e.scale, by: (e.x - t.took) / e.scale, pace }
             }
             .None => {}
         }
     }
+    if e.action == .Move { t.pace.goes(e.x, e.elapsed) }
     if end { t.contact = .Idle }
     move reply
 }
@@ -138,6 +190,11 @@ fn TouchMessage.post(m: TouchMessage, on: u64) needs { Java } fails { AndroidErr
             bytes.push_byte(if end { 1 } else { 0 })
             bytes.push_u32_le(by.to_bits())
             126
+        }
+        .Row { action, x, y, by, pace } => {
+            bytes.push_byte(match action { .Up => 1, .Cancel => 2, _ => 0 })
+            for n in [x, y, by, pace] { bytes.push_u32_le(n.to_bits()) }
+            124
         }
         .Carry { action, x, y } => {
             bytes.push_byte(match action { .Up => 1, .Cancel => 2, _ => 0 })
@@ -171,7 +228,7 @@ pub fn touch_motion(_env: u64, on: u64, handle: u64, raw: u64, kind: u32, finger
     let action: TouchAction = match kind { 0 => .Down, 1 => .Up, 2 => .Move, 3 => .Cancel, _ => .Other }
     let event = Finger { action, fingers, x, y, width: width.to_f32(), density, scale, slop: slop.to_f32(), elapsed }
     let area: TouchArea = if tool { .Web } else if scanning { .Camera } else { .Page }
-    let result = std.hot.with_box_mut<Touches, Handled>(handle) { mut t => t.move_finger(event, mode, area) }
+    let result = std.hot.with_box_mut<Touches, Handled>(handle) { mut t => t.move_finger(event, Claims.of(mode), area) }
     if result.hold != .Same { let _ = invoke(.TouchHold, on, [if result.hold == .Start { 1 } else { 0 }]) ?? return false }
     if result.cancel { let _ = invoke(.TouchCancel, on, [raw]) ?? return false }
     result.message.post(on) ?? return result.taken
