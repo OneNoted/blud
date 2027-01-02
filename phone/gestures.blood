@@ -1,7 +1,7 @@
 namespace phone
 
 @derive(Copy, Eq, Show)
-enum Swipe { None, Back, Table, Row }
+enum Swipe { None, Back, Table, Row, Sheet }
 
 @derive(Copy, Eq, Show)
 struct Claims {
@@ -10,15 +10,17 @@ struct Claims {
     half: u32 = 0
 }
 
-const SWIPES: [Swipe; 4] = [.None, .Back, .Table, .Row]
+const SWIPES: [Swipe; 5] = [.None, .Back, .Table, .Row, .Sheet]
 
-priv fn Swipe.bits(w: Swipe) -> u32 { match w { .None => 0, .Back => 1, .Table => 2, .Row => 3 } }
+priv fn Swipe.bits(w: Swipe) -> u32 { match w { .None => 0, .Back => 1, .Table => 2, .Row => 3, .Sheet => 4 } }
 
-fn Claims.word(c: Claims) -> u32 { c.left.bits() | c.right.bits() << 2 | std.num.min(c.half, 0xffff) << 4 }
+fn Claims.word(c: Claims) -> u32 { c.left.bits() | c.right.bits() << 3 | std.num.min(c.half, 0xffff) << 6 }
 
-fn Claims.of(word: u32) -> Claims { Claims { left: SWIPES[(word & 3).to_u64()], right: SWIPES[(word >> 2 & 3).to_u64()], half: word >> 4 } }
+priv fn swipe_of(bits: u32) -> Swipe { if bits < 5 { SWIPES[bits.to_u64()] } else { .None } }
 
-fn Claims.at(c: Claims, x: f32) -> Swipe { if x < c.half.to_f32() { c.left } else { c.right } }
+fn Claims.of(word: u32) -> Claims { Claims { left: swipe_of(word & 7), right: swipe_of(word >> 3 & 7), half: word >> 6 } }
+
+fn Claims.at(c: Claims, x: f32, y: f32) -> Swipe { if (if c.left is .Sheet { y } else { x }) < c.half.to_f32() { c.left } else { c.right } }
 
 @derive(Copy)
 struct Pace {
@@ -87,6 +89,7 @@ enum TouchMessage {
     Page { action: TouchAction, travel: f32 }
     Table { end: bool, by: f32 }
     Row { action: TouchAction, x: f32, y: f32, by: f32, pace: f32 }
+    Sheet { action: TouchAction, by: f32, pace: f32 }
     Carry { action: TouchAction, x: f32, y: f32 }
 }
 
@@ -109,6 +112,10 @@ fn Touches.claim(mut t: Touches, x: f32, y: f32) -> bool {
             if y.abs() > 10.0 && x.abs() <= y.abs() { t.swipe = .None }
             else if x.abs() > 10.0 && x.abs() > y.abs() { return true }
         }
+        .Sheet => {
+            if y < -10.0 || x.abs() > 10.0 && x.abs() >= y.abs() { t.swipe = .None }
+            else if y > 10.0 && y > x.abs() { return true }
+        }
         .Back => {
             if y.abs() > 10.0 && x.abs() < y.abs() * 1.4 { t.swipe = .None }
             else if x > 14.0 && x > y.abs() * 1.4 { return true }
@@ -129,7 +136,7 @@ fn Touches.move_finger(mut t: Touches, e: Finger, claims: Claims, area: TouchAre
         t.x = e.x
         t.y = e.y
         t.pace = Pace {}
-        t.swipe = if area == .Page { claims.at(e.x) } else { .None }
+        t.swipe = if area == .Page { claims.at(e.x, e.y) } else { .None }
         t.waiting = area == .Page && e.fingers == 1
         reply.hold = if t.waiting { .Start } else { .Clear }
         return move reply
@@ -138,6 +145,7 @@ fn Touches.move_finger(mut t: Touches, e: Finger, claims: Claims, area: TouchAre
     let dx = e.x - t.x
     let dy = e.y - t.y
     let end = e.action == .Cancel || e.action == .Up
+    let along = if t.swipe is .Sheet { e.y } else { e.x }
     if t.waiting && (end || e.fingers > 1 || dx * dx + dy * dy > e.slop * e.slop) {
         reply.hold = .Clear
         t.waiting = false
@@ -146,7 +154,7 @@ fn Touches.move_finger(mut t: Touches, e: Finger, claims: Claims, area: TouchAre
         if e.fingers > 1 { t.swipe = .None }
         if e.action == .Move && t.claim(dx / e.density, dy / e.density) {
             t.contact = .Sliding
-            t.took = e.x
+            t.took = along
             reply.cancel = true
         }
     }
@@ -162,6 +170,7 @@ fn Touches.move_finger(mut t: Touches, e: Finger, claims: Claims, area: TouchAre
             .Table => reply.message = .Table { end: true, by: dx / e.scale }
             .Back => reply.message = .Page { action: .Cancel, travel: 0.0 }
             .Row => reply.message = .Row { action: .Cancel, x: t.x / e.scale, y: t.y / e.scale, by: 0.0, pace: 0.0 }
+            .Sheet => reply.message = .Sheet { action: .Cancel, by: (along - t.took) / e.scale, pace: 0.0 }
             .None => {}
         }
     } else if t.contact == .Sliding {
@@ -178,10 +187,11 @@ fn Touches.move_finger(mut t: Touches, e: Finger, claims: Claims, area: TouchAre
                 let pace = if action == .Up { t.pace.ends(e.x, e.elapsed) / e.scale } else { 0.0 }
                 reply.message = .Row { action, x: t.x / e.scale, y: t.y / e.scale, by: (e.x - t.took) / e.scale, pace }
             }
+            .Sheet => reply.message = .Sheet { action: e.action, by: (along - t.took) / e.scale, pace: if e.action == .Up { t.pace.ends(along, e.elapsed) / e.scale } else { 0.0 } }
             .None => {}
         }
     }
-    if e.action == .Move { t.pace.goes(e.x, e.elapsed) }
+    if e.action == .Move { t.pace.goes(along, e.elapsed) }
     if end { t.contact = .Idle }
     move reply
 }
@@ -203,6 +213,11 @@ fn TouchMessage.post(m: TouchMessage, on: u64) needs { Java } fails { AndroidErr
             bytes.push_byte(match action { .Up => 1, .Cancel => 2, _ => 0 })
             for n in [x, y, by, pace] { bytes.push_u32_le(n.to_bits()) }
             124
+        }
+        .Sheet { action, by, pace } => {
+            bytes.push_byte(match action { .Up => 1, .Cancel => 2, _ => 0 })
+            for n in [by, pace] { bytes.push_u32_le(n.to_bits()) }
+            128
         }
         .Carry { action, x, y } => {
             bytes.push_byte(match action { .Up => 1, .Cancel => 2, _ => 0 })
