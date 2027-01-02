@@ -1,5 +1,12 @@
 package io.github.onenoted.blud;
 
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -28,7 +35,7 @@ final class Media {
     private WebView live;
     private MediaPlayer player;
     private SurfaceView movie;
-    private static final int PREPARED = 1, SHOWN = 2, HIDDEN = 3, TICK = 4, BACKGROUND = 5, SIZE = 6, FINISHED = 7, FAILED = 8;
+    private static final int PREPARED = 1, SHOWN = 2, HIDDEN = 3, TICK = 4, BACKGROUND = 5, SIZE = 6, FINISHED = 7, FAILED = 8, FOCUS = 9;
     private long playback;
 
     final ToolPages apps;
@@ -289,7 +296,42 @@ final class Media {
 
     void pause() { if (player != null) event(BACKGROUND, 0, null); }
 
+    private Focus focus;
+
+    private final class Focus extends BroadcastReceiver implements AudioManager.OnAudioFocusChangeListener {
+        final AudioManager manager = on.getSystemService(AudioManager.class);
+        final AudioFocusRequest request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+                .setWillPauseWhenDucked(true).setOnAudioFocusChangeListener(this).build();
+
+        @Override public void onAudioFocusChange(int change) {
+            if (focus == this) event(FOCUS, change, null);
+        }
+
+        @Override public void onReceive(Context context, Intent intent) {
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS);
+        }
+    }
+
+    private boolean listen() {
+        Focus next = new Focus();
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        if (android.os.Build.VERSION.SDK_INT >= 33) on.registerReceiver(next, filter, Context.RECEIVER_NOT_EXPORTED);
+        else on.registerReceiver(next, filter);
+        focus = next;
+        return next.manager.requestAudioFocus(next.request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+    }
+
+    private void quiet() {
+        Focus current = focus;
+        if (current == null) return;
+        focus = null;
+        try { current.manager.abandonAudioFocusRequest(current.request); }
+        finally { on.unregisterReceiver(current); }
+    }
+
     private void release() {
+        quiet();
         on.view.removeCallbacks(clock);
         MediaPlayer old = player;
         player = null;

@@ -7,23 +7,25 @@ priv fn playing(mut p: Playback, code: u32, text: str) -> Vec<PlayerAction> {
 
 test "a seek or pause while opening sound takes effect before the player starts" {
     let p = Playback {}
-    let load = playing(mut p, 92, "7\n20\nfalse\nlake")
+    let load = playing(mut p, 92, "7\n20\nfalse\ntrue\nlake")
     assert load.len() == 1 && load[0] is .Load { key: "lake", video: false }
     assert playing(mut p, 115, "at-110").is_empty()
+    let early = playing(mut p, 5, "")
+    assert early.len() == 1 && early[0] is .Notify { code: 115, id: 7 }
     assert playing(mut p, 5, "").is_empty()
     let ready = playing(mut p, 1, "")
     assert ready.len() == 2 && ready[0] is .Seek(110) && ready[1] is .Tick { paused: true, delay: 0, .. }
     let go = playing(mut p, 115, "toggle")
-    assert go.len() == 2 && go[0] is .Start && go[1] is .Tick { paused: false, delay: 250, .. }
+    assert go.len() == 3 && go[0] is .Request && go[1] is .Start && go[2] is .Tick { paused: false, delay: 250, .. }
     let pause = playing(mut p, 5, "")
-    assert pause.len() == 3 && pause[0] is .Pause && pause[2] is .Notify { code: 115, id: 7 }
+    assert pause.len() == 4 && pause[0] is .Pause && pause[1] is .Abandon && pause[3] is .Notify { code: 115, id: 7 }
     assert playing(mut p, 114, "").is_empty() && p.state == .Ready
 }
 
 test "a film fits its rectangle and waits for both preparation and a live surface" {
     let p = Playback {}
     assert playing(mut p, 114, "30 60 160 160").is_empty()
-    let _ = playing(mut p, 92, "7\n0\ntrue\nbay")
+    let _ = playing(mut p, 92, "7\n0\ntrue\nfalse\nbay")
     let ready = p.advance(.Prepared { width: 1920.0, height: 1080.0 })
     assert ready.len() == 1 && ready[0] is .Place(box) && box.x == 60.0 && box.y == 190.0 && box.w == 320.0 && box.h == 180.0
     assert playing(mut p, 2, "")[0] is .Start
@@ -39,18 +41,69 @@ test "a film fits its rectangle and waits for both preparation and a live surfac
 
 test "replacing a track closes the old player, ignores old controls and notifies once at the end" {
     let p = Playback {}
-    let _ = playing(mut p, 92, "6\n10\ntrue\nold")
-    let next = playing(mut p, 92, "7\n0\nfalse\nnew")
+    let _ = playing(mut p, 92, "6\n10\ntrue\ntrue\nold")
+    let next = playing(mut p, 92, "7\n0\nfalse\ntrue\nnew")
     assert next.len() == 2 && next[0] is .Release && next[1] is .Load { key: "new", .. }
     let _ = playing(mut p, 1, "")
     assert p.advance(.Toggle(6)).is_empty() && !p.paused
     assert playing(mut p, 115, "at-not-a-time").is_empty()
     assert playing(mut p, 115, "at-4294967296")[0] is .Seek(2147483647)
     let ended = playing(mut p, 8, "")
-    assert ended.len() == 3 && ended[0] is .Notify { code: 91, id: 7 } && ended[1] is .Release && ended[2] is .Failed
+    assert ended.len() == 4 && ended[0] is .Notify { code: 91, id: 7 } && ended[1] is .Abandon && ended[2] is .Release && ended[3] is .Failed
     assert playing(mut p, 8, "").is_empty() && playing(mut p, 93, "").is_empty()
 }
 
 test "a player that answers with a number below zero stands at the start and has no size" {
     assert natural(0xffff_ffff) == 0 && natural(0x8000_0000) == 0 && natural(0) == 0 && natural(1400) == 1400 && natural(0x7fff_ffff) == 0x7fff_ffff
+}
+
+test "an interruption waits for focus and only resumes if the user still wants playback" {
+    let p = Playback {}
+    let _ = playing(mut p, 92, "7\n0\nfalse\ntrue\ntrack")
+    assert playing(mut p, 1, "")[0] is .Request
+    for change in [0xffff_ffff_ffff_fffeu64, 0xffff_ffff_ffff_fffdu64] {
+        let .Some(event) = player_input(9, change, "", 1.0, 0.0, 0.0) else { assert false; return }
+        let wait = p.advance(event)
+        assert wait.len() == 2 && wait[0] is .Pause && wait[1] is .Tick { paused: true, delay: 0, .. }
+        assert p.advance(.Interrupted).is_empty()
+        let go = p.advance(.Gained)
+        assert go.len() == 2 && go[0] is .Start && go[1] is .Tick { paused: false, delay: 250, .. }
+        assert p.advance(.Gained).is_empty()
+    }
+    let _ = p.advance(.Interrupted)
+    let stop = p.advance(.Background)
+    assert stop.any({ a => a is .Abandon }) && stop.any({ a => a is .Notify { code: 115, id: 7 } })
+    assert p.advance(.Gained).is_empty() && p.paused
+}
+
+test "loss of focus or a headset pauses until a fresh request, and the end gives focus back" {
+    let p = Playback {}
+    let _ = playing(mut p, 92, "7\n0\ntrue\ntrue\nfilm")
+    assert playing(mut p, 1, "").is_empty()
+    assert playing(mut p, 2, "")[0] is .Request
+    let .Some(loss) = player_input(9, 0xffff_ffff_ffff_ffffu64, "", 1.0, 0.0, 0.0) else { assert false; return }
+    let stop = p.advance(loss)
+    assert stop[0] is .Pause && stop[1] is .Abandon && stop[2] is .Tick { paused: true, delay: 0, .. }
+    assert p.advance(.Gained).is_empty() && p.advance(.Lost).is_empty()
+    assert p.advance(.Toggle(7))[0] is .Request
+    assert playing(mut p, 3, "")[1] is .Abandon
+    assert playing(mut p, 2, "")[0] is .Request
+    let end = p.advance(.Finished)
+    assert end.len() == 3 && end[1] is .Abandon && end[2] is .Release
+    assert p.advance(.Gained).is_empty()
+}
+
+test "one press on play during an interruption asks again and stays paused if refused" {
+    let p = Playback {}
+    let _ = playing(mut p, 92, "7\n0\nfalse\ntrue\ntrack")
+    let _ = playing(mut p, 1, "")
+    for _ in 0..2 {
+        assert p.advance(.Interrupted)[1] is .Tick { paused: true, .. }
+        let go = playing(mut p, 115, "toggle")
+        assert go.len() == 4 && go[0] is .Abandon && go[1] is .Request && go[2] is .Start && go[3] is .Tick { paused: false, .. }
+    }
+    let denied = p.advance(.Lost)
+    assert denied[1] is .Abandon && denied[2] is .Tick { paused: true, delay: 0, .. }
+    assert denied[3] is .Notify { code: 115, id: 7 } && p.still()
+    assert p.advance(.Gained).is_empty()
 }
