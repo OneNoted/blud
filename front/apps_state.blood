@@ -3,15 +3,13 @@ namespace front
 const APPS: u64 = 9_500_000_000_000_000_000
 const SAYS_BYE: u64 = 2_000_000_000
 const LAST: u64 = 170_000_000_000
-const ASKS_AGAIN: u64 = 2_000_000_000
-const ENOUGH: u64 = 3
 const ASLEEP: u64 = 8
 
-pub enum AppStage { Wanted, Asked, Ready, Runs, Shut, Left(bool), Lost(front.plate.Why) }
+pub enum AppStage { Wanted, Loading(u64), Paused(u64, Option<front.show.Why>), Ready, Runs, Shut, Left(bool), Lost(front.plate.Why) }
 
-pub enum AppWait { Address, Page, Call, Tool, Info { n: u64, name: str, arguments: str }, Reply(u64), Part { n: u64, k: u64 } }
+pub enum AppWait { Call, Tool, Info { n: u64, name: str, arguments: str }, Reply(u64), Part { n: u64, k: u64 } }
 
-pub enum AppHeard { Said { ticket: u64, value: str }, Refused { ticket: u64, why: str }, Silent(u64), Bytes { ticket: u64, body: Vec<u8> } }
+pub enum AppHeard { Said { ticket: u64, value: str }, Refused { ticket: u64, why: str }, Silent(u64), PageLost { ticket: u64, why: front.show.Why }, Bytes { ticket: u64, body: Vec<u8> } }
 
 @derive(Eq)
 pub enum AppDoes { Touch(ui.InputEvent), Large, Inline, Again, Talk }
@@ -45,8 +43,6 @@ pub struct AppRun {
     pub tool: str = ""
     pub gesture: Gesture = .Spent
     pub seen: u64 = 0
-    pub after: u64 = 0
-    pub tries: u64 = 0
     pub stamp: u64 = 0
     pub bye: u64 = 0
     pub page: Vec<u8> = []
@@ -68,7 +64,8 @@ fn app_word(ticket: u64, note: line.Note) -> Option<AppHeard> {
         .Answer { value, .. } => .Some(.Said { ticket, value: value.clone() })
         .Refusal { exit, .. } => .Some(.Refused { ticket, why: t3.apps.why(exit) })
         .Unanswered(_) => .Some(.Silent(ticket))
-        .Fetched { status, body, .. } => .Some(if status == 200 { .Bytes { ticket, body: body.clone() } } else if status == 404 || status == 413 { .Refused { ticket, why: "" } } else { .Silent(ticket) })
+        .Unsafe(_) => .Some(.PageLost { ticket, why: .Closed })
+        .Fetched { status, body, .. } => .Some(if status == 200 { .Bytes { ticket, body: body.clone() } } else { .PageLost { ticket, why: front.show.failure(status) } })
         _ => .None
     }
 }
@@ -133,19 +130,17 @@ pub fn State.want_app(mut s: State, session: str, item: str, w: f32, h: f32, lea
     }
     s.apps.all[r].seen = now
     s.apps.all[r].leaf = leaf
-    if s.apps.all[r].stage is .Wanted && now >= s.apps.all[r].after && s.rack.tools.web {
-        s.apps.all[r].stage = .Asked
-        let id = front.apps.document(std.hash.fnv1a("${s.seed}-app-${s.fresh_leaf()}"), std.hash.fnv1a("${s.names} $item ${s.seed}"))
-        s.app_asks(r, .Address, t3.show.ADDRESS, t3.apps.address(app, id), true)
-    }
-    let scale = s.scale
     let name = live_name(item)
     let here = s.rack.lives.of(name)
+    if s.apps.all[r].stage is .Runs && here is .None && !s.resizing() { s.app_restarts(r) }
+    if s.apps.all[r].stage is .Wanted && s.rack.tools.web {
+        s.load_asset(s.origin(session), s.app_thing(r), .App(item.clone()))
+    }
+    let scale = s.scale
     if s.resizing() {
         if here is .Some(k) { s.rack.lives.all[k].seen = now }
         return
     }
-    if s.apps.all[r].stage is .Runs && here is .None { s.app_restarts(r) }
     if s.apps.all[r].stage is .Ready {
         let around = s.app_around(r, w, h)
         let _ = s.apps.all[r].host.dress(around)
@@ -171,13 +166,14 @@ pub fn State.want_app(mut s: State, session: str, item: str, w: f32, h: f32, lea
 
 priv fn State.app_restarts(mut s: State, r: u64) {
     let item = s.apps.all[r].item.clone()
+    s.loader.leave(.App(item.clone()))
     s.apps.pleas.retain { p => p.item != item }
     s.asks.due = true
     let one = s.apps.all[r]
     s.apps.all[r] = AppRun { item, session: one.session.clone(), app: one.app.clone(), tall: one.tall, leaf: one.leaf, seen: one.seen, tool: one.tool.clone(), host: front.apps.Host { version: one.host.version.clone(), pen: one.app.pen.clone() } }
 }
 
-priv fn State.app_ends(mut s: State, r: u64, move to: AppStage) {
+fn State.app_ends(mut s: State, r: u64, move to: AppStage) {
     let item = s.apps.all[r].item.clone()
     for o in move s.rack.lives.drop(live_name(item), mut s.rack.gone) { s.rack.jobs.push(.Page(move o)) }
     s.app_restarts(r)
@@ -186,12 +182,12 @@ priv fn State.app_ends(mut s: State, r: u64, move to: AppStage) {
     s.app_lays(r)
 }
 
-priv fn State.app_lays(mut s: State, r: u64) { if s.chat(s.apps.all[r].session) is .Some(c) {
+fn State.app_lays(mut s: State, r: u64) { if s.chat(s.apps.all[r].session) is .Some(c) {
     s.chats[c].folds.grown.insert(live_name(s.apps.all[r].item), s.app_high(r).to_u64())
     s.chats[c].due = true
 } }
 
-fn State.app_high(s: State, r: u64) -> f32 { front.apps.HEAD + (if s.apps.all[r].stage is .Shut | .Left(_) | .Lost(_) { front.apps.FOOT } else { s.apps.all[r].tall }) }
+fn State.app_high(s: State, r: u64) -> f32 { front.apps.HEAD + (if s.apps.all[r].stage is .Shut | .Left(_) | .Lost(_) | .Paused(_, .Some(_)) { front.apps.FOOT } else { s.apps.all[r].tall }) }
 
 pub fn State.settle_apps(mut s: State) {
     let now = s.time.ns
@@ -219,39 +215,14 @@ pub fn State.settle_apps(mut s: State) {
     if !s.apps.holds.is_empty() && (s.app_live(s.apps.holds) is .None || s.apps.at(s.apps.holds) is .Some(r) && (s.here() != s.apps.all[r].session || s.apps.all[r].leaf > 0)) { s.apps.holds = "" }
 }
 
-priv fn State.app_fails(mut s: State, r: u64, sure: bool) {
-    s.apps.all[r].tries += 1
-    if sure || s.apps.all[r].tries >= ENOUGH { return s.app_ends(r, .Lost(.Missing)) }
-    s.apps.all[r].stage = .Wanted
-    s.apps.all[r].after = s.time.ns + ASKS_AGAIN * s.apps.all[r].tries
-}
-
-pub fn State.told_app(mut s: State, move word: AppHeard) {
+pub fn State.told_app(mut s: State, move word: AppHeard) needs { front.look.Skin } {
     let ticket = match word {
-        .Said { ticket, .. } | .Refused { ticket, .. } | .Silent(ticket) | .Bytes { ticket, .. } => ticket
+        .Said { ticket, .. } | .Refused { ticket, .. } | .Silent(ticket) | .PageLost { ticket, .. } | .Bytes { ticket, .. } => ticket
     }
+    if s.current_read(ticket) is .Some(i) { return s.app_page(i, move word) }
     let .Some((item, wait)) = s.apps.waits.remove(ticket) else { return }
     let .Some(r) = s.apps.at(item) else { return }
-    let session = s.apps.all[r].session.clone()
     match wait {
-        .Address => {
-            if !(s.apps.all[r].stage is .Asked) { return }
-            if word is .Said { value, .. } && t3.apps.read_address(value) is .Some((path, proof)) {
-                if proof.is_empty() { return s.app_ends(r, .Left(true)) }
-                s.apps.all[r].proof = proof
-                let next = s.next_ticket()
-                s.apps.waits.insert(next, (item, .Page))
-                return s.order_near(session, .Fetch(line.Errand { ticket: .App(next), path }))
-            }
-            s.app_fails(r, word is .Refused { .. })
-        }
-        .Page => {
-            if !(s.apps.all[r].stage is .Asked) { return }
-            if move word is .Bytes { body, .. } {
-                s.apps.all[r].page = move body
-                s.apps.all[r].stage = .Ready
-            } else { s.app_fails(r, false) }
-        }
         .Call => { if word is .Said { value, .. } && t3.apps.read_call(value) is .Some((arguments, result)) {
             let says = s.apps.all[r].host.called(arguments, result)
             s.app_tells(r, says)
@@ -398,6 +369,7 @@ pub fn State.on_app(mut s: State, chat: str, item: str, act: AppDoes) {
         .Large => s.app_opens(r)
         .Inline => s.app_comes_back(r)
         .Again => {
+            if s.apps.all[r].stage is .Paused(_, _) { return s.retry_file(chat, s.app_thing(r)) }
             s.app_ends(r, .Wanted)
             s.app_lays(r)
         }

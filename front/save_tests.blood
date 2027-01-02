@@ -118,7 +118,7 @@ test "on a far line with slow answers the pieces still grow, so a film does not 
         now += 400_000_000
         assert s.part(0, film(10), 90_000_000, now)
     }
-    assert s.all[0].part == front.save.LARGEST
+    assert s.all[0].limit() == front.save.LARGEST
 }
 
 test "a second press while it runs stops it, on the check it shows the folder, and after a failure it tries again" {
@@ -216,4 +216,121 @@ test "a name from an agent can neither leave the folder nor hide in it" {
 test "a code block is a file only when it says what it is" {
     let text = "one\ntwo\nthree\nfour\n"
     assert front.save.code_name("ts", text) == "code.ts" && front.save.code_name("ts title=\"src/login.ts\"", "one") == "login.ts" && front.save.code_name("", text) == "" && front.save.code_name("ts", "one") == "" && front.save.code_name("text", text) == ""
+}
+
+test "renewing a download keeps its offset and a second refusal ends the save" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let s = sample()
+        s.out.clear()
+        s.save_thing("one", WALK)
+        s.settle_saves()
+        for renewed in [false, true] {
+            let at = asked_for(mut s)
+            assert at.len() == 1 && at[0].2 == 0
+            line_says(mut s, .Answer { ticket: at[0].0, value: "{\"relativeUrl\":\"/api/assets/clip\"}" })
+            if !renewed {
+                let first = asked_for(mut s)
+                assert first.len() == 1 && first[0].1 == 0 && first[0].2 > 0
+                line_says(mut s, .Fetched { ticket: first[0].0, status: 206, kind: "", body: film(1000), whole: 9000 })
+            }
+            let next = asked_for(mut s)
+            assert next.len() == 1 && next[0].1 == 1000 && next[0].2 > 0
+            line_says(mut s, .Fetched { ticket: next[0].0, status: 403, kind: "", body: [] })
+        }
+        assert s.save_look("one", WALK).hint.contains("may not read") && asked_for(mut s).is_empty()
+        assert s.saves.jobs.any({ j => j is .Drop(_) })
+    }
+}
+
+priv fn retry_save(mut s: State) -> Vec<(line.Ticket, u64, u64)> needs { front.ink.Letters } {
+    s.time.ns += 1_000_000_000
+    s.settle_saves()
+    asked_for(mut s)
+}
+
+test "a save retries an unanswered address both before and after the first part" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let s = sample()
+        s.out.clear()
+        s.save_thing("one", WALK)
+        s.settle_saves()
+        for offset in [0u64, 1000u64] {
+            let question = asked_for(mut s)
+            assert question.len() == 1 && question[0].2 == 0
+            line_says(mut s, .Unanswered(question[0].0))
+            let again = retry_save(mut s)
+            assert again.len() == 1 && again[0].2 == 0 && again[0].0 != question[0].0
+            line_says(mut s, .Answer { ticket: again[0].0, value: "{\"relativeUrl\":\"/api/assets/clip\"}" })
+            let part = asked_for(mut s)
+            assert part.len() == 1 && part[0].1 == offset && part[0].2 > 0
+            line_says(mut s, .Fetched { ticket: part[0].0, status: 206, kind: "", body: film(1000), whole: 2000 })
+            if offset == 0 {
+                let more = asked_for(mut s)
+                assert more.len() == 1 && more[0].1 == 1000
+                line_says(mut s, .Fetched { ticket: more[0].0, status: 403, kind: "", body: [] })
+            }
+        }
+        let disk: Map<u64, Vec<u8>> = Map.new()
+        let kept: Vec<u64> = []
+        put_on(mut disk, mut kept, mut s)
+        assert kept.len() == 1 && disk.get_cloned(kept[0]) is .Some(bytes) && bytes.len() == 2000
+    }
+}
+
+test "a download from the shared browser resumes a broken part at the same offset" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let s = sample()
+        s.out.clear()
+        s.saves.all.push(front.save.Save { id: s.fresh_leaf(), key: "page", name: "report.zip", source: .Page { host: "", path: "/api/preview/report" }, size: 9000, at: s.time.ns })
+        s.settle_saves()
+        let first = asked_for(mut s)
+        assert first.len() == 1 && first[0].2 > 0
+        line_says(mut s, .Fetched { ticket: first[0].0, status: 206, kind: "", body: film(1000), whole: 9000 })
+        let next = asked_for(mut s)
+        assert next.len() == 1 && next[0].1 == 1000
+        line_says(mut s, .Unanswered(next[0].0))
+        let again = retry_save(mut s)
+        assert again.len() == 1 && again[0].1 == 1000 && again[0].2 > 0
+        line_says(mut s, .Fetched { ticket: again[0].0, status: 206, kind: "", body: film(8000), whole: 9000 })
+        assert s.saves.jobs.any({ j => j is .Close(_) }) && !s.saves.jobs.any({ j => j is .Drop(_) })
+    }
+}
+
+test "a missing first part gets one chance without a range" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        for found in [true, false] {
+            let s = sample()
+            s.out.clear()
+            s.save_thing("one", WALK)
+            s.settle_saves()
+            let address = asked_for(mut s)
+            assert address.len() == 1
+            line_says(mut s, .Answer { ticket: address[0].0, value: "{\"relativeUrl\":\"/api/assets/clip\"}" })
+            let part = asked_for(mut s)
+            assert part.len() == 1 && part[0].2 > 0
+            line_says(mut s, .Fetched { ticket: part[0].0, status: 404, kind: "", body: [] })
+            assert s.out.any({ o => o is .Order(.Fetch(e)) && e.path == "/api/assets/clip" && e.from == 0 && e.most == 0 })
+            let whole = asked_for(mut s)
+            assert whole.len() == 1
+            line_says(mut s, .Fetched { ticket: whole[0].0, status: if found { 200 } else { 404 }, kind: "", body: film(123) })
+            if found { assert s.saves.jobs.any({ j => j is .Close(_) }) }
+            else { assert s.save_look("one", WALK).hint.contains("not there") }
+            assert retry_save(mut s).is_empty()
+        }
+    }
+}
+
+test "losing a session between the address and the first part ends the save" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let s = desk()
+        s.save_thing("one", WALK)
+        s.settle_saves()
+        let .Show(ticket) = asked_for(mut s)[0].0 else { assert false }
+        s.told_address(ticket, t3.show.Address { path: "/api/assets/a" })
+        s.hear(.Missing("one"))
+        s.settle_saves()
+        s.settle()
+        assert asked_for(mut s).is_empty()
+        assert s.saves.all[0].stage is .Lost(.Read(.SessionGone))
+    }
 }
