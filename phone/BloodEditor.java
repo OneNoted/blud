@@ -52,6 +52,7 @@ final class BloodEditor extends FrameLayout {
     private final RectF lid = new RectF();
     private final Path cut = new Path();
     private float density = 1;
+    private Object backs;
 
     BloodEditor(BloodView view) {
         super(view.getContext());
@@ -85,6 +86,21 @@ final class BloodEditor extends FrameLayout {
     void afterTyping(Runnable action) {
         if (line != null) line.flush();
         action.run();
+    }
+
+    private void closes() { owner.postEvent(155, null); }
+
+    private void menu(boolean open) {
+        if (Build.VERSION.SDK_INT < 33 || open == (backs != null) || !(getContext() instanceof android.app.Activity on)) return;
+        android.window.OnBackInvokedDispatcher to = on.getOnBackInvokedDispatcher();
+        if (open) {
+            android.window.OnBackInvokedCallback call = this::closes;
+            to.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY, call);
+            backs = call;
+        } else {
+            to.unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) backs);
+            backs = null;
+        }
     }
 
     private void covers(JSONArray at) throws JSONException {
@@ -121,6 +137,7 @@ final class BloodEditor extends FrameLayout {
         if (close) ime.hideSoftInputFromWindow(getWindowToken(), 0);
         removeView(old);
         lid.setEmpty();
+        menu(false);
         old.getText().clear();
         owner.editorReady(0);
         setVisibility(GONE);
@@ -180,7 +197,7 @@ final class BloodEditor extends FrameLayout {
     private final class Line extends EditText {
         final long id, epoch;
         final boolean secret, many, forward, smooth, swipe;
-        boolean applying, pending, changed, ready, took, covered;
+        boolean applying, pending, changed, ready, took, covered, opened;
         int from, to, batches, height, swaps;
         long sent;
         String chat = "", room = "", info = "";
@@ -326,6 +343,8 @@ final class BloodEditor extends FrameLayout {
                 swaps = spec.optInt("swaps");
                 covered = spec.optBoolean("covered");
                 covers(spec.optJSONArray("lid"));
+                opened = spec.optBoolean("menu");
+                menu(opened);
                 if (metadata || replace) marks(spec.getJSONArray("marks"));
                 if (replace || selection) setSelection(a, b);
                 info = next;
@@ -373,6 +392,12 @@ final class BloodEditor extends FrameLayout {
                 for (Token old : shown) text.removeSpan(old);
                 text.setSpan(new Token(key, name), i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
+        }
+
+        @Override public boolean onKeyPreIme(int code, android.view.KeyEvent event) {
+            if (code != android.view.KeyEvent.KEYCODE_BACK || !opened || Build.VERSION.SDK_INT >= 33) return super.onKeyPreIme(code, event);
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP && !event.isCanceled()) closes();
+            return true;
         }
 
         @Override public InputConnection onCreateInputConnection(EditorInfo out) {
