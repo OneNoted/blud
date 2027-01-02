@@ -3,6 +3,7 @@ package io.github.onenoted.blud;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -84,7 +85,7 @@ public final class Blud extends Activity {
         touches = openTouches();
         if (touches == 0) throw new OutOfMemoryError();
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
-        SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        SharedPreferences prefs = look(this);
         if (!prefs.getBoolean("imported", false) && Vault.inside("prefs.json").isFile()) {
             reading(() -> !isDestroyed() && !isFinishing(), () -> {
                 byte[] saved = Vault.opened("prefs.json").bytes();
@@ -114,7 +115,7 @@ public final class Blud extends Activity {
         glass = new FrameLayout(this);
         display = new Configuration(getResources().getConfiguration());
         Configuration metrics = new Configuration(display);
-        float size = 1f + getPreferences(MODE_PRIVATE).getInt("steps", 0) * .05f;
+        float size = 1f + look(this).getInt("steps", 0) * .05f;
         float room = Math.min(display.screenWidthDp, display.screenHeightDp) / 262f;
         float factor = Math.max(.75f, Math.min(room, Math.max(.7f, metrics.fontScale) * size));
         metrics.densityDpi = Math.round(metrics.densityDpi * factor);
@@ -207,7 +208,7 @@ public final class Blud extends Activity {
 
     void restore(String choices) {
         String[] themes = choices.split("\n");
-        SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        SharedPreferences prefs = look(this);
         if (prefs.contains("skin")) {
             SharedPreferences.Editor change = prefs.edit().remove("skin");
             String skin = prefs.getString("skin", "");
@@ -511,7 +512,7 @@ public final class Blud extends Activity {
             }
             if (desks.keySet().stream().noneMatch(id -> Core.pendingDesk(id + "/desk") != null))
                 Vault.clean(desks, System.currentTimeMillis() - 86400000L);
-            byte[] data = Shell.bytes(welcome + saved + "\n" + sheets + "\n" + extra);
+            byte[] data = Shell.bytes(welcome + saved + "\n" + sheets + "\n" + extra + "\n" + selected);
             runOnUiThread(() -> {
                 if (Shell.active != this || turn != generation) return;
                 media.close();
@@ -576,13 +577,17 @@ public final class Blud extends Activity {
 
 
     String face(boolean code) {
-        return getPreferences(MODE_PRIVATE).getString(code ? "code" : "font", code ? "jetbrains" : "inter");
+        return look(this).getString(code ? "code" : "font", code ? "jetbrains" : "inter");
+    }
+
+    static SharedPreferences look(Context on) {
+        return on.getSharedPreferences(Blud.class.getSimpleName(), MODE_PRIVATE);
     }
 
     void applyLook(String result) {
         String[] parts = result.split("\n", 6);
         if (parts.length != 6) return;
-        SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        SharedPreferences prefs = look(this);
         String font = parts[2], code = parts[3];
         int steps = (Integer.parseInt(parts[4]) - 100) / 5;
         boolean reload = steps != prefs.getInt("steps", 0) || !font.equals(face(false)) || !code.equals(face(true));
@@ -631,10 +636,10 @@ public final class Blud extends Activity {
     }
 
     private void appearance() {
-        String theme = getPreferences(MODE_PRIVATE).getString("theme", "dark");
+        String theme = look(this).getString("theme", "dark");
         if ("auto".equals(theme)) theme = "desktop";
         String system = (getResources().getConfiguration().uiMode & 48) == 32 ? "dark" : "light";
-        SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        SharedPreferences prefs = look(this);
         view.postEvent(87, Shell.bytes(theme + "\n" + (prefs.getBoolean("retro", false) ? "on" : "off") + "\n"
             + face(false) + "\n" + face(true) + "\n" + (100 + 5 * prefs.getInt("steps", 0))
             + "\n" + system + "\n" + prefs.getString("config", "")));
