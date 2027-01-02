@@ -212,7 +212,13 @@ final class ToolPages {
         private MotionEvent down;
         private boolean handed, kept;
 
+        private int solid(String css) {
+            String[] parts = css.replaceAll("[^0-9,]", "").split(",");
+            return parts.length == 3 ? android.graphics.Color.rgb(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]), Integer.parseInt(parts[2])) : 0;
+        }
+
         private final boolean large;
+        private boolean painted;
 
         private String sight(String wide) {
             float scale = on.view.getResources().getDisplayMetrics().density / on.getResources().getDisplayMetrics().density;
@@ -223,7 +229,7 @@ final class ToolPages {
             evaluateJavascript("document.querySelectorAll('meta[name=viewport]').forEach(m=>m.content='" + sight(String.valueOf(Integer.parseInt(value))) + "')", null);
         }
 
-        PagePanel(String id, String frame, String page, String mark, boolean large, String wide) {
+        PagePanel(String id, String frame, String page, String mark, boolean large, String wide, String ground) {
             super(id);
             this.large = large;
             String sight = sight(wide);
@@ -267,7 +273,7 @@ final class ToolPages {
                     return true;
                 }
             });
-            setPictureListener((view, picture) -> changed());
+            setPictureListener((view, picture) -> { if (!painted) { painted = true; setBackgroundColor(solid(ground)); } changed(); });
             loadUrl(ORIGIN + "/page" + mark);
         }
 
@@ -521,7 +527,7 @@ final class ToolPages {
             remove(id);
             try {
                 JSONArray pair = new JSONArray(value);
-                Panel panel = "page".equals(pair.optString(3)) ? new PagePanel(id, pair.getString(4), pair.getString(0), pair.getString(1), "large".equals(pair.optString(2)), pair.getString(5))
+                Panel panel = "page".equals(pair.optString(3)) ? new PagePanel(id, pair.getString(4), pair.getString(0), pair.getString(1), "large".equals(pair.optString(2)), pair.getString(5), pair.getString(6))
                         : new AppPanel(id, pair.getString(0), pair.getString(1), pair.optString(2, "[]"));
                 panels.put(id, panel);
                 on.glass.addView(panel, 1, 1);
