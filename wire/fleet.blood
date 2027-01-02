@@ -24,32 +24,23 @@ fn Places.waiting(p: Places) -> str { std.path.join(p.drawer.dir, "waiting") }
 
 priv fn Places.outbox(p: Places, id: str) -> str { std.path.join(p.waiting(), if id.is_empty() { "~here" } else { id }) }
 
-fn readable(outbox: str, at: i64) -> (Vec<u8>, str) needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read(outbox) ?? []
-    if !(line.outbox.Box.open(raw).1 is .Damaged) { return (raw, "") }
-    let aside = "$outbox.damaged-$at"
-    if (try std.sys.Fs.rename(outbox, aside)) is .Ok(_) { ([], aside) } else { (raw, "") }
-}
-
-priv fn told_waiting(computer: str, shelf: wire.Shelf) needs { Ear, std.sys.Fs, std.sys.Clock } {
-    if shelf.outbox.is_empty() { return }
-    let (raw, aside) = readable(shelf.outbox, std.sys.Clock.wall().ns / 1_000_000_000)
-    if !aside.is_empty() { Ear.hear(.Spoilt(aside)) }
-    let all = line.fleet.waiting(raw)
+priv fn waiting(computer: str, move all: Vec<line.fleet.Waits>, aside: str) -> bool needs { Ear } {
+    if !aside.is_empty() { Ear.hear(.Spoilt(aside.clone())) }
     Ear.hear(.Waiting { computer: computer.clone(), all })
+    true
 }
 
 priv fn own(p: Places, post: wire.Post)
     needs { Ear, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.ProcSys, seal.Native } {
     while !post.orders.is_closed() {
         let (seat, port, token) = p.home.seat(p.drawer, p.shelf(""))
-        told_waiting("", seat.shelf)
         let looked: u64 = 0
         let end = try wire.run(move seat, post) { move n => match move n {
             .Note(note) => {
                 Ear.hear(.Note { computer: "", note })
                 true
             }
+            .Waiting { all, aside } => waiting("", move all, aside)
             .Keep(_) => true
             .Broke => {
                 let at = std.sys.Clock.now()
@@ -75,7 +66,6 @@ priv fn far(p: Places, post: wire.Post, computer: line.Computer, device: wire.ke
     let _ = try std.sys.Fs.make_dir_all(talks.dir)
     talks.tidy()
     let seat = wire.Seat { computer: computer.clone(), device: .Some(device.clone()), shelf: p.shelf(id) }
-    told_waiting(id, seat.shelf)
     let _ = try wire.run(move seat, post) { move n => match move n {
         .Note(note) => {
             if note is .Status(s) { post.live.store(if s is .Live | .Unsure { 1 } else { 0 }, .SeqCst) }
@@ -83,6 +73,7 @@ priv fn far(p: Places, post: wire.Post, computer: line.Computer, device: wire.ke
             if post.leaving.load(.SeqCst) == 0 { Ear.hear(.Note { computer: id.clone(), note }) } else if note is .Fetched { ticket, .. } | .Unanswered(ticket) && ticket is .Revoke { post.end() }
             true
         }
+        .Waiting { all, aside } => waiting(id, move all, aside)
         .Keep(c) => {
             if post.leaving.load(.SeqCst) != 0 { return true }
             let next = line.fleet.Far.of(c)
@@ -96,11 +87,12 @@ priv fn far(p: Places, post: wire.Post, computer: line.Computer, device: wire.ke
     } }
 }
 
-priv fn joins(serial: u64, post: wire.Post, invite: line.pairing.Invite, ssh: str, device: wire.keep.Device) -> Result<line.Computer, line.Trouble>
+priv fn joins(serial: u64, post: wire.Post, move invite: line.pairing.Invite, ssh: str, device: wire.keep.Device) -> Result<line.Computer, line.Trouble>
     needs { Ear, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.ProcSys, seal.Native } {
     let made: Result<line.Computer, line.Trouble> = .Err(.Unreachable)
     let done = false
-    let seat = wire.Seat { computer: line.Computer { ssh: ssh.clone(), remote: if ssh.is_empty() { "" } else { invite.addresses[0].origin() }, ..line.Computer.invited(invite) }, device: .Some(device.clone()), shelf: wire.Shelf { list: "", outbox: "" } }
+    let computer = line.Computer { ssh: ssh.clone(), remote: if ssh.is_empty() { "" } else { invite.addresses[0].origin() }, ..line.Computer.invited(invite) }
+    let seat = wire.Seat { invite: .Some(move invite), computer, device: .Some(device.clone()), shelf: wire.Shelf { list: "", outbox: "" } }
     let _ = try wire.run(move seat, post) { move n =>
         if done { return true }
         match move n {
@@ -165,7 +157,12 @@ priv fn work(p: Places, jobs: std.sync.Channel<Job>, device: Option<wire.keep.De
         }
         .Reach { serial, near } => { let _ = turns.try_send(reached(p, serial, near)) }
         .Join { serial, post, invite, ssh } => {
-            let made: Result<line.Computer, line.Trouble> = if device is .Some(d) { post.with { x => joins(serial, x, invite, ssh, d) } } else { .Err(.NoKey) }
+            let pending = Option.Some(move invite)
+            let made: Result<line.Computer, line.Trouble> = post.with { x =>
+                let .Some(d) = device else { return .Err(.NoKey) }
+                let .Some(i) = std.mem.take(mut pending) else { return .Err(.Unreachable) }
+                joins(serial, x, move i, ssh, d)
+            }
             let_go(move post)
             let _ = turns.try_send(.Made { serial, made })
         }
@@ -259,7 +256,7 @@ pub fn serve(p: Places, turns: std.sync.Channel<Turn>)
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         loop {
             for b in move std.mem.take(mut begin) {
-                if !hire(b, mut peers, jobs) { continue }
+                if !hire(move b, mut peers, jobs) { continue }
                 let task = fork { work(p, jobs, device, turns) }
                 workers.push_linear(move task)
             }
@@ -337,13 +334,20 @@ priv fn try_pair(p: Places) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
     } catch { wire.own.Trouble { why } => why.clone() }
 }
 
-priv fn hire(b: Start, mut peers: std.Vec<Peer>, jobs: std.sync.Channel<Job>) -> bool needs { std.sys.Net, std.sys.Unix } {
+priv fn hire(move b: Start, mut peers: std.Vec<Peer>, jobs: std.sync.Channel<Job>) -> bool needs { std.sys.Net, std.sys.Unix } {
     let .Ok(made) = try wire.Post.open() else { return false }
     let post = std.sync.Shared.new(move made)
     let given = post.share()
-    let job: Job = if b.invite is .Some(i) { .Join { serial: b.serial, post: move given, invite: i.clone(), ssh: b.ssh.clone() } } else if b.computer is .Some(c) { .Far { post: move given, computer: c.clone() } } else { .Own(move given) }
+    let Start { id, serial, invite, ssh, computer } = move b
+    let job: Job = match move invite {
+        .Some(i) => .Join { serial, post: move given, invite: i, ssh }
+        .None => match move computer {
+            .Some(c) => .Far { post: move given, computer: c }
+            .None => .Own(move given)
+        }
+    }
     let sink = post.with { x => x.orders.sink() }
-    peers.push_linear(Peer { id: b.id.clone(), serial: b.serial, post: move post, line: move sink })
+    peers.push_linear(Peer { id, serial, post: move post, line: move sink })
     match move jobs.try_send(move job) {
         .Ok(_) => true
         .Err(.Full { item }) | .Err(.Closed { item }) => {

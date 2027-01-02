@@ -4,18 +4,21 @@ const REST: i64 = 5_000
 const LONGEST_REST: i64 = 900_000
 const LOOK_STAYS_TRUE: i64 = 10_000
 
-priv fn keep(mut l: Line, file: File, move bytes: Vec<u8>, whole: bool, mut out: Vec<Out>) -> u64 {
+priv fn keep(mut l: Line, file: File, move bytes: Vec<u8>, mut out: Vec<Out>) {
     l.last_ticket += 1
-    l.saving.push(Saving { ticket: l.last_ticket, file, whole })
-    out.push(if whole { .Keep { ticket: l.last_ticket, file, bytes } } else { .Append { ticket: l.last_ticket, file, bytes } })
-    l.last_ticket
+    match file {
+        .Computer => l.computer_save.ticket = l.last_ticket
+        .List => l.list_save.ticket = l.last_ticket
+        .Outbox => l.outbox_save.ticket = l.last_ticket
+    }
+    out.push(.Keep { ticket: l.last_ticket, file, bytes })
 }
 
 priv fn save_computer(mut l: Line, mut out: Vec<Out>) {
     l.computer_changed = false
     l.seen_kept = l.computer.seen
     let bytes = l.computer.save()
-    let _ = keep(mut l, .Computer, move bytes, true, mut out)
+    keep(mut l, .Computer, move bytes, mut out)
 }
 
 priv fn picture(l: Line) -> str fails { std.json.Bad } {
@@ -32,117 +35,96 @@ priv fn picture(l: Line) -> str fails { std.json.Bad } {
 priv fn save_list(mut l: Line, mut out: Vec<Out>) {
     l.list_due = NEVER
     let .Ok(body) = try picture(l) else { return }
-    let _ = keep(mut l, .List, line.disk.seal(.List, body), true, mut out)
+    keep(mut l, .List, line.disk.seal(.List, body), mut out)
 }
-
-priv fn rewrite_outbox(mut l: Line, mut out: Vec<Out>) -> u64 {
-    let bytes = l.box.whole()
-    l.whole_ticket = keep(mut l, .Outbox, move bytes, true, mut out)
-    l.whole_ticket
-}
-
-priv fn save_outbox(mut l: Line, move bytes: Vec<u8>, mut out: Vec<Out>) -> u64 {
-    if l.outbox_dirty {
-        let ticket = rewrite_outbox(mut l, mut out)
-        for i in mut l.box.items { if i.waits_for != 0 { i.waits_for = ticket } }
-        return ticket
-    }
-    l.box.note_written(bytes.len())
-    let ticket = keep(mut l, .Outbox, move bytes, false, mut out)
-    if l.box.should_rewrite() { let _ = rewrite_outbox(mut l, mut out) }
-    ticket
-}
-
-priv fn save_items(mut l: Line, all: Vec<u64>, mut out: Vec<Out>) {
-    let bytes: Vec<u8> = []
-    for n in all { bytes.push_bytes(l.box.items[n].record()) }
-    let ticket = save_outbox(mut l, move bytes, mut out)
-    for n in all { l.box.items[n].waits_for = ticket }
-}
-
-priv fn save_item(mut l: Line, id: str, mut out: Vec<Out>) { if l.box.find(id) is .Some(n) { save_items(mut l, [n], mut out) } }
 
 priv fn tell_item(l: Line, n: u64, mut out: Vec<Out>) {
     let i = l.box.items[n]
-    if i.stored { out.push(.Note(.Item { id: i.id.clone(), lane: i.lane.clone(), state: i.state.clone() })) }
+    if !l.box.hidden(i.id) { out.push(.Note(.Item { id: i.id.clone(), lane: i.lane.clone(), state: i.state.clone() })) }
 }
 
 priv fn change_item(mut l: Line, n: u64, state: line.outbox.State, mut out: Vec<Out>) {
     l.box.items[n].state = state.clone()
-    save_item(mut l, l.box.items[n].id.clone(), mut out)
+    l.box.change(l.box.items[n].id.clone())
     tell_item(l, n, mut out)
 }
 
-priv fn take_saving(mut l: Line, ticket: u64) -> Option<Saving> {
-    let at = l.saving.find_index({ s => s.ticket == ticket }) ?? return .None
-    .Some(l.saving.remove(at) ?? return .None)
+priv fn Save.finish(mut s: Save, now: i64, ok: bool) {
+    if ok { s = Save {}; return }
+    s.ticket = 0
+    s.retry = now + std.num.min(REST << std.num.min(s.failures, 8).to_i64(), LONGEST_REST)
+    s.failures += 1
 }
 
-priv fn kept(mut l: Line, ticket: u64, mut out: Vec<Out>) {
-    let .Some(s) = take_saving(mut l, ticket) else { return }
-    let covers = s.file is .Outbox && s.whole
-    if covers && ticket == l.whole_ticket { l.outbox_dirty = false }
-    if l.disk_failed && !l.outbox_dirty {
-        l.disk_failed = false
-        l.failed_saves = 0
-        l.saves_after = 0
-        out.push(.Note(.Disk { works: true }))
-    }
-    if !(s.file is .Outbox) { return }
-    for x in l.leaving { if x.ticket == ticket || (covers && x.ticket < ticket) { out.push(.Note(.Dropped(x.id.clone()))) } }
-    l.leaving.retain { x => x.ticket != ticket && !(covers && x.ticket < ticket) }
-    for n in 0..l.box.items.len() {
-        let edit = l.box.items[n].state is .Held(.Editing)
-        if l.box.items[n].waits_for != ticket && !(edit && covers && l.box.items[n].waits_for < ticket) { continue }
-        l.box.items[n].waits_for = 0
-        if l.box.items[n].stored && !edit { continue }
-        l.box.items[n].stored = true
-        tell_item(l, n, mut out)
-    }
+priv fn disk_works(l: Line) -> bool {
+    l.outbox_save.failures == 0 && l.list_save.failures == 0 && l.computer_save.failures == 0
 }
 
-priv fn unkept(mut l: Line, ticket: u64, mut out: Vec<Out>) {
-    let .Some(s) = take_saving(mut l, ticket) else { return }
-    l.failed_saves += 1
-    l.saves_after = l.now.mono + std.num.min(REST << std.num.min(l.failed_saves - 1, 8).to_i64(), LONGEST_REST)
-    if !l.disk_failed {
-        l.disk_failed = true
-        out.push(.Note(.Disk { works: false }))
+priv fn save_result(mut l: Line, ticket: u64, ok: bool, mut out: Vec<Out>) {
+    if ticket == 0 { return }
+    let before = disk_works(l)
+    if ticket == l.outbox_save.ticket {
+        l.outbox_save.finish(l.now.mono, ok)
+        saved(mut l, ok, mut out)
+    } else if ticket == l.computer_save.ticket {
+        l.computer_save.finish(l.now.mono, ok)
+    } else if ticket == l.list_save.ticket {
+        l.list_save.finish(l.now.mono, ok)
     }
-    match s.file {
-        .Computer => l.computer_changed = true
-        .List => l.list_due = std.num.min(l.list_due, l.saves_after)
-        .Outbox => {
-            l.outbox_dirty = true
-            for id in [i.id.clone() for i in l.box.items if i.waits_for == ticket] { not_on_disk(mut l, id, mut out) }
+    if before != disk_works(l) { out.push(.Note(.Disk { works: !before })) }
+}
+
+priv fn saved(mut l: Line, ok: bool, mut out: Vec<Out>) {
+    let orphans: Vec<str> = []
+    for (id, notice) in l.box.saved(ok) {
+        match notice {
+            .Stored => if l.box.find(id) is .Some(n) { tell_item(l, n, mut out) }
+            .Dropped => out.push(.Note(.Dropped(id.clone())))
+            .Unsaved => {
+                out.push(.Note(.Unsaved(id.clone())))
+                for child in l.box.remove(id) { orphans.push(child.clone()) }
+            }
+            .Failed => if l.box.find(id) is .Some(n) { failed_flight(mut l, n, mut out) }
         }
     }
+    for id in orphans { if l.box.find(id) is .Some(n) { tell_item(l, n, mut out) } }
 }
 
-priv fn not_on_disk(mut l: Line, id: str, mut out: Vec<Out>) {
-    let .Some(n) = l.box.find(id) else { return }
-    l.box.items[n].waits_for = 0
-    if !l.box.items[n].stored {
-        out.push(.Note(.Unsaved(id.clone())))
-        for orphan in l.box.remove(id) { if l.box.find(orphan) is .Some(at) { tell_item(l, at, mut out) } }
-        return
-    }
+priv fn failed_flight(mut l: Line, n: u64, mut out: Vec<Out>) {
     if !(l.box.items[n].state is .Flying) || l.box.items[n].doubt { return }
     l.box.items[n].state = .Written
     tell_item(l, n, mut out)
 }
 
-priv fn save_again(mut l: Line, mut out: Vec<Out>) {
-    if l.now.mono < l.saves_after { return }
-    if l.outbox_dirty && !rewriting(l) { let _ = rewrite_outbox(mut l, mut out) }
-    if l.computer_changed && (!l.disk_failed || saves_computer(l)) { save_computer(mut l, mut out) }
+priv fn list_at(l: Line) -> i64 {
+    if l.list_save.ticket != 0 { NEVER } else { std.num.min(l.list_due, l.list_save.retry) }
 }
 
-priv fn saves_computer(l: Line) -> bool { wanted(l) && l.network is .Some(_) }
+priv fn computer_at(l: Line) -> i64 {
+    if l.computer_save.ticket != 0 { return NEVER }
+    if l.computer_changed { return 0 }
+    if wanted(l) && l.network is .Some(_) { l.computer_save.retry } else { NEVER }
+}
 
-priv fn rewriting(l: Line) -> bool { l.saving.any({ s => s.ticket == l.whole_ticket }) }
+priv fn outbox_at(l: Line) -> i64 {
+    if !l.box.ready() { return NEVER }
+    if l.box.fresh() || l.outbox_save.failures == 0 { 0 } else { l.outbox_save.retry }
+}
 
-priv fn saves_again_at(l: Line) -> i64 { if (l.outbox_dirty && !rewriting(l)) || (l.computer_changed && saves_computer(l)) { l.saves_after } else { NEVER } }
+priv fn saves_again_at(l: Line) -> i64 { std.num.min(outbox_at(l), std.num.min(computer_at(l), list_at(l))) }
+
+pub fn Line.flush_outbox(mut l: Line, mut out: Vec<Out>) {
+    if !l.box.ready() { return }
+    let bytes = l.box.snapshot()
+    keep(mut l, .Outbox, move bytes, mut out)
+}
+
+priv fn save_again(mut l: Line, mut out: Vec<Out>) {
+    let now = l.now.mono
+    if now >= outbox_at(l) { l.flush_outbox(mut out) }
+    if now >= computer_at(l) { save_computer(mut l, mut out) }
+    if now >= list_at(l) { save_list(mut l, mut out) }
+}
 
 priv fn fresh_command(mut l: Line) -> str {
     let n = l.dice.name()
@@ -155,7 +137,7 @@ priv fn accept(mut l: Line, move item: line.outbox.Item, mut out: Vec<Out>) {
     let id = item.id.clone()
     if l.spent.contains(id) { item.renew(fresh_command(mut l)) }
     let seen = l.list.user_at(item.lane)
-    if l.box.write(move item, server_now(l), seen, l.now.mono) { save_item(mut l, id, mut out) }
+    if l.box.write(move item, server_now(l), seen, l.now.mono) { l.box.change(id, .Show, false) }
 }
 
 priv fn confirm(mut l: Line, id: str, mut out: Vec<Out>) {
@@ -164,23 +146,24 @@ priv fn confirm(mut l: Line, id: str, mut out: Vec<Out>) {
     let seen = std.num.max(l.list.user_at(l.box.items[n].lane), others)
     if l.pipes.any({ p => p.talk.asked(.Do(id.clone())) }) { l.box.items[n].found = .Unknown }
     let command = fresh_command(mut l)
-    if l.box.confirm(id, command, server_now(l), seen, l.now.mono) { save_item(mut l, id, mut out) }
+    if l.box.confirm(id, command, server_now(l), seen, l.now.mono) { l.box.change(id) }
     tell_item(l, n, mut out)
 }
 
 priv fn take_back(mut l: Line, id: str, mut out: Vec<Out>) {
     let .Some(n) = l.box.find(id) else { return }
     let i = l.box.items[n]
+    if i.state is .Held(.Unknown(_)) { return tell_item(l, n, mut out) }
     let safe = i.pipe == 0 && !(i.state is .Flying | .Checking) && (!i.doubt || i.state is .Refused(_) || i.found is .Missing { .. })
     if !safe { return tell_item(l, n, mut out) }
     l.box.items[n].doubt = false
     l.box.items[n].state = .Held(.Editing)
-    save_item(mut l, id, mut out)
+    l.box.change(id, .Show)
 }
 
 priv fn drop_item(mut l: Line, id: str, mut out: Vec<Out>) {
     let .Some(n) = l.box.find(id) else { return }
-    let known = l.box.items[n].state is .Refused(_) || l.box.items[n].found is .Missing { .. } | .Unclear || !l.box.items[n].can_be_found()
+    let known = l.box.items[n].state is .Refused(_) | .Held(.Unknown(_)) || l.box.items[n].found is .Missing { .. } | .Unclear || !l.box.items[n].can_be_found()
     if l.box.items[n].pipe == 0 && (!l.box.items[n].doubt || known) { return take_out(mut l, n, mut out) }
     l.box.items[n].unwanted = true
     if l.box.items[n].pipe == 0 {
@@ -195,31 +178,27 @@ priv fn take_out(mut l: Line, n: u64, mut out: Vec<Out>) {
     let id = l.box.items[n].id.clone()
     if l.box.items[n].doubt { let _ = l.spent.insert(id.clone()) }
     for p in mut l.pipes { p.talk.stop(.Do(id.clone())) }
-    let ticket = forget_item(mut l, id, mut out)
-    l.leaving.push(Leaving { id, ticket })
+    forget_item(mut l, id, .Drop, mut out)
 }
 
 priv fn finish(mut l: Line, n: u64, mut out: Vec<Out>) {
     l.box.items[n].state = .Done
     tell_item(l, n, mut out)
-    let _ = forget_item(mut l, l.box.items[n].id.clone(), mut out)
+    forget_item(mut l, l.box.items[n].id.clone(), .Done, mut out)
 }
 
-priv fn forget_item(mut l: Line, id: str, mut out: Vec<Out>) -> u64 {
-    let word = if l.box.find(id) is .Some(n) { l.box.items[n].word.clone() } else { "" }
-    let orphans = l.box.remove(id)
-    let ticket = save_outbox(mut l, line.outbox.farewell(id, word), mut out)
-    for orphan in orphans {
-        save_item(mut l, orphan, mut out)
+priv fn forget_item(mut l: Line, id: str, why: line.outbox.Goal, mut out: Vec<Out>) {
+    l.box.change(id, why)
+    for orphan in l.box.remove(id) {
+        l.box.change(orphan)
         if l.box.find(orphan) is .Some(at) { tell_item(l, at, mut out) }
     }
-    ticket
 }
 
 priv fn keep_order(mut l: Line, mut out: Vec<Out>) {
     if !l.box.items.any({ i => i.at_rest() }) { return }
     for n in 0..l.box.items.len() {
-        if l.box.items[n].state is .Held(why) && !(why is .Behind | .Editing) && l.box.items[n].goes_back() { stays(mut l, n, why.stays(), mut out) }
+        if l.box.items[n].state is .Held(why) && !(why is .Behind | .Editing | .Unknown(_)) && l.box.items[n].goes_back() { stays(mut l, n, why.stays(), mut out) }
         let behind = l.box.is_behind(n)
         let held = l.box.items[n].state is .Held(.Behind)
         if held && !behind { change_item(mut l, n, if l.box.items[n].doubt { .Flying } else { .Written }, mut out) }
@@ -233,8 +212,7 @@ priv fn stays(mut l: Line, n: u64, why: str, mut out: Vec<Out>) {
     for k in all { l.box.items[k].state = .Held(.NotBack) }
     l.box.items[n].state = .Refused(why.clone())
     all.push(n)
-    save_items(mut l, all, mut out)
-    for k in all { tell_item(l, k, mut out) }
+    for k in all { l.box.change(l.box.items[k].id.clone()); tell_item(l, k, mut out) }
 }
 
 priv fn facts(l: Line, lane: str) -> line.outbox.Facts {
@@ -244,7 +222,7 @@ priv fn facts(l: Line, lane: str) -> line.outbox.Facts {
 }
 
 priv fn deliver(mut l: Line, mut out: Vec<Out>) {
-    let again = live(l) && l.network is .Some(_) && l.now.mono >= l.rests_until && !l.outbox_dirty
+    let again = live(l) && l.network is .Some(_) && l.now.mono >= l.rests_until && !l.box.repairing()
     while again {
         again = false
         let plan = l.box.plan(server_now(l)) { lane => facts(l, lane) }
@@ -280,7 +258,7 @@ priv fn carry_out(mut l: Line, n: u64, v: line.outbox.Verdict, mut out: Vec<Out>
         .Hold(why) => {
             l.box.items[n].wanted = false
             l.box.items[n].unwanted = false
-            change_item(mut l, n, .Held(why), mut out)
+            change_item(mut l, n, .Held(why.clone()), mut out)
             keep_order(mut l, mut out)
         }
         .Refuse(why) => change_item(mut l, n, .Refused(why.clone()), mut out)
@@ -302,7 +280,7 @@ priv fn send(mut l: Line, n: u64) {
 
 priv fn look(mut l: Line, n: u64) {
     let .Some(m) = index_of(l, l.main) else { return }
-    let lane = text(l.box.items[n].lane)
+    let lane = std.json.encode(l.box.items[n].lane)
     let (tag, payload) = match l.box.items[n].kind {
         .Launch => ("orchestration.getThreadTitles", "{\"threadIds\":[$lane]}")
         .Answer(_) => ("orchestration.getThreadProjection", "{\"threadId\":$lane,\"fields\":[\"runtimeRequests\"]}")
@@ -415,7 +393,7 @@ priv fn turned_down(mut l: Line, id: str, fault: line.talk.Fault, mut out: Vec<O
         return
     }
     l.rests_until = l.now.mono + REST
-    if counts { save_item(mut l, id, mut out) }
+    if counts { l.box.change(id) }
 }
 
 priv fn overdue_at(l: Line) -> i64 {
@@ -431,6 +409,6 @@ priv fn chase_answers(mut l: Line, mut out: Vec<Out>) {
         let i = l.box.items[n]
         if i.pipe == 0 || now < i.sent_at + (if i.doing { ANSWER_WITHIN - i.waited } else { QUESTION_WAITS }) { continue }
         l.box.items[n].goes_unanswered(now)
-        save_item(mut l, l.box.items[n].id.clone(), mut out)
+        l.box.change(l.box.items[n].id.clone())
     }
 }

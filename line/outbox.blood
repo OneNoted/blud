@@ -6,7 +6,6 @@ pub const MOST_DROPS: u64 = 3
 pub const ONE_BREAK: i64 = 5_000
 pub const NOT_OPEN: str = "no longer open"
 
-const REWRITE_AT: u64 = 65_536
 const MOST_OWN: u64 = 300
 const CLOCK_SLACK: i64 = 2_000
 const DISPATCH: str = "orchestration.dispatchCommand"
@@ -27,8 +26,8 @@ pub struct Unfit { pub why: str }
 @derive(Eq, Show)
 pub enum Kind { Message(str), Launch, Answer(str), Stop, Rework, Change }
 
-@derive(Copy, Eq, Show)
-pub enum Why { MovedOn, KeptBreaking, AskAgain, TooLate, NoSession, Behind, CannotTell, Editing, NotBack }
+@derive(Eq, Show)
+pub enum Why { MovedOn, KeptBreaking, AskAgain, TooLate, NoSession, Behind, CannotTell, Editing, NotBack, Unknown(str) }
 
 pub const MAY_BE_BACK: str = "The connection kept breaking, so it may have gone back all the same"
 
@@ -75,7 +74,6 @@ pub struct Item {
     pub tried_at: i64 = 0
     pub drops: u64 = 0
     pub misses: u64 = 0
-    pub waits_for: u64 = 0
     pub pipe: u64 = 0
     pub doubt: bool = false
     pub found: Found = .Unknown
@@ -86,24 +84,35 @@ pub struct Item {
     pub sent_at: i64 = 0
     pub waited: i64 = 0
     pub broke_at: i64 = 0
-    pub stored: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Goal { Keep, Show, Drop, Done }
+
+@derive(Copy, Eq)
+pub enum Notice { Stored, Dropped, Unsaved, Failed }
+
+priv struct Pending {
+    id: str
+    stored: bool
+    goal: Goal
+    saving: Option<bool> = .None
+    changed: bool = true
 }
 
 pub struct Box {
     pub items: Vec<Item> = []
     priv own: Vec<str> = []
     priv newer: Vec<line.disk.Record> = []
-    priv written: u64 = 0
+    priv pending: Vec<Pending> = []
+    priv writing: bool = false
+    priv repair_needed: bool = false
+    priv fixing: bool = false
 }
 
 priv fn text_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
     let .Some(f) = c.opt_field(key)? else { return "" }
     if f.kind()? is .Str { f.as_str()? } else { "" }
-}
-
-priv fn among(words: [str], one: str) -> bool {
-    for w in words { if w == one { return true } }
-    false
 }
 
 priv fn kind_of(tag: str, named: str, c: std.json.Cursor) -> Kind fails { std.json.Bad, Unfit } {
@@ -112,7 +121,7 @@ priv fn kind_of(tag: str, named: str, c: std.json.Cursor) -> Kind fails { std.js
     if tag != DISPATCH || named.is_empty() { fail Unfit { why: "Only commands of a session can wait to be sent." } }
     if named == "message.dispatch" { return .Message(text_of(c, "messageId")?) }
     if named == "runtime-request.respond" { return .Answer(text_of(c, "requestId")?) }
-    if among(STOPS, named) { .Stop } else if among(TIDY, named) { .Change } else { .Rework }
+    if line.has(STOPS, named) { .Stop } else if line.has(TIDY, named) { .Change } else { .Rework }
 }
 
 priv fn word_of(kind: Kind, c: std.json.Cursor) -> str fails { std.json.Bad } {
@@ -143,7 +152,7 @@ pub fn Item.of(tag: str, payload: str) -> Item fails { Unfit } {
         if refs.is_empty() { fail Unfit { why: "The command does not say which session it is for." } }
         let lane = refs[0].clone()
         refs.retain { r => r != lane }
-        Item { id, lane, word: word_of(kind, c)?, founds: tag == LAUNCH || among(FOUNDERS, named), refs, kind, tag: tag.clone(), payload: payload.clone() }
+        Item { id, lane, word: word_of(kind, c)?, founds: tag == LAUNCH || line.has(FOUNDERS, named), refs, kind, tag: tag.clone(), payload: payload.clone() }
     } catch {
         std.json.Bad { .. } => fail Unfit { why: "The command is not valid JSON." }
         _ => ?
@@ -175,7 +184,7 @@ priv fn Item.others_at(i: Item, f: Facts) -> Option<i64> {
 priv fn Item.fits_in(i: Item, f: Facts, now: i64, why: Why) -> Verdict {
     if !i.old(f, now, STALE) || f.user_at <= i.after { return .Fly }
     let .Some(others) = i.others_at(f) else { return if i.weary() { .Hold(.CannotTell) } else { .Look } }
-    if others > i.after { .Hold(why) } else { .Fly }
+    if others > i.after { .Hold(why.clone()) } else { .Fly }
 }
 
 priv fn Item.before_flying(i: Item, f: Facts, now: i64) -> Verdict {
@@ -272,7 +281,7 @@ priv fn Box.waits_for_founder(b: Box, n: u64) -> bool {
 
 pub fn Box.plan(b: Box, now: i64, facts: str -> Facts) -> Vec<(u64, Verdict)> {
     let out: Vec<(u64, Verdict)> = []
-    let taken = [i.lane.clone() for i in b.items if i.waits_for != 0 || i.pipe != 0]
+    let taken = [i.lane.clone() for i in b.items if i.pipe != 0 || b.busy(i.id)]
     for n in 0..b.items.len() {
         let i = b.items[n]
         if i.at_rest() || taken.contains(i.lane) { continue }
@@ -305,7 +314,7 @@ priv fn Item.asked_again(mut i: Item, now: i64, user_at: i64, mono: i64) {
 pub fn Box.confirm(mut b: Box, id: str, command: str, now: i64, user_at: i64, mono: i64 = line.NEVER) -> bool {
     let .Some(n) = b.find(id) else { return false }
     let refused = b.items[n].state is .Refused(_) && !(b.items[n].kind is .Answer(_))
-    let held = b.items[n].state is .Held(why) && !(why is .NoSession | .Behind)
+    let held = b.items[n].state is .Held(why) && !(why is .NoSession | .Behind | .Unknown(_))
     if !refused && !held { return false }
     let gone = b.items[n].doubt && b.items[n].found is .Missing { .. } && old(now, std.num.max(b.items[n].flown_at, b.items[n].tried_at), STALE)
     if refused || gone {
@@ -335,7 +344,7 @@ pub fn Box.remove(mut b: Box, id: str) -> Vec<str> {
     b.remember(gone.word)
     if !gone.founds || gone.tag == PROJECTS || gone.state is .Done { return orphans }
     for i in mut b.items {
-        if (i.lane == gone.lane || i.refs.contains(gone.lane)) && !(i.state is .Done) {
+        if (i.lane == gone.lane || i.refs.contains(gone.lane)) && !(i.state is .Done | .Held(.Unknown(_))) {
             i.state = .Held(.NoSession)
             orphans.push(i.id.clone())
         }
@@ -394,22 +403,30 @@ pub fn Box.dropped(mut b: Box, pipe: u64, broke: bool, now: i64) -> Vec<str> {
     out
 }
 
+const REASONS: [Why; 9] = [.MovedOn, .KeptBreaking, .AskAgain, .TooLate, .NoSession, .Editing, .Behind, .NotBack, .CannotTell]
+
+pub fn Why.words(why: Why) -> (str, line.words.Said) {
+    let (key, text, act) = match why {
+        .MovedOn => ("moved on", "not sent. the session moved on", "send")
+        .KeptBreaking => ("kept breaking", "not sure this arrived. sending it again cannot run it twice", "send")
+        .AskAgain => ("ask again", "not sent. this answer is over 15 minutes old", "send")
+        .TooLate => ("too late", "not sent. it was too late to stop this", "send")
+        .NoSession => ("no session", "not sent. its session was never started", "drop")
+        .Editing => ("editing", "not sent. taken back for editing", "")
+        .Behind => ("behind", "waits for the one before it", "")
+        .NotBack => ("not back", "not sent. going back before it was refused", "send")
+        .Unknown(word) => (word.clone(), "This version of blud does not know why this is on hold", "")
+        .CannotTell => ("cannot tell", "not sent. blud could not read the session first", "send")
+    }
+    (key, line.words.Said { text, act })
+}
+
 priv fn state_word(s: State) -> (str, str) {
     match s {
         .Written => ("written", "")
         .Flying => ("flying", "")
         .Checking => ("checking", "")
-        .Held(why) => ("held", match why {
-            .MovedOn => "moved on"
-            .KeptBreaking => "kept breaking"
-            .AskAgain => "ask again"
-            .TooLate => "too late"
-            .NoSession => "no session"
-            .Behind => "behind"
-            .CannotTell => "cannot tell"
-            .Editing => "editing"
-            .NotBack => "not back"
-        })
+        .Held(why) => ("held", why.words().0)
         .Refused(why) => ("refused", why.clone())
         .Done => ("done", "")
     }
@@ -421,17 +438,10 @@ priv fn read_state(word: str, why: str) -> State fails { std.json.Bad } {
         "flying" => .Flying
         "checking" => .Checking
         "refused" => .Refused(why.clone())
-        "held" => .Held(match why {
-            "moved on" => .MovedOn
-            "ask again" => .AskAgain
-            "too late" => .TooLate
-            "no session" => .NoSession
-            "behind" => .Behind
-            "cannot tell" => .CannotTell
-            "editing" => .Editing
-            "not back" => .NotBack
-            _ => .KeptBreaking
-        })
+        "held" => {
+            for r in REASONS { if r.words().0 == why { return .Held(r.clone()) } }
+            .Held(.Unknown(why.clone()))
+        }
         _ => fail std.json.Bad { at: 0, expected: "a state", found: .Other }
     }
 }
@@ -457,15 +467,6 @@ pub fn Item.record(i: Item) -> Vec<u8> {
     line.disk.seal(.Outbox, w.finish())
 }
 
-pub fn farewell(id: str, word: str) -> Vec<u8> {
-    let w = std.json.Writer.with_capacity(128)
-    w.object { mut w =>
-        w.field_str("gone", id)
-        w.field_str("word", word)
-    }
-    line.disk.seal(.Outbox, w.finish())
-}
-
 priv fn Box.own_words(b: Box) -> Vec<u8> {
     let w = std.json.Writer.with_capacity(64 + 40 * b.own.len())
     w.object { mut w => w.field_array("own") { mut w => for word in b.own { w.str(word) } } }
@@ -484,7 +485,6 @@ priv fn read_item(c: std.json.Cursor) -> Item fails { std.json.Bad, Unfit } {
     i.wanted = c.bool_or("wanted", false)?
     i.unwanted = c.bool_or("unwanted", false)?
     i.doubt = c.bool_or("doubt", false)?
-    i.stored = true
     i
 }
 
@@ -506,7 +506,7 @@ priv fn Box.recall(mut b: Box, body: [u8]) fails { std.json.Bad, Unfit } {
 }
 
 pub fn Box.open(raw: [u8]) -> (Box, line.disk.Shape) {
-    let b = Box { written: raw.len() }
+    let b = Box {}
     let log = line.disk.read_log(.Outbox, raw)
     let shape = log.shape
     for r in log.records {
@@ -520,20 +520,69 @@ pub fn Box.open(raw: [u8]) -> (Box, line.disk.Shape) {
     (b, shape)
 }
 
-pub fn Box.note_written(mut b: Box, bytes: u64) { b.written += bytes }
-
-pub fn Box.should_rewrite(b: Box) -> bool {
-    let kept: u64 = 48 * b.own.len()
-    for i in b.items { kept += i.payload.len() }
-    b.written > REWRITE_AT && b.written > 4 * kept
+pub fn Box.change(mut b: Box, id: str, goal: Goal = .Keep, stored: bool = true) {
+    if b.pending.find_index({ p => p.id == id }) is .Some(n) {
+        b.pending[n].changed = true
+        if !stored {
+            b.pending[n].stored = false
+            b.pending[n].saving = .None
+        }
+        if !(goal is .Keep) { b.pending[n].goal = goal }
+    } else {
+        b.pending.push(Pending { id: id.clone(), stored, goal })
+    }
 }
 
-pub fn Box.whole(mut b: Box) -> Vec<u8> {
+pub fn Box.repair(mut b: Box) { b.repair_needed = true }
+
+pub fn Box.repairing(b: Box) -> bool { b.repair_needed || b.fixing }
+
+pub fn Box.busy(b: Box, id: str) -> bool { b.pending.any({ p => p.id == id }) }
+
+pub fn Box.hidden(b: Box, id: str) -> bool { b.pending.any({ p => p.id == id && !p.stored }) }
+
+pub fn Box.fresh(b: Box) -> bool { b.pending.any({ p => p.changed }) }
+
+pub fn Box.ready(b: Box) -> bool { !b.writing && (b.repair_needed || !b.pending.is_empty()) }
+
+pub fn Box.snapshot(mut b: Box) -> Vec<u8> {
+    b.writing = true
+    b.fixing = std.mem.replace(mut b.repair_needed, false)
+    for p in mut b.pending {
+        p.saving = .Some(p.goal is .Show | .Keep)
+        p.changed = false
+    }
+    b.whole()
+}
+
+pub fn Box.saved(mut b: Box, ok: bool) -> Vec<(str, Notice)> {
+    b.writing = false
+    b.fixing = false
+    if !ok { b.repair() }
+    let notes: Vec<(str, Notice)> = []
+    for p in move std.mem.take(mut b.pending) {
+        if p.saving is .Some(there) && ok { p.stored = there }
+        p.saving = .None
+        if p.changed {
+            b.pending.push(move p)
+        } else if ok {
+            if p.goal is .Show { notes.push((p.id.clone(), .Stored)) }
+            if p.goal is .Drop { notes.push((p.id.clone(), .Dropped)) }
+        } else if !p.stored && p.goal is .Show {
+            notes.push((p.id.clone(), .Unsaved))
+        } else {
+            if p.goal is .Keep { notes.push((p.id.clone(), .Failed)) }
+            b.pending.push(move p)
+        }
+    }
+    notes
+}
+
+pub fn Box.whole(b: Box) -> Vec<u8> {
     let out: Vec<u8> = []
     for r in b.newer { line.disk.push(mut out, .Outbox, r.version, r.body) }
     if !b.own.is_empty() { out.push_bytes(b.own_words()) }
     for i in b.items { if !(i.state is .Done) { out.push_bytes(i.record()) } }
-    b.written = out.len()
     out
 }
 
