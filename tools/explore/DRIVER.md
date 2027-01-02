@@ -24,7 +24,7 @@ The driver speaks Bombadil's external protocol version 0. Read one line for the 
 {"type":"terminate"}
 ```
 
-Use [the visible tree](../look/explore/screen.blood) to choose a target. Coordinates are logical pixels. `at` is the laid-out rectangle, `seen` the clipped portion, both in x, y, width, height order. Fully clipped nodes are omitted. `up` names the closest reported ancestor. Layers run from back to front. `under` estimates whether a later opaque background covers the centre. Text baselines use the typeface metrics. `cut` indicates clipping and `short` a trailing ellipsis.
+Use [the visible tree](../look/explore/screen.blood) to choose a target. Coordinates are logical pixels. `at` is the laid-out rectangle, `seen` the clipped portion, both in x, y, width, height order. Fully clipped nodes are omitted. The remaining nodes follow declaration order, so a moving row can cross a heading on screen without changing groups. `up` names the closest reported ancestor. Layers run from back to front. `under` estimates whether a later opaque background covers the centre. Text baselines use the typeface metrics. `cut` indicates clipping and `short` a trailing ellipsis. A side tip carries `tip` even when its words also appear elsewhere on the page.
 
 [Input](../look/explore/input.blood) accepts Press, Hold, Hover and Scroll by id or by x and y. An id targets the centre of its visible part in the front layer. Press accepts left, middle or right as button. Positive Scroll dy moves down the document. Drag and Swipe use from and to coordinate pairs and a duration in ms. Type takes text, Key takes keys such as ctrl+k, Resize takes w and h and Wait advances the clock by ms. Restart exercises Look's in-process save and restore, including unsent drafts.
 

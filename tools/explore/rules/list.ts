@@ -31,7 +31,11 @@ export function aSessionStandsUnderAnotherProject({ is }: Moment): Found {
   for (const rows of lists(is)) {
     const other = is.state.nodes.filter((n) => n.role === "button" && n.up === rows[0]!.up && /^\p{L}.* \d+$/u.test(n.name) && shown(n.seen));
     let head: Node | undefined;
-    for (const n of [...rows, ...other].sort((a, b) => a.at[1] - b.at[1])) {
+    const moving = is.state.settled === false && is.state.why?.some((why) => ["spring", "motion", "front", "scroll"].includes(why));
+    const order = moving
+      ? is.state.nodes.filter((n) => rows.includes(n) || other.includes(n))
+      : [...rows, ...other].sort((a, b) => a.at[1] - b.at[1]);
+    for (const n of order) {
       if (heading(n)) head = n;
       else if (n.role === "button") head = undefined;
       else if (head && n.session && n.up === head.up) {
