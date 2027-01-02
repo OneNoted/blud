@@ -76,6 +76,17 @@ final class ToolPages {
             if (panels.get(id) == this) on.view.postEvent(121, Shell.bytes(id + "\n" + value));
         }
 
+        private float tapX, tapY;
+        private boolean tap;
+
+        void taps(MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) { tapX = event.getX(); tapY = event.getY(); tap = true; }
+            else if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL ||
+                    Math.hypot(event.getX() - tapX, event.getY() - tapY) > ViewConfiguration.get(on).getScaledTouchSlop()) tap = false;
+            if (action == MotionEvent.ACTION_UP && tap && event.getEventTime() - event.getDownTime() < ViewConfiguration.getLongPressTimeout()) word("tap");
+        }
+
         void said(String value, int most) {
             if (panels.get(id) == this && value != null && value.length() <= most) on.view.postEvent(154, Shell.bytes(id + "\n" + value));
         }
@@ -200,6 +211,7 @@ final class ToolPages {
         private boolean app(Uri uri) { return uri.buildUpon().clearQuery().build().toString().equals(ORIGIN + "/app"); }
 
         @Override public boolean onTouchEvent(MotionEvent event) {
+            taps(event);
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN || event.getActionMasked() == MotionEvent.ACTION_UP) word("touch");
             return super.onTouchEvent(event);
         }
@@ -332,9 +344,10 @@ final class ToolPages {
                 if (lets(event)) return false;
                 holds = -1;
                 boolean ours = super.dispatchTouchEvent(event);
-                if (ours) { down = MotionEvent.obtain(event); word("touch"); }
+                if (ours) { down = MotionEvent.obtain(event); taps(event); word("touch"); }
                 return ours;
             }
+            taps(event);
             if (handed) {
                 pass(event);
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) forget();
