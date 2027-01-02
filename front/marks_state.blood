@@ -293,7 +293,7 @@ priv fn State.mark_lands(mut s: State, i: u64, g: front.easel.Grip, zoom: f32) {
     s.inks.sheets[i].keeps_from(k, g.was)
     if g.hold is .Whole && now.scale is .None && !now.free && s.inks.sheets[i].stage is .Ready {
         let one = s.inks.sheets[i]
-        s.inks.jobs.push(.Again { id: one.id.clone(), name: one.name.clone(), line: now.traced(), mark: now, zoom })
+        s.inks.jobs.push(.Again { id: one.id.clone(), name: one.name.clone(), line: now.traced(), mark: now, zoom, room: one.space(.Some(k)) })
     }
     s.marks_changed(i)
 }
@@ -522,7 +522,11 @@ fn State.unload(mut s: State, chat: str, id: str) {
     s.order_near(chat, .Ask { ticket: .Box(ticket), tag: t3.say.UNLOAD, payload: t3.say.unload(id), repeat: false })
 }
 
-priv fn State.burn_waiting(mut s: State) {
+fn State.prepare_drawing(mut s: State, chip: front.box.Chip) {
+    if chip.stage is .Drawn && s.sheet_by(chip.drawn) is .Some(i) && s.inks.sheets[i].stage is .Lost { s.inks.sheets[i].stage = .Wanted }
+}
+
+priv fn State.burn_waiting(mut s: State) needs { front.ink.Letters } {
     if s.inks.sheets.is_empty() { return }
     for i in 0..s.parcels.len() {
         if !(s.parcels[i].stage is .Packing) { continue }
@@ -541,14 +545,9 @@ priv fn State.burn_waiting(mut s: State) {
     }
 }
 
-priv fn State.burns(mut s: State, k: front.box.Chip) -> Option<front.box.Stage> {
+priv fn State.burns(mut s: State, k: front.box.Chip) -> Option<front.box.Stage> needs { front.ink.Letters } {
     if !(k.stage is .Drawn) { return .None }
-    let .Some(i) = s.sheet_by(k.drawn) else { return .Some(.Lost("The picture is not there any more")) }
-    if s.inks.sheets[i].stage is .Lost {
-        s.inks.sheets[i].again = !s.inks.sheets[i].again
-        if !s.inks.sheets[i].again { return .Some(.Lost("The picture could not be read")) }
-        s.inks.sheets[i].stage = .Wanted
-    }
+    if s.sheet_by(k.drawn) is .None { return .Some(.Lost("The picture is not there any more")) }
     match s.burn_marks(k.drawn, k.load()) {
         .Some(true) => .Some(.Reading)
         .Some(false) => .Some(.Lost("The picture could not be read"))
@@ -568,13 +567,15 @@ fn State.edited_sheet(mut s: State, chat: str, thing: t3.show.Thing) -> Option<s
     if one.all.is_empty() && one.waits.is_empty() { .None } else { .Some(one.id.clone()) }
 }
 
-fn State.burn_marks(mut s: State, id: str, key: str) -> Option<bool> {
+fn State.burn_marks(mut s: State, id: str, key: str) -> Option<bool> needs { front.ink.Letters } {
     let .Some(i) = s.sheet_by(id) else { return .Some(false) }
     s.study(i)
     let one = s.inks.sheets[i]
     if one.stage is .Lost { return .Some(false) }
     if !(one.stage is .Ready) || !one.waits.is_empty() { return .None }
-    s.inks.jobs.push(.Burn { id: one.id.clone(), name: one.name.clone(), key: key.clone(), all: one.all.clone(), first: one.first })
+    s.lay_tags(i)
+    let ready = s.inks.sheets[i]
+    s.inks.jobs.push(.Burn { id: ready.id.clone(), name: ready.name.clone(), key: key.clone(), all: ready.all.clone(), print: ready.print(s.font_files()) })
     .Some(true)
 }
 
@@ -584,7 +585,6 @@ pub fn State.hear_inks(mut s: State, move made: front.easel.Made) {
         .Known { id, w, h, fog } => { if s.sheet_by(id) is .Some(i) {
             s.inks.sheets[i].fog = move fog
             s.inks.sheets[i].stage = .Ready
-            s.inks.sheets[i].again = false
             s.inks.sheets[i].source = .Some(.Own)
             s.inks.sheets[i].w = w.to_f32()
             s.inks.sheets[i].h = h.to_f32()
@@ -613,11 +613,16 @@ pub fn State.hear_inks(mut s: State, move made: front.easel.Made) {
             s.inks.sheets[i].moved(move mark, now)
             s.inks.saves_at = .Some(now)
         }
-        .Burnt { key, name, bytes, .. } if key == CLIP || key == "open" => if bytes.is_empty() { s.copied_picture(false) } else { s.errands.push(.CopyPicture { name, path: "", bytes: move bytes, open: key == "open" }) }
+        .Undrawn(key) if key == CLIP || key == "open" => { s.clips.undrawn = true; s.copied_picture(false) }
+        .Undrawn(key) if key.starts_with(SAVES) => {
+            let id = std.num.parse_u64(key[SAVES.len()..]) ?? return
+            if s.saves.by(id) is .Some(i) { s.saves.lose(i, .Undrawn, now) }
+        }
+        .Undrawn(key) => { let _ = s.chip(key) { mut k => k.stage = .Lost(front.save.why_words(.Undrawn)) } }
+        .Burnt { key, name, bytes, .. } if key == CLIP || key == "open" => s.errands.push(.CopyPicture { name, path: "", bytes: move bytes, open: key == "open" })
         .Burnt { key, name, bytes, .. } if key.starts_with(SAVES) => s.save_burnt(key, name, move bytes)
         .Burnt { id, key, name, bytes, page } => {
             let .Some(i) = s.sheet_by(id) else { return }
-            if bytes.is_empty() { return s.loaded(key, .None) }
             let one = s.inks.sheets[i]
             let (all, first, title) = (one.all.clone(), one.first, one.name.clone())
             let _ = s.chip(key) { mut k =>
@@ -817,13 +822,13 @@ pub fn State.settle_inks(mut s: State) needs { front.ink.Letters } {
             if s.inks.pen.sheet == s.inks.sheets[i].id { s.study(i); s.lay_tags(i) }
             continue
         }
+        s.lay_tags(i)
         for n in 0..s.inks.sheets[i].waits.len() {
             let one = s.inks.sheets[i]
             if one.waits[n].asked { continue }
-            s.inks.jobs.push(.Read { id: one.id.clone(), name: one.name.clone(), nth: one.waits[n].nth, line: one.waits[n].line.clone(), zoom: one.waits[n].zoom, all: one.all.clone() })
+            s.inks.jobs.push(.Read { id: one.id.clone(), name: one.name.clone(), nth: one.waits[n].nth, line: one.waits[n].line.clone(), zoom: one.waits[n].zoom, room: one.space() })
             s.inks.sheets[i].waits[n].asked = true
         }
-        s.lay_tags(i)
     }
     s.lay_label()
     if s.viewer is .Some(x) && x.open() && !x.both && !s.inks.pen.busy() && !(x.hand is .Pans) && s.sheet_at(x.session, x.thing()) is .Some(i) {
@@ -853,7 +858,7 @@ priv fn State.pen_follows(mut s: State) {
 
 priv fn State.lay_tags(mut s: State, i: u64) needs { front.ink.Letters } {
     let one = s.inks.sheets[i]
-    let stamp = std.hash.fnv1a("${one.first} ${std.text.join(["${m.id} ${m.words}" for m in one.all], "\n")}") | 1
+    let stamp = std.hash.fnv1a("${s.closet.wear.faces} ${one.first} ${std.text.join(["${m.id} ${m.words}" for m in one.all], "\n")}") | 1
     if one.told == stamp { return }
     let tags: Vec<front.easel.Tag> = []
     let next = one.first
@@ -862,7 +867,7 @@ priv fn State.lay_tags(mut s: State, i: u64) needs { front.ink.Letters } {
         if one.all[n].numbered() { next += 1 }
         let words = front.sheet.Sheet {}
         let (w, h) = lay_label(mut words, one.all[n].words)
-        tags.push(front.easel.Tag { id: one.all[n].id, wide: front.ink.Letters.width(number, .Bold, 12.0), number, words, w, h })
+        tags.push(front.easel.Tag { id: one.all[n].id, wide: front.ink.Letters.width(number, .Bold, front.easel.NUMBER_SIZE), number, words, w, h })
     }
     s.inks.sheets[i].tags = move tags
     s.inks.sheets[i].told = stamp

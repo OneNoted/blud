@@ -161,7 +161,9 @@ final class Shell {
         if (code == 12) return bytes(android.os.Build.MODEL);
         if (code == 5 || code == 10 || code == 15) {
             Blud on = active;
-            if (on != null) try (java.io.InputStream in = on.getAssets().open(code == 15 ? "fonts/lucide.txt" : code == 5 ? "fonts/Inter-Medium.ttf" : "fonts/Maths.ttf")) {
+            String file = code == 15 ? "lucide.txt" : code == 5 ? text(data) : "Maths.ttf";
+            if (file.contains("/") || file.contains("..")) return null;
+            if (on != null) try (java.io.InputStream in = on.getAssets().open("fonts/" + file)) {
                 java.io.ByteArrayOutputStream font = new java.io.ByteArrayOutputStream();
                 byte[] block = new byte[16384];
                 for (int k; (k = in.read(block)) >= 0;) font.write(block, 0, k);
