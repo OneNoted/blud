@@ -107,7 +107,6 @@ public final class Blud extends Activity {
         } else startView();
     }
 
-    private static final float HAND = 1.12f;
     private Configuration display;
 
     private void startView() {
@@ -117,7 +116,7 @@ public final class Blud extends Activity {
         Configuration metrics = new Configuration(display);
         float size = 1f + getPreferences(MODE_PRIVATE).getInt("steps", 0) * .05f;
         float room = Math.min(display.screenWidthDp, display.screenHeightDp) / 262f;
-        float factor = Math.max(.75f, Math.min(room, Math.max(.7f, metrics.fontScale) * size * HAND));
+        float factor = Math.max(.75f, Math.min(room, Math.max(.7f, metrics.fontScale) * size));
         metrics.densityDpi = Math.round(metrics.densityDpi * factor);
         view = new BloodView(new android.view.ContextThemeWrapper(createConfigurationContext(metrics), android.R.style.Theme_Material_NoActionBar));
         view.setId(1);
