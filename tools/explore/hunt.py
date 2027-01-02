@@ -42,7 +42,8 @@ def read(bombadil, trace):
 
 
 def explore(bombadil, driver, trace, seconds, spec=HUNT, *more):
-    command = [bombadil, "external", "test", *more, "--specification", spec, "--time-limit", f"{seconds}s", "--output-path", trace, "--output-path-overwrite", "--", *driver]
+    limit = [] if seconds is None else ["--time-limit", f"{seconds}s"]
+    command = [bombadil, "external", "test", *more, "--specification", spec, *limit, "--output-path", trace, "--output-path-overwrite", "--", *driver]
     ended = subprocess.run(command, capture_output=True, text=True, errors="replace")
     run = Run(trace, ended.returncode)
     if trace.exists():

@@ -223,8 +223,7 @@ export const loose = (s: Scene, t: Text) =>
   t.under === true ||
   t.tip === true ||
   s.by.get(t.up)?.role === "field" ||
-  (t.text.length > 1 && s.state.said.some((w) => w.includes(t.text))) ||
-  (t.up === "" && s.state.nodes.some((n) => n.hot && n.name.startsWith(t.text)));
+  (t.text.length > 1 && s.state.said.some((w) => w.includes(t.text)));
 
 export const roller = (s: Scene, up: string) => above(s, up, (n) => n.role === "scroll")?.id ?? "";
 

@@ -54,12 +54,14 @@ class Stand:
             if self.fault == "aHeadingVanishes" and p["id"] == "p2" and self.now // 100 % 5 == 0:
                 rows = [r for r in rows if r[1] is not p]
             if p["id"] not in self.folded:
+                if self.turned:
+                    own.reverse()
                 rows += [("s", s) for s in own]
                 if self.fault == "aSessionIsListedTwice":
                     rows.append(("x", own[0]))
         if self.fault == "aSessionStandsUnderAnotherProject" and len(rows) > 4:
             rows.append(rows.pop(1))
-        return rows[::-1] if self.turned else rows
+        return rows
 
     def side(self):
         return self.w if self.phone else 292
@@ -210,7 +212,7 @@ class Stand:
                 self.was = self.at
             setattr(self, name, change(before))
             if name == "search" and self.fault == "searchChangesMore":
-                self.go(random.choice(self.sessions)["id"])
+                self.go(next(s["id"] for s in self.sessions if s["id"] != self.open))
             if name == "search" and before and not self.search:
                 self.at = self.was
                 self.turned = self.fault == "searchLosesTheList" and not self.turned
