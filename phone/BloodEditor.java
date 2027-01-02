@@ -7,7 +7,9 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.os.Build;
@@ -48,6 +50,9 @@ final class BloodEditor extends FrameLayout {
     private Line line;
     private float touchX, touchY;
     private long touchedAt;
+    private final RectF lid = new RectF();
+    private final Path cut = new Path();
+    private float density = 1;
 
     BloodEditor(BloodView view) {
         super(view.getContext());
@@ -83,12 +88,40 @@ final class BloodEditor extends FrameLayout {
         action.run();
     }
 
+    private void covers(JSONArray at) throws JSONException {
+        RectF next = new RectF();
+        if (at != null && at.length() == 5) {
+            float x = density * (float) at.getDouble(0), y = density * (float) at.getDouble(1);
+            next.set(x, y, x + density * (float) at.getDouble(2), y + density * (float) at.getDouble(3));
+        }
+        if (next.equals(lid)) return;
+        lid.set(next);
+        cut.rewind();
+        if (!lid.isEmpty()) cut.addRoundRect(lid, density * (float) at.getDouble(4), density * (float) at.getDouble(4), Path.Direction.CW);
+        invalidate();
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        return (lid.isEmpty() || event.getActionMasked() != MotionEvent.ACTION_DOWN) && super.dispatchTouchEvent(event);
+    }
+
+    @Override protected void dispatchDraw(Canvas canvas) {
+        if (lid.isEmpty()) { super.dispatchDraw(canvas); return; }
+        int saved = canvas.save();
+        canvas.translate(-getX(), -getY());
+        canvas.clipOutPath(cut);
+        canvas.translate(getX(), getY());
+        super.dispatchDraw(canvas);
+        canvas.restoreToCount(saved);
+    }
+
     private void retire(boolean close) {
         if (line == null) return;
         Line old = line;
         line = null;
         if (close) ime.hideSoftInputFromWindow(getWindowToken(), 0);
         removeView(old);
+        lid.setEmpty();
         old.getText().clear();
         owner.editorReady(0);
         setVisibility(GONE);
@@ -104,6 +137,8 @@ final class BloodEditor extends FrameLayout {
         int x = Math.round(density * data.getFloat(24)), y = Math.round(density * data.getFloat(28));
         int w = Math.round(density * data.getFloat(32)), h = Math.round(density * data.getFloat(36));
         int left = Math.round(density * data.getFloat(40)) - x, top = Math.round(density * data.getFloat(44)) - y;
+        this.density = density;
+        if (!lid.isEmpty() && (getX() != x || getY() != y)) invalidate();
         setX(x);
         setY(y);
         if (getLayoutParams().width != w || getLayoutParams().height != h) setLayoutParams(new LayoutParams(w, h));
@@ -291,6 +326,7 @@ final class BloodEditor extends FrameLayout {
                 took = takes;
                 swaps = spec.optInt("swaps");
                 covered = spec.optBoolean("covered");
+                covers(spec.optJSONArray("lid"));
                 if (metadata || replace) marks(spec.getJSONArray("marks"));
                 if (replace || selection) setSelection(a, b);
                 info = next;
