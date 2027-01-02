@@ -3,14 +3,21 @@ namespace front.plate
 pub const GUTTER: f32 = 8.0
 pub const FOOT: f32 = 26.0
 pub const CUT: u32 = 800
+const TILE: u32 = 400
+const TILES: f32 = 8_388_608.0
+pub const AROUND: f32 = 0.35
+pub const AHEAD: f32 = 0.6
 const CARD: f32 = 56.0
 const AT_ONCE: u64 = 3
 const TRIES: u64 = 3
-const DRAWN: u64 = 2
+const DRAWN: u64 = 3
 const ROOM: u64 = 50_331_648
 const LINGER: u64 = 12_000_000_000
 const FORGET: u64 = 120_000_000_000
 const A_FRAME: u64 = 6_000_000
+const FALLS: u64 = 2
+pub const DWELL: u64 = 120_000_000
+const VEILED: u64 = 1_200_000_000
 const MOST_PIXELS: f32 = 26_000_000.0
 
 @derive(Copy, Eq, Show)
@@ -34,6 +41,7 @@ pub struct Plate {
 pub enum Act {
     Large(t3.show.Thing)
     Outside(t3.show.Thing)
+    Quote(t3.show.Thing)
     Toggle(Plate)
     Seek { plate: Plate, k: f32, ends: bool }
     Draw { plate: Plate, out: ui.Id }
@@ -73,6 +81,7 @@ pub struct Print {
     pub h: u32
     pub scale: f32
     pub white: bool = false
+    pub cut: u32 = CUT
     pub origin: front.show.Origin
 }
 
@@ -84,6 +93,7 @@ pub enum Job {
     Page(page.Order)
     Keep { print: Print, body: Vec<u8> }
     Stand { id: u64, print: Print, at: u64, w: u32, h: u32 }
+    Tile { live: u64, id: u64, k: u32, y: u32, h: u32, scale: f32 }
     Play { id: u64, print: Print, from: u64, w: u32, h: u32, film: bool, sound: bool }
     Hush
 }
@@ -96,7 +106,7 @@ pub enum Made {
     Lost { id: u64, why: Why }
     Shown { id: u64, made: picture.Made }
     Taken { id: u64, bytes: Vec<u8> }
-    Hand { id: u64, hand: bool, writes: bool, tall: u32 }
+    Hand { id: u64, hand: bool, writes: bool, rolls: u32, tall: u32 }
     Link { id: u64, url: str }
     Copied(str)
     Stands { id: u64, at: u32 }
@@ -118,6 +128,7 @@ pub struct Held {
     pub stage: Stage = .Looking
     pub facts: Facts = Facts {}
     pub slices: Vec<(Slice, u64)> = []
+    pub drawn: Vec<u64> = []
     pub born: u64
     pub seen: u64
     pub near: bool = false
@@ -152,7 +163,10 @@ pub struct Rack {
     pub stands: Vec<Stand> = []
     pub colours: u64 = 0
     pub scrub: bool = false
+    pub falls: Map<str, u64> = Map.new()
+    pub dwells: Vec<(str, u64, u64)> = []
     pub skin: Option<front.look.Palette> = .None
+    pub dressed: front.faces.Choice = front.faces.Choice {}
 }
 
 pub fn Tools.can(t: Tools, s: Sort) -> bool {
@@ -213,7 +227,10 @@ pub fn Rack.shows(r: Rack, image: ui.ImageId, origin: front.show.Origin, thing: 
 
 pub fn Rack.lost(r: Rack, origin: front.show.Origin, p: Plate, scale: f32) -> Option<Why> {
     if !r.tools.can(p.sort) { return .Some(.NoTool) }
-    let i = r.at(r.print(origin, p, scale).id)?
+    let key = live_key(origin.session, p.thing)
+    if p.sort is .Web && (r.falls.get(key) ?? 0) > FALLS { return .Some(.Broken) }
+    let print = r.print(origin, p, scale).id
+    let i = r.held.find_index({ h => h.print.id == print || h.lives == key })?
     if r.held[i].stage is .Paused(_, .Some(why)) { return .Some(.Read(why)) }
     if r.held[i].stage is .Lost(why) { .Some(why) } else { .None }
 }
@@ -257,6 +274,40 @@ pub fn Rack.want(mut r: Rack, origin: front.show.Origin, p: Plate, scale: f32, t
     }
 }
 
+pub fn sharpness(w: f32, view: f32, scale: f32) -> f32 {
+    let bytes = w * scale * (view * (1.0 + 2.0 * AROUND) + TILE.to_f32()) * scale * 4.0
+    scale * std.num.min((TILES / std.num.max(bytes, 1.0)).sqrt(), 1.0)
+}
+
+pub fn Rack.tiles(mut r: Rack, origin: front.show.Origin, p: Plate, scale: f32, live: u64, paints: u64, top: f32, low: f32, calm: bool, now: u64) {
+    let print = Print { cut: TILE, ..r.print(origin, p, scale) }
+    let i = if r.at(print.id) is .Some(i) { i } else {
+        let cuts = std.num.max((print.h + TILE - 1) / TILE, 1)
+        let n = cuts.to_u64()
+        r.held.push(Held { print, stage: .Ready, facts: Facts { cuts, tall: p.h.to_u32() }, slices: Vec.filled(n, (.Away, 0)), drawn: Vec.filled(n, 0), born: now, seen: now })
+        r.held.len() - 1
+    }
+    r.held[i].seen = now
+    let id = r.held[i].print.id
+    for k in 0..r.held[i].slices.len() {
+        let y = k.to_u32() * TILE
+        if y.to_f32() > low || (y + TILE).to_f32() < top {
+            if r.held[i].slices[k].0 is .Hung { .. } | .Bad { r.let_go(i, k) }
+            continue
+        }
+        let was = r.held[i].slices[k].0
+        let old = was is .Hung { .. } && calm && r.held[i].drawn[k] != paints
+        r.held[i].slices[k] = (if was is .Away { .Coming } else { was }, now)
+        if !(was is .Away) && !old { continue }
+        r.held[i].drawn[k] = paints
+        r.jobs.push(.Tile { live, id, k: k.to_u32(), y, h: std.num.min(TILE, r.held[i].print.h - y), scale: r.held[i].print.scale })
+    }
+}
+
+pub fn Rack.covers(r: Rack, source: u64, now: u64) -> bool {
+    r.held.any({ h => h.print.source == source && h.lives.is_empty() && h.hung() && now.saturating_sub(h.seen) < 200_000_000 && !h.slices.any({ s => s.0 is .Coming | .Bad && now.saturating_sub(s.1) < 200_000_000 }) })
+}
+
 pub fn Rack.next(r: Rack) -> Option<u64> {
     let busy: u64 = 0
     for h in r.held { if h.stage is .Loading(_) | .Making { busy += 1 } }
@@ -270,16 +321,33 @@ pub fn live_key(session: str, thing: t3.show.Thing) -> str { "in:$session ${thin
 pub fn Rack.feels(mut r: Rack, origin: front.show.Origin, p: Plate, scale: f32, ev: ui.InputEvent, now: u64) {
     let key = live_key(origin.session, p.thing)
     if r.lives.of(key) is .Some(k) {
+        if ev.kind is .Down { .. } { r.lives.all[k].touched = now }
         if r.lives.all[k].image.is_none() || !r.lives.all[k].owed.is_empty() { return owes(mut r.lives.all[k].owed, ev) }
         if r.lives.all[k].touch(ev) is .Some(o) { r.jobs.push(.Page(move o)) }
         return
     }
-    if r.held.find_index({ h => h.lives == key }) is .Some(i) { return owes(mut r.held[i].owed, ev) }
+    r.wakes(origin, p, scale, now)
+    if r.held.find_index({ h => h.lives == key }) is .Some(i) { owes(mut r.held[i].owed, ev) }
+}
+
+pub fn Rack.dwelt(mut r: Rack, key: str, now: u64) -> bool {
+    r.dwells.retain { d => now.saturating_sub(d.2) < DWELL }
+    if r.dwells.find_index({ d => d.0 == key }) is .Some(i) {
+        r.dwells[i].2 = now
+        return now.saturating_sub(r.dwells[i].1) >= DWELL
+    }
+    r.dwells.push((key.clone(), now, now))
+    false
+}
+
+pub fn Rack.ponders(r: Rack) -> bool { r.dwells.any({ d => r.lives.of(d.0) is .None && !r.held.any({ h => h.lives == d.0 }) }) }
+
+pub fn Rack.wakes(mut r: Rack, origin: front.show.Origin, p: Plate, scale: f32, now: u64) {
+    let key = live_key(origin.session, p.thing)
+    if (r.falls.get(key) ?? 0) > FALLS || r.lives.of(key) is .Some(_) || r.held.any({ h => h.lives == key }) { return }
     let print = r.print(origin, p, scale)
     print.id = print.id.wrapping_mul(31) + 1
-    let one = Held { print, stage: .Wanted, born: now, seen: now, near: true, lives: key }
-    owes(mut one.owed, ev)
-    r.held.push(move one)
+    r.held.push(Held { print, stage: .Wanted, born: now, seen: now, near: true, lives: key })
 }
 
 pub fn Rack.follows(mut r: Rack, key: str, p: Plate, scale: f32, now: u64, resizing: bool) -> Option<u32> needs { front.look.Skin } {
@@ -300,13 +368,18 @@ pub fn Rack.arrived(mut r: Rack, i: u64, move body: Vec<u8>) needs { front.look.
         let (key, p, now, owed) = (r.held[i].lives.clone(), r.held[i].print.clone(), r.held[i].seen, r.held[i].owed.clone())
         let _ = try r.held.remove(i)
         for o in move r.lives.want(p.id, key, std.text.from_utf8_lossy(body), p.w.to_f32(), p.h.to_f32(), p.scale, now) { r.jobs.push(.Page(move o)) }
-        if r.lives.of(key) is .Some(k) { r.lives.all[k].owed = move owed }
+        if r.lives.of(key) is .Some(k) {
+            r.lives.all[k].owed = move owed
+            r.lives.all[k].from = .Some((p.origin.session.clone(), p.thing.clone()))
+            r.lives.all[k].source = p.source
+            if r.held.any({ h => h.print.source == p.source && h.hung() }) { r.lives.all[k].veiled = now + VEILED }
+        }
         return
     }
     r.held[i].stage = .Making
     let p = r.held[i].print
     if !(p.sort is .Web) { return r.jobs.push(.Keep { print: p.clone(), body: move body }) }
-    r.jobs.push(.Page(.Draw { id: p.id, cut: CUT, paper: if p.white { page.Paper { body: move body, dark: false, w: p.w, h: p.h, scale: p.scale } } else { paper(move body, p.w, p.h, p.scale) } }))
+    r.jobs.push(.Page(.Draw { id: p.id, cut: CUT, paper: if p.white { page.Paper { body: move body, dark: false, w: p.w, h: p.h, scale: p.scale } } else { paper(dressed(body, r.lives.css), p.w, p.h, p.scale) } }))
 }
 
 pub fn Rack.hear(mut r: Rack, move m: Made) -> Option<u64> {
@@ -334,7 +407,8 @@ pub fn Rack.hear(mut r: Rack, move m: Made) -> Option<u64> {
             r.lives.all[i].fresh = .Some(move made)
         } }
         .Stands { id, at } => { if r.lives.nth(id) is .Some(i) { r.lives.all[i].at = at } }
-        .Hand { id, hand, writes, tall } => { if r.lives.nth(id) is .Some(i) {
+        .Hand { id, hand, writes, rolls, tall } => { if r.lives.nth(id) is .Some(i) {
+            r.lives.all[i].rolls = rolls
             r.lives.all[i].hand = hand
             r.lives.all[i].writes = writes
             r.lives.all[i].tall = tall
@@ -464,9 +538,30 @@ pub fn theme() -> Theme needs { front.look.Skin } {
     Theme { mark, ground: "rgb($r, $g, $b)", dark }
 }
 
-pub fn paper(move body: Vec<u8>, w: u32, h: u32, scale: f32, at: u32 = 0) -> page.Paper needs { front.look.Skin } {
+pub fn paper(move body: Vec<u8>, w: u32, h: u32, scale: f32, at: u32 = 0, large: bool = false) -> page.Paper needs { front.look.Skin } {
     let t = theme()
-    page.Paper { body: move body, mark: t.mark, ground: t.ground, dark: t.dark, w, h, scale, at }
+    page.Paper { body: move body, mark: t.mark, ground: t.ground, dark: t.dark, w, h, scale, at, large }
+}
+
+pub fn dressed(body: Vec<u8>, css: str) -> Vec<u8> {
+    if css.is_empty() { return body.clone() }
+    let text = std.text.from_utf8_lossy(body)
+    let at = text.find("<head>") ?? return body.clone()
+    if !text.contains("id=\"t3-theme\"") { return body.clone() }
+    std.bytes.of_str("${text[..at + 6]}<style>$css</style>${text[at + 6..]}")
+}
+
+priv const CUTS: [(front.ink.Face, str); 4] = [(.Text, "400"), (.Medium, "500 600"), (.Bold, "700 900"), (.Slant, "400;font-style:italic")]
+
+pub fn faces(text: str, code: str, files: Vec<(front.ink.Face, str)>, served: bool) -> str {
+    let (sans, mono) = (if text.is_empty() { "Inter" } else { text.clone() }, if code.is_empty() { "JetBrains Mono" } else { code.clone() })
+    if sans.contains("\"") || mono.contains("\"") || sans.contains("<") || mono.contains("<") { return "" }
+    let out = ""
+    if served { for (face, file) in files {
+        let cut = if face is .Code { "400" } else if CUTS.find({ c => c.0 == face }) is .Some(c) { c.1 } else { continue }
+        out.push("@font-face{font-family:\"${if face is .Code { mono } else { sans }}\";src:url(/font/$file);font-weight:$cut}")
+    } }
+    "${out}html:root{--font-sans:\"$sans\",\"Inter\",sans-serif;--font-mono:\"$mono\",\"JetBrains Mono\",monospace}"
 }
 
 pub fn say_facts(f: Facts) -> str { "${f.cuts} ${f.tall} ${bit(f.reached)} ${f.w} ${f.h} ${f.ms} ${bit(f.sound)} ${f.pages} x${std.enc.hex_str(f.wave)}" }
@@ -496,19 +591,19 @@ pub fn grown_key(id: str, w: f32) -> str { "$id ${w.to_u64()}" }
 
 pub fn row(key: u64, one: t3.show.Visual, width: f32, folds: front.flow.Folds) -> front.flow.Row {
     let tall = tall(one, width, folds)
-    front.flow.Row { key, stamp: mixed([std.hash.fnv1a(one.title), tall.to_u64()]), gap: 10.0 }
+    front.flow.Row { key, stamp: mixed([std.hash.fnv1a(one.title), tall.to_u64(), folds.foot.to_u64()]), gap: 10.0 }
 }
 
 priv fn tall(one: t3.show.Visual, width: f32, folds: front.flow.Folds) -> f32 {
     if folds.flat { return CARD }
     let w = width + 2.0 * GUTTER
     let more = folds.grown.get_cloned(grown_key(one.id, w)) ?? 0
-    std.num.max(one.tall(w.to_u64()), more).to_f32()
+    (if more > 0 { more } else { one.tall(w.to_u64()) }).to_f32()
 }
 
 pub fn sheet(one: t3.show.Visual, width: f32, folds: front.flow.Folds) -> front.sheet.Sheet {
     let h = tall(one, width, folds)
-    let s = front.sheet.Sheet { w: width, h: if folds.flat { h } else { h + FOOT } }
+    let s = front.sheet.Sheet { w: width, h: if folds.flat { h } else { h + folds.foot } }
     let thing = t3.show.Thing.Kept { id: one.id.clone(), name: "${one.title}.html" }
     s.plates.push(if folds.flat { Plate { x: 0.0, y: 0.0, w: std.num.min(width, 420.0), h, thing, title: one.title.clone(), flat: true } } else { Plate { x: 0.0 - GUTTER, y: 0.0, w: width + 2.0 * GUTTER, h, thing, title: one.title.clone(), live: true } })
     s
