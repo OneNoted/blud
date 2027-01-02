@@ -28,17 +28,20 @@ pub enum Rate { Missing, Between(f64, f64), Conflict }
 
 @derive(Copy, Eq, Show)
 pub struct Price {
-    pub rates: [Rate; 4] = [.Missing, .Missing, .Missing, .Missing]
+    pub input: Rate = .Missing
+    pub read: Rate = .Missing
+    pub write: Rate = .Missing
+    pub output: Rate = .Missing
 }
 
 pub fn Rate.cost(rate: Rate, tokens: u64) -> Option<f64> {
     if tokens == 0 { return .Some(0.0) }
-    if rate is .Between(lo, hi) && lo >= 0.0 { .Some((lo + hi) / 2.0 * tokens.to_f64()) } else { .None }
+    if rate is .Between(lo, hi) { .Some(if lo == 0.0 { 0.0 } else { (lo + hi) / 2.0 * tokens.to_f64() }) } else { .None }
 }
 
 priv fn Rate.sample(r: Rate, total: f64, tokens: u64) -> Rate {
     if tokens == 0 || r is .Conflict { return r }
-    let lo = (total - 0.0000005) / tokens.to_f64()
+    let lo = std.num.max(0.0, total - 0.0000005) / tokens.to_f64()
     let hi = (total + 0.0000005) / tokens.to_f64()
     if r is .Between(a, b) {
         lo = std.num.max(a, lo)
@@ -57,7 +60,7 @@ priv fn override_price(c: std.json.Cursor) -> Price fails { std.json.Bad } {
     let out = per_million(c.field("outputCostPerMillionTokens")?.as_f64()?)
     let read = if c.opt_field("cacheReadCostPerMillionTokens")? is .Some(v) { per_million(v.as_f64()?) } else { input }
     let write = if c.opt_field("cacheWriteCostPerMillionTokens")? is .Some(v) { per_million(v.as_f64()?) } else { input }
-    Price { rates: [input, read, write, out] }
+    Price { input, read, write, output: out }
 }
 
 pub fn overrides(settings: std.json.Cursor) -> Map<str, Price> fails { std.json.Bad } {
@@ -70,7 +73,10 @@ pub fn overrides(settings: std.json.Cursor) -> Map<str, Price> fails { std.json.
 }
 
 pub fn read(c: std.json.Cursor) -> Option<Turn> fails { std.json.Bad } {
-    let .Some(u) = c.opt_field("turnTokenUsage")? else { return .None }
+    let .Some(u) = c.opt_field("turnTokenUsage")? else {
+        if t3.read.yes(c, "promptDropped")? || t3.read.yes(c, "contextDeferred")? || !(t3.read.text(c, "status")? is "interrupted" | "cancelled" | "failed" | "completed") { return .None }
+        return .Some(Turn { id: t3.read.text(c, "id")?, attempt: t3.read.text(c, "runAttemptId")?, thread: t3.read.text(c, "providerThreadId")?, model: t3.read.text(c, "model")?, whole: false })
+    }
     if !(u.kind()? is .Object) || t3.read.yes(u, "localCommand")? { return .None }
     let taken = t3.read.count(u, "inputTokens")?
     let t = Turn {
@@ -120,33 +126,77 @@ pub fn providers(p: std.json.Cursor) -> Map<str, str> fails { std.json.Bad } {
     out
 }
 
-pub fn turns(p: std.json.Cursor) -> Vec<Turn> fails { std.json.Bad } {
-    let runs = attempts(p, mut 0)?
-    let drivers = providers(p)?
-    let tasks: Map<str, str> = Map.new()
-    t3.read.each(p, "runs") { c => if c.opt_field("delegatedTaskId")? is .Some(id) && id.kind()? is .Str { tasks.insert(t3.read.text(c, "id")?, id.as_str()?) } }?
-    let seen: Set<str> = Set.new()
-    let out: Vec<Turn> = []
-    t3.read.each(p, "providerTurns") { c => if read(c)? is .Some(t) {
-        t.run = runs.get_cloned(t.attempt) ?? ""
-        t.maker = drivers.get_cloned(t.thread) ?? ""
-        t.task = tasks.get_cloned(t.run) ?? ""
-        if !t.id.is_empty() && !seen.contains(t.id) {
-            let _ = seen.insert(t.id.clone())
-            out.push(t)
-        }
-    } }?
-    out
+pub fn record(mut all: Vec<Turn>, mut index: Map<str, u64>, move t: Turn) {
+    if t.id.is_empty() { return }
+    if index.get_view(t.id) is .Some(i) { all[i] = move t } else {
+        index.insert(t.id.clone(), all.len())
+        all.push(move t)
+    }
 }
 
-pub fn answer(json: str) -> Option<Vec<Turn>> {
-    try { .Some(turns(std.json.Cursor.new(json))?) } catch { std.json.Bad { .. } => .None }
+@derive(Eq, Show)
+pub struct Delegation {
+    pub parent: str
+    pub child: str
+    pub task: str
+}
+
+@derive(Eq, Show)
+pub struct Statement {
+    pub turns: Vec<Turn> = []
+    pub sent: Vec<Delegation> = []
+}
+
+pub fn answer(json: str) -> Option<Statement> {
+    t3.read.from(json) { p =>
+        let runs = attempts(p, mut 0)?
+        let drivers = providers(p)?
+        let tasks: Map<str, str> = Map.new()
+        t3.read.each(p, "runs") { c => if c.opt_field("delegatedTaskId")? is .Some(id) && id.kind()? is .Str { tasks.insert(t3.read.text(c, "id")?, id.as_str()?) } }?
+        let index: Map<str, u64> = Map.new()
+        let out = Statement {}
+        t3.read.each(p, "providerTurns") { c => if read(c)? is .Some(t) {
+            t.run = runs.get_cloned(t.attempt) ?? ""
+            t.maker = drivers.get_cloned(t.thread) ?? ""
+            t.task = tasks.get_cloned(t.run) ?? ""
+            record(mut out.turns, mut index, move t)
+        } }?
+        t3.read.each(p, "subagents") { c =>
+            if t3.read.text(c, "origin")? == "app_owned" && tasks.get_cloned(t3.read.text(c, "runId")?) is .Some(parent) {
+                out.sent.push(Delegation { parent, child: t3.read.text(c, "childThreadId")?, task: t3.read.text(c, "id")? })
+            }
+        }?
+        .Some(move out)
+    } ?? .None
+}
+
+@derive(Eq, Show)
+pub struct Work {
+    pub turns: Vec<Turn> = []
+    pub partial: bool = false
+}
+
+pub fn work(held: Map<str, Statement>, family: Vec<Kin>, child: str, task: str) -> Work {
+    let todo: Vec<(str, str)> = [(child.clone(), task.clone())]
+    let out = Work {}
+    let i: u64 = 0
+    while i < todo.len() {
+        let (id, job) = todo[i].clone()
+        i += 1
+        let .Some(s) = held.get_view(id) else { out.partial = true; continue }
+        let was = out.turns.len()
+        for t in s.turns { if !job.is_empty() && t.task == job { out.turns.push(t.clone()) } }
+        if was == out.turns.len() { out.partial = true }
+        if family.any({ k => k.helps && k.parent == id && !s.sent.any({ a => a.child == k.id }) }) { out.partial = true }
+        for a in s.sent { if a.parent == job && !todo.contains((a.child.clone(), a.task.clone())) { todo.push((a.child.clone(), a.task.clone())) } }
+    }
+    move out
 }
 
 pub fn ask(session: str) -> str {
     t3.say.object(128) { mut w =>
         w.field_str("threadId", session)
-        w.field_array("fields") { mut w => for f in ["runs", "attempts", "providerThreads", "providerTurns"] { w.str(f) } }
+        w.field_array("fields") { mut w => for f in ["runs", "attempts", "providerThreads", "providerTurns", "subagents"] { w.str(f) } }
     }
 }
 
@@ -198,8 +248,10 @@ pub fn prices(parts: Vec<t3.usage.Part>) -> Map<str, Price> {
         let name = key(part.maker, part.model)
         let p = out.get_cloned(name) ?? Price {}
         let c = part.count
-        let counts = [c.fresh, c.cached, c.kept, c.out]
-        for k in 0..4u64 { p.rates[k] = p.rates[k].sample(amounts[k], counts[k]) }
+        p.input = p.input.sample(amounts.input, c.fresh)
+        p.read = p.read.sample(amounts.read, c.cached)
+        p.write = p.write.sample(amounts.write, c.kept)
+        p.output = p.output.sample(amounts.output, c.out)
         out.insert(name, p)
     }
     out
@@ -211,14 +263,11 @@ pub fn price_of(all: Map<str, Price>, model: str, maker: str) -> Option<Price> {
     all.get_cloned(key(maker, model))
 }
 
-pub fn Turn.parts(t: Turn) -> [u64; 4] { [t.fresh, t.cached, t.kept, t.out] }
-
 pub fn Turn.count(t: Turn, price: Option<Price>) -> t3.usage.Count {
     let c = t3.usage.Count { fresh: t.fresh, cached: t.cached, kept: t.kept, out: t.out, other: t.more_in + t.more_out, unpriced: t.more_in + t.more_out, partial: !t.whole }
-    let counts = t.parts()
     let p = price ?? Price {}
-    for k in 0..4u64 {
-        if p.rates[k].cost(counts[k]) is .Some(cost) { c.cost += cost } else { c.unpriced += counts[k] }
+    for (rate, tokens) in [(p.input, t.fresh), (p.read, t.cached), (p.write, t.kept), (p.output, t.out)] {
+        if rate.cost(tokens) is .Some(cost) { c.cost += cost } else { c.unpriced += tokens }
     }
     c
 }

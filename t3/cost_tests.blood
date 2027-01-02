@@ -35,11 +35,12 @@ test "overridden free reads have a known price and an omitted write rate follows
 const THREAD: str = "{\"runs\":[{\"id\":\"r1\",\"status\":\"completed\"}],\"attempts\":[{\"id\":\"a1\",\"runId\":\"r1\"}],\"providerTurns\":[{\"id\":\"t1\",\"runAttemptId\":\"a1\",\"model\":\"m\",\"turnTokenUsage\":{\"usageScope\":\"main_agent\",\"usageStatus\":\"complete\",\"inputTokens\":100,\"cachedInputTokens\":80,\"cacheCreationTokens\":15,\"outputTokens\":7,\"hasSubagents\":true,\"otherUsage\":{\"inputTokens\":1000,\"outputTokens\":3}}},{\"id\":\"t2\",\"runAttemptId\":\"a1\",\"turnTokenUsage\":{\"usageStatus\":\"complete\",\"localCommand\":true,\"inputTokens\":5,\"outputTokens\":5,\"hasSubagents\":false}},{\"id\":\"t3\",\"runAttemptId\":\"a2\"}]}"
 
 test "a turn counts what was read again apart, adds the work of built-in helpers, and leaves local commands out" {
-    let .Some(all) = t3.cost.answer(THREAD) else { return assert false }
+    let .Some(statement) = t3.cost.answer(THREAD) else { return assert false }
+    let all = statement.turns
     assert all.len() == 1 && all[0].run == "r1" && all[0].fresh == 5 && all[0].cached == 80 && all[0].kept == 15 && all[0].tokens() == 1110
     let bare = all[0].count(.None)
     assert bare.cost == 0.0 && bare.unpriced == 1110 && bare.tokens() == 1110
-    let price = t3.cost.Price { rates: [.Between(1.0, 1.0), .Between(0.1, 0.1), .Between(2.0, 2.0), .Between(5.0, 5.0)] }
+    let price = t3.cost.Price { input: .Between(1.0, 1.0), read: .Between(0.1, 0.1), write: .Between(2.0, 2.0), output: .Between(5.0, 5.0) }
     let c = all[0].count(.Some(price))
     assert near(c.cost, 5.0 + 8.0 + 30.0 + 35.0) && c.other == 1003 && c.unpriced == 1003 && c.cached == 80
     assert t3.cost.answer("[]") is .None
@@ -65,4 +66,39 @@ test "replayed and late provider records keep the executed model and leave unkno
     for e in move t3.session.batch([used.clone(), used]) { let _ = t.hear(move e) }
     let now = t.spent_on("r")
     assert now.len() == 1 && now[0].mixed && now[0].model.is_empty() && now[0].maker == "claude" && now[0].tokens() == 300
+}
+
+test "tokens whose category was reported free are priced at zero" {
+    let .Some(s) = t3.usage.read(DAY.replace("0.60", "0.54").replace("cacheRead\":0.06", "cacheRead\":0")) else { return assert false }
+    let paid = t3.cost.sum([t3.cost.Turn { id: "t", maker: "claude", model: "m", cached: 40000 }], t3.cost.prices(s.parts))
+    assert paid.unpriced == 0 && paid.cost == 0.0 && paid.tokens() == 40000
+}
+
+test "a repeated provider turn in a snapshot and after reconnect belongs to its answer once" {
+    let turn = r#"{"id":"used","runAttemptId":"a","turnTokenUsage":{"usageStatus":"complete","outputTokens":420}}"#
+    let t = t3.talk.Talk {}
+    let snapshot = "{\"kind\":\"snapshot\",\"projection\":{\"attempts\":[{\"id\":\"a\",\"runId\":\"r\"}],\"providerTurns\":[$turn,$turn]}}"
+    let again = "{\"kind\":\"event\",\"event\":{\"type\":\"provider-turn.updated\",\"payload\":$turn}}"
+    for e in move t3.session.batch([snapshot.clone(), again.clone(), snapshot, again]) { let _ = t.hear(move e) }
+    assert t.spent_on("r").len() == 1 && t.spent_on("r")[0].tokens() == 420
+}
+
+test "the categories can be shown with a usage record on every target" {
+    let .Some(s) = t3.usage.read(DAY) else { return assert false }
+    let one = s.parts[0]
+    assert "$one".contains("claude")
+}
+
+test "an interrupted attempt without usage leaves the known part of its answer incomplete" {
+    let .Some(all) = t3.cost.answer(r#"{"attempts":[{"id":"a","runId":"r"},{"id":"b","runId":"r"}],"providerTurns":[{"id":"t","runAttemptId":"a","status":"completed","turnTokenUsage":{"usageStatus":"complete","outputTokens":40}},{"id":"u","runAttemptId":"b","status":"interrupted"}]}"#) else { return assert false }
+    let c = t3.cost.sum(all.turns, Map.new())
+    assert c.tokens() == 40 && c.partial
+}
+
+test "a known grandchild without a task link makes the share incomplete" {
+    let own = t3.cost.Statement { turns: [t3.cost.Turn { id: "x", task: "check", out: 20 }] }
+    let held: Map<str, t3.cost.Statement> = Map.new()
+    held.insert("helper", own)
+    let w = t3.cost.work(held, [t3.cost.Kin { id: "grandchild", parent: "helper", helps: true }], "helper", "check")
+    assert w.turns.len() == 1 && w.partial
 }
