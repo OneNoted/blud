@@ -20,8 +20,6 @@ import java.util.Objects;
 import java.util.List;
 
 final class Tones {
-    private static final String[] kinds = { "needs", "finished", "failed" };
-
     private static Ringtone voice;
 
     private static void hear(Context on, String sound) {
@@ -45,8 +43,12 @@ final class Tones {
         return Uri.parse("android.resource://" + on.getPackageName() + "/raw/" + sound);
     }
 
+    private static NotificationChannel channel(Context on, String id) {
+        return on.getSystemService(NotificationManager.class).getNotificationChannel(id);
+    }
+
     private static int check(Context on, String id, String expected, boolean low) {
-        NotificationChannel c = on.getSystemService(NotificationManager.class).getNotificationChannel(id);
+        NotificationChannel c = channel(on, id);
         if (c == null) return 0;
         int importance = low ? NotificationManager.IMPORTANCE_LOW : NotificationManager.IMPORTANCE_HIGH;
         Uri sound = expected.isEmpty() ? Settings.System.DEFAULT_NOTIFICATION_URI : uri(on, expected);
@@ -88,10 +90,6 @@ final class Tones {
         settings(on, to.putExtra(Settings.EXTRA_APP_PACKAGE, on.getPackageName()));
     }
 
-    private static boolean unrestricted(Context on) {
-        return on.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(on.getPackageName());
-    }
-
     private static void battery(Blud on) {
         if (Bell.prefs(on).getBoolean("asked battery", false)) {
             settings(on, new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
@@ -103,47 +101,28 @@ final class Tones {
         }, null);
     }
 
-    private record Issue(String reason, String fix) { }
-
-    private static Issue issue(Context on) {
-        NotificationManager desk = on.getSystemService(NotificationManager.class);
-        if (!desk.areNotificationsEnabled()) return new Issue("android", "android");
-        boolean any = false;
-        for (String kind : kinds) {
-            String id = forEvent(on, kind, "", "");
-            if (id == null) return new Issue("android", "android");
-            if (id.isEmpty()) continue;
-            any = true;
-            NotificationChannel c = desk.getNotificationChannel(id);
-            if (c == null || c.getImportance() == NotificationManager.IMPORTANCE_NONE) return new Issue(kind + " blocked", id);
-            if (c.getSound() == null || c.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) return new Issue(kind + " silent", id);
-            if (c.getImportance() < NotificationManager.IMPORTANCE_HIGH) return new Issue(kind + " quiet", id);
-        }
-        if (!any) return new Issue("off", "finished");
-        if (!unrestricted(on)) return new Issue("battery", "battery");
-        if (!Watch.runs || Watch.refused) return new Issue("start", "start");
-        if (!Core.road()) return new Issue("network", "network");
-        if (desk.getCurrentInterruptionFilter() != NotificationManager.INTERRUPTION_FILTER_ALL) return new Issue("quiet", "quiet");
-        AudioManager audio = on.getSystemService(AudioManager.class);
-        if (audio.getRingerMode() != AudioManager.RINGER_MODE_NORMAL || audio.getStreamVolume(AudioManager.STREAM_NOTIFICATION) == 0) return new Issue("silent", "quiet");
-        return new Issue("", "");
-    }
+    private static native String diagnose(Blud on, boolean asked, boolean denied, boolean enabled,
+            boolean unrestricted, boolean running, boolean network, boolean quiet, boolean silent);
 
     static String problem(Blud on) {
-        if (Bell.asked(on)) return issue(on).reason;
-        if (Bell.prefs(on).getBoolean("denied", false) && !on.getSystemService(NotificationManager.class).areNotificationsEnabled()) return "android";
-        return "";
+        boolean asked = Bell.asked(on);
+        NotificationManager desk = on.getSystemService(NotificationManager.class);
+        AudioManager audio = on.getSystemService(AudioManager.class);
+        return diagnose(on, asked, Bell.prefs(on).getBoolean("denied", false), desk.areNotificationsEnabled(),
+                asked && on.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(on.getPackageName()),
+                Watch.runs && !Watch.refused, asked && Core.road(),
+                asked && desk.getCurrentInterruptionFilter() != NotificationManager.INTERRUPTION_FILTER_ALL,
+                asked && (audio.getRingerMode() != AudioManager.RINGER_MODE_NORMAL || audio.getStreamVolume(AudioManager.STREAM_NOTIFICATION) == 0));
     }
 
-    static void fix(Blud on) {
-        String fix = issue(on).fix;
+    static void fix(Blud on, String fix) {
         switch (fix) {
             case "battery": battery(on); break;
             case "android": android(on, ""); break;
             case "network": settings(on, new Intent(Settings.ACTION_WIRELESS_SETTINGS)); break;
             case "quiet": settings(on, new Intent(Settings.ACTION_SOUND_SETTINGS)); break;
             case "start": Watch.ensure(on.getApplicationContext()); on.rung(); break;
-            case "finished": case "": break;
+            case "": break;
             default: android(on, fix);
         }
     }
