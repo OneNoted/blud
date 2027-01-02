@@ -73,8 +73,17 @@ final class Shell {
                 case 87 -> on.icons(n != 0);
                 case 88 -> Meter.start(value);
                 case 72 -> Core.visible((which(n) == null ? on.room : which(n).name) + "\n" + value);
-                case 73 -> on.view.performHapticFeedback(n == 0 || Build.VERSION.SDK_INT < 34 ? n == 1 ? HapticFeedbackConstants.CONTEXT_CLICK : HapticFeedbackConstants.CLOCK_TICK
-                    : n == 1 ? HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE : HapticFeedbackConstants.GESTURE_THRESHOLD_DEACTIVATE);
+                case 73 -> {
+                    boolean fine = Build.VERSION.SDK_INT >= 34;
+                    on.view.performHapticFeedback(switch ((int) n) {
+                        case 0 -> HapticFeedbackConstants.LONG_PRESS;
+                        case 1 -> fine ? HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE : HapticFeedbackConstants.CONTEXT_CLICK;
+                        case 2 -> fine ? HapticFeedbackConstants.GESTURE_THRESHOLD_DEACTIVATE : HapticFeedbackConstants.CLOCK_TICK;
+                        case 3 -> fine ? HapticFeedbackConstants.TOGGLE_ON : HapticFeedbackConstants.CONTEXT_CLICK;
+                        case 4 -> fine ? HapticFeedbackConstants.TOGGLE_OFF : HapticFeedbackConstants.CLOCK_TICK;
+                        default -> HapticFeedbackConstants.CONTEXT_CLICK;
+                    });
+                }
                 case 74 -> on.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("blud", value));
                 case 75 -> {
                     Uri uri = Uri.parse(value);
