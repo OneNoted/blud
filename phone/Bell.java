@@ -76,6 +76,9 @@ public final class Bell extends BroadcastReceiver {
 
     static void begin(Context on) {
         board = create();
+        SharedPreferences.Editor old = prefs(on).edit();
+        for (String key : prefs(on).getAll().keySet()) if (key.startsWith("thread:")) old.remove(key);
+        old.apply();
         IntentFilter wants = new IntentFilter(Intent.ACTION_SCREEN_OFF);
         wants.addAction(Intent.ACTION_SCREEN_ON);
         wants.addAction(Intent.ACTION_USER_PRESENT);
@@ -281,7 +284,7 @@ public final class Bell extends BroadcastReceiver {
 
     private static String testKind(Context on) {
         for (String k : new String[] { "finished", "needs", "failed" }) {
-            String id = Tones.forEvent(on, k, "", "");
+            String id = Tones.forEvent(on, k, "", "", "");
             if (id != null && !id.isEmpty()) return k;
         }
         return "";
@@ -359,7 +362,7 @@ public final class Bell extends BroadcastReceiver {
 
     private static void post(Context on, NotificationManager desk, String core, String tag, JSONObject e, StatusBarNotification old, String what) {
         String kind = e.optString("kind"), session = e.optString("session"), key = e.optString("key");
-        String channel = Tones.forEvent(on, kind, core, session);
+        String channel = Tones.forEvent(on, kind, Blud.look(on).getString("config", ""), core, e.optString("root", session));
         if (channel == null) {
             refused(board, tag, SystemClock.elapsedRealtime(), false);
             return;

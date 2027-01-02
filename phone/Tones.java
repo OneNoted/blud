@@ -31,9 +31,9 @@ final class Tones {
     }
 
     static native String choice(Context on, String kind);
-    static native String forEvent(Context on, String kind, String core, String session);
+    static native String forEvent(Context on, String kind, String config, String core, String root);
     static native void choose(Blud on, String key, String sound);
-    private static native void reconcile(Context on, List<String> threads, List<String> ids);
+    private static native void reconcile(Context on, String config, List<String> ids);
 
     private static String read(Context on, String key) {
         return Bell.prefs(on).getString(key, null);
@@ -50,8 +50,8 @@ final class Tones {
     private static int check(Context on, String id, String expected, boolean low) {
         NotificationChannel c = channel(on, id);
         if (c == null) return 0;
-        int importance = low ? NotificationManager.IMPORTANCE_LOW : NotificationManager.IMPORTANCE_HIGH;
-        Uri sound = expected.isEmpty() ? Settings.System.DEFAULT_NOTIFICATION_URI : uri(on, expected);
+        int importance = low || expected.equals("off") ? NotificationManager.IMPORTANCE_LOW : NotificationManager.IMPORTANCE_HIGH;
+        Uri sound = expected.equals("off") ? null : expected.isEmpty() ? Settings.System.DEFAULT_NOTIFICATION_URI : uri(on, expected);
         boolean personal = c.getImportance() != importance || !Objects.equals(c.getSound(), sound)
                 || (Build.VERSION.SDK_INT >= 29 && c.hasUserSetImportance())
                 || (Build.VERSION.SDK_INT >= 30 && c.hasUserSetSound());
@@ -59,9 +59,10 @@ final class Tones {
     }
 
     private static void create(Context on, String id, String label, String sound) {
-        NotificationChannel c = new NotificationChannel(id, label, NotificationManager.IMPORTANCE_HIGH);
-        c.setSound(uri(on, sound), new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
-        c.enableVibration(true);
+        boolean silent = sound.equals("off");
+        NotificationChannel c = new NotificationChannel(id, label, silent ? NotificationManager.IMPORTANCE_LOW : NotificationManager.IMPORTANCE_HIGH);
+        c.setSound(silent ? null : uri(on, sound), new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+        c.enableVibration(!silent);
         on.getSystemService(NotificationManager.class).createNotificationChannel(c);
     }
 
@@ -70,12 +71,9 @@ final class Tones {
     }
 
     static void refresh(Context on) {
-        List<String> threads = new ArrayList<>(), ids = new ArrayList<>();
-        Bell.prefs(on).getAll().forEach((key, sound) -> {
-            if (key.startsWith("thread:") && sound instanceof String name) threads.add(name);
-        });
+        List<String> ids = new ArrayList<>();
         for (NotificationChannel c : on.getSystemService(NotificationManager.class).getNotificationChannels()) ids.add(c.getId());
-        reconcile(on, threads, ids);
+        reconcile(on, Blud.look(on).getString("config", ""), ids);
     }
 
     private static void settings(Activity on, Intent to) {
