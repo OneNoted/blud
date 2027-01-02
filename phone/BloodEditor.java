@@ -91,8 +91,9 @@ final class BloodEditor extends FrameLayout {
     private void closes() { owner.postEvent(155, null); }
 
     private void menu(boolean open) {
-        if (Build.VERSION.SDK_INT < 33 || open == (backs != null) || !(getContext() instanceof android.app.Activity on)) return;
-        android.window.OnBackInvokedDispatcher to = on.getOnBackInvokedDispatcher();
+        if (Build.VERSION.SDK_INT < 33 || open == (backs != null)) return;
+        android.window.OnBackInvokedDispatcher to = owner.findOnBackInvokedDispatcher();
+        if (to == null) return;
         if (open) {
             android.window.OnBackInvokedCallback call = this::closes;
             to.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY, call);
