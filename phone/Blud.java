@@ -55,6 +55,13 @@ public final class Blud extends Activity {
         if (start) view.postDelayed(held, android.view.ViewConfiguration.getLongPressTimeout());
     }
 
+    private org.bloodlang.ui.KeyboardPull pull;
+
+    private void keyboard(int by, int act) {
+        if (pull == null) pull = new org.bloodlang.ui.KeyboardPull(view);
+        if (act == 0) pull.move(by); else pull.end(by, act == 1);
+    }
+
     private void interrupt(MotionEvent event) {
         MotionEvent cancel = MotionEvent.obtain(event);
         cancel.setAction(MotionEvent.ACTION_CANCEL);
@@ -121,6 +128,7 @@ public final class Blud extends Activity {
         metrics.densityDpi = Math.round(metrics.densityDpi * factor);
         view = new BloodView(new android.view.ContextThemeWrapper(createConfigurationContext(metrics), android.R.style.Theme_Material_NoActionBar));
         view.setId(1);
+        pull = null;
         glass.addView(view);
         Shell.active = this;
         setContentView(glass);
