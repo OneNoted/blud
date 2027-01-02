@@ -1,9 +1,5 @@
 namespace film
 
-const RESTS: u64 = 400_000_000
-const OWES: u64 = 10_000_000_000
-const STEP: u64 = 5_000_000
-const BEHIND: u64 = 6_291_456
 const CUT: [u8; 6] = [0, 0, 0, 1, 9, 0xf0]
 
 pub enum Feed {
@@ -42,79 +38,101 @@ pub fn cut_frame(raw: [u8]) -> Option<(u64, u32, u32, u64)> {
 struct Deck {
     id: u64
     w: u32
-    child: std.sys.IoChild
-    todo: std.bytes.Bytes
-    held: std.bytes.Bytes
-    owed: u64
-    used: u64
+    pid: i32
+    fd: std.os.Fd
+    todo: std.bytes.Bytes = std.bytes.Bytes.new()
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn Deck.busy(d: Deck, now: u64) -> bool { !d.todo.is_empty() || now <= d.used + (if d.owed == 0 { RESTS } else { OWES }) }
-
-priv fn Deck.ends(move d: Deck) needs { std.sys.Process } {
-    let Deck { child, .. } = move d
-    std.sys.IoChild.abort(move child)
+priv fn Deck.ends(move d: Deck, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.ProcSys } {
+    let Deck { fd, pid, .. } = move d
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    reap(pid)
 }
 
-priv fn ends_deck(mut decks: Vec<Deck>, i: u64) needs { std.sys.Process } { if move (try decks.remove(i)) is .Ok(d) { Deck.ends(move d) } }
+priv fn Deck.watch(d: Deck, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    let want = std.sys.Interest.of(.Readable)
+    if !d.todo.is_empty() { want = want.with(.Writable) }
+    (try std.sys.Poll.modify_fd(mut poller, d.fd.borrow(), std.sys.Token { raw: d.id }, want)) is .Ok(_)
+}
 
-priv fn Kit.feeds(k: Kit, mut decks: Vec<Deck>, move f: Feed) needs { std.sys.Process, std.sys.Clock } {
+priv fn ends_deck(mut decks: Vec<Deck>, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.ProcSys } {
+    if move (try decks.remove(i)) is .Ok(d) { Deck.ends(move d, mut poller) }
+}
+
+priv fn Kit.feeds(k: Kit, mut decks: Vec<Deck>, move f: Feed, mut poller: std.sys.Poller) needs { std.sys.ProcSys, std.sys.Net, std.sys.Unix, std.sys.Poll } {
     match move f {
-        .Stop(id) => { if decks.find_index({ d => d.id == id }) is .Some(i) { ends_deck(mut decks, i) } }
+        .Stop(id) => { if decks.find_index({ d => d.id == id }) is .Some(i) { ends_deck(mut decks, i, mut poller) } }
         .Bytes { id, key, bytes, w } => {
             let at = decks.find_index({ d => d.id == id })
-            if at is .Some(i) && key && (decks[i].todo.len() > BEHIND || decks[i].w != w) {
-                ends_deck(mut decks, i)
+            if at is .Some(i) && key && decks[i].w != w {
+                ends_deck(mut decks, i, mut poller)
                 at = .None
             }
             if at is .None {
                 if !key { return }
-                let options = std.sys.SpawnOptions.piped()
-                options.stderr = .Null
-                let child = std.sys.spawn_io(k.decodes(w), options) ?? return
-                decks.push(Deck { id, w, child, todo: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), owed: 0, used: 0 })
+                let .Some((pid, fd)) = move k.decoder(w, mut poller, std.sys.Token { raw: id }) else { return }
+                decks.push(Deck { id, w, pid, fd: move fd })
             }
             let i = at ?? decks.len() - 1
-            decks[i].todo.push_bytes(bytes)
-            decks[i].todo.push_bytes(CUT)
-            decks[i].owed += 1
-            decks[i].used = std.sys.Clock.now()
+            decks[i].todo = std.bytes.Bytes.from_vec(move bytes)
+            if !decks[i].watch(mut poller) { ends_deck(mut decks, i, mut poller) }
         }
     }
 }
 
-priv fn Deck.runs(mut d: Deck, step: u64, tell: (move Frame) -> ()) -> bool needs { std.sys.Process, std.sys.Clock } {
-    if !d.todo.is_empty() {
-        let went = d.child.write_some(d.todo.view_of()) ?? return false
-        d.todo.consume(went)
-        if went > 0 { d.used = std.sys.Clock.now() }
+priv fn Deck.ready(mut d: Deck, mut poller: std.sys.Poller, e: std.sys.PollEvent, tell: (move Frame) -> ()) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if e.readable || e.hangup || e.error {
+        let n = std.sys.Net.recv(d.fd, mut d.held) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return !e.hangup && !e.error
+            _ => return false
+        }
+        if n == 0 { return false }
+        while cut_frame(d.held.view_of()) is .Some((from, w, h, size)) {
+            tell(Frame { id: d.id, w, h, pixels: d.held.view_range(from, from + size).to_vec() })
+            d.held.consume(from + size)
+        }
+        if e.hangup || e.error { return true }
     }
-    let _ = try d.child.read_stdout_within(mut d.held, step)
-    let fresh: Option<Frame> = .None
-    while cut_frame(d.held.view_of()) is .Some((from, fw, fh, size)) {
-        fresh = .Some(Frame { id: d.id, w: fw, h: fh, pixels: d.held.view_range(from, from + size).to_vec() })
-        d.held.consume(from + size)
-        d.owed = d.owed.saturating_sub(1)
+    if e.writable && !d.todo.is_empty() {
+        let n = std.sys.Net.send_from(d.fd, d.todo, 0) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true
+            _ => return false
+        }
+        d.todo.consume(n)
+        if d.todo.is_empty() { return d.watch(mut poller) }
     }
-    let .Some(f) = move fresh else { return (try d.child.try_wait()) is .Ok(.None) }
-    d.used = std.sys.Clock.now()
-    tell(move f)
     true
 }
 
-pub fn Kit.live(k: Kit, feeds: std.sync.Channel<Feed>, tell: (move Frame) -> ()) needs { std.sys.Process, std.sys.Clock } {
-    let decks: Vec<Deck> = []
+priv fn end_all(move decks: Vec<Deck>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.ProcSys } {
+    for d in move decks { Deck.ends(move d, mut poller) }
+}
+
+priv fn feed_ready(k: Kit, feeds: Feeds, mut decks: Vec<Deck>, mut poller: std.sys.Poller) -> bool needs { std.sys.ProcSys, std.sys.Net, std.sys.Unix, std.sys.Poll } {
     loop {
-        let now = std.sys.Clock.now()
-        let heard = feeds.recv_timeout(if decks.any({ d => d.busy(now) }) { 0 } else { 3_600_000_000_000 })
-        if heard is .Err(.Closed) { break }
-        if move heard is .Ok(f) {
-            k.feeds(mut decks, move f)
-            continue
-        }
-        let step = STEP / std.num.max(decks.len(), 1)
-        let i: u64 = 0
-        while i < decks.len() { if decks[i].runs(step, tell) { i += 1 } else { ends_deck(mut decks, i) } }
+        let .Some(batch) = move feeds.take({ id => decks.any({ d => d.id == id && !d.todo.is_empty() }) }) else { return false }
+        if batch.is_empty() { return true }
+        for f in move batch { k.feeds(mut decks, move f, mut poller) }
     }
-    for d in move decks { Deck.ends(move d) }
+}
+
+pub fn Kit.live(k: Kit, feeds: Feeds, notify: () -> ()) needs { std.sys.ProcSys, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let poller = std.sys.Poll.open() ?? return
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if !feeds.listen(mut poller) { return }
+    let decks: Vec<Deck> = []
+    defer end_all(move decks, mut poller)
+    let events: Vec<std.sys.PollEvent> = []
+    while feed_ready(k, feeds, mut decks, mut poller) {
+        events.clear()
+        if (try std.sys.Poll.wait(mut poller, mut events, .None)) is .Err(_) && !poller.was_interrupted() { break }
+        for e in events {
+            if e.token.raw == std.u64.MAX { continue }
+            let .Some(i) = decks.find_index({ d => d.id == e.token.raw }) else { continue }
+            let keep = decks[i].ready(mut poller, e) { move f => if feeds.show(move f) { notify() } }
+            if !keep { ends_deck(mut decks, i, mut poller) }
+        }
+    }
 }

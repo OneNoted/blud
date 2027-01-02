@@ -8,7 +8,7 @@ priv fn units(raw: [u8]) -> Vec<Vec<u8>> {
 }
 
 test "a picture is shown when it comes, not when the one after it does, and a new stream follows the old one" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let k = Kit.find()
         assert k.works()
         let dir = std.r#test.TempDir.with_prefix("live")?
@@ -18,45 +18,103 @@ test "a picture is shown when it comes, not when the one after it does, and a ne
         for a in ["-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x640:r=10:d=0.4", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-tune", "zerolatency", "-g", "2", "-bsf:v", "h264_metadata=aud=insert", "-f", "h264", path.clone()] { std.sys.arg(mut cmd, a) }
         assert std.sys.Process.run_status(cmd)?.status is .Code(0)
         let all = units(std.sys.Fs.read(path) ?? [])
-        let slow = std.path.join(dir.path(), "slow")
-        let _ = try std.sys.Fs.write(slow, std.bytes.of_str("#!/bin/sh\nsleep 1\nexec ${k.ffmpeg} \"$$@\"\n"))
-        let may = std.sys.command("chmod")
-        for a in ["700", slow.clone()] { std.sys.arg(mut may, a) }
-        assert std.sys.Process.run_status(may)?.status is .Code(0)
         assert all.len() == 4
-        let late = std.sync.Channel.unbounded<Feed>()
-        let came = std.sync.Channel.unbounded<Frame>()
-        scope {
-            let work = fork { Kit { ffmpeg: slow.clone() }.live(late) { move f => let _ = came.try_send(move f) } }
-            let _ = late.try_send(.Bytes { id: 1, key: true, bytes: all[0].clone(), w: 160 })
-            assert came.recv_timeout(8_000_000_000) is .Ok(f) && f.w == 160
-            late.close()
-            let _ = work.join()
-        }
-        std.sync.Channel.release(move late)
-        std.sync.Channel.release(move came)
-        let feeds = std.sync.Channel.unbounded<Feed>()
+        let feeds = Feeds.new()
         let seen = std.sync.Channel.unbounded<Frame>()
         scope {
-            let work = fork { k.live(feeds) { move f => let _ = seen.try_send(move f) } }
+            let work = fork { k.live(feeds) { => for f in move feeds.pictures() { let _ = seen.try_send(move f) } } }
             for i in 0..3u64 {
-                let _ = feeds.try_send(.Bytes { id: 1, key: i % 2 == 0, bytes: all[i].clone(), w: 160 })
-                let one = seen.recv_timeout(8_000_000_000)
+                let _ = feeds.send(.Bytes { id: 1, key: i % 2 == 0, bytes: all[i].clone(), w: 160 })
+                let one = try seen.recv()
                 assert one is .Ok(f) && f.w == 160 && f.h == 320 && f.pixels.len() == 160 * 320 * 4 && f.id == 1
             }
-            let _ = feeds.try_send(.Bytes { id: 2, key: true, bytes: all[0].clone(), w: 320 })
-            let two = seen.recv_timeout(8_000_000_000)
+            let _ = feeds.send(.Bytes { id: 2, key: true, bytes: all[0].clone(), w: 320 })
+            let two = try seen.recv()
             assert two is .Ok(f) && f.id == 2 && f.w == 320
             for i in 0..2u64 {
-                for id in [3u64, 4] { let _ = feeds.try_send(.Bytes { id, key: i == 0, bytes: all[i].clone(), w: 160 }) }
+                for id in [3u64, 4] { let _ = feeds.send(.Bytes { id, key: i == 0, bytes: all[i].clone(), w: 160 }) }
                 let got: Vec<u64> = []
-                for _ in 0..2u64 { if seen.recv_timeout(8_000_000_000) is .Ok(f) { got.push(f.id) } }
+                for _ in 0..2u64 { if (try seen.recv()) is .Ok(f) { got.push(f.id) } }
                 assert got.contains(3) && got.contains(4)
             }
             feeds.close()
             let _ = work.join()
         }
-        std.sync.Channel.release(move feeds)
+        Feeds.release(move feeds)
         std.sync.Channel.release(move seen)
+    }
+}
+
+test "two pictures in one decoder write are both delivered before the pipe closes" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("decoder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let tool = std.path.join(dir.path(), "two")
+        let head = "P7\nWIDTH 1\nHEIGHT 1\nENDHDR\n"
+        std.sys.Fs.write(tool, std.bytes.of_str("#!/bin/sh\nprintf '${head}abcd${head}efgh'\n"))?
+        let may = std.sys.command("chmod")
+        for a in ["700", tool.clone()] { std.sys.arg(mut may, a) }
+        assert std.sys.Process.run_status(may)?.status is .Code(0)
+        let feeds = Feeds.new()
+        let came = std.sync.Channel.unbounded<Frame>()
+        scope {
+            let work = fork { Kit { ffmpeg: tool.clone() }.live(feeds) { => for f in move feeds.pictures() { let _ = came.try_send(move f) } } }
+            let _ = feeds.send(.Bytes { id: 1, key: true, bytes: [1], w: 1 })
+            let one = try came.recv()
+            feeds.close()
+            let _ = work.join()
+            assert one is .Ok(first) && first.pixels == b"abcd" && came.try_recv() is .Ok(two) && two.pixels == b"efgh"
+        }
+        Feeds.release(move feeds)
+        std.sync.Channel.release(move came)
+    }
+}
+
+test "a decoder waiting for its first feed wakes when the window closes" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let feeds = Feeds.new()
+        scope {
+            let work = fork { Kit {}.live(feeds) { => () } }
+            feeds.close()
+            let _ = work.join()
+        }
+        Feeds.release(move feeds)
+    }
+}
+
+test "a slow viewer keeps the newest picture and only the video since the latest keyframe" {
+    provide { std.sys.Host } {
+        let feeds = Feeds.new()
+        for i in 0..1000u64 {
+            assert feeds.send(.Bytes { id: 2, key: true, bytes: [(i % 256).to_u8()], w: 2 })
+            assert feeds.send(.Bytes { id: 2, key: false, bytes: [42], w: 2 })
+            let wake = feeds.show(Frame { id: 2, w: 1, h: 1, pixels: [1, 2, 3, (i % 256).to_u8()] })
+            assert wake == (i == 0)
+        }
+        let pending = feeds.take({ _ => false }) ?? []
+        let pictures = feeds.pictures()
+        assert pending.len() == 1 && pending[0] is .Bytes { key: true, bytes, .. } && bytes.len() == 2 * (1 + CUT.len()) && bytes[0] == 231
+        assert pictures.len() == 1 && pictures[0].pixels == [1, 2, 3, 231]
+        feeds.close()
+        Feeds.release(move feeds)
+    }
+}
+
+test "a stop frees a queued keyframe for the same stream before the decoder waits" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let k = Kit { ffmpeg: "/bin/true" }
+        let feeds = Feeds.new()
+        defer Feeds.release(move feeds)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let decks: Vec<Deck> = []
+        defer end_all(move decks, mut poller)
+        assert feeds.send(.Bytes { id: 7, key: true, bytes: [1], w: 160 })
+        assert feed_ready(k, feeds, mut decks, mut poller)
+        assert decks.len() == 1 && !decks[0].todo.is_empty()
+        assert feeds.send(.Stop(7))
+        assert feeds.send(.Bytes { id: 7, key: true, bytes: [2], w: 320 })
+        assert feed_ready(k, feeds, mut decks, mut poller)
+        assert decks.len() == 1 && decks[0].id == 7 && decks[0].w == 320 && decks[0].todo.view_of()[0] == 2
     }
 }
