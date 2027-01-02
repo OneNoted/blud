@@ -86,7 +86,7 @@ final class Shell {
                     }
                 }
                 case 90 -> on.media.page(value);
-                case 92 -> { if (which(n) != null) on.media.play(value); }
+                case 92, 93 -> { if (which(n) != null) on.media.event(code, n, value); }
                 case 107 -> on.allowDownloads();
                 case 106 -> on.applyLook(value);
                 case 105 -> on.choices.note("Saved to Downloads", "Open", () -> Downloads.show(on, value));
@@ -96,16 +96,14 @@ final class Shell {
                 }
                 case 135 -> on.recreate();
                 case 113 -> on.choices.dismiss(n == 1);
-                case 114 -> on.media.screen(value);
+                case 114, 115 -> on.media.event(code, n, value);
                 case 121, 122, 123, 124 -> on.media.apps.receive(code, Long.toUnsignedString(n), value);
                 case 125 -> on.forgetComputer(value.isEmpty() ? on.room : value);
                 case 117 -> on.chooseWebFile(value);
                 case 116 -> on.carry();
-                case 115 -> on.media.control(n, value);
                 case 104 -> Downloads.show(on, value);
                 case 102 -> on.share(n, value);
                 case 94 -> { if (which(n) != null) on.choices.confirm("Open this PDF in another app?", "The app you choose will be able to read it.", "Open", () -> SharedFiles.open(on, value), null); }
-                case 93 -> { if (which(n) != null) on.media.stop(); }
                 case 80 -> on.mode = (int)n;
                 case 85 -> { if (which(n) != null) on.attach(which(n).name, value); }
             }
@@ -118,7 +116,6 @@ final class Shell {
     }
 
     static final java.util.concurrent.Executor art = java.util.concurrent.Executors.newSingleThreadExecutor();
-    static native boolean valid(byte[] invite);
     static native boolean reach(byte[] address);
     private static native void draw(long batch);
 

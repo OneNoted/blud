@@ -168,10 +168,7 @@ final class Vault {
         if (!replace(cabinet, name, bytes)) throw new IOException("save failed");
     }
 
-    static synchronized void putFile(String path, String name, byte[] bytes) throws IOException {
-        put(path + ".name", name.getBytes(StandardCharsets.UTF_8));
-        put(path, bytes);
-    }
+    static native boolean putFile(String path, String name, java.io.InputStream in);
 
     static synchronized void add(String name, List<byte[]> all) throws IOException {
         if (!append(cabinet, name, all)) throw new IOException("append failed");

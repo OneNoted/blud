@@ -131,6 +131,7 @@ final class BloodEditor extends FrameLayout {
                 return;
             }
         }
+        if (line.secret) java.util.Arrays.fill(state, (byte) 0);
         if (fresh) {
             line.requestFocus();
             Line live = line;
@@ -212,7 +213,7 @@ final class BloodEditor extends FrameLayout {
         }
 
         private void meetTouch() {
-            if (line != this || secret || android.os.SystemClock.uptimeMillis() - touchedAt > 1500) return;
+            if (line != this || android.os.SystemClock.uptimeMillis() - touchedAt > 1500) return;
             int[] corner = new int[2];
             getLocationOnScreen(corner);
             float x = touchX - corner[0], y = touchY - corner[1];
@@ -270,10 +271,10 @@ final class BloodEditor extends FrameLayout {
         void apply(ByteBuffer data, int start, int infoAt) throws JSONException {
             byte[] state = data.array();
             String next = new String(state, infoAt, state.length - 12 - infoAt, UTF_8);
-            boolean metadata = !info.equals(next);
-            boolean replace = !secret && !TextUtils.equals(getText(), new String(state, start, infoAt - start, UTF_8));
+            boolean metadata = !info.equals(next), told = !secret || info.isEmpty();
+            boolean replace = told && !TextUtils.equals(getText(), new String(state, start, infoAt - start, UTF_8));
             int a = chars(state, start, data.getInt(16)), b = chars(state, start, data.getInt(20));
-            boolean selection = !secret && (a != getSelectionStart() || b != getSelectionEnd());
+            boolean selection = told && (a != getSelectionStart() || b != getSelectionEnd());
             if (!replace && !selection && !metadata) return;
             applying = true;
             try {
@@ -281,18 +282,17 @@ final class BloodEditor extends FrameLayout {
                 chat = spec.optString("chat");
                 room = spec.optString("room");
                 if (replace) setText(new String(state, start, infoAt - start, UTF_8));
-                if (!secret) {
-                    if (metadata || replace) marks(spec.getJSONArray("marks"));
-                    if (replace || selection) setSelection(a, b);
-                    int left = chars(state, start, spec.getInt("start")), right = chars(state, start, spec.getInt("end"));
-                    if (keyboard != null && (left != BaseInputConnection.getComposingSpanStart(getText()) ||
-                            right != BaseInputConnection.getComposingSpanEnd(getText()))) {
-                        if (left < 0) keyboard.finishComposingText();
-                        else keyboard.setComposingRegion(left, right);
-                    }
-                    if (hasFocus()) ime.updateSelection(this, a, b, left, right);
-                }
+                if (metadata || replace) marks(spec.getJSONArray("marks"));
+                if (replace || selection) setSelection(a, b);
                 info = next;
+                if (secret) return;
+                int left = chars(state, start, spec.getInt("start")), right = chars(state, start, spec.getInt("end"));
+                if (keyboard != null && (left != BaseInputConnection.getComposingSpanStart(getText()) ||
+                        right != BaseInputConnection.getComposingSpanEnd(getText()))) {
+                    if (left < 0) keyboard.finishComposingText();
+                    else keyboard.setComposingRegion(left, right);
+                }
+                if (hasFocus()) ime.updateSelection(this, a, b, left, right);
             } finally { applying = false; }
         }
 

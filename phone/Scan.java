@@ -36,7 +36,12 @@ import java.util.Arrays;
 
 final class Scan extends LinearLayout implements TextureView.SurfaceTextureListener {
     static final int ASKED = 10;
-    private static final int WIDE = 1280, TALL = 960;
+    private static native long create();
+    private static native void release(long handle);
+    private static native boolean consider(long handle, String camera, boolean rear, boolean flash, int rotation, int modes,
+                                           java.util.List<Size> sizes, java.util.List<Size> surfaces);
+    private native String chosen(long handle);
+    private static native String decode(long handle, Reading reader, byte[] light, int stride, int width, int height);
     private static String words = "";
     private static boolean wanted;
     private static Scan shown;
@@ -58,10 +63,10 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
     private CameraDevice camera;
     private CameraCaptureSession session;
     private ImageReader frames;
-    private Size size = new Size(WIDE, TALL);
+    private Size size;
     private int sensor = 90;
     private byte[] light = new byte[0];
-    private volatile String last = "";
+    private long scanner;
     private volatile int round;
     private boolean runs;
     private volatile boolean received;
@@ -225,24 +230,20 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
         return true;
     }
 
+    private static native boolean transform(Matrix matrix, int wide, int tall, int width, int height, int sensor, int rotation);
+    private static native boolean outline(Canvas to, Paint shade, Paint edge, Path corner, int width, int height, float unit);
+
     private void fit() {
-        float wide = sight.getWidth(), tall = sight.getHeight();
-        if (wide == 0 || tall == 0) return;
-        int turn = on.getWindowManager().getDefaultDisplay().getRotation() * 90;
-        boolean side = sensor % 180 != 0, lies = turn % 180 != 0;
-        float w = side ? size.getHeight() : size.getWidth(), h = side ? size.getWidth() : size.getHeight();
-        float scale = lies ? Math.max(wide / h, tall / w) : Math.max(wide / w, tall / h);
-        Matrix to = new Matrix();
-        to.setScale(w * scale / wide, h * scale / tall, wide / 2, tall / 2);
-        to.postRotate(-turn, wide / 2, tall / 2);
-        sight.setTransform(to);
+        if (size == null) return;
+        Matrix matrix = new Matrix();
+        int rotation = on.getWindowManager().getDefaultDisplay().getRotation();
+        if (transform(matrix, sight.getWidth(), sight.getHeight(), size.getWidth(), size.getHeight(), sensor, rotation)) sight.setTransform(matrix);
     }
 
     private void start() {
         if (runs || !sight.isAvailable()) return;
         runs = true;
         received = false;
-        last = "";
         int mine = ++round;
         if (hand == null) {
             HandlerThread made = new HandlerThread("scan");
@@ -259,6 +260,8 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
         if (mine != round) return;
         CameraManager all = on.getSystemService(CameraManager.class);
         try {
+            scanner = create();
+            if (scanner == 0) { broke(mine); return; }
             String id = pick(all);
             if (mine != round) return;
             if (id == null) { broke(mine); return; }
@@ -290,43 +293,30 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
         post(() -> { if (shown == this && round == mine) fails("broken"); });
     }
 
+    private void configure(int width, int height, int mode, int degrees, boolean light) {
+        size = new Size(width, height);
+        sensor = degrees;
+        focus = mode;
+        flash = light;
+    }
+
     private String pick(CameraManager all) throws CameraAccessException {
-        String best = null;
         for (String id : all.getCameraIdList()) {
             CameraCharacteristics can = all.getCameraCharacteristics(id);
-            Integer faces = can.get(CameraCharacteristics.LENS_FACING);
-            boolean behind = faces != null && faces == CameraCharacteristics.LENS_FACING_BACK;
-            if (best != null && !behind) continue;
             StreamConfigurationMap map = can.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-            Size[] sizes = map == null ? null : map.getOutputSizes(ImageFormat.YUV_420_888);
-            if (sizes == null || sizes.length == 0) continue;
-            Size[] textures = map.getOutputSizes(SurfaceTexture.class);
-            if (textures == null) continue;
-            Size[] common = Arrays.stream(sizes).filter(Arrays.asList(textures)::contains).toArray(Size[]::new);
-            if (common.length == 0) continue;
-            best = id;
-            size = nearest(common);
-            flash = Boolean.TRUE.equals(can.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
+            if (map == null) continue;
+            Size[] sizes = map.getOutputSizes(ImageFormat.YUV_420_888), textures = map.getOutputSizes(SurfaceTexture.class);
+            if (sizes == null || textures == null) continue;
+            Integer faces = can.get(CameraCharacteristics.LENS_FACING), rotation = can.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            boolean rear = faces != null && faces == CameraCharacteristics.LENS_FACING_BACK;
             int[] modes = can.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
-            focus = CaptureRequest.CONTROL_AF_MODE_OFF;
-            if (modes != null) for (int mode : modes) {
-                if (mode == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) focus = mode;
-                if (mode == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) { focus = mode; break; }
-            }
-            Integer turned = can.get(CameraCharacteristics.SENSOR_ORIENTATION);
-            sensor = turned == null ? 90 : turned;
-            if (behind) break;
+            int flags = 0;
+            if (modes != null) for (int mode : modes) if (mode >= 0 && mode < 32) flags |= 1 << mode;
+            if (consider(scanner, id, rear, Boolean.TRUE.equals(can.get(CameraCharacteristics.FLASH_INFO_AVAILABLE)),
+                    rotation == null ? 90 : rotation, flags, Arrays.asList(sizes), Arrays.asList(textures))) break;
         }
-        return best;
+        return chosen(scanner);
     }
-
-    private static Size nearest(Size[] sizes) {
-        Size best = sizes[0];
-        for (Size one : sizes) if (far(one) < far(best)) best = one;
-        return best;
-    }
-
-    private static long far(Size one) { return Math.abs((long)one.getWidth() * one.getHeight() - (long)WIDE * TALL); }
 
     @SuppressWarnings("deprecation")
     private void look(int mine) {
@@ -366,17 +356,17 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
             received = true;
             Image.Plane plane = one.getPlanes()[0];
             ByteBuffer raw = plane.getBuffer();
-            int stride = plane.getRowStride(), tall = one.getHeight(), need = stride * tall;
-            if (light.length < need) light = new byte[need];
+            int stride = plane.getRowStride(), width = one.getWidth(), height = one.getHeight();
+            if (height <= 0 || stride < width || stride > Integer.MAX_VALUE / height) return;
+            int need = stride * height;
+            if (raw.remaining() < need - stride + width) return;
+            if (light.length != need) light = new byte[need];
             raw.get(light, 0, Math.min(raw.remaining(), need));
-            String found = reading.read(light, stride, one.getWidth(), tall);
-            if (found == null || found.isEmpty() || found.equals(last)) return;
-            last = found;
-            boolean valid = Shell.valid(Shell.bytes(found));
-            post(() -> {
+            String found = decode(scanner, reading, light, stride, width, height);
+            if (found != null) post(() -> {
                 if (shown != this || mine != round) return;
-                if (valid) on.scanned("=" + found);
-                else line.setText(said[5]);
+                if (found.isEmpty()) line.setText(said[5]);
+                else on.scanned(found);
             });
         } catch (IllegalStateException closed) { }
     }
@@ -397,6 +387,8 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
             frames = null;
             Arrays.fill(light, (byte)0);
             reading.wipe();
+            release(scanner);
+            scanner = 0;
         });
     }
 
@@ -415,21 +407,7 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
         }
 
         @Override protected void onDraw(Canvas to) {
-            float wide = getWidth(), tall = getHeight(), unit = getResources().getDisplayMetrics().density;
-            float side = Math.max(0, Math.min(Math.min(wide, tall) * 0.78f, 370 * unit)), x = (wide - side) / 2, y = (tall - side) / 2, long_ = Math.min(30 * unit, side / 5);
-            to.drawRect(0, 0, wide, y, shade);
-            to.drawRect(0, y + side, wide, tall, shade);
-            to.drawRect(0, y, x, y + side, shade);
-            to.drawRect(x + side, y, wide, y + side, shade);
-            for (int n = 0; n < 4; n++) {
-                float cx = n % 2 == 0 ? x : x + side, cy = n < 2 ? y : y + side, dx = n % 2 == 0 ? long_ : -long_, dy = n < 2 ? long_ : -long_;
-                corner.rewind();
-                corner.moveTo(cx + dx, cy);
-                corner.lineTo(cx + dx * 0.4f, cy);
-                corner.quadTo(cx, cy, cx, cy + dy * 0.4f);
-                corner.lineTo(cx, cy + dy);
-                to.drawPath(corner, edge);
-            }
+            outline(to, shade, edge, corner, getWidth(), getHeight(), getResources().getDisplayMetrics().density);
         }
     }
 }

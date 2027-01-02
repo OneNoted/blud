@@ -1,0 +1,215 @@
+namespace phone
+
+@derive(Copy, Eq)
+enum PlayerState { Empty, Loading, Ready }
+
+struct Playback {
+    state: PlayerState = .Empty
+    id: u64 = 0
+    at: u64 = 0
+    video: bool = false
+    paused: bool = false
+    visible: bool = false
+    screen: Option<ui.Rect> = .None
+    width: f32 = 0.0
+    height: f32 = 0.0
+}
+
+enum PlayerAction {
+    Load { key: str, video: bool }
+    Place(ui.Rect)
+    Start
+    Pause
+    Seek(u64)
+    Tick { id: u64, paused: bool, delay: u64 }
+    Notify { code: u64, id: u64 }
+    Release
+    Failed
+}
+
+fn natural(java_int: u64) -> u64 { if java_int > 0x7fff_ffff { 0 } else { java_int } }
+
+priv fn video_box(text: str, scale: f32) -> Option<ui.Rect> {
+    let v = text.split(" ")
+    if v.len() != 4 { return .None }
+    let parts: Vec<f32> = []
+    for arg in v { parts.push(std.f32.round((std.num.parse_f32(arg) ?? return .None) * scale)) }
+    .Some(ui.Rect { x: parts[0], y: parts[1], w: parts[2], h: parts[3] })
+}
+
+fn Playback.fit(p: Playback) -> Option<ui.Rect> {
+    if !p.video { return .None }
+    let .Some(box) = p.screen else { return .None }
+    if p.width <= 0.0 || p.height <= 0.0 { return .Some(box) }
+    let k = std.num.min(box.w / p.width, box.h / p.height)
+    let w = std.f32.round(k * p.width)
+    let h = std.f32.round(k * p.height)
+    .Some(ui.Rect { x: box.x + std.f32.floor((box.w - w) / 2.0), y: box.y + std.f32.floor((box.h - h) / 2.0), w, h })
+}
+
+priv fn Playback.position(p: Playback, mut out: Vec<PlayerAction>) {
+    if p.state != .Ready { return }
+    out.push(.Tick { id: p.id, paused: p.paused, delay: if p.visible && !p.paused { 250 } else { 0 } })
+}
+
+priv fn Playback.resume(p: Playback, mut out: Vec<PlayerAction>) {
+    if p.state == .Ready && p.visible && !p.paused { out.push(.Start); p.position(mut out) }
+}
+
+priv fn Playback.pause(mut p: Playback, mut out: Vec<PlayerAction>) {
+    p.paused = true
+    if p.state != .Ready { return }
+    out.push(.Pause)
+    p.position(mut out)
+    if !p.video { out.push(.Notify { code: 115, id: p.id }) }
+}
+
+priv fn Playback.stop(mut p: Playback, mut out: Vec<PlayerAction>) {
+    if p.state != .Empty { out.push(.Release) }
+    p = Playback { screen: p.screen }
+}
+
+enum PlayerInput {
+    Play { id: u64, from: u64, video: bool, key: str }
+    Screen(Option<ui.Rect>)
+    Prepared { width: f32, height: f32 }
+    Surface(bool)
+    Tick
+    Background
+    Size { width: f32, height: f32 }
+    Finished
+    Failed
+    Stop
+    Toggle(u64)
+    Seek { id: u64, at: u64 }
+}
+
+fn player_input(code: u32, id: u64, text: str, density: f32, width: f32, height: f32) -> Option<PlayerInput> {
+    match code {
+        92 => {
+            let args = text.split("\n")
+            if args.len() != 4 { return .None }
+            let ticket = std.num.parse_u64(args[0]) ?? return .None
+            let from = std.num.parse_u64(args[1]) ?? 0
+            .Some(.Play { id: ticket, from, video: args[2] == "true", key: args[3].clone() })
+        }
+        93 => .Some(.Stop)
+        114 => .Some(.Screen(video_box(text, density)))
+        115 => {
+            if text == "toggle" { return .Some(.Toggle(id)) }
+            let ms = text.strip_prefix("at-") ?? return .None
+            .Some(.Seek { id, at: std.num.parse_u64(ms) ?? return .None })
+        }
+        1 => .Some(.Prepared { width, height })
+        2 | 3 => .Some(.Surface(code == 2))
+        4 => .Some(.Tick)
+        5 => .Some(.Background)
+        6 => .Some(.Size { width, height })
+        7 => .Some(.Finished)
+        8 => .Some(.Failed)
+        _ => .None
+    }
+}
+
+fn Playback.advance(mut p: Playback, event: PlayerInput) -> Vec<PlayerAction> {
+    let out: Vec<PlayerAction> = []
+    if p.state == .Empty && !(event is .Play { .. } || event is .Screen(_)) { return out }
+    match event {
+        .Play { id, from, video, key } => {
+            p.stop(mut out)
+            p.id = id
+            p.at = std.num.min(from, 2147483647)
+            p.state = .Loading
+            p.video = video
+            p.visible = !video
+            out.push(.Load { key: key.clone(), video })
+        }
+        .Screen(box) => {
+            p.screen = box
+            if box.is_none() && p.video { p.stop(mut out) }
+            else if p.fit() is .Some(rect) { out.push(.Place(rect)) }
+        }
+        .Prepared { width, height } | .Size { width, height } => {
+            p.width = width
+            p.height = height
+            if p.fit() is .Some(rect) { out.push(.Place(rect)) }
+            if event is .Prepared { .. } {
+                p.state = .Ready
+                if p.at != 0 { out.push(.Seek(p.at)) }
+                if p.paused { p.position(mut out) } else { p.resume(mut out) }
+            }
+        }
+        .Surface(visible) => {
+            p.visible = visible
+            if visible { p.resume(mut out) } else if p.state == .Ready { out.push(.Pause) }
+        }
+        .Tick => p.position(mut out)
+        .Background => p.pause(mut out)
+        .Finished | .Failed => {
+            out.push(.Notify { code: 91, id: p.id })
+            p.stop(mut out)
+            if event is .Failed { out.push(.Failed) }
+        }
+        .Stop => p.stop(mut out)
+        .Toggle(id) => if p.id == id {
+            if p.paused { p.paused = false; p.resume(mut out) } else { p.pause(mut out) }
+        }
+        .Seek { id, at } => if p.id == id {
+            p.at = std.num.min(at, 2147483647)
+            if p.state == .Ready { out.push(.Seek(p.at)) }
+        }
+    }
+    move out
+}
+
+priv fn playback_message(media: u64, code: u64, delay: u64, text: str) needs { Java } fails { AndroidError } {
+    let bytes = Java.bytes(std.bytes.of_str(text))
+    if bytes == 0 { fail .Transfer }
+    defer Java.drop(bytes)
+    let _ = invoke(.PlayerNote, media, [code, delay, bytes])?
+}
+
+priv fn PlayerAction.apply(a: PlayerAction, media: u64, player: u64) needs { Java } fails { AndroidError } {
+    match a {
+        .Load { key, video } => {
+            let path = string(key)
+            if path == 0 { fail .Transfer }
+            defer Java.drop(path)
+            let _ = invoke(.PlayerLoad, media, [path, if video { 1 } else { 0 }])?
+        }
+        .Place(r) => {
+            let _ = invoke(.PlayerPlace, media, [pixels(r.x), pixels(r.y), pixels(std.num.max(1.0, r.w)), pixels(std.num.max(1.0, r.h))])?
+        }
+        .Start => { let _ = invoke(.PlayerStart, player, [])? }
+        .Pause => if invoke(.Playing, player, [])? != 0 { let _ = invoke(.PlayerPause, player, [])? }
+        .Seek(at) => { let _ = invoke(.PlayerSeek, player, [at, 3])? }
+        .Tick { id, paused, delay } => {
+            let at = natural(invoke(.PlayerTime, player, [])?)
+            playback_message(media, 114, delay, "$id $at $paused")?
+        }
+        .Notify { code, id } => playback_message(media, code, 0, "$id")?
+        .Release => { let _ = invoke(.PlayerStop, media, [])? }
+        .Failed => tell(53, 0, "Cannot play this file")
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Media_createPlayer")
+pub fn new_player(_env: u64, _class: u64) -> u64 { std.hot.try_box_new(Playback {}).ok() ?? 0 }
+
+@export("Java_io_github_onenoted_blud_Media_closePlayer")
+pub fn free_player(_env: u64, _class: u64, handle: u64) { if handle != 0 { let _ = std.hot.try_box_drop<Playback>(handle) } }
+
+@export("Java_io_github_onenoted_blud_Media_update")
+pub fn player_event(_env: u64, media: u64, handle: u64, code: u32, id: u64, raw: u64, player: u64, density: f32, width: u32, height: u32) needs { Java } {
+    if handle == 0 { return }
+    let text = if raw == 0 { "" } else { words(raw) ?? return }
+    let .Some(event) = player_input(code, id, text, density, natural(width.to_u64()).to_f32(), natural(height.to_u64()).to_f32()) else { return }
+    let actions = std.hot.with_box_mut<Playback, Vec<PlayerAction>>(handle) { mut p => p.advance(event) }
+    for action in actions {
+        if (try action.apply(media, player)) is .Err(_) {
+            let cleanup = std.hot.with_box_mut<Playback, Vec<PlayerAction>>(handle) { mut p => p.advance(.Failed) }
+            for step in cleanup { step.apply(media, player) ?? continue }
+            return
+        }
+    }
+}
