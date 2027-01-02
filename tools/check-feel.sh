@@ -10,3 +10,11 @@ else
     code=$?
     if [ "$code" -ne 1 ]; then exit "$code"; fi
 fi
+if git grep --untracked -nE 'Word \{.*base:[[:space:]]*([0-9]|[^,}(]*[+-][[:space:]]*[0-9]+\.[0-9])' -- 'front/*.blood' 'hand/*.blood' 'phone/*.blood' ':!*_tests.blood' ':!front/sheet.blood'
+then
+    echo 'Let front.sheet place text: amid, baseline or beside, never a number of your own.' >&2
+    exit 1
+else
+    code=$?
+    if [ "$code" -ne 1 ]; then exit "$code"; fi
+fi
