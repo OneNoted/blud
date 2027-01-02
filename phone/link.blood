@@ -5,7 +5,13 @@ enum Packet {
     Word(front.Word)
     Waiting(Vec<line.fleet.Waits>)
     Unsent
+    Unreadable(str)
 }
+
+priv const NO_KEY: u32 = 1
+priv const DAMAGED: u32 = 2
+priv const NEWER: u32 = 4
+priv const UNSENT: u32 = 8
 
 struct Wire {
     room: str
@@ -74,8 +80,12 @@ fn Wire.read_news(w: Wire) -> Vec<Packet> {
     let got: Vec<Packet> = []
     let _ = w.notes.drain(mut got)
     let missing = w.missing.load(.Acquire)
-    if missing != 0 { got.push(.Word(.Status(.Stuck(.NoKey)))) }
-    if missing == 2 { got.push(.Unsent) }
+    if missing & NO_KEY != 0 { got.push(.Word(.Status(.Stuck(.NoKey)))) }
+    if missing & (DAMAGED | NEWER) != 0 {
+        got.push(.Word(.Status(.Stuck(.SignedOut))))
+        got.push(.Unreadable(if missing & DAMAGED != 0 { "Damaged sign-in" } else { "Update blud to read this sign-in" }))
+    }
+    if missing & UNSENT != 0 { got.push(.Unsent) }
     got
 }
 
@@ -405,10 +415,11 @@ fn retrying(status: line.Status) -> Option<line.Cause> {
     }
 }
 
-fn Wire.key_lost(w: Wire) needs { SignIn } {
+fn Wire.blocked(w: Wire, why: Startup) needs { SignIn } {
     let box = SignIn.record("${w.room}/outbox") ?? []
     let unsent = line.fleet.waiting(box).any({ item => !item.done })
-    w.missing.store(if unsent { 2 } else { 1 }, .Release)
+    let reason = match why { .Damaged => DAMAGED, .Newer => NEWER, _ => NO_KEY }
+    w.missing.store(if unsent { reason | UNSENT } else { reason }, .Release)
 }
 
 priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys.Fs } {
@@ -419,15 +430,16 @@ priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys
         let delay = why.delay(attempt)
         if why is .Rejected { serial, message } {
             tell(131, w.id, "$serial\n$message")
-        } else if why is .LostKey {
-            w.key_lost()
+        } else if why is .LostKey | .Damaged | .Newer {
+            w.blocked(why)
             let _ = signal(9, w.id, [])
-        } else if why is .FileKey { tell(146, 0, "") } else if why is .Damaged {
-            tell(58, 0, "$room/computer")
-            tell(132, 0, "$room/computer")
-        } else if attempt == 0 || delay == 0 {
+            if why is .Damaged {
+                tell(58, 0, "$room/computer")
+                tell(132, 0, "$room/computer")
+            }
+            if why is .Newer { tell(62, w.id, "Update blud to read this computer") }
+        } else if why is .FileKey { tell(146, 0, "") } else if attempt == 0 || delay == 0 {
             tell(62, w.id, match why {
-                .Newer => "Update blud to read this computer"
                 .Key => "Android could not open the sign-in key. Trying again."
                 .Random => "Android could not start a secure connection"
                 _ => "Storage unavailable. Trying again."
