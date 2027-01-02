@@ -207,10 +207,7 @@ public final class Bell extends BroadcastReceiver {
                 Core one = Core.named(core);
                 if (one == null) return;
                 if (away) receipt(core, key, true);
-                else {
-                    one.post(Core.PRESS, 0, words.getBytes(StandardCharsets.UTF_8));
-                    Check.deliver(context, core, true);
-                }
+                else Check.press(context, one, words.getBytes(StandardCharsets.UTF_8));
                 main.postDelayed(late::finish, away ? 1200 : 4500);
                 posted = true;
             } finally { if (!posted) late.finish(); }
@@ -227,6 +224,7 @@ public final class Bell extends BroadcastReceiver {
     }
 
     private static boolean publish(int id, long item) {
+        long through = Check.through(Core.byId(id));
         return main.post(() -> {
             Core core = Core.byId(id);
             int flags = update(board, core == null ? null : core.name, item);
@@ -237,7 +235,7 @@ public final class Bell extends BroadcastReceiver {
                 all.remove(core.name);
                 mark(Core.on, "gone", all);
             }
-            if ((flags & 8) != 0) Check.heard(core);
+            if ((flags & 8) != 0) Check.heard(core.name, through);
             soon(0);
         });
     }
