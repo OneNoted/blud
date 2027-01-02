@@ -43,7 +43,7 @@ final class ToolPages {
         return "<!doctype html><script>delete window.RTCPeerConnection;delete window.webkitRTCPeerConnection;delete window.WebTransport;</script>" + body;
     }
 
-    private static final int LEFT = 1, RIGHT = 2, UP = 4, DOWN = 8, DRAGS = 16;
+    private static final int LEFT = 1, RIGHT = 2, UP = 4, DOWN = 8, DRAGS = 16, PATIENCE = 120;
 
     static boolean keeps(int holds, float dx, float dy) {
         if (holds < 0) return false;
@@ -56,6 +56,10 @@ final class ToolPages {
         final String id;
         private final ArrayList<RectF> holes = new ArrayList<>();
         private final Path cut = new Path();
+        private final int slop = ViewConfiguration.get(on).getScaledTouchSlop();
+        volatile int holds = -1;
+        private MotionEvent down;
+        private boolean handed, kept;
 
         Panel(String id) {
             super(on);
@@ -102,9 +106,64 @@ final class ToolPages {
             return false;
         }
 
+        void rested() {}
+
+        private void pass(MotionEvent event) {
+            MotionEvent moved = MotionEvent.obtain(event);
+            moved.offsetLocation(getX(), getY());
+            on.view.dispatchTouchEvent(moved);
+            moved.recycle();
+        }
+
+        private void forget() {
+            if (down != null) down.recycle();
+            down = null;
+            handed = false;
+            kept = false;
+        }
+
         @Override public boolean dispatchTouchEvent(MotionEvent event) {
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN && lets(event)) return false;
-            return super.dispatchTouchEvent(event);
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                forget();
+                if (lets(event)) return false;
+                holds = -1;
+                boolean ours = super.dispatchTouchEvent(event);
+                if (ours) { down = MotionEvent.obtain(event); taps(event); word("touch"); }
+                return ours;
+            }
+            taps(event);
+            if (handed) {
+                pass(event);
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) forget();
+                return true;
+            }
+            if (action == MotionEvent.ACTION_MOVE && down != null && !kept) {
+                float dx = event.getX() - down.getX(), dy = event.getY() - down.getY();
+                if (event.getPointerCount() > 1) kept = true;
+                else if (Math.hypot(dx, dy) > slop) {
+                    if (keeps(holds, dx, dy)) kept = true;
+                    else if (holds >= 0 || event.getEventTime() - event.getDownTime() > PATIENCE) {
+                        MotionEvent cancel = MotionEvent.obtain(event);
+                        cancel.setAction(MotionEvent.ACTION_CANCEL);
+                        super.dispatchTouchEvent(cancel);
+                        cancel.recycle();
+                        handed = true;
+                        lifts();
+                        MotionEvent first = MotionEvent.obtain(down);
+                        first.offsetLocation(getX(), getY());
+                        on.restarts(first);
+                        on.view.dispatchTouchEvent(first);
+                        first.recycle();
+                        pass(event);
+                        return true;
+                    }
+                }
+            }
+            boolean ours = super.dispatchTouchEvent(event);
+            if (action == MotionEvent.ACTION_UP) { word("touch"); rested(); }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) forget();
+            return ours;
         }
 
         boolean lets(MotionEvent event) {
@@ -173,7 +232,9 @@ final class ToolPages {
             port = pair[0];
             port.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
                 @Override public void onMessage(WebMessagePort endpoint, WebMessage message) {
-                    said(message.getData(), 300000);
+                    String value = message.getData();
+                    if (value != null && value.startsWith("{\"rolls\":") && value.length() < 13) holds = Integer.parseInt(value.replaceAll("[^0-9]", ""));
+                    else said(value, 300000);
                 }
             });
             setWebViewClient(new WebViewClient() {
@@ -210,23 +271,12 @@ final class ToolPages {
 
         private boolean app(Uri uri) { return uri.buildUpon().clearQuery().build().toString().equals(ORIGIN + "/app"); }
 
-        @Override public boolean onTouchEvent(MotionEvent event) {
-            taps(event);
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN || event.getActionMasked() == MotionEvent.ACTION_UP) word("touch");
-            return super.onTouchEvent(event);
-        }
-
         @Override void send(String value) { port.postMessage(new WebMessage(value)); }
 
         @Override void shut() { port.close(); destroy(); }
     }
 
     private final class PagePanel extends Panel {
-        private final int slop = ViewConfiguration.get(on).getScaledTouchSlop();
-        private volatile int holds = -1;
-        private MotionEvent down;
-        private boolean handed, kept;
-
         private int solid(String css) {
             String[] parts = css.replaceAll("[^0-9,]", "").split(",");
             return parts.length == 3 ? android.graphics.Color.rgb(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]), Integer.parseInt(parts[2])) : 0;
@@ -329,63 +379,7 @@ final class ToolPages {
             on.view.postEvent(153, out.array());
         }
 
-        private void pass(MotionEvent event) {
-            MotionEvent moved = MotionEvent.obtain(event);
-            moved.offsetLocation(getX(), getY());
-            on.view.dispatchTouchEvent(moved);
-            moved.recycle();
-        }
-
-        private void forget() {
-            if (down != null) down.recycle();
-            down = null;
-            handed = false;
-            kept = false;
-        }
-
-        @Override public boolean dispatchTouchEvent(MotionEvent event) {
-            int action = event.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN) {
-                forget();
-                if (lets(event)) return false;
-                holds = -1;
-                boolean ours = super.dispatchTouchEvent(event);
-                if (ours) { down = MotionEvent.obtain(event); taps(event); word("touch"); }
-                return ours;
-            }
-            taps(event);
-            if (handed) {
-                pass(event);
-                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) forget();
-                return true;
-            }
-            if (action == MotionEvent.ACTION_MOVE && down != null && !kept) {
-                float dx = event.getX() - down.getX(), dy = event.getY() - down.getY();
-                if (event.getPointerCount() > 1) kept = true;
-                else if (Math.hypot(dx, dy) > slop) {
-                    if (keeps(holds, dx, dy)) kept = true;
-                    else if (holds >= 0 || Math.hypot(dx, dy) > 2 * slop) {
-                        MotionEvent cancel = MotionEvent.obtain(event);
-                        cancel.setAction(MotionEvent.ACTION_CANCEL);
-                        super.dispatchTouchEvent(cancel);
-                        cancel.recycle();
-                        handed = true;
-                        lifts();
-                        MotionEvent first = MotionEvent.obtain(down);
-                        first.offsetLocation(getX(), getY());
-                        on.restarts(first);
-                        on.view.dispatchTouchEvent(first);
-                        first.recycle();
-                        pass(event);
-                        return true;
-                    }
-                }
-            }
-            boolean ours = super.dispatchTouchEvent(event);
-            if (action == MotionEvent.ACTION_UP) { word("touch"); postDelayed(this::changed, 300); }
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) forget();
-            return ours;
-        }
+        @Override void rested() { postDelayed(this::changed, 300); }
 
         @Override public ActionMode startActionMode(ActionMode.Callback callback, int type) {
             return super.startActionMode(new ActionMode.Callback2() {
