@@ -1,48 +1,63 @@
 namespace phone
 
+enum Cache {
+    Skip
+    Local { ticket: u64, path: str }
+    Read { ticket: u64, request: str, attachment: bool }
+    Store { ticket: line.Ticket, request: str }
+}
+
 struct Book {
-    asked: Map<line.Ticket, (str, bool)> = Map.new()
-    urls: Map<str, str> = Map.new()
+    asked: Map<line.Ticket, str> = Map.new()
     coming: Map<line.Ticket, str> = Map.new()
-    replay: Map<str, Vec<u8>> = Map.new()
 }
 
 fn key_for(tag: str, payload: str) -> str { "read-${line.disk.name("$tag $payload")}" }
 
-fn Book.read(mut b: Book, w: Wire, order: line.In, online: bool) -> bool needs { Java, std.sys.Fs } {
-    if order is .Order(.Ask { ticket, tag, payload, .. }) && (tag == t3.show.ADDRESS || tag == t3.show.TEXT || tag == t3.say.ITEM) {
+fn cache_for(mut loader: front.Loader, order: line.In) -> Cache {
+    if order is .Order(.Fetch(e)) && e.ticket is .Show(ticket) && loader.cache_store(ticket) is .Some(request) {
+        return .Store { ticket: e.ticket, request }
+    }
+    let .Order(.Ask { ticket: .Show(ticket), payload, .. }) = order else { return .Skip }
+    let .Some(thing) = loader.cache_request(ticket, payload) else { return .Skip }
+    if thing is .Path(path) && path.starts_with("file-") { return .Local { ticket, path: path.clone() } }
+    .Read { ticket, request: payload.clone(), attachment: thing is .Kept { .. } }
+}
+
+fn Cache.lookup(plan: Cache, room: str, online: bool) -> Option<str> {
+    match plan {
+        .Local { path, .. } => .Some(local(room, path))
+        .Read { request, attachment, .. } if !online || attachment => .Some("$room/${key_for(t3.show.ADDRESS, request)}")
+        _ => .None
+    }
+}
+
+fn Cache.hit(plan: Cache, move bytes: Vec<u8>) -> Option<front.Word> {
+    match plan {
+        .Local { ticket, .. } if bytes.is_empty() => .Some(.Missed { ticket, why: .Unreadable })
+        .Read { ticket, .. } | .Local { ticket, .. } if !bytes.is_empty() => .Some(.Cached { ticket, bytes: move bytes })
+        _ => .None
+    }
+}
+
+fn Book.read(mut b: Book, w: Wire, order: line.In, move plan: Cache, online: bool) -> bool needs { Java, std.sys.Fs } {
+    if plan.lookup(w.room, online) is .Some(path) {
+        if move plan.hit(load_file(path)) is .Some(word) { w.finish(move word); return true }
+    }
+    if move plan is .Store { ticket, request } { b.coming.insert(ticket, key_for(t3.show.ADDRESS, request)) }
+    if order is .Order(.Ask { ticket, tag, payload, .. }) && (tag == t3.show.TEXT || tag == t3.say.ITEM) {
         let key = key_for(tag, payload)
-        let asset = tag == t3.show.ADDRESS
-        if asset && !(ticket is .Show(_)) { return false }
-        let own: Option<str> = if asset { origin(w.room, payload) } else { .None }
-        if (b.replay.len() < 5 || !asset) && (!online || own is .Some(_) || asset && payload.contains("\"_tag\":\"attachment\"")) {
-            let raw = load_file(own ?? "${w.room}/$key")
+        if !online {
+            let raw = load_file("${w.room}/$key")
             if !raw.is_empty() {
-                if asset && ticket is .Show(serial) {
-                    let path = "/api/assets/phone-$serial"
-                    b.replay.insert(path.clone(), move raw)
-                    w.finish(.Address { ticket: serial, address: t3.show.Address { path } })
-                } else {
-                    note(w, .Answer { ticket, value: std.text.from_utf8_lossy(raw) })
-                    tell(9, w.id, "")
-                }
+                note(w, .Answer { ticket, value: std.text.from_utf8_lossy(raw) })
+                tell(9, w.id, "")
                 return true
             }
         }
-        if own is .Some(_) && ticket is .Show(serial) {
-            w.finish(.Missed { ticket: serial, sure: true })
-            return true
-        }
-        b.asked.insert(ticket, (key, asset))
+        b.asked.insert(ticket, key)
     }
     if order is .Order(.Fetch(e)) && e.method == "GET" {
-        if e.ticket is .Show(ticket) && e.path.starts_with("/api/assets/phone-") {
-            if b.replay.remove(e.path) is .Some(bytes) {
-                let size = bytes.len()
-                w.finish(.Bytes { ticket, bytes: move bytes, cut: false, size })
-            } else { w.finish(.Missed { ticket, sure: false }) }
-            return true
-        }
         if e.path.starts_with("/api/orchestration/threads/") && e.path.contains("/history?cursor=") {
             let key = key_for("history", e.path)
             if !online {
@@ -55,7 +70,6 @@ fn Book.read(mut b: Book, w: Wire, order: line.In, online: bool) -> bool needs {
             }
             b.coming.insert(e.ticket, key)
         }
-        if b.urls.remove(e.path) is .Some(key) { b.coming.insert(e.ticket, key) }
     }
     false
 }
@@ -63,25 +77,14 @@ fn Book.read(mut b: Book, w: Wire, order: line.In, online: bool) -> bool needs {
 fn Book.save(mut b: Book, w: Wire, n: line.Note) needs { Java } {
     match n {
         .Answer { ticket, value } => {
-            let .Some((key, asset)) = b.asked.remove(ticket) else { return }
-            if asset {
-                if t3.show.read_address(value) is .Some(address) {
-                    if b.urls.len() > 128 { b.urls.clear() }
-                    b.urls.insert(address.path.clone(), key)
-                }
-            } else if value.len() <= 2_000_000 { save(60, w.id, "${w.room}/$key", std.bytes.of_str(value)) }
+            let .Some(key) = b.asked.remove(ticket) else { return }
+            if value.len() <= 2_000_000 { save(60, w.id, "${w.room}/$key", std.bytes.of_str(value)) }
         }
         .Fetched { ticket, status, body, .. } => {
             let .Some(key) = b.coming.remove(ticket) else { return }
             if status == 200 && body.len() <= 16_000_000 { save(60, w.id, "${w.room}/$key", body) }
         }
-        .Refusal { ticket, .. } | .Unanswered(ticket) => { let _ = b.asked.remove(ticket); let _ = b.coming.remove(ticket) }
+        .Refusal { ticket, .. } | .Unanswered(ticket) | .Unsafe(ticket) => { let _ = b.asked.remove(ticket); let _ = b.coming.remove(ticket) }
         _ => {}
     }
-}
-
-fn origin(room: str, payload: str) -> Option<str> {
-    let resource = std.json.Cursor.new(payload).field("resource") ?? return .None
-    let path = resource.str_or("path", "") ?? return .None
-    if path.starts_with("file-") || path.starts_with("/marked/") && path.split("/").len() == 4 { .Some(local(room, path)) } else { .None }
 }

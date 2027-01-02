@@ -15,10 +15,10 @@ const LONGEST_NAME: u64 = 180
 const FEW_LINES: u64 = 4
 
 @derive(Copy, Eq, Show)
-pub enum Why { Missing, Denied, Room, Silent, Broken, Undrawn }
+pub enum Why { Missing, Denied, Room, Read(front.show.Why), Broken, Undrawn }
 
 @derive(Eq, Show)
-pub enum Stage { Waits, Burning, Asked(u64), Coming(u64), Rests(u64), Writing, Kept(str), Lost(Why) }
+pub enum Stage { Waits, Burning, Loading(u64), Rests(u64), Writing, Kept(str), Lost(Why) }
 
 @derive(Eq, Show)
 pub enum Source { Disk(str), Line { host: str, session: str, thing: t3.show.Thing }, Page { host: str, path: str }, Marks(str), Here }
@@ -49,18 +49,21 @@ pub struct Seat {
     pub at: u64 = 0
 }
 
+@derive(Copy, Eq, Show)
+pub enum Span { Part(u64), Whole }
+
 pub struct Save {
     pub id: u64
     pub key: str
     pub name: str
     pub source: Source
     pub stage: Stage = .Waits
-    pub address: str = ""
+    pub address: Option<str> = .None
     pub size: u64 = 0
     pub got: u64 = 0
     pub done: u64 = 0
-    pub part: u64 = FIRST
-    pub plain: bool = false
+    pub span: Span = .Part(FIRST)
+    pub renewed: bool = false
     pub opened: bool = false
     pub asked: u64 = 0
     pub tries: u64 = 0
@@ -89,22 +92,13 @@ pub struct Saves {
 
 pub fn Save.going(x: Save) -> bool { !(x.stage is .Kept(_) | .Lost(_)) }
 
-pub fn Save.works(x: Save) -> bool { x.stage is .Asked(_) | .Coming(_) | .Rests(_) | .Writing | .Burning }
+pub fn Save.works(x: Save) -> bool { x.stage is .Loading(_) | .Rests(_) | .Writing | .Burning }
 
 pub fn Saves.on(s: Saves) -> bool { !(s.reach is .Off) }
 
 pub fn Saves.at(s: Saves, key: str) -> Option<u64> { s.all.find_index({ x => x.key == key }) }
 
 pub fn Saves.by(s: Saves, id: u64) -> Option<u64> { s.all.find_index({ x => x.id == id }) }
-
-pub fn Saves.asked(s: Saves, ticket: u64) -> Option<u64> {
-    s.all.find_index { x =>
-        match x.stage {
-            .Asked(t) | .Coming(t) => t == ticket
-            _ => false
-        }
-    }
-}
 
 pub fn Saves.next(s: Saves) -> Option<u64> {
     let busy: u64 = 0
@@ -118,7 +112,11 @@ pub fn Saves.drop(mut s: Saves, i: u64) {
     let _ = try s.all.remove(i)
 }
 
-pub fn Save.span(x: Save) -> (u64, u64) { (x.got, if x.plain { 0 } else { x.part }) }
+pub fn Save.path(x: Save) -> Option<str> {
+    if x.source is .Page { path, .. } { .Some(path.clone()) } else { x.address.clone() }
+}
+
+pub fn Save.limit(x: Save) -> u64 { if x.span is .Part(n) { n } else { 0 } }
 
 pub fn Save.may_ask(x: Save) -> bool { x.got.saturating_sub(x.done) <= AHEAD }
 
@@ -156,8 +154,12 @@ pub fn Saves.part(mut s: Saves, i: u64, move bytes: Vec<u8>, size: u64, now: u64
     let n = bytes.len()
     s.all[i].got += n
     s.all[i].at = now
-    if took < QUICK { s.all[i].part = std.num.min(s.all[i].part * 4, LARGEST) } else if took > SLOW { s.all[i].part = std.num.max(s.all[i].part / 2, LEAST) }
+    if s.all[i].span is .Part(part) {
+        if took < QUICK { s.all[i].span = .Part(std.num.min(part * 4, LARGEST)) }
+        else if took > SLOW { s.all[i].span = .Part(std.num.max(part / 2, LEAST)) }
+    }
     if n > 0 {
+        s.all[i].renewed = false
         s.all[i].tries = 0
         s.jobs.push(.Part { id, bytes: move bytes })
     }
@@ -193,17 +195,23 @@ pub fn Saves.lose(mut s: Saves, i: u64, why: Why, now: u64) {
     s.all[i].at = now
 }
 
-pub fn Saves.missed(mut s: Saves, i: u64, sure: bool, now: u64) {
-    if sure && s.all[i].address.is_empty() { return s.lose(i, .Missing, now) }
-    if sure && s.all[i].got == 0 && !s.all[i].plain {
-        s.all[i].plain = true
+pub fn Saves.missed(mut s: Saves, i: u64, why: front.show.Why, now: u64) {
+    let x = s.all[i]
+    if why is .Missing && x.got == 0 && x.path().is_some() && x.span is .Part(_) {
+        s.all[i].span = .Whole
         s.all[i].stage = .Rests(now)
         return
     }
-    if !sure { s.all[i].part = std.num.max(s.all[i].part / 4, LEAST) }
+    if (why is .Closed || why is .Missing && x.got > 0) && !x.renewed && x.address.is_some() {
+        s.all[i].renewed = true
+        s.all[i].address = .None
+        s.all[i].stage = .Rests(now)
+        return
+    }
+    if !why.passes() { return s.lose(i, .Read(why), now) }
+    if x.span is .Part(part) && x.path().is_some() { s.all[i].span = .Part(std.num.max(part / 4, LEAST)) }
     s.all[i].tries += 1
-    s.all[i].address = if sure { "" } else { s.all[i].address.clone() }
-    if s.all[i].tries >= TRIES { return s.lose(i, if sure { .Missing } else { .Silent }, now) }
+    if s.all[i].tries >= TRIES { return s.lose(i, .Read(why), now) }
     s.all[i].stage = .Rests(now + std.num.min(REST << std.num.min(s.all[i].tries - 1, 10).to_u32(), LONGEST_REST))
 }
 
@@ -237,10 +245,10 @@ pub fn Saves.tidy(mut s: Saves, now: u64) {
 
 pub fn why_words(why: Why) -> str {
     match why {
-        .Missing => "It is not there any more"
+        .Missing => front.show.Why.Missing.words()
         .Denied => "The Downloads folder cannot be written"
         .Room => "The disk is full"
-        .Silent => "T3 Code did not answer"
+        .Read(why) => why.words()
         .Broken => "It did not arrive whole"
         .Undrawn => "The picture could not be drawn"
     }

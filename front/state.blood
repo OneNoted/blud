@@ -222,6 +222,7 @@ pub struct State {
     pub out: Vec<line.In> = []
     streams: Vec<Stream> = []
     pub errands: Vec<Errand> = []
+    pub loader: Loader = Loader {}
     pub shelf: front.show.Shelf = front.show.Shelf {}
     pub rack: front.plate.Rack = front.plate.Rack {}
     pub apps: Apps = Apps {}
@@ -229,7 +230,6 @@ pub struct State {
     pub sights: Vec<Sight> = []
     pub viewer: Option<Viewer> = .None
     pub inks: front.easel.Desk = front.easel.Desk {}
-    pub quotes: Vec<Quote> = []
     pub folios: Vec<front.folio.Job> = []
     pub clips: Clips = Clips {}
     pub bag: Option<Bag> = .None
@@ -247,7 +247,6 @@ pub struct State {
     pub fetches: bool = false
     pub looked: Vec<front.looks.Order> = []
     pub reeled: u64 = 0
-    pub abroad: Vec<u64> = []
     pub side: u64 = 0
     pub scale: f32 = 1.0
     pub warm: bool = false
@@ -566,7 +565,9 @@ pub enum Word {
     Heard(Heard)
     Address { ticket: u64, address: t3.show.Address }
     Bytes { ticket: u64, bytes: Vec<u8>, cut: bool, size: u64 }
-    Missed { ticket: u64, sure: bool }
+    Missed { ticket: u64, why: front.show.Why }
+    LocalAsset { ticket: u64, bytes: Option<Vec<u8>> }
+    Cached { ticket: u64, bytes: Vec<u8> }
     Made(front.show.Made)
     Marked(front.easel.Made)
     Plate(front.plate.Made)
@@ -593,7 +594,7 @@ pub enum Word {
 }
 
 priv fn told(ticket: u64, value: str) -> Word {
-    if t3.show.read_address(value) is .Some(address) { .Address { ticket, address } } else { .Missed { ticket, sure: true } }
+    if t3.show.read_address(value) is .Some(address) { .Address { ticket, address } } else { .Missed { ticket, why: .Invalid } }
 }
 
 priv fn why(state: line.outbox.State) -> str {
@@ -644,9 +645,10 @@ priv fn reply(to: line.Ticket, note: line.Note) -> Option<Word> {
         }
         .Show(ticket) => match note {
             .Answer { value, .. } => .Some(told(ticket, value))
-            .Refusal { .. } => .Some(.Missed { ticket, sure: true })
-            .Unanswered(_) => .Some(.Missed { ticket, sure: false })
-            .Fetched { status, body, whole, .. } => .Some(if status == 200 || status == 206 { .Bytes { ticket, bytes: body.clone(), cut: false, size: if whole > 0 { whole } else { body.len() } } } else { .Missed { ticket, sure: status == 404 } })
+            .Refusal { exit, .. } if line.talk.read_fault(std.json.Cursor.new(exit)).gone => .Some(.Missed { ticket, why: .Missing })
+            .Refusal { .. } | .Unsafe(_) => .Some(.Missed { ticket, why: .Closed })
+            .Unanswered(_) => .Some(.Missed { ticket, why: .Silent })
+            .Fetched { status, body, whole, .. } => .Some(if status == 200 || status == 206 { .Bytes { ticket, bytes: body.clone(), cut: false, size: if whole > 0 { whole } else { body.len() } } } else { .Missed { ticket, why: front.show.failure(status) } })
             _ => .None
         }
         .Timeline(ticket) => match note {
@@ -697,6 +699,7 @@ pub fn State.hear(mut s: State, move word: Word) needs { front.look.Skin, front.
         .Serving(site) => s.far.serving.insert(s.far.from.clone(), move site)
         .Status(status) => {
             if !(status is .Live | .Unsure) { let _ = s.far.serving.remove(s.far.from) }
+            if status is .Live && !(s.status_at(s.far.from) is .Live) { s.loader.wake(.Some(s.far.from.clone())) }
             if !s.far.from.is_empty() {
                 let from = s.far.from.clone()
                 return s.far_status(from, status)
@@ -723,7 +726,9 @@ pub fn State.hear(mut s: State, move word: Word) needs { front.look.Skin, front.
             let mine = s.echoed(id, news)
             s.crew_news(id, news)
             let guests = news.any({ n => n is .Guests(_) | .Whole { .. } })
+            let progress = news.any({ n => n is .Whole { .. } | .Run(_) | .Item(_) | .Piece { done: true, .. } })
             s.chats[i].hear(move news)
+            if progress { s.resume_reads(id) }
             if guests { s.lay_waits() }
             if mine { s.chats[i].follow = true }
             s.lane.news = true
@@ -739,7 +744,7 @@ pub fn State.hear(mut s: State, move word: Word) needs { front.look.Skin, front.
         .Missing(id) => {
             if s.chat(id) is .Some(i) { s.chats[i].talk.loaded = true }
             let sure = if s.owner(id) is .Some(host) { host == s.far.from } else { !s.lists_come() }
-            if sure && !s.unborn(id) && !s.parcels.any({ p => p.chat == id && p.start is .Some(_) }) { let _ = s.far.gone.insert(id.clone()) }
+            if sure && !s.unborn(id) && !s.parcels.any({ p => p.chat == id && p.start is .Some(_) }) { s.session_gone(id) }
         }
         .Answer { ticket, item } => {
             if item is .None && s.asked.get_view(ticket) is .Some(was) && !(was.1 is .Item(_)) { return s.hear(.Page { ticket, page: .None }) }
@@ -789,7 +794,9 @@ pub fn State.hear(mut s: State, move word: Word) needs { front.look.Skin, front.
         }
         .Address { ticket, address } => s.told_address(ticket, address)
         .Bytes { ticket, bytes, cut, size } => s.told_bytes(ticket, move bytes, cut, size)
-        .Missed { ticket, sure } => s.told_nothing(ticket, sure)
+        .Missed { ticket, why } => s.told_nothing(ticket, why)
+        .LocalAsset { ticket, bytes } => s.local_asset(ticket, move bytes)
+        .Cached { ticket, bytes } => s.cached_asset(ticket, move bytes)
         .Made(one) => s.told_made(move one)
         .Marked(one) => s.hear_inks(move one)
         .Plate(one) => s.told_plate(move one)
@@ -887,6 +894,7 @@ fn State.begin_room(mut s: State) {
 pub fn State.meet(mut s: State, info: ui.WindowInfo) -> bool {
     let sized = info.w > 0.0 && info.h > 0.0 && (info.w != s.w || info.h != s.h)
     let turned = info.focused != s.focused
+    if turned && info.focused { s.loader.wake() }
     if turned && info.focused && s.vim.on { s.errands.push(.Paste("vim")) }
     if info.scale > 0.0 { s.scale = info.scale }
     s.focused = info.focused
@@ -1059,6 +1067,7 @@ pub fn State.shown(mut s: State, drawn: u64, asks: bool) -> bool {
         s.drawn_at = now
         if s.seen { return false }
         s.seen = true
+        s.loader.wake()
         return true
     }
     if !s.seen || now.saturating_sub(s.drawn_at) < UNSEEN { return false }
@@ -1069,7 +1078,7 @@ pub fn State.shown(mut s: State, drawn: u64, asks: bool) -> bool {
 pub fn State.moves(s: State, activity: bool = true) -> bool {
     let now = s.time.ns
     if !s.seen { return false }
-    if now < s.window_until || s.carries() || s.panes.any({ p => p.leaf.tab() is .Talk(id) && s.chat(id) is .Some(i) && s.chats[i].owes }) { return true }
+    if !s.far.back.is_empty() || now < s.window_until || s.carries() || s.panes.any({ p => p.leaf.tab() is .Talk(id) && s.chat(id) is .Some(i) && s.chats[i].owes }) { return true }
     if s.coasts() && s.hub.stands.any({ x => x.due && x.leaf != 0 }) { return true }
     if s.side_edge.is_active(now) || !s.leaving.is_empty() || s.panes.any({ p => p.turns || p.slide.moves(now) }) { return true }
     if s.copied is .Some(_) || s.aloud() || s.dyes() || s.pulls_moves() || s.leap_moves() || s.hunt_moves() || s.unfolds || s.side_moves(activity) || s.peek_moves() || s.panels_move() || s.sights_move() || s.hub_moves() || s.terms_move() || s.mirror_moves() || s.git_moves() || s.brief_moves() || s.connect_moves() || s.desk.holds is .Some(_) { return true }
