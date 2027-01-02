@@ -25,6 +25,7 @@ case $part in
         pdftoppm -v
         tools/test.sh rest
         ;;
+    prove) XDG_CACHE_HOME=$HOME/.cache/blud-tools tools/explore/run.sh prove ;;
     *) tools/test.sh "$part" ;;
 esac
 mkdir -p ~/.cache/blud-passed

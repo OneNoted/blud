@@ -92,10 +92,11 @@ What would be sent is printed as `did: sends`, every request as `did: asks`. `LO
 
 ## Checks on GitHub
 
-- Twelve parts run side by side. `tools/test.sh list PART` names the tests of a part, and a test file that is in none or in two stops every part.
+- Thirteen parts run side by side. `tools/test.sh list PART` names the tests of a part, and a test file that is in none or in two stops every part.
 - A part is skipped when none of its files changed since it last passed. `.github/key.sh PART` prints these files. A file that no test reads belongs into its `aside`.
 - Main keeps what the compiler remembers, and pull requests start from it. They never write it. The parts of main that save it start from nothing each time, so it never grows and no check of main rests on an older one.
 - A test that runs for seconds goes into `front/long`. Its parts share one program and one state, up to 128 tests in the folder.
+- The checks compile every program but link only the tests. Main links them: `ready.yml` the desktop program and the phone's library, `tools.yml` the look tool and the explorer. A red `tools.yml` does not hold up a release.
 - What comes from another server lies in a second cache: tools, packages and the jars of the phone's checks. `.github/tools.sh` fetches it, and `.github/key.sh` names the files that decide its version. Anything new that a check downloads belongs there.
 
 ## Checking the phone

@@ -16,6 +16,7 @@ if [[ ! -f $kept ]]; then
     wait "$blood"
     PATH="$HOME/.blood/bin:$PATH" BLOOD_PKG_CACHE=$here/pkgs blood pkg fetch
     for jar in reader api; do TMPDIR=$here sh phone/$jar.sh; done
+    XDG_CACHE_HOME=$here sh tools/explore/bombadil.sh
     mv "$kept.part" "$kept"
 fi
 lay < "$kept"
