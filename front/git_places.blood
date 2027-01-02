@@ -6,7 +6,6 @@ pub struct Place {
     pub branch: str = ""
     pub last: i64 = 0
     pub order: u64 = 0
-    pub edited: Vec<str> = []
     pub added: u64 = 0
     pub gone: u64 = 0
 }
@@ -34,7 +33,6 @@ pub struct Work {
     pub repo: Repository = Repository {}
     pub places: Vec<Place> = []
     pub links: Vec<t3.say.Tied> = []
-    pub outside: bool = false
     pub missing: str = ""
     pub partial: bool = false
 }
@@ -79,11 +77,12 @@ priv fn Place.touch(mut p: Place, at: i64, order: u64) {
 pub fn worked(home: str, project: t3.list.Project, refs: Vec<t3.find.Branch>, ties: Vec<t3.say.Tied>, items: Vec<t3.session.Item>) -> Work {
     let host = front.far.host(home)
     let roots: Vec<Place> = [Place { folder: home.clone() }]
-    for b in refs { if !b.far && (b.here || b.away.starts_with("/")) {
-        let folder = if b.here { home.clone() } else { front.far.mark(host, b.away) }
-        let p = Place { folder: folder.clone(), branch: b.name.clone() }
-        if folder == home { roots[0] = move p } else { roots.push(move p) }
-    } }
+    for b in refs {
+        if b.far || !b.here && !b.away.starts_with("/") { continue }
+        let folder = front.far.mark(host, b.away)
+        if b.here || folder == home { roots[0].branch = b.name.clone() }
+        else { roots.push(Place { folder, branch: b.name.clone() }) }
+    }
     let out = Work { repo: repository(project.host, project.repository) }
     let seen: Set<str> = Set.new()
     for j in 0..items.len() {
@@ -106,15 +105,13 @@ pub fn worked(home: str, project: t3.list.Project, refs: Vec<t3.find.Branch>, ti
         let changed: Option<u64> = .None
         let split = false
         for path in paths {
-            let base = if item.cwd.starts_with("/") { front.far.mark(host, item.cwd) } else { home.clone() }
-            if path == ".." || path.starts_with("../") || path.contains("/../") || path.ends_with("/..") { out.outside = true; split = true; continue }
-            let at = if path.starts_with("/") { front.far.mark(host, path) } else { "$base/$path" }
-            let .Some(i) = place_at(roots, at) else { out.outside = true; out.missing = at; split = true; continue }
+            if path == ".." || path.starts_with("../") || path.contains("/../") || path.ends_with("/..") { out.partial = true; split = true; continue }
+            let at = if path.starts_with("/") { front.far.mark(host, path) } else if item.cwd.starts_with("/") { front.far.mark(host, "${item.cwd}/$path") } else { "$home/$path" }
+            let .Some(i) = place_at(roots, at) else { out.partial = true; out.missing = at; split = true; continue }
             roots[i].touch(std.num.max(item.ended, item.began), j + 1)
             if edit is .Some(_) {
                 if changed is .Some(k) && k != i { split = true }
                 changed = .Some(i)
-                if !roots[i].edited.contains(at) { roots[i].edited.push(at) }
             }
         }
         if edit is .Some((a, d)) && changed is .Some(i) {
@@ -127,7 +124,7 @@ pub fn worked(home: str, project: t3.list.Project, refs: Vec<t3.find.Branch>, ti
         let same = !project.repository.is_empty() && repo == out.repo
         let at: Option<u64> = if same && !link.head.is_empty() { roots.find_index({ p => p.branch == link.head }) } else { .None }
         if !(link.source is "created" | "agent" | "stack") && !(at is .Some(i) && roots[i].order != 0) { continue }
-        if !same && !project.repository.is_empty() { out.outside = true }
+        if !same && !project.repository.is_empty() { out.partial = true }
         if at is .Some(i) { roots[i].touch(link.linked, 1) }
         out.links.push(link.clone())
     }
@@ -137,17 +134,11 @@ pub fn worked(home: str, project: t3.list.Project, refs: Vec<t3.find.Branch>, ti
     out
 }
 
+@derive(Copy)
 pub struct Total {
-    pub pulls: u64 = 0
-    pub branches: u64 = 0
     pub added: u64 = 0
     pub gone: u64 = 0
-    pub files: u64 = 0
-    pub commits: u64 = 0
     pub partial: bool = false
-    pub missing_files: bool = false
-    pub missing_commits: bool = false
-    pub recorded: bool = false
 }
 
 priv fn Total.count(mut total: Total, lines: Option<(u64, u64)>) {
@@ -155,47 +146,25 @@ priv fn Total.count(mut total: Total, lines: Option<(u64, u64)>) {
 }
 
 pub fn Work.total(work: Work, trees: Map<str, Tree>) -> Total {
-    let unnamed = work.links.any({ p => p.head.is_empty() && repo_of(p) == work.repo })
-    let t = Total { partial: work.outside || work.partial, missing_files: work.outside || work.partial, missing_commits: work.outside || work.partial }
+    let t = Total { partial: work.partial }
     let heads: Set<Head> = Set.new()
-    let ids: Set<str> = Set.new()
+    let unnamed = false
     for link in work.links {
-        t.pulls += 1
         let repo = repo_of(link)
-        if !link.head.is_empty() && !heads.insert(Head { repo: repo.clone(), name: link.head.clone() }) { continue }
+        if link.head.is_empty() { unnamed = unnamed || repo == work.repo }
+        else if !heads.insert(Head { repo, name: link.head.clone() }) { continue }
         t.count(link.lines)
-        if link.files is .Some(n) { t.files += n } else { t.missing_files = true }
-        if link.head.is_empty() || repo != work.repo || !work.places.any({ p => p.branch == link.head }) { t.missing_commits = true }
     }
     for p in work.places {
-        let .Some(tree) = trees.get_view(p.folder) else { t.partial = true; t.missing_files = true; t.missing_commits = true; continue }
-        let .Some(n) = tree.near else { t.partial = true; t.missing_files = true; t.missing_commits = true; continue }
-        if !p.branch.is_empty() && p.branch != n.branch { t.partial = true; t.missing_files = true; t.missing_commits = true; continue }
+        let .Some(tree) = trees.get_view(p.folder) else { t.partial = true; continue }
+        let .Some(n) = tree.near else { t.partial = true; continue }
+        if !p.branch.is_empty() && p.branch != n.branch { t.partial = true; continue }
         let head = Head { repo: work.repo.clone(), name: n.branch.clone() }
         if n.main || n.branch.is_empty() {
             if heads.contains(head) { continue }
-            if unnamed && !p.edited.is_empty() { t.partial = true; t.missing_files = true; continue }
-            if !p.edited.is_empty() || work.links.is_empty() && work.places.len() == 1 {
-                if !p.edited.is_empty() && !n.branch.is_empty() && !work.links.is_empty() && heads.insert(move head) { t.branches += 1 }
-                t.recorded = true
-                t.files += p.edited.len()
-                t.added += p.added
-                t.gone += p.gone
-                if p.edited.is_empty() { t.partial = true }
-                t.missing_commits = true
-            }
-            continue
-        }
-        if tree.commits is .Some(c) {
-            for one in c.0 { let _ = ids.insert(one.sha.clone()) }
-            if c.1 { t.missing_commits = true }
-        } else { t.missing_commits = true }
-        if !heads.insert(move head) { continue }
-        if unnamed { t.partial = true; t.missing_files = true; continue }
-        t.branches += 1
-        t.count(n.changes)
-        t.missing_files = true
+            if p.added != 0 || p.gone != 0 { t.count(if unnamed { .None } else { .Some((p.added, p.gone)) }) }
+            else if work.links.is_empty() && work.places.len() == 1 { t.partial = true }
+        } else if heads.insert(move head) { t.count(if unnamed { .None } else { n.changes }) }
     }
-    t.commits = ids.len()
     t
 }
