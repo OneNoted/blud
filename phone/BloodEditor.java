@@ -146,7 +146,7 @@ final class BloodEditor extends FrameLayout {
     private final class Line extends EditText {
         final long id, epoch;
         final boolean secret, many, forward, smooth, swipe;
-        boolean applying, pending, changed, ready, took;
+        boolean applying, pending, changed, ready, took, covered;
         int from, to, batches, height, swaps;
         long sent;
         String chat = "", room = "", info = "";
@@ -217,7 +217,7 @@ final class BloodEditor extends FrameLayout {
         }
 
         private void meetTouch() {
-            if (line != this || android.os.SystemClock.uptimeMillis() - touchedAt > 1500) return;
+            if (line != this || covered || android.os.SystemClock.uptimeMillis() - touchedAt > 1500) return;
             int[] corner = new int[2];
             getLocationOnScreen(corner);
             float x = touchX - corner[0], y = touchY - corner[1];
@@ -290,6 +290,7 @@ final class BloodEditor extends FrameLayout {
                 if (takes && !took && replace && !info.isEmpty()) pour(0xff000000 | spec.optInt("ghost"));
                 took = takes;
                 swaps = spec.optInt("swaps");
+                covered = spec.optBoolean("covered");
                 if (metadata || replace) marks(spec.getJSONArray("marks"));
                 if (replace || selection) setSelection(a, b);
                 info = next;
