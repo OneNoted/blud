@@ -691,6 +691,21 @@ public final class Blud extends Activity {
     }
 
     private String attachRoom, attachChat;
+    void soften(int down) {
+        if (!(view.getChildAt(0) instanceof android.view.SurfaceView screen) || !screen.getHolder().getSurface().isValid()) return;
+        android.graphics.Bitmap small = android.graphics.Bitmap.createBitmap(Math.max(screen.getWidth() / down, 1), Math.max(screen.getHeight() / down, 1), android.graphics.Bitmap.Config.ARGB_8888);
+        try {
+            android.view.PixelCopy.request(screen, small, result -> {
+                if (result != android.view.PixelCopy.SUCCESS || isDestroyed()) return;
+                ByteBuffer out = ByteBuffer.allocate(4 + small.getByteCount()).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                out.putShort((short)small.getWidth()).putShort((short)small.getHeight());
+                small.copyPixelsToBuffer(out);
+                small.recycle();
+                view.postEvent(151, out.array());
+            }, new android.os.Handler(getMainLooper()));
+        } catch (IllegalArgumentException gone) { small.recycle(); }
+    }
+
     private android.net.Uri shot;
 
     void attach(String where, String chat) {
