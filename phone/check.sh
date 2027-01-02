@@ -17,7 +17,8 @@ jar=
 plain=$!
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}
 if [ -d "$sdk/platforms" ]; then
-    jar=$(find "$sdk/platforms" -name android.jar | sort -V | tail -n 1)
+    jar=$(printf '%s\n' "$sdk"/platforms/*/android.jar | sort -V | tail -n 1)
+    [ -f "$jar" ] || jar=
 fi
 if [ -z "$jar" ]; then
     wait "$plain"

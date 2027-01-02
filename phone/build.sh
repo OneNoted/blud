@@ -6,7 +6,7 @@ tools=$sdk/build-tools/36.0.0 jar=$sdk/platforms/android-37.0/android.jar
 if [ ! -d "$tools" ] || [ ! -f "$jar" ]; then
     case ${1:-} in --ready|--stamp) echo "a release needs build-tools 36.0.0 and platform android-37.0 in $sdk" >&2; exit 1 ;; esac
     tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-    jar=$(find "$sdk/platforms" -name android.jar | sort -V | tail -n 1)
+    jar=$(printf '%s\n' "$sdk"/platforms/*/android.jar | sort -V | tail -n 1)
 fi
 release=io.github.onenoted.blud
 sign() {
