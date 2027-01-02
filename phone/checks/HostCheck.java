@@ -166,7 +166,7 @@ public final class HostCheck extends Instrumentation {
     }
 
     private void scanner(Blud phone) {
-        Scan scan = new Scan(phone, "Scan the pairing code\nType instead\nBack\nLight on\nLight off\nWrong code\n0\n1\n2", "Inter");
+        Scan scan = new Scan(phone, "Scan the pairing code\nType instead\nBack\nLight on\nLight off\nWrong code\n0\n1\n2\nInter");
         float scale = scan.getResources().getDisplayMetrics().density;
         for (int[] size : new int[][] {{411,914,0,31,0,48}, {914,411,32,24,48,0}, {853,946,0,32,0,47}, {946,853,48,26,18,24}}) {
             int w = Math.round(size[0] * scale), h = Math.round(size[1] * scale);

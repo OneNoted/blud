@@ -566,29 +566,17 @@ public final class Blud extends Activity {
     }
 
 
-    private static final String[] faces = { "inter", "geist-sans", "atkinson-next", "jetbrains", "geist", "atkinson", "own" };
-    private static final String[] fonts = { "Inter", "Geist", "AtkinsonHyperlegibleNext", "JetBrainsMono", "GeistMono", "AtkinsonHyperlegibleMono", "OpenMonoKinky" };
-    private static final String[] family = { "Inter", "Geist", "Atkinson Hyperlegible", "JetBrains Mono", "Geist Mono", "Atkinson Hyperlegible Mono", "Open Mono" };
-
-    private int face(boolean code) {
-        String name = getPreferences(MODE_PRIVATE).getString(code ? "code" : "font", "");
-        for (int i = code ? 3 : 0; i < faces.length; i++) if (faces[i].equals(name)) return i;
-        return code ? 3 : 0;
+    String face(boolean code) {
+        return getPreferences(MODE_PRIVATE).getString(code ? "code" : "font", code ? "jetbrains" : "inter");
     }
-
-    String family(boolean code) { return fonts[face(code)]; }
 
     void applyLook(String result) {
         String[] parts = result.split("\n", 6);
         if (parts.length != 6) return;
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-        String font = "inter", code = "jetbrains";
-        for (int i = 0; i < faces.length; i++) {
-            if (family[i].equals(parts[2])) font = faces[i];
-            if (family[i].equals(parts[3])) code = faces[i];
-        }
+        String font = parts[2], code = parts[3];
         int steps = (Integer.parseInt(parts[4]) - 100) / 5;
-        boolean reload = steps != prefs.getInt("steps", 0) || !font.equals(faces[face(false)]) || !code.equals(faces[face(true)]);
+        boolean reload = steps != prefs.getInt("steps", 0) || !font.equals(face(false)) || !code.equals(face(true));
         prefs.edit().putString("theme", "desktop".equals(parts[0]) ? "auto" : parts[0])
             .putBoolean("retro", Boolean.parseBoolean(parts[1])).putString("font", font)
             .putString("code", code).putInt("steps", steps).putString("config", parts[5]).apply();
@@ -640,7 +628,7 @@ public final class Blud extends Activity {
         String system = (getResources().getConfiguration().uiMode & 48) == 32 ? "dark" : "light";
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
         view.postEvent(87, Shell.bytes(theme + "\n" + (prefs.getBoolean("retro", false) ? "on" : "off") + "\n"
-            + family[face(false)] + "\n" + family[face(true)] + "\n" + (100 + 5 * prefs.getInt("steps", 0))
+            + face(false) + "\n" + face(true) + "\n" + (100 + 5 * prefs.getInt("steps", 0))
             + "\n" + system + "\n" + prefs.getString("config", "")));
     }
 
