@@ -1,0 +1,237 @@
+namespace front.slid
+
+pub const CELL: f32 = 72.0
+const OPENS: f32 = 0.42
+const WHOLE: f32 = 0.58
+const PAST: f32 = 44.0
+const GIVES: f32 = 84.0
+const TOSS: f32 = 0.05
+const TURNED: f32 = 300.0
+const SHOWN: u64 = 340_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Act { Moves, Ends, Cancel }
+
+@derive(Copy, Eq, Show)
+pub enum Feel { Hold, Takes, Lets }
+
+@derive(Copy, Eq, Show)
+enum End { Shut, Open(f32), Whole(f32) }
+
+pub struct Slid {
+    pub id: str
+    pub x: ui.motion.Track = ui.motion.Track.rest(0.0)
+    pub base: f32 = 0.0
+    pub held: bool = false
+    pub armed: bool = false
+    pub away: bool = false
+    pub closes: u64 = 0
+    pub w: f32 = 0.0
+    pub left: Vec<front.menu.Item> = []
+    pub right: Vec<front.menu.Item> = []
+}
+
+pub fn Slid.at(x: Slid, now: u64) -> f32 { std.f32.round(x.x.sample(now).x) }
+
+pub fn Slid.ways(x: Slid, at: f32) -> Vec<front.menu.Item> { if at < 0.0 { x.left.clone() } else { x.right.clone() } }
+
+fn open_by(ways: Vec<front.menu.Item>) -> f32 { [i.off for i in ways if !i.off].len().to_f32() * CELL }
+
+fn takes_at(ways: Vec<front.menu.Item>, w: f32) -> f32 { std.num.min(std.num.max(open_by(ways) + PAST, w * WHOLE), std.num.max(w - PAST, 1.0)) }
+
+fn Slid.goes(x: Slid, raw: f32) -> f32 {
+    let ways = x.ways(raw)
+    if ways.is_empty() { return 0.0 }
+    let side: f32 = if raw < 0.0 { -1.0 } else { 1.0 }
+    let by = raw.abs()
+    side * (if ways[0].off { GIVES * (1.0 - std.f32.exp(-by / GIVES)) } else { std.num.min(by, x.w) })
+}
+
+fn Slid.arms(x: Slid, at: f32) -> bool {
+    let ways = x.ways(at)
+    !ways.is_empty() && !ways[0].off && at.abs() >= takes_at(ways, x.w)
+}
+
+fn Slid.lets(x: Slid, at: f32, pace: f32) -> End {
+    let ways = x.ways(at)
+    if at == 0.0 || ways.is_empty() || ways[0].off { return .Shut }
+    let side: f32 = if at < 0.0 { -1.0 } else { 1.0 }
+    if pace * side < -TURNED { return .Shut }
+    if x.arms(at) { return .Whole(side) }
+    let open = open_by(ways)
+    if (at + pace * TOSS) * side > open * OPENS { .Open(side * open) } else { .Shut }
+}
+
+fn tone(id: str) -> front.look.Tone { match id { "settle" => .Done, "pin" => .Asks, "nap" | "wake" => .Work, _ => .Strong } }
+
+namespace front
+
+pub fn slid_row(key: str) -> ui.Id { list_id().child(key) }
+
+fn State.slid(s: State, id: str) -> Option<u64> { if id.is_empty() { .None } else { s.lane.slid.find_index({ x => x.id == id }) } }
+
+fn State.slid_ways(s: State, id: str) -> (Vec<front.menu.Item>, Vec<front.menu.Item>) {
+    let all = s.list_items(.Session(id.clone()))
+    let left: Vec<front.menu.Item> = []
+    for words in [["wake", "back", "settle"][..].to_vec(), ["nap"][..].to_vec()] { if all.find({ i => words.contains(i.id) }) is .Some(i) { left.push(i.clone()) } }
+    let right = [i.clone() for i in all if i.id == "pin"]
+    if left.is_empty() && right.is_empty() && !s.reaches(id) { left.push(front.menu.Item { id: "", text: "", hint: "No connection", off: true }) }
+    if left.len() > 1 && left[0].off { left.truncate(1) }
+    (left, right)
+}
+
+pub fn State.slides(mut s: State, id: str, by: f32, pace: f32, act: front.slid.Act) needs { front.ink.Letters, front.look.Skin } {
+    let now = s.time.ns
+    let k = s.slid(id) ?? {
+        if !s.sessions.contains(id) { return }
+        s.lane.slid.push(front.slid.Slid { id: id.clone() })
+        s.lane.slid.len() - 1
+    }
+    if !s.lane.slid[k].held {
+        let (left, right) = s.slid_ways(id)
+        s.lane.slid[k].left = left
+        s.lane.slid[k].right = right
+        s.lane.slid[k].w = s.wide - 16.0
+        s.lane.slid[k].base = s.lane.slid[k].x.sample(now).x
+        s.lane.slid[k].held = true
+        for i in 0..s.lane.slid.len() { if i != k { s.lane.slid[i].shuts(now) } }
+    }
+    let to = s.lane.slid[k].goes(s.lane.slid[k].base + by)
+    let armed = s.lane.slid[k].arms(to)
+    if act is .Moves {
+        if armed != s.lane.slid[k].armed { s.finger.feels = .Some(if armed { .Takes } else { .Lets }) }
+        s.lane.slid[k].armed = armed
+        s.lane.slid[k].x.snap(to)
+        return
+    }
+    s.lane.slid[k].held = false
+    s.finger.at = now
+    s.lane.slid[k].x.snap(to)
+    match if act is .Cancel { front.slid.End.Shut } else { s.lane.slid[k].lets(to, pace) } {
+        .Shut => s.lane.slid[k].shuts(now)
+        .Open(x) => front.slide.swipe(mut s.lane.slid[k].x, x, now)
+        .Whole(_) => s.does_slid(id, s.lane.slid[k].ways(to)[0].id)
+    }
+}
+
+fn front.slid.Slid.shuts(mut x: front.slid.Slid, now: u64) {
+    x.held = false
+    x.armed = false
+    if x.x.target() != 0.0 { front.slide.swipe(mut x.x, 0.0, now) }
+}
+
+fn State.does_slid(mut s: State, id: str, word: str) needs { front.ink.Letters, front.look.Skin } {
+    let .Some(k) = s.slid(id) else { return }
+    let now = s.time.ns
+    let at = s.lane.slid[k].at(now)
+    let can = [i.off for i in s.list_items(.Session(id.clone())) if i.id == word && !i.off].len() > 0
+    let leaves = can && word is "settle" | "back" | "wake"
+    if leaves {
+        s.lane.slid[k].away = true
+        s.lane.slid[k].armed = true
+        s.lane.slid[k].closes = now + front.slid.SHOWN
+        front.slide.swipe(mut s.lane.slid[k].x, if at < 0.0 { -s.lane.slid[k].w } else { s.lane.slid[k].w }, now)
+    } else { s.lane.slid[k].shuts(now) }
+    if can { s.does_listed(.Session(id.clone()), word, ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }) }
+}
+
+pub fn State.shuts_slid(mut s: State, but: str = "") { for x in mut s.lane.slid { if x.id != but && !x.away { x.shuts(s.time.ns) } } }
+
+pub fn State.slid_open(s: State) -> bool { s.lane.slid.any({ x => !x.away && (x.held || x.x.target() != 0.0) }) }
+
+fn State.settle_slid(mut s: State) {
+    if s.lane.slid.is_empty() { return }
+    let now = s.time.ns
+    for x in s.lane.slid { if x.away { for r in mut s.rows { if r.id == x.id && r.life is .Shuts(at) && at < x.closes { r.life = .Shuts(x.closes) } } } }
+    for x in mut s.lane.slid { if x.away && now > x.closes && s.rows.any({ r => r.id == x.id && !(r.life is .Shuts(_)) && r.swept == 0 }) {
+        x.away = false
+        x.shuts(now)
+    } }
+    s.lane.slid.retain { x => x.held || x.x.is_active(now) || x.x.target() != 0.0 }
+    s.lane.slid.retain { x => s.rows.any({ r => r.id == x.id }) }
+}
+
+fn State.slid_moves(s: State) -> bool { s.lane.slid.any({ x => x.away || x.x.is_active(s.time.ns) }) }
+
+pub fn State.slid_hit(s: State, x: f32, y: f32, rect: (ui.Id) -> Option<ui.Rect>) -> str {
+    if !(rect(list_id()) is .Some(seen) && y >= seen.y && y < seen.y + seen.h) { return "" }
+    for r in s.rows {
+        if r.id.is_empty() || r.seen <= 0.0 || r.goal is .Some(_) || r.back { continue }
+        if rect(slid_row(r.key)) is .Some(at) && x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h { return r.id.clone() }
+    }
+    ""
+}
+
+pub fn State.slid_shows(s: State, id: str) -> bool { s.slid(id) is .Some(k) && !s.lane.slid[k].away && s.lane.slid[k].x.target() != 0.0 }
+
+pub fn State.slid_bare(s: State, id: str, x: f32) -> bool {
+    let .Some(k) = s.slid(id) else { return false }
+    let at = s.lane.slid[k].at(s.time.ns)
+    !s.lane.slid[k].away && (at < 0.0 && x >= 8.0 + s.lane.slid[k].w + at || at > 0.0 && x < 8.0 + at)
+}
+
+pub fn State.slid_words(s: State) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let (from, to) = (s.lane.bar.at, s.lane.bar.at + s.lane.bar.view)
+    for r in s.rows {
+        if r.id.is_empty() || r.goal is .Some(_) || r.back || r.y + r.seen < from || r.y > to { continue }
+        let (left, right) = s.slid_ways(r.id)
+        left.append_move(right)
+        let words = [i.text.clone() for i in left if !i.off]
+        if !words.is_empty() { out.push((r.key.clone(), words)) }
+    }
+    out
+}
+
+pub fn State.slid_spoken(mut s: State, id: ui.Id, words: str) needs { front.ink.Letters, front.look.Skin } {
+    let .Some(r) = s.rows.find({ r => !r.id.is_empty() && slid_row(r.key) == id }) else { return }
+    let of = r.id.clone()
+    let (left, right) = s.slid_ways(of)
+    left.append_move(right)
+    if left.find({ i => i.text == words && !i.off }) is .Some(i) { s.does_listed(.Session(of), i.id, ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }) }
+}
+
+fn draw_slid(x: front.slid.Slid, at: f32, high: f32, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let ways = x.ways(at)
+    if at == 0.0 || ways.is_empty() { return }
+    let w = at.abs()
+    let left = at < 0.0
+    v.row("under", ui.Box { w: .Fixed(x.w), h: .Fixed(high), justify: if left { .End } else { .Start } }) { mut v =>
+        v.stack("ways", ui.Box { w: .Fixed(w), h: .Fixed(high), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            if ways[0].off { return draw_slid_why(ways[0].hint, w, high, left, mut v) }
+            let open = front.slid.open_by(ways)
+            let past = std.num.clamp((w - open) / std.num.max(front.slid.takes_at(ways, x.w) - open, 1.0), 0.0, 1.0)
+            for k in 0..ways.len() {
+                let first = k == 0
+                let rest = std.num.max(ways.len() - 1, 0).to_f32() * front.slid.CELL * (1.0 - past)
+                let from = if first { std.num.min(w - open, 0.0) } else { std.num.max(w, 0.0) - open + front.slid.CELL * k.to_f32() + front.slid.CELL * past * (if w >= open { 1.0 } else { 0.0 }) }
+                let wide = if first { std.num.max(w - rest - from, front.slid.CELL) } else { front.slid.CELL }
+                draw_slid_way(x, ways[k], first && x.armed, if left { from } else { w - from - wide }, wide, high, left, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_slid_why(words: str, w: f32, high: f32, left: bool, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let light = std.num.clamp(w / 60.0, 0.0, 1.0)
+    let _ = v.paint_text(words, ui.PaintText { at: ui.Rect { x: if left { w - 92.0 } else { 0.0 }, y: high / 2.0 - 8.0, w: 92.0, h: 16.0 }, color: dim(front.look.ink(.Quiet), light), font: ui.Font { align: .Center, ..font(.Text, 12.0) } })
+}
+
+priv fn draw_slid_way(x: front.slid.Slid, way: front.menu.Item, armed: bool, from: f32, wide: f32, high: f32, left: bool, mut v: ui.View<Msg>) needs { front.look.Skin } {
+    let tone = front.slid.tone(way.id)
+    v.col(way.id, away(from, 0.0, wide, high)) { mut v => v.stack("way", ui.Box { w: .Fixed(wide), h: .Fixed(high), pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
+        v.stack("back", ui.Box { w: .Fixed(std.num.max(wide - 4.0, 0.0)), h: .Fixed(std.num.max(high - 4.0, 0.0)), style: v.style(feel(.Button, ui.Style { radius: 12.0, bg: .Some(front.look.ink(if armed { tone } else { .Veil2 })) })) }) { mut v =>
+            let mid = if left { front.slid.CELL / 2.0 - 2.0 } else { wide - front.slid.CELL / 2.0 - 2.0 }
+            let low = high - 4.0
+            let slim = low < 46.0
+            let sheet = front.sheet.Sheet {}
+            let size: f32 = if slim { 17.0 } else { 20.0 }
+            let top = std.f32.round((low - size - 18.0) / 2.0)
+            if way.mark is .Sign(sign) { sheet.sign(sign, mid - size / 2.0, top, if armed { .Night } else { tone }, size) }
+            paint(mut v, sheet, 0.0, 0.0)
+            let _ = v.paint_text(way.text, ui.PaintText { at: ui.Rect { x: mid - front.slid.CELL / 2.0, y: top + size + 1.0, w: front.slid.CELL, h: 14.0 }, color: front.look.ink(if armed { .Night } else { .Strong }), font: ui.Font { align: .Center, ..font(.Medium, 11.5) } })
+        }
+        v.on_click(.Side(.Slid { id: x.id.clone(), word: way.id.clone() }))
+        v.describe_label(way.text)
+    } }
+}
