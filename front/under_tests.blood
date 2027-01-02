@@ -6,7 +6,7 @@ priv fn counted_talk(mut s: State) needs { front.ink.Letters, front.look.Skin } 
     let you: t3.session.Kind = .Asked { by: .You, pictures: 0 }
     let items: Vec<t3.session.Item> = [counted_item("q1", "r1", 0, you, "First question"), counted_item("a1", "r1", 1, .Said, "First answer"), counted_item("q2", "r2", 10, you, "Second question"), counted_item("a2", "r2", 11, .Said, "Second answer")]
     let checks: Vec<t3.session.Check> = [t3.session.Check { id: "k0", scope: "root" }, t3.session.Check { id: "k1", scope: "root", run: "r1", turn: .Some(1), within: 1 }, t3.session.Check { id: "repo", scope: "apart", turn: .Some(1), within: 1 }, t3.session.Check { id: "k2", scope: "root", run: "r2", turn: .Some(2), within: 2, shot: .Missing }]
-    let spent: Vec<t3.cost.Turn> = [t3.cost.Turn { id: "t2", run: "r2", model: "opus", fresh: 1000, out: 300 }]
+    let spent: Vec<t3.cost.Turn> = [t3.cost.Turn { id: "t2", run: "r2", model: "opus", maker: "claude", fresh: 1000, out: 300 }]
     s.hear(.News { id: "one", news: [.Whole { items, runs: [t3.session.Run { id: "r1", stage: .Done, turn: 1 }, t3.session.Run { id: "r2", stage: .Done, turn: 2 }], before: "", books: t3.session.Books { spent, checks, apart: ["apart"] } }] })
     s.settle()
 }
@@ -141,8 +141,8 @@ test "the cost of an answer stands under it, prices are asked for once, and a se
         assert says(s, "1.3k")
         let ask = hub_asked(mut s, t3.usage.SUMMARY)
         assert ask.len() == 1 && ask[0].1.contains("provisional")
-        told_value(mut s, ask[0].0, COUNTED.replace("WAIT", ""))
-        assert says(s, "$$163")
+        told_value(mut s, ask[0].0, COUNTED.replace("WAIT", "").replace("\"costUsd\":12.5", "\"costUsd\":12.5,\"costSource\":\"modelPriced\",\"categoryCostUsd\":{\"input\":1,\"cacheRead\":6,\"cacheWrite\":0.5,\"output\":5}"))
+        assert says(s, "$$400")
         s.settle()
         assert hub_asked(mut s, t3.usage.SUMMARY).is_empty()
         s.tally("one", true)
@@ -167,4 +167,59 @@ test "speed is told only for a turn that did nothing but think and write" {
     assert t.pace(turn) == .Some(120)
     t.books.spent[0].muses = 30
     assert t.pace(turn) is .None
+}
+
+test "the bill follows a task through a reused helper without charging its other answer or a replay" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let s = hub_sample()
+        counted_talk(mut s)
+        let a = t3.crew.Agent { id: "task", child: "kid", run: "r2", own: true, stage: .Done, title: "Check domains" }
+        s.hear(.News { id: "one", news: [.Agent(a.clone()), .Agent(a)] })
+        s.settle()
+        let .Some(before) = front.spend.bill(s.chats[0].talk, "r2", s.chats[0].can) else { return assert false }
+        assert before.total.partial && before.total.tokens() == 1300
+        let box = ui.Rect { x: 405.0, y: 440.0, w: 42.0, h: 24.0 }
+        s.over_bill("one", "r2", .Some(box))
+        s.off_rows()
+        s.time.ns += 480_000_000
+        s.settle_peek()
+        assert s.peek is .Some(p) && p.card.sheet.text.contains("Check domains") && p.card.sheet.text.contains("Unknown")
+        let asks = hub_asked(mut s, t3.cost.FAMILY)
+        assert asks.len() == 1
+        told_value(mut s, asks[0].0, "{\"threads\":[{\"id\":\"kid\",\"lineage\":{\"parentThreadId\":\"one\",\"relationshipToParent\":\"subagent\"}}]}")
+        let kids = hub_asked(mut s, t3.cost.TURNS)
+        assert kids.len() == 1
+        let turn = "{\"id\":\"t\",\"runAttemptId\":\"a\",\"model\":\"m\",\"turnTokenUsage\":{\"usageStatus\":\"complete\",\"inputTokens\":200,\"outputTokens\":40}}"
+        let other = "{\"id\":\"u\",\"runAttemptId\":\"b\",\"model\":\"m\",\"turnTokenUsage\":{\"usageStatus\":\"complete\",\"inputTokens\":3000,\"outputTokens\":400}}"
+        told_value(mut s, kids[0].0, "{\"runs\":[{\"id\":\"first\",\"delegatedTaskId\":\"task\"},{\"id\":\"second\",\"delegatedTaskId\":\"later\"}],\"attempts\":[{\"id\":\"a\",\"runId\":\"first\"},{\"id\":\"b\",\"runId\":\"second\"}],\"providerTurns\":[$turn,$turn,$other]}")
+        let .Some(now) = front.spend.bill(s.chats[0].talk, "r2", s.chats[0].can) else { return assert false }
+        assert now.total.tokens() == 1540 && !now.total.partial && now.models.len() == 2 && now.agents.len() == 2
+        assert now.agents[1].count.tokens() == 240 && s.summed("one").all().tokens() == 4940
+        assert s.peek is .Some(p) && p.card.sheet.text.contains("1,540 tokens") && p.y.sample(s.time.ns).x >= 0.0 && p.y.sample(s.time.ns).x + p.h.sample(s.time.ns).x <= s.h
+        let next = t3.crew.Agent { id: "third", child: "kid", run: "r2", own: true, stage: .Done }
+        s.hear(.News { id: "one", news: [.Agent(next.clone())] })
+        let again = hub_asked(mut s, t3.cost.TURNS)
+        assert again.len() == 1
+        s.hear(.News { id: "one", news: [.Agent(next)] })
+        assert hub_asked(mut s, t3.cost.TURNS).is_empty()
+        s.over_bill("one", "r2", .None)
+        s.time.ns += 200_000_000
+        s.settle_peek()
+        assert s.peek is .None || s.peek is .Some(p) && p.gone != 0
+    }
+}
+
+test "one answer groups repeated models and marks the unpriced part without giving it a bar" {
+    provide { front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let prices = std.json.Cursor.new("{\"usagePriceOverrides\":{\"one\":{\"inputCostPerMillionTokens\":15,\"cacheReadCostPerMillionTokens\":1.5,\"cacheWriteCostPerMillionTokens\":18.75,\"outputCostPerMillionTokens\":75}}}")
+        let .Ok(p) = try t3.cost.overrides(prices) else { return assert false }
+        let can = front.under.Can { prices: p }
+        let t = t3.talk.Talk { books: t3.session.Books { spent: [t3.cost.Turn { id: "a", run: "r", model: "one", fresh: 12000, cached: 40000 }, t3.cost.Turn { id: "b", run: "r", model: "one", kept: 3200, out: 4000, muses: 1250 }, t3.cost.Turn { id: "c", run: "r", model: "two", out: 100 }] } }
+        let .Some(bill) = front.spend.bill(t, "r", can) else { return assert false }
+        assert bill.models.len() == 2 && bill.total.tokens() == 59300 && bill.total.unpriced == 100
+        assert (bill.total.cost - 0.60).abs() < 0.000001 && front.spend.value(bill.total) == "at least $$0.60"
+        let shot = front.spend.detail(bill, "Unknown", 342.0)
+        assert shot.text.contains("At API prices") && shot.text.contains("100 tokens have no known price") && shot.text.contains("50%") && shot.text.contains("$$0.30")
+        assert shot.slabs.filter({ b => b.fill is .Work | .Teal }).len() == 4
+    }
 }

@@ -5,6 +5,9 @@ const NEXT: u64 = 50_000_000
 const LINGER: u64 = 170_000_000
 
 pub struct Peek {
+    pub bill: Option<(str, ui.Rect)> = .None
+    pub x: f32 = 0.0
+    pub offset: f32 = 0.0
     pub card: front.card.Card
     pub y: ui.motion.Track
     pub h: ui.motion.Track
@@ -13,6 +16,7 @@ pub struct Peek {
 }
 
 pub struct Over {
+    pub bill: Option<(str, ui.Rect)> = .None
     pub id: str
     pub y: f32
     pub since: u64
@@ -25,13 +29,28 @@ pub fn State.over_row(mut s: State, id: str, y: f32) {
     if s.lane.near || s.menu is .Some(_) || s.carry is .Some(_) || s.press is .Some(_) || s.hushed == id { return }
     s.hushed = ""
     s.inside = false
-    if s.over is .Some(o) && o.id == id { return }
+    if s.over is .Some(o) && o.id == id && o.bill is .None { return }
     s.over = .Some(Over { id: id.clone(), y, since: s.time.ns })
     s.away_at = 0
 }
 
+fn State.over_bill(mut s: State, id: str, run: str, at: Option<ui.Rect>) {
+    if at is .Some(r) {
+        if s.menu is .Some(_) || s.carry is .Some(_) || s.press is .Some(_) { return }
+        s.drops_tip()
+        s.away_at = 0
+        s.inside = false
+        if s.over is .Some(o) && o.id == id && o.bill is .Some((old, a)) && old == run && r == a { return }
+        s.over = .Some(Over { id: id.clone(), y: r.y, since: s.time.ns, bill: .Some((run.clone(), r)) })
+    } else if s.over is .Some(o) && o.id == id && o.bill is .Some((old, _)) && old == run {
+        s.over = .None
+        s.away_at = s.time.ns
+    }
+}
+
 pub fn State.off_rows(mut s: State) {
     s.hand_off()
+    if s.over is .Some(o) && o.bill is .Some(_) { return }
     s.over = .None
     s.hushed = ""
     s.away_at = s.time.ns
@@ -67,11 +86,35 @@ pub fn State.bridges_peek(mut s: State, x: f32, y: f32) {
     if p.gone > 0 { return }
     let now = s.time.ns
     let top = p.y.sample(now).x
-    let near = x > s.wide - 40.0 && x < s.wide + 4.0 + front.card.WIDE + 8.0 && y > top - 12.0 && y < top + p.h.sample(now).x + 12.0
+    let left = if p.bill is .Some(_) { p.x - 8.0 } else { s.wide - 40.0 }
+    let right = if p.bill is .Some(_) { p.x + p.card.sheet.w } else { s.wide + 4.0 + front.card.WIDE }
+    let near = x > left && x < right + 8.0 && y > top - 12.0 && y < top + p.h.sample(now).x + 12.0
     if near && s.over is .None { s.inside = true } else if s.inside && !near {
         s.inside = false
         s.away_at = now
     }
+}
+
+priv fn State.shows_peek(s: State, o: Over) -> bool {
+    s.peek is .Some(p) && p.gone == 0 && p.card.id == o.id && p.bill == o.bill
+}
+
+priv fn State.peek_at(s: State, id: str, y: f32, bill: Option<(str, ui.Rect)>) -> Option<Peek> needs { front.ink.Letters } {
+    let now = s.time.ns
+    if bill is .Some((run, at)) {
+        let w = std.num.min(342.0, std.num.max(1.0, s.w - 20.0))
+        let card = s.receipt(id, run, w)?
+        let x = std.num.clamp(at.x - 12.0, 10.0, std.num.max(10.0, s.w - w - 10.0))
+        let above = at.y - 17.0
+        let below = s.h - at.y - at.h - 17.0
+        let h = std.num.min(card.h, std.num.max(1.0, std.num.max(above, below)))
+        let top = if above >= h { at.y - h - 7.0 } else { at.y + at.h + 7.0 }
+        return .Some(Peek { card, bill: bill.clone(), x, y: ui.motion.Track.rest(top), h: ui.motion.Track.rest(h), born: now })
+    }
+    let card = s.card_of(id)?
+    let top = std.num.max(std.num.min(y, s.h - card.h - 10.0), 10.0)
+    let h = card.h
+    .Some(Peek { card, y: ui.motion.Track.rest(top), h: ui.motion.Track.rest(h), born: now })
 }
 
 pub fn State.settle_peek(mut s: State) needs { front.ink.Letters } {
@@ -79,42 +122,46 @@ pub fn State.settle_peek(mut s: State) needs { front.ink.Letters } {
     if s.lane.tip is .Some(t) && t.gone > 0 && t.light(now) <= 0.0 { s.lane.tip = .None }
     if s.peek is .Some(p) && p.gone > 0 && p.light(now) <= 0.0 { s.peek = .None }
     if s.away_at > 0 && now > s.away_at + LINGER && !s.inside { s.shut_peek() }
-    let shows = if s.peek is .Some(p) && p.gone == 0 { Option<str>.Some(p.card.id.clone()) } else { Option<str>.None }
-    if s.over is .Some(o) && shows != .Some(o.id.clone()) && now >= o.since + (if shows is .Some(_) { NEXT } else { WAIT }) {
+    let shows = s.peek is .Some(p) && p.gone == 0
+    if s.over is .Some(o) && !s.shows_peek(o) && now >= o.since + (if shows { NEXT } else { WAIT }) {
         let id = o.id.clone()
-        let want = o.y - 8.0
-        s.tally(id)
-        s.reads_ask(id)
-        let .Some(card) = s.card_of(id) else {
+        s.tally(id, o.bill is .Some(_))
+        if o.bill is .None { s.reads_ask(id) }
+        let .Some(next) = s.peek_at(id, o.y - 8.0, o.bill) else {
             s.over = .None
             return
         }
-        let y = std.num.max(std.num.min(want, s.h - card.h - 10.0), 10.0)
-        let next = Peek { card, y: ui.motion.Track.rest(y), h: ui.motion.Track.rest(0.0), born: now }
-        next.h = ui.motion.Track.rest(next.card.h)
-        if s.peek is .Some(p) && p.gone == 0 {
-            next.born = p.born
+        let top = next.y.sample(now).x
+        let show = move next
+        if s.peek is .Some(p) && p.gone == 0 && p.bill is .None && o.bill is .None {
+            show.born = p.born
+            show.y = p.y
+            show.h = p.h
+            show.y.retarget(top, .Spring(QUICK), now)
+            show.h.retarget(show.card.h, .Spring(QUICK), now)
+        }
+        s.peek = .Some(move show)
+    } else if s.peek is .Some(p) && p.gone == 0 && (s.peek_due || p.card.sheet.pics.any({ f => s.shelf.lost(s.origin(p.card.id), f.thing) is .Some(_) })) {
+        let id = p.card.id.clone()
+        if p.bill is .None { s.reads_ask(id) }
+        let .Some(fresh) = s.peek_at(id, p.y.sample(now).x, p.bill) else { return s.shut_peek() }
+        let top = fresh.y.sample(now).x
+        let next = move fresh
+        next.born = p.born
+        if p.bill is .Some(_) {
+            next.offset = std.num.min(p.offset, std.num.max(0.0, next.card.h - next.h.sample(now).x))
+        } else {
             next.y = p.y
             next.h = p.h
-            next.y.retarget(y, .Spring(QUICK), now)
-            next.h.retarget(next.card.h, .Spring(QUICK), now)
+            if (next.card.h - p.card.h).abs() > 0.5 {
+                next.h.retarget(next.card.h, .Spring(QUICK), now)
+                next.y.retarget(top, .Spring(QUICK), now)
+            }
         }
         s.peek = .Some(move next)
-    } else if shows is .Some(id) && (s.peek_due || (s.peek is .Some(p) && p.card.sheet.pics.any({ f => s.shelf.lost(s.origin(id), f.thing) is .Some(_) }))) {
-        s.reads_ask(id)
-        let .Some(card) = s.card_of(id) else { return s.shut_peek() }
-        if s.peek is .Some(p) {
-            let next = Peek { card, ..p.clone() }
-            if (next.card.h - p.card.h).abs() > 0.5 {
-                let top = p.y.sample(now).x
-                next.h.retarget(next.card.h, .Spring(QUICK), now)
-                next.y.retarget(std.num.max(std.num.min(top, s.h - next.card.h - 10.0), 10.0), .Spring(QUICK), now)
-            }
-            s.peek = .Some(move next)
-        }
     }
     s.peek_due = false
-    if s.peek is .Some(p) { s.want_sheet(p.card.id.clone(), p.card.sheet.clone(), now) }
+    if s.peek is .Some(p) && p.bill is .None { s.want_sheet(p.card.id.clone(), p.card.sheet.clone(), now) }
 }
 
 const QUICK: motion.Spring = front.gait.NEAR
@@ -123,7 +170,7 @@ pub fn State.peek_moves(s: State) -> bool {
     let now = s.time.ns
     let shows = if s.peek is .Some(p) && p.gone == 0 { p.card.id.clone() } else { "" }
     if s.away_at > 0 && !shows.is_empty() && !s.inside { return true }
-    if s.over is .Some(o) && o.id != shows { return true }
+    if s.over is .Some(o) && !s.shows_peek(o) { return true }
     s.peek is .Some(p) && (p.gone > 0 || p.light(now) < 1.0 || p.y.is_active(now) || p.h.is_active(now))
 }
 
@@ -144,10 +191,13 @@ fn draw_peek(s: State, mut v: ui.View<Msg>) needs { front.look.Skin } {
     let y = std.f32.round(p.y.sample(now).x)
     let h = std.f32.round(p.h.sample(now).x)
     let c = p.card
-    v.stack("peek", at_rect(ui.Rect { x: s.wide + 4.0, y, w: front.card.WIDE, h })) { mut v =>
-        let style = sheet_ink(mut v, front.card.WIDE, h, light, p.gone == 0, .Card)
-        v.stack("card", ui.Box { w: .Fixed(front.card.WIDE), h: .Fixed(h), style }) { mut v => v.stack(c.id, ui.Box { w: .Fixed(front.card.WIDE), h: .Fixed(c.h) }) { mut v =>
-            paint(mut v, c.sheet, 0.0, 0.0)
+    let x = if p.bill is .Some(_) { p.x } else { s.wide + 4.0 }
+    let w = if p.bill is .Some(_) { c.sheet.w } else { front.card.WIDE }
+    v.stack("peek", at_rect(ui.Rect { x, y, w, h })) { mut v =>
+        let style = sheet_ink(mut v, w, h, light, p.gone == 0, .Card)
+        v.stack("card", ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v => v.stack(c.id, ui.Box { w: .Fixed(w), h: .Fixed(c.h) }) { mut v =>
+            paint(mut v, c.sheet, 0.0, -p.offset)
+            if p.bill is .Some(_) { return }
             if c.live is .Some(l) { draw_live(mut v, l, 0.0, 0.0, 1.0, now) }
             draw_tile_mark(s, mut v, c.tile, 10.0, 11.0, 1.0, 18.0)
             draw_pics(s, c.id, c.sheet, 0.0, 0.0, 1.0, mut v)
@@ -177,6 +227,7 @@ fn draw_peek(s: State, mut v: ui.View<Msg>) needs { front.look.Skin } {
         } }
         v.on_input { move ev => match ev.kind {
             .Move | .Leave => ui.Reply.Send(Msg.Peek(move ev))
+            .Wheel { .. } if p.bill is .Some(_) => .Send(.Peek(move ev))
             _ => .Pass
         } }
     }
