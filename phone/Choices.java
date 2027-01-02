@@ -22,11 +22,10 @@ final class Choices {
         if (abandon != null) abandon.run();
     }
 
-    void attachments(Runnable paste, Runnable file) {
+    void ways(java.util.LinkedHashMap<String, Runnable> all) {
         reset();
-        actions.add(paste);
-        actions.add(file);
-        on.view.postEvent(110, Shell.bytes(Integer.toString(turn)));
+        actions.addAll(all.values());
+        on.view.postEvent(110, Shell.bytes(turn + " " + String.join(" ", all.keySet())));
     }
 
     void form(String title, String detail, String mode, String value, String yes, Consumer<String> save, Runnable abandon) {

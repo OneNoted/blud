@@ -17,6 +17,7 @@ import java.util.UUID;
 
 public final class SharedFiles extends ContentProvider {
     private static volatile Clip latest, document;
+    private static final String SHOTS = "shots";
 
     private static final class Clip {
         final Uri uri;
@@ -78,6 +79,23 @@ public final class SharedFiles extends ContentProvider {
         }
     }
 
+    static Uri shot(Blud on) {
+        File dir = new File(on.getCacheDir(), SHOTS);
+        File[] old = dir.listFiles();
+        if (old != null) for (File file : old) if (System.currentTimeMillis() - file.lastModified() > 3600000) file.delete();
+        String name = UUID.randomUUID().toString();
+        try { if (!dir.isDirectory() && !dir.mkdirs() || !new File(dir, name).createNewFile()) return null; }
+        catch (IOException full) { return null; }
+        return Uri.parse("content://" + on.getPackageName() + ".pictures/" + SHOTS + "/" + name);
+    }
+
+    private File shot(Uri uri) {
+        java.util.List<String> path = uri.getPathSegments();
+        if (path.size() != 2 || !SHOTS.equals(path.get(0))) return null;
+        try { return new File(new File(getContext().getCacheDir(), SHOTS), UUID.fromString(path.get(1)).toString()); }
+        catch (IllegalArgumentException other) { return null; }
+    }
+
     static boolean copy(Blud on, byte[] png) {
         if (png == null || png.length == 0 || png.length > 32*1024*1024) return false;
         Clip next = new Clip(on, png, null, "image/png", "Picture.png");
@@ -93,9 +111,14 @@ public final class SharedFiles extends ContentProvider {
     }
 
     @Override public boolean onCreate() { return true; }
-    @Override public String getType(Uri uri) { Clip clip = find(uri); return clip == null ? null : clip.type; }
+    @Override public String getType(Uri uri) {
+        if (shot(uri) != null) return "image/jpeg";
+        Clip clip = find(uri); return clip == null ? null : clip.type;
+    }
 
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+        File photo = shot(uri);
+        if (photo != null) return ParcelFileDescriptor.open(photo, ParcelFileDescriptor.parseMode(mode));
         Clip clip = find(uri);
         if (!"r".equals(mode) || clip == null) throw new FileNotFoundException();
         if (clip.file != null) {
@@ -109,14 +132,15 @@ public final class SharedFiles extends ContentProvider {
     }
 
     @Override public Cursor query(Uri uri, String[] columns, String selection, String[] args, String order) {
+        File photo = shot(uri);
         Clip clip = find(uri);
-        if (clip == null) return null;
+        if (clip == null && photo == null) return null;
         if (columns == null) columns = new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
         MatrixCursor out = new MatrixCursor(columns);
         MatrixCursor.RowBuilder row = out.newRow();
         for (String column : columns) {
-            if (OpenableColumns.DISPLAY_NAME.equals(column)) row.add(clip.name);
-            else if (OpenableColumns.SIZE.equals(column)) row.add(clip.file == null ? clip.data.length : clip.file.getStatSize());
+            if (OpenableColumns.DISPLAY_NAME.equals(column)) row.add(photo != null ? "Photo.jpg" : clip.name);
+            else if (OpenableColumns.SIZE.equals(column)) row.add(photo != null ? photo.length() : clip.file == null ? clip.data.length : clip.file.getStatSize());
             else row.add(null);
         }
         return out;

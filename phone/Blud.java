@@ -24,6 +24,7 @@ import java.util.concurrent.Executors;
 public final class Blud extends Activity {
     private static final int ALERTS = 11;
     private static final int DOWNLOAD = 12;
+    private static final int SHOOT = 13;
     private static final ScheduledExecutorService files = Executors.newSingleThreadScheduledExecutor();
     final Media media = new Media(this);
     FrameLayout glass;
@@ -117,6 +118,11 @@ public final class Blud extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         returnToSettings = state != null && state.getBoolean("settings");
+        if (state != null) {
+            attachRoom = state.getString("attach room");
+            attachChat = state.getString("attach chat");
+            shot = state.getParcelable("shot");
+        }
         System.loadLibrary("pocket");
         Meter.start("launch");
         Core.ready(this);
@@ -198,6 +204,7 @@ public final class Blud extends Activity {
         boolean ok = result.length > 0 && result[0] == PackageManager.PERMISSION_GRANTED;
         if (code == DOWNLOAD) Shell.send(Shell.STORAGE, ok ? "Tap Save again to write to Downloads" : "Cannot write to Downloads");
         if (code == Scan.ASKED) Scan.answered(this, ok);
+        if (code == SHOOT) { if (ok) shoot(); else note("blud may not use the camera. Android's settings can allow it."); }
         if (code == ALERTS) {
             if (ok) {
                 Bell.prefs(this).edit().remove("denied").apply();
@@ -276,6 +283,7 @@ public final class Blud extends Activity {
     private static native String sharedText(java.util.List<android.net.Uri> streams, java.util.List<CharSequence> many,
             CharSequence single, android.content.ClipData items, java.util.List<android.net.Uri> files);
     private static native boolean shareCount(int count);
+    private static native int shareMost();
 
     private void accept(Intent in, boolean multiple) {
         android.net.Uri stream = multiple ? null : in.getParcelableExtra(Intent.EXTRA_STREAM);
@@ -542,6 +550,7 @@ public final class Blud extends Activity {
                 view.postEvent(70, data);
                 loaded = true;
                 storage("open");
+                if (arriving != null) { arriving.run(); arriving = null; }
                 if (pendingNote != null) { note(pendingNote); pendingNote = null; }
                 if (incoming != null) view.postEvent(102, Shell.bytes(incoming.id));
                 appearance();
@@ -631,6 +640,9 @@ public final class Blud extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("settings", returnToSettings);
+        state.putString("attach room", attachRoom);
+        state.putString("attach chat", attachChat);
+        state.putParcelable("shot", shot);
     }
 
     void settings() {
@@ -711,26 +723,53 @@ public final class Blud extends Activity {
     }
 
     private String attachRoom, attachChat;
+    private android.net.Uri shot;
 
     void attach(String where, String chat) {
         attachRoom = where;
         attachChat = chat;
         android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
         android.content.ClipDescription description = clipboard.getPrimaryClipDescription();
-        if (description != null && description.hasMimeType("image/*")) {
-            choices.attachments(() -> {
-                android.content.ClipData data = clipboard.getPrimaryClip();
-                if (data == null || data.getItemCount() == 0) return;
-                android.net.Uri uri = data.getItemAt(0).getUri();
-                if (uri != null && "content".equals(uri.getScheme())) receive(where, chat, java.util.List.of(uri), "");
-            }, this::pick);
-        } else pick();
+        java.util.LinkedHashMap<String, Runnable> ways = new java.util.LinkedHashMap<>();
+        ways.put("photos", this::photos);
+        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) ways.put("camera", this::shoot);
+        ways.put("files", () -> choose(documents("*/*")));
+        if (description != null && description.hasMimeType("image/*")) ways.put("paste", () -> {
+            android.content.ClipData data = clipboard.getPrimaryClip();
+            if (data == null || data.getItemCount() == 0) return;
+            android.net.Uri uri = data.getItemAt(0).getUri();
+            if (uri != null && "content".equals(uri.getScheme())) receive(where, chat, java.util.List.of(uri), "");
+        });
+        choices.ways(ways);
     }
 
-    private void pick() {
-        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
-        picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-        startActivityForResult(picker, 85);
+    private static Intent documents(String type) {
+        return new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(type).addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+    }
+
+    private void choose(Intent picker) {
+        try { startActivityForResult(picker, 85); }
+        catch (android.content.ActivityNotFoundException missing) { note("There is no app for this on this phone."); }
+    }
+
+    private void photos() {
+        if (Build.VERSION.SDK_INT < 33) { choose(documents("image/*")); return; }
+        choose(new Intent(android.provider.MediaStore.ACTION_PICK_IMAGES).setType("image/*")
+                .putExtra(android.provider.MediaStore.EXTRA_PICK_IMAGES_MAX, Math.min(shareMost(), android.provider.MediaStore.getPickImagesMaxLimit())));
+    }
+
+    private void shoot() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] { Manifest.permission.CAMERA }, SHOOT);
+            return;
+        }
+        shot = SharedFiles.shot(this);
+        if (shot == null) { note("There is no room for a photo."); return; }
+        Intent camera = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE).putExtra(android.provider.MediaStore.EXTRA_OUTPUT, shot)
+                .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        camera.setClipData(android.content.ClipData.newRawUri("", shot));
+        try { startActivityForResult(camera, SHOOT); }
+        catch (RuntimeException missing) { note("There is no camera app on this phone."); }
     }
 
     private static native byte[] webBytes(java.io.InputStream in);
@@ -774,9 +813,21 @@ public final class Blud extends Activity {
             if (result == RESULT_OK && data != null) webFile(key, webRoom, data.getData());
             return;
         }
+        if (request == SHOOT) {
+            if (result == RESULT_OK && shot != null && attachRoom != null) arrives(java.util.List.of(shot));
+            return;
+        }
         if (request != 85 || result != RESULT_OK || data == null || attachRoom == null) return;
         java.util.List<android.net.Uri> picked = selection(data);
-        if (!picked.isEmpty() && shareCount(picked.size())) receive(attachRoom, attachChat, picked, "");
+        if (!picked.isEmpty() && shareCount(picked.size())) arrives(picked);
+    }
+
+    private Runnable arriving;
+
+    private void arrives(java.util.List<android.net.Uri> all) {
+        String where = attachRoom, chat = attachChat;
+        Runnable takes = () -> receive(where, chat, all, "");
+        if (loaded) takes.run(); else arriving = takes;
     }
 
     static java.util.List<android.net.Uri> selection(Intent data) {
