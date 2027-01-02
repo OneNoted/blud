@@ -157,7 +157,7 @@ final class Shell {
 
     static byte[] ask(int code, long n, byte[] data) {
         if (code == 14 && active != null) return bytes(history(n, null));
-        if (code == 13 && active != null) return bytes(active.family(n == 1));
+        if (code == 13 && active != null) return bytes(active.face(n == 1));
         if (code == 12) return bytes(android.os.Build.MODEL);
         if (code == 5 || code == 10 || code == 15) {
             Blud on = active;

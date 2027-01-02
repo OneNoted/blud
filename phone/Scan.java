@@ -96,7 +96,7 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
             fails("none");
             return;
         }
-        shown = new Scan(on, words, on.family(false));
+        shown = new Scan(on, words);
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             var dispatcher = on.getOnBackInvokedDispatcher();
             android.window.OnBackInvokedCallback callback = Scan::cancel;
@@ -128,7 +128,7 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
         else shown.start();
     }
 
-    Scan(Blud on, String words, String family) {
+    Scan(Blud on, String words) {
         super(on.glass.getContext());
         this.on = on;
         previousAccess = on.view.getImportantForAccessibility();
@@ -148,7 +148,7 @@ final class Scan extends LinearLayout implements TextureView.SurfaceTextureListe
         sight = new TextureView(getContext());
         sight.setSurfaceTextureListener(this);
         Typeface face;
-        try { face = Typeface.createFromAsset(getContext().getAssets(), "fonts/" + family + "-Regular.ttf"); }
+        try { face = Typeface.createFromAsset(getContext().getAssets(), "fonts/" + said[9] + "-Regular.ttf"); }
         catch (RuntimeException none) { face = Typeface.DEFAULT; }
         line = text(said[0], face, 17);
         line.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
