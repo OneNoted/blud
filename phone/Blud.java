@@ -595,9 +595,8 @@ public final class Blud extends Activity {
     void settings() {
         if (!loaded) return;
         try {
-            JSONObject data = new JSONObject().put("alerts", Bell.asked(this))
-                .put("hidden", !Bell.prefs(this).getBoolean("names", true))
-                .put("issue", Tones.problem(this));
+            JSONObject data = new JSONObject(Tones.problem(this)).put("alerts", Bell.asked(this))
+                .put("hidden", !Bell.prefs(this).getBoolean("names", true));
             for (String key : new String[] { "needs", "finished", "failed" }) data.put(key, Tones.choice(this, key));
             view.postEvent(141, Shell.bytes(Newer.status(data)));
         } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
@@ -614,7 +613,7 @@ public final class Blud extends Activity {
             }
             case "hidden" -> Bell.choose(this, true, !enable);
             case "test" -> Bell.test(this);
-            case "fix" -> Tones.fix(this);
+            case "fix" -> Tones.fix(this, parts[1]);
             case "needs", "finished", "failed" -> Tones.choose(this, parts[0], parts[1]);
             case "update" -> Newer.look(true);
             case "auto" -> { if (Measure.PUBLISHED) Newer.looks(enable); }
