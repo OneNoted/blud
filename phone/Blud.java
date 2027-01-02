@@ -880,15 +880,10 @@ public final class Blud extends Activity {
         if (at < 0) { view.postEvent(131, Shell.bytes(Long.toString(serial))); return; }
         String key = value.substring(0, at);
         Core core = null;
-        if ("-".equals(key)) {
-            String id = "c-" + UUID.randomUUID();
-            if (Core.beginPairing() && Vault.inside(id).mkdir()) {
-                if (Core.near(id) == 0) Core.drop(id);
-                else core = Core.pending = Core.named(id);
-            }
-        } else {
-            if (key.isEmpty()) key = room;
-            if (find(key) != null) core = Core.named(key);
+        String id = "c-" + UUID.randomUUID();
+        if (Core.beginPairing() && Vault.inside(id).mkdir()) {
+            if (Core.near(id) == 0) Core.drop(id);
+            else core = Core.pending = Core.named(id);
         }
         if (core == null) {
             view.postEvent(131, Shell.bytes(Long.toString(serial)));
@@ -896,7 +891,9 @@ public final class Blud extends Activity {
         }
         for (Core other : Core.all()) if (other.joining == serial) other.joining = 0;
         core.joining = serial;
-        core.post(19, serial, Shell.bytes(value.substring(at + 1)));
+        StringBuilder invite = new StringBuilder(value.substring(at + 1)).append('\n').append(key.isEmpty() ? room : key);
+        for (int i = 0; i < all.length(); i++) invite.append("\nc-").append(all.optJSONObject(i).optString("id"));
+        core.post(19, serial, Shell.bytes(invite.toString()));
     }
 
     void stopPairing(long serial) {
