@@ -73,7 +73,7 @@ Time is set by the script, so every picture of a movement can be seen. Verbs are
 | Share a browser or device | `webs A.png B.png`, then `agent`, `you`, `only`, `clicks X Y`, `asks prompt`, `options X Y`, `file`, `setup`, `dark [CODE]`, `phone C.png` |
 | Sign in | `signs code`, `key`, `plain`, `asks`, `screen` |
 | Meet others and limits | `crew N [deaf]` agents and a workflow, `guest [NAME 'words']`, `jobs N [user]`, `waits [held]`, `plan`, `prep [fails]`, `limit out`, `limit soon`, `guess ['WORDS']`, `crowd [limit]` all at once, `olds`, `olds groups`, `olds limit`, `olds off` old sessions, `computers` two more |
-| Show more kinds of things | `app ['server']`, `table [ROWS]`, `long` a command that writes for a while, `deep` an older part, `right X,Y` the right button |
+| Show more kinds of things | `app ['server']`, `table [ROWS]`, `shifts [going]` a conversation that changed its model and its context, `long` a command that writes for a while, `deep` an older part, `right X,Y` the right button |
 | Restart | `again` saves, forgets and restores everything, `state` prints what every session holds |
 | Look at the phone | `phone` |
 
