@@ -43,7 +43,7 @@ final class ReadingCheck {
     private static void sees(String what, String text, byte[] light) {
         Reading reading = new Reading();
         String got = null;
-        for (int n = 0; n < Reading.WAYS && got == null; n++) got = reading.read(light, STRIDE, WIDE, TALL);
+        for (int n = 0; n < 6 && got == null; n++) got = reading.read(light, STRIDE, WIDE, TALL, n);
         if (!text.equals(got)) throw new AssertionError(what + ": read " + (got == null ? "nothing" : "something else"));
     }
 
@@ -89,7 +89,7 @@ final class ReadingCheck {
         }
         Reading none = new Reading();
         if (seen < 3) throw new AssertionError("no codes to read");
-        if (none.read(new byte[STRIDE * TALL], STRIDE, WIDE, TALL) != null) throw new AssertionError("read a black picture");
+        if (none.read(new byte[STRIDE * TALL], STRIDE, WIDE, TALL, 0) != null) throw new AssertionError("read a black picture");
         System.out.println("reading: " + seen + " codes, straight, turned, leaning, blurred and light on dark");
     }
 }
