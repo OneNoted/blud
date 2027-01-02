@@ -136,8 +136,9 @@ test "a saved computer whose key was lost can pair again without losing drafts o
         let w = Wire { room: room.clone(), id: 8 << 48, notes: std.sync.Channel.unbounded(), orders: std.sync.Channel.unbounded() }
         defer release(End { wire: std.sync.Shared.new(move w) })
         assert (try start(room, 8, mut out)) is .Err(.LostKey)
-        w.key_lost()
-        assert w.read_news()[0] is .Word(.Status(.Stuck(.NoKey)))
+        w.blocked(.LostKey)
+        let news = w.read_news()
+        assert news[0] is .Word(.Status(.Stuck(.NoKey))) && news[1] is .Unsent
         w.detach()
         assert w.read_news()[0] is .Word(.Status(.Stuck(.NoKey)))
         std.sys.Fs.write("/pending-7", std.bytes.of_str(invitation(invite)))?
@@ -227,6 +228,7 @@ test "a lost key is named in an open session and on both computer screens for th
             p.choose("route0")
             if !host.is_empty() { p.s.far.whose.insert("route0", host.clone()) }
             p.read(.Word(.Status(.Stuck(.NoKey))), host)
+            p.read(.Unsent, host)
             let name = if host.is_empty() { "Summit" } else { "Lake" }
             let warning = "This phone lost its key for $name. Pair it again"
             let screen = drawn_phone(mut p)
@@ -234,7 +236,7 @@ test "a lost key is named in an open session and on both computer screens for th
             assert p.s.pocket_page("computers")
             let _ = drawn_phone(mut p)
             let .Some(i) = p.s.stand(.Computers) else { assert false; return }
-            assert p.s.hub.stands[i].columns[0].blocks.any({ row => row.key == "pc-$host" && row.sheet.text.contains(warning) })
+            assert p.s.hub.stands[i].columns[0].blocks.any({ row => row.key == "pc-$host" && row.sheet.text.contains(warning) && row.sheet.text.contains("Unsent messages or drafts") })
             let from = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
             p.s.does_hub(.Computers, .Around(.Machine(.See(host.clone()))), from)
             let _ = drawn_phone(mut p)
@@ -244,7 +246,178 @@ test "a lost key is named in an open session and on both computer screens for th
             assert !blocks.any({ b => b.key == "again" })
             p.s.does_hub(.Computers, .Around(.Machine(.Rejoin(host.clone()))), from)
             let _ = drawn_phone(mut p)
-            assert p.s.pair_host("") == host && p.s.hub.stands[i].columns[0].blocks.any({ b => b.key == "scan" })
+            assert p.s.pair_host() == host && p.s.hub.stands[i].columns[0].blocks.any({ b => b.key == "scan" })
         }
+    }
+}
+
+priv fn paired_computer(id: str, name: str, token: str) -> line.Computer {
+    let c = line.Computer { id: id.clone(), name: name.clone(), routes: line.route.Routes {}, login: .Pass(line.pass.Pass { token: token.clone(), bound: true, plain: false, renew_at: 1, until: 2, ends: 3 }) }
+    c.routes.add(line.route.Address.read("https://shore.example") ?? return c)
+    c
+}
+
+test "only the identity after sign-in decides where a scan, a link or a typed code goes" {
+    provide { std.sys.MemFs, MissingSignIn, front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let shore = paired_computer("shore", "Shore", "old")
+        let same = paired_computer("shore", "Beach", "new")
+        let other = paired_computer("pines", "Shore", "new")
+        std.sys.Fs.create_dir("/first")?
+        std.sys.Fs.write("/first/computer", shore.save())?
+        let link = "blud://pair?id=shore&name=Shore&to=https%3A%2F%2Fshore.example#token=first-code"
+        let from = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        for warning in [false, true] {
+            for door in ["scan", "open", "type"] {
+                let p = Page { s: sample(), width: 360.0, height: 780.0, connected: 1 }
+                p.s.fingers = true
+                p.s.far.id = "shore"
+                p.s.far.name = "Shore"
+                if warning { p.read(.Word(.Status(.Stuck(.NoKey)))) }
+                assert p.s.pocket_page("computers")
+                if warning { p.s.does_hub(.Computers, .Around(.Machine(.Rejoin(""))), from) }
+                if door == "scan" { p.receive(144, std.bytes.of_str("=$link")) }
+                else if door == "open" {
+                    p.receive(139, std.bytes.of_str(link))
+                    p.s.does_hub(.Computers, .Around(.Machine(.Join(""))), from)
+                } else { p.s.join_typed("shore.example", "short") }
+                let .Ok(.Join { invite, .. }) = try p.s.far.out.pop() else { assert false; return }
+                let host = p.s.pair_host()
+                assert host == (if warning { "" } else { "-" })
+                let selected = if host.is_empty() { "/first" } else { host }
+                let packet = std.bytes.of_str("${invitation(invite)}\n$selected\n/first")
+                assert invited(packet) is .Some(i) && i.code == invite.code
+                let known = rooms(packet)
+                let target = known.destination(same)?
+                assert target.room == "/first" && target.ask.is_empty()
+                let added = known.destination(other)?
+                assert added.room.is_empty() && added.ask.is_empty() == !warning
+                if warning { assert added.ask.contains("different computer") && added.ask.contains("Shore") }
+                assert p.s.far.all.is_empty() && std.sys.Fs.read("/first/computer")? == shore.save()
+            }
+        }
+    }
+}
+
+test "duplicates keep separate drafts and outboxes until the person picks a matching entry" {
+    provide { std.sys.MemFs, MissingSignIn } {
+        let shore = paired_computer("shore", "Shore", "old")
+        let pines = paired_computer("pines", "Pines", "another")
+        let old: Vec<u8> = [2 for _ in 0..64u64]
+        let all: Vec<str> = ["/one", "/two", "/three"]
+        for room in all {
+            std.sys.Fs.create_dir(room)?
+            let saved = if room == "/two" { pines.save() } else { shore.save() }
+            std.sys.Fs.write("$room/computer", bound_record(saved, old))?
+            std.sys.Fs.write("$room/desk", std.bytes.of_str("draft $room"))?
+            std.sys.Fs.write("$room/outbox", std.bytes.of_str("waiting $room"))?
+        }
+        let list = Rooms { all: all.clone() }
+        assert (try list.destination(shore)) is .Err(reason) && reason.why.contains("twice")
+        list.chosen = "/two"
+        assert (try list.destination(shore)) is .Err(_)
+        for chosen in ["/one", "/three"] {
+            list.chosen = chosen.clone()
+            let target = list.destination(shore)?
+            assert target.room == chosen && target.ask.is_empty()
+            let instead = list.destination(pines)?
+            assert instead.room == "/two" && instead.ask.contains("Pines") && instead.ask.contains("Shore")
+        }
+        for room in all {
+            assert std.text.from_utf8_lossy(std.sys.Fs.read("$room/desk")?) == "draft $room"
+            assert std.text.from_utf8_lossy(std.sys.Fs.read("$room/outbox")?) == "waiting $room"
+        }
+    }
+}
+
+test "restart before or after a renewal finds one whole sign-in and the same waiting message" {
+    provide { std.sys.MemFs, MissingSignIn } {
+        let first = paired_computer("shore", "Shore", "old")
+        let fresh = paired_computer("shore", "Shore", "fresh")
+        let different = paired_computer("other", "Shore", "other")
+        let old: Vec<u8> = [2 for _ in 0..64u64]
+        let key: Vec<u8> = [7 for _ in 0..64u64]
+        let record = bound_record(fresh.save(), key)
+        assert is_renewal(record) && !is_renewal(b"{}")
+        assert (try renewal(record, different, key)) is .Err(.Damaged)
+        assert (try renewal(record, first, old)) is .Err(.LostKey)
+        assert (try renewal(record[..record.len() - 1], first, key)) is .Err(.Damaged)
+        let (box, _) = line.outbox.Box.open([])
+        let payload = "{\"type\":\"queued-run.edit\",\"commandId\":\"map\",\"threadId\":\"lake\"}"
+        assert box.write(line.outbox.Item.of(t3.say.DISPATCH, payload)?, 1_798_113_600_000, 0)
+        let waiting = box.whole()
+        std.sys.Fs.create_dir("/first")?
+        std.sys.Fs.write("/first/outbox", waiting)?
+        std.sys.Fs.write("/first/desk", b"Keep the draft")?
+        std.sys.Fs.write("/public", key)?
+        for lost in [false, true] {
+            let previous = bound_record(first.save(), if lost { old } else { key })
+            std.sys.Fs.write("/first/computer", previous)?
+            std.sys.Fs.write("/pending-7", record)?
+            let out: Vec<line.Out> = []
+            let (l, _, held) = start("/first", 7, mut out)?
+            assert held == key && l.item("map").is_some()
+            let renewed = renewal(record, l.computer, held)?
+            l.step(line.Now { mono: 1, wall: 1 }, .Order(.Renew(move renewed)), mut out)
+            assert l.waiting() == 1
+            let .Some(.Keep { file: .Computer, bytes, .. }) = out.find({ o => o is .Keep { file: .Computer, .. } }) else { assert false; return }
+            let write = bound_record(bytes, held)
+            std.sys.Fs.remove("/pending-7")?
+            let restart: Vec<line.Out> = []
+            assert std.sys.Fs.read("/first/computer")? == previous
+            if lost { assert (try start("/first", 7, mut restart)) is .Err(.LostKey) }
+            else {
+                let (before, _, _) = start("/first", 7, mut restart)?
+                assert before.computer.login is .Pass(pass) && pass.token == "old"
+            }
+            std.sys.Fs.write_durable("/first/computer", write, .Stable)?
+            let (after, _, _) = start("/first", 7, mut restart)?
+            assert after.computer.login is .Pass(pass) && pass.token == "fresh"
+            assert after.waiting() == 1 && after.item("map").is_some()
+            assert std.sys.Fs.read("/first/outbox")? == waiting && std.sys.Fs.read("/first/desk")? == b"Keep the draft"[..]
+        }
+    }
+}
+
+test "a damaged sign-in blocks only its own row and still shows its waiting words" {
+    provide { std.sys.MemFs, MissingSignIn, front.ink.Letters.Even, front.look.Skin.Of(front.look.Palette {}) } {
+        let shore = paired_computer("shore", "Shore", "old")
+        let pines = paired_computer("pines", "Pines", "fresh")
+        std.sys.Fs.create_dir("/damaged")?
+        std.sys.Fs.create_dir("/shore")?
+        std.sys.Fs.write("/shore/computer", shore.save())?
+        std.sys.Fs.write("/damaged/computer", b"interrupted")?
+        std.sys.Fs.write("/damaged/desk", b"Keep the path")?
+        let (box, _) = line.outbox.Box.open([])
+        let payload = "{\"type\":\"queued-run.edit\",\"commandId\":\"map\",\"threadId\":\"lake\"}"
+        assert box.write(line.outbox.Item.of(t3.say.DISPATCH, payload)?, 1_798_113_600_000, 0)
+        let before = box.whole()
+        std.sys.Fs.write("/damaged/outbox", before)?
+        let list = Rooms { all: ["/damaged", "/shore"] }
+        assert list.destination(shore)?.room == "/shore"
+        let add = list.destination(pines)?
+        assert add.room.is_empty() && add.ask.is_empty()
+        list.chosen = "/shore"
+        assert list.destination(shore)?.room == "/shore"
+        list.chosen = "/damaged"
+        assert (try list.destination(pines)) is .Err(reason) && reason.why.contains("damaged") && reason.why.contains("Set it aside")
+        let w = Wire { room: "/damaged", id: 8 << 48, notes: std.sync.Channel.unbounded(), orders: std.sync.Channel.unbounded() }
+        defer release(End { wire: std.sync.Shared.new(move w) })
+        w.blocked(.Damaged)
+        let p = Page { s: sample(), width: 360.0, height: 780.0, connected: 1 }
+        p.s.fingers = true
+        for note in move w.read_news() { p.read(move note) }
+        assert p.s.pocket_page("computers")
+        still(mut p)
+        let .Some(i) = p.s.stand(.Computers) else { assert false; return }
+        assert p.s.hub.stands[i].columns[0].blocks.any({ row => row.key == "pc-" && row.sheet.text.contains("Damaged sign-in") && row.sheet.text.contains("Unsent messages or drafts") })
+        assert std.sys.Fs.read("/damaged/desk")? == b"Keep the path"[..]
+        assert std.sys.Fs.read("/damaged/outbox")? == before && std.sys.Fs.read("/damaged/computer")? == b"interrupted"[..]
+        let newer: Vec<u8> = []
+        line.disk.push(mut newer, .Computer, 2, [])
+        std.sys.Fs.write("/damaged/computer", newer)?
+        assert (try list.destination(shore)) is .Err(reason) && reason.why.contains("Update blud")
+        list.chosen = "-"
+        assert list.destination(shore)?.room == "/shore"
+        assert std.sys.Fs.read("/damaged/computer")? == newer
     }
 }
