@@ -1,0 +1,158 @@
+namespace phone
+
+const PERIODIC: i32 = 1
+
+struct Errand {
+    id: i32
+    ticket: u64
+    callback: u64
+    core: str
+    listening: u64 = 0
+    left: Set<str> = Set.new()
+}
+
+struct Checks {
+    next: u64 = 0
+    active: Vec<Errand> = []
+}
+
+@derive(Copy, Eq)
+enum CheckEnd { Stopped, Complete, Late, Unavailable }
+
+@derive(Copy)
+struct CheckResult { callback: u64, retry: bool }
+
+fn Checks.reserve(mut jobs: Checks, id: i32, core: str, callback: u64) -> (u64, u64) {
+    let old = jobs.end(id, 0, .Stopped)
+    jobs.next += 1
+    jobs.active.push(Errand { id, core: core.clone(), callback, ticket: jobs.next })
+    (jobs.next, if old is .Some(done) { done.callback } else { 0 })
+}
+
+fn Checks.end(mut jobs: Checks, id: i32, ticket: u64, why: CheckEnd) -> Option<CheckResult> {
+    let at = jobs.active.find_index({ j => j.id == id && (ticket == 0 || j.ticket == ticket) })?
+    let job = jobs.active.remove(at) ?? return .None
+    let retry = why == .Unavailable || (why == .Late || why == .Stopped) && id > PERIODIC
+    .Some(CheckResult { callback: job.callback, retry })
+}
+
+fn Checks.begin(mut jobs: Checks, ticket: u64, rooms: [str]) -> bool {
+    let .Some(at) = jobs.active.find_index({ j => j.ticket == ticket && j.listening == 0 }) else { return false }
+    if rooms.is_empty() { return false }
+    jobs.next += 1
+    jobs.active[at].listening = jobs.next
+    for name in rooms { jobs.active[at].left.insert(name.clone()) }
+    true
+}
+
+fn Checks.heard(jobs: Checks, name: str) -> u64 {
+    if jobs.active.any({ j => j.left.contains(name) }) { jobs.next } else { 0 }
+}
+
+enum CheckAnswer { Heard(u64), Missing(u64) }
+
+fn Checks.settle(mut jobs: Checks, name: str, answer: CheckAnswer) -> Vec<CheckResult> {
+    let done: Vec<CheckResult> = []
+    let i = jobs.active.len()
+    while i != 0 {
+        i -= 1
+        match answer {
+            .Heard(through) => if jobs.active[i].listening > through { continue }
+            .Missing(ticket) => if jobs.active[i].ticket != ticket { continue }
+        }
+        if !jobs.active[i].left.remove(name) || !jobs.active[i].left.is_empty() { continue }
+        let job = jobs.active.remove(i) ?? continue
+        done.push(CheckResult { callback: job.callback, retry: answer is .Missing(_) && job.id > PERIODIC })
+    }
+    move done
+}
+
+fn Checks.number(jobs: Checks, core: str, mut pending: Map<i32, str>) -> i32 {
+    for active in jobs.active {
+        if active.core == core { return -1 }
+        pending.insert(active.id, active.core.clone())
+    }
+    delivery(core, pending)
+}
+
+fn check_room(name: str) -> bool {
+    name.starts_with("c-") && name.len() > 2 && !name.contains("/") && !name.contains("..") && !name.contains("\n") && !name.contains("\0")
+}
+
+fn check_rooms(json: str) -> Vec<str> {
+    let all = std.json.Cursor.new(json).field("all") ?? return []
+    let rooms: Vec<str> = []
+    while (all.next_elem() ?? return []) is .Some(place) {
+        let id = (place.field("id") ?? continue).as_str() ?? continue
+        let name = "c-$id"
+        if check_room(name) && !rooms.contains(name) { rooms.push(move name) }
+    }
+    move rooms
+}
+
+@export("Java_io_github_onenoted_blud_Check_create")
+pub fn make_checks(_env: u64, _class: u64) -> u64 { std.hot.try_box_new_shared(Checks {}).ok() ?? 0 }
+
+@export("Java_io_github_onenoted_blud_Check_rooms")
+pub fn job_rooms(_env: u64, _class: u64, home: u64, target: u64, raw: u64) -> u64 {
+    provide { Java, std.sys.Host } {
+        let root = words(home) ?? return 0
+        let rooms: Vec<str> = if raw == 0 {
+            let name = words(target) ?? return 0
+            if check_room(name) { [name] } else { [] }
+        } else { check_rooms(std.text.from_utf8_lossy(array(raw) ?? return 0)) }
+        let kept = [item.clone() for item in rooms if (try std.sys.Fs.stat(std.path.join(root, item))) is .Ok(st) && st.kind is .Dir]
+        string(std.text.join(kept, "\n"))
+    }
+}
+
+@export("Java_io_github_onenoted_blud_Check_reserve")
+pub fn reserve_job(_env: u64, _class: u64, handle: u64, id: i32, name: u64, call: u64) -> u64 needs { Java } {
+    let core = words(name) ?? return 0
+    let callback = if call == 0 { 0u64 } else { Java.hold(call) }
+    if call != 0 && callback == 0 { return 0 }
+    let (ticket, old) = std.hot.with_box_mut<Checks, (u64, u64)>(handle) { mut jobs => jobs.reserve(id, core, callback) }
+    if old != 0 { Java.release(old) }
+    ticket
+}
+
+@export("Java_io_github_onenoted_blud_Check_begin")
+pub fn begin_job(_env: u64, _class: u64, handle: u64, ticket: u64, names: u64) -> bool needs { Java } {
+    let list = words(names) ?? return false
+    if list.is_empty() { return false }
+    std.hot.with_box_mut<Checks, bool>(handle) { mut jobs => jobs.begin(ticket, list.split("\n")) }
+}
+
+@export("Java_io_github_onenoted_blud_Check_current")
+pub fn current_job(_env: u64, _class: u64, handle: u64, ticket: u64) -> bool {
+    std.hot.with_box<Checks, bool>(handle) { jobs => jobs.active.any({ j => j.ticket == ticket }) }
+}
+
+@export("Java_io_github_onenoted_blud_Check_hearing")
+pub fn hearing(_env: u64, _class: u64, handle: u64, core: u64) -> u64 needs { Java } {
+    let name = words(core) ?? return 0
+    std.hot.with_box<Checks, u64>(handle) { jobs => jobs.heard(name) }
+}
+
+fn CheckResult.finish(done: CheckResult, stopped: bool) needs { Java } {
+    if done.callback == 0 { return }
+    defer Java.release(done.callback)
+    if !stopped { let _ = invoke(.FinishJob, done.callback, [if done.retry { 1 } else { 0 }]) ?? return }
+}
+
+@export("Java_io_github_onenoted_blud_Check_settle")
+pub fn settle_jobs(_env: u64, _class: u64, handle: u64, core: u64, at: u64, missing: bool) -> bool needs { Java } {
+    let name = words(core) ?? return false
+    let answer: CheckAnswer = if missing { .Missing(at) } else { .Heard(at) }
+    let done = std.hot.with_box_mut<Checks, Vec<CheckResult>>(handle) { mut jobs => jobs.settle(name, answer) }
+    for job in done { job.finish(false) }
+    true
+}
+
+@export("Java_io_github_onenoted_blud_Check_end")
+pub fn end_job(_env: u64, _class: u64, handle: u64, id: i32, ticket: u64, reason: i32) -> bool needs { Java } {
+    let why: CheckEnd = match reason { 0 => .Stopped, 1 => .Complete, 2 => .Late, _ => .Unavailable }
+    let .Some(done) = std.hot.with_box_mut<Checks, Option<CheckResult>>(handle) { mut jobs => jobs.end(id, ticket, why) } else { return false }
+    done.finish(why == .Stopped)
+    done.retry
+}

@@ -16,6 +16,8 @@ check() {
 }
 awk -F'"' '/Java.bind\(\./ {
     if (NF != 7 || $7 !~ /^, (true|false)\)/) exit 1
+    gsub(/[$][$]/, "$", $2)
+    gsub(/[$][$]/, "$", $6)
     print $2, $4, $6, ($7 ~ /true/ ? "true" : "false")
 }' android.blood > "$work/methods"
 test -s "$work/methods"

@@ -82,8 +82,8 @@ final class VaultCheck {
         new File(home, "room").mkdir();
         for (String fileKey : List.of("file-held", "file-sending", "file-gone")) Vault.put("room/" + fileKey, "file-sending".getBytes());
         new File(home, "c-hill").mkdir();
-        Vault.putFile("room/file-blue@room", "Lake.png", new byte[]{9});
-        Vault.putFile("room/file-gone", "Hill.png", new byte[]{8});
+        if (!Vault.putFile("room/file-blue@room", "Lake.png", new java.io.ByteArrayInputStream(new byte[]{9}))) throw new AssertionError("attachment");
+        if (!Vault.putFile("room/file-gone", "Hill.png", new java.io.ByteArrayInputStream(new byte[]{8}))) throw new AssertionError("attachment");
         var desks = java.util.Map.of("room", "{}\n{\"files\":[\"file-held/map.png\",\"file-sending/map.png\"]}", "c-hill", "{}\n{\"files\":[\"file-blue@room/blue.png\"]}");
         Vault.put("room/outbox", new byte[] {1, 2, 3});
         Vault.clean(desks, Long.MAX_VALUE);

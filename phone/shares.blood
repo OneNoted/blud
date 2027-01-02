@@ -1,0 +1,122 @@
+namespace phone
+
+const SHARE_FILES: u64 = 20
+const SHARE_CHARS: u64 = 100_000
+
+@derive(Copy, Eq)
+enum ShareError { Files, Text, Source, Empty }
+
+fn ShareError.explain(e: ShareError) -> str {
+    match e {
+        .Files => "choose up to $SHARE_FILES files at a time"
+        .Text => "share up to 100,000 characters at a time"
+        .Source => "Choose a shared file"
+        .Empty => "Nothing to share"
+    }
+}
+
+struct Shared {
+    files: Vec<str> = []
+    lines: Vec<str> = []
+    seen: Set<str> = Set.new()
+    units: u64 = 0
+}
+
+fn Shared.text(mut s: Shared, text: str) fails { ShareError } {
+    if !s.seen.insert(text.clone()) { return }
+    let count = s.units + std.utf16.utf8_to_utf16(text).len() + if s.lines.is_empty() { 0 } else { 1 }
+    if count > SHARE_CHARS { fail .Text }
+    s.units = count
+    s.lines.push(text.clone())
+}
+
+fn Shared.uri(mut s: Shared, uri: str, clip: bool) fails { ShareError } {
+    if clip && (uri.starts_with("https:") || uri.starts_with("http:")) { return s.text(uri)? }
+    if !uri.starts_with("content:") { fail .Source }
+    if s.files.contains(uri) { return }
+    if s.files.len() >= SHARE_FILES { fail .Files }
+    s.files.push(uri.clone())
+}
+
+fn Shared.message(s: Shared) -> str fails { ShareError } {
+    let words = std.text.join(s.lines, "\n")
+    if s.files.is_empty() && words.trim().is_empty() { fail .Empty }
+    words
+}
+
+priv fn stringify(item: u64) -> str needs { Java } fails { AndroidError } {
+    let text = invoke(.Stringify, item, [])?
+    if text == 0 { fail .Transfer }
+    defer Java.drop(text)
+    words(text)?
+}
+
+priv fn shared_text(streams: u64, many: u64, single: u64, clip: u64, files: u64) -> str needs { Java } fails { AndroidError, ShareError } {
+    let s = Shared {}
+    for list in [streams, many] {
+        if list == 0 { continue }
+        let count = invoke(.ListSize, list, [])?
+        for i in 0..count {
+            let item = invoke(.ListItem, list, [i])?
+            if item == 0 { continue }
+            defer Java.drop(item)
+            let value = stringify(item)?
+            if list == streams { s.uri(value, false)? } else { s.text(value)? }
+        }
+    }
+    if s.lines.is_empty() && single != 0 { s.text(stringify(single)?)? }
+    if clip != 0 {
+        let count = invoke(.ClipSize, clip, [])?
+        for i in 0..count {
+            let item = invoke(.ClipItem, clip, [i])?
+            if item == 0 { continue }
+            defer Java.drop(item)
+            let text = invoke(.ClipText, item, [])?
+            defer Java.drop(text)
+            if text != 0 { s.text(stringify(text)?)? }
+            let uri = invoke(.ClipUri, item, [])?
+            defer Java.drop(uri)
+            if uri != 0 { s.uri(stringify(uri)?, true)? }
+        }
+    }
+    for path in s.files {
+        let text = string(path)
+        if text == 0 { fail AndroidError.Transfer }
+        defer Java.drop(text)
+        let uri = invoke(.UriParse, 0, [text])?
+        if uri == 0 { fail AndroidError.Transfer }
+        defer Java.drop(uri)
+        if invoke(.ListAdd, files, [uri])? == 0 { fail AndroidError.Transfer }
+    }
+    s.message()?
+}
+
+@export("Java_io_github_onenoted_blud_Blud_sharedText")
+pub fn incoming_text(_env: u64, _class: u64, streams: u64, many: u64, single: u64, clip: u64, files: u64) -> u64 needs { Java } {
+    let text = shared_text(streams, many, single, clip, files) catch {
+        ShareError.Files => { tell(53, 0, ShareError.Files.explain()); return 0 }
+        ShareError.Text => { tell(53, 0, ShareError.Text.explain()); return 0 }
+        ShareError.Source => { tell(53, 0, ShareError.Source.explain()); return 0 }
+        ShareError.Empty => { tell(53, 0, ShareError.Empty.explain()); return 0 }
+        AndroidError.Threw(_) | AndroidError.Transfer => { tell(53, 0, "Cannot read this share"); return 0 }
+    }
+    string(text)
+}
+
+@export("Java_io_github_onenoted_blud_Blud_shareCount")
+pub fn share_count(_env: u64, _class: u64, count: u32) -> bool needs { Java } {
+    if count.to_u64() <= SHARE_FILES { return true }
+    tell(53, 0, ShareError.Files.explain())
+    false
+}
+
+@export("Java_io_github_onenoted_blud_Vault_putFile")
+pub fn import_file(_env: u64, _class: u64, path: u64, name: u64, input: u64) -> bool {
+    provide { Java, std.sys.Host } {
+        if input == 0 { return false }
+        let key = words(path) ?? return false
+        let title = words(name) ?? return false
+        let data = response_body(input, 32 * 1024 * 1024) ?? return false
+        cache(key, data, .Some(title))
+    }
+}
