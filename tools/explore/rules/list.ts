@@ -72,6 +72,8 @@ export function aScrollRestsPastItsEnd({ is }: Moment): Found {
 
 const place = (s: Scene) => `${s.state.layers.filter((l) => l !== "menu").join("/")} ${s.state.layers.includes("list") ? "" : s.state.world.open}`;
 
+const rooted = (s: Scene) => s.state.nodes.some((n) => n.role === "button" && n.name === "Pulls" && shown(n.seen));
+
 export function backLosesThePlace({ was, is, did, memory }: Moment): Found {
   if (!is.phone) return [];
   const { trail } = memory;
@@ -90,6 +92,7 @@ export function backLosesThePlace({ was, is, did, memory }: Moment): Found {
   const top = was.state.layers[was.front] ?? "";
   if (place(from) !== place(is)) {
     trail.length = 0;
+    if (rooted(was) && is.state.layers[0] === "list") return [];
     return [[`elsewhere from ${top}`, `Back from "${top}" leads to ${place(is)}, and one came from ${place(from)}.`]];
   }
   const stays = listed(is).some((n) => Math.abs((from.by.get(n.id)?.at[1] ?? Infinity) - n.at[1]) <= 2);
