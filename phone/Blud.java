@@ -127,6 +127,16 @@ public final class Blud extends Activity {
         if (Measure.PUBLISHED) view.postDelayed(() -> Newer.look(false), 2500);
     }
 
+    @Override protected void onStart() {
+        super.onStart();
+        if (view != null) view.postEvent(149, new byte[] {1});
+    }
+
+    @Override protected void onStop() {
+        if (view != null) view.postEvent(149, new byte[] {0});
+        super.onStop();
+    }
+
     @Override protected void onResume() {
         super.onResume();
         if (view != null) Shell.active = this;

@@ -1,7 +1,6 @@
 namespace front.show
 
 const AT_ONCE: u64 = 6
-const TRIES: u64 = 4
 pub const ORIGINAL: f32 = 0.0
 const ROOM: u64 = 67_108_864
 const MANY: u64 = 160
@@ -11,7 +10,6 @@ const AGAIN: u64 = 2_000_000_000
 const A_FRAME: u64 = 6_000_000
 const COMES: f32 = 9.0e7
 const KEPT: u64 = 33_554_432
-const SOON_THERE: u64 = 900_000_000
 
 @derive(Eq, Show)
 pub struct Frame {
@@ -27,13 +25,40 @@ pub struct Frame {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Why { Missing, Unreadable, TooLarge, Binary, Folder, Closed, Silent }
+pub enum Why { Missing, Unreadable, TooLarge, Binary, Folder, Closed, Silent, Invalid, Unavailable }
+
+pub fn failure(status: u64) -> Why {
+    match status {
+        404 | 410 => .Missing
+        401 | 403 => .Closed
+        413 => .TooLarge
+        _ => .Unavailable
+    }
+}
+
+pub fn Why.passes(why: Why) -> bool { why is .Silent | .Unavailable }
+
+pub fn Why.words(why: Why) -> str {
+    match why {
+        .Missing => "The file is not there"
+        .Unreadable => "It cannot be read here"
+        .TooLarge => "It is too large to show here"
+        .Binary => "It is not text"
+        .Folder => "This is a folder"
+        .Closed => "T3 Code may not read it"
+        .Invalid => "T3 Code sent an invalid file address"
+        .Unavailable => "T3 Code could not serve the file"
+        .Silent => "T3 Code did not answer"
+    }
+}
 
 pub enum Stage {
     Evicted
     Wanted
-    Asked(u64)
-    Coming(u64)
+    Waiting
+    FromChip
+    Loading(u64)
+    Paused(u64, Option<Why>)
     Making
     Hung(ui.ImageId)
     Lost(Why)
@@ -48,8 +73,8 @@ pub struct Pic {
     pub w: u32 = 0
     pub h: u32 = 0
     pub seen: u64 = 0
+    pub visible: u64 = 0
     pub after: u64 = 0
-    pub tries: u64 = 0
     pub hung: u64 = 0
     pub born: u64 = 0
 }
@@ -143,19 +168,20 @@ priv fn Shelf.step_for(s: Shelf, id: u64, edge: f32) -> u32 {
     if s.sizes.get_view(id) is .Some(n) && std.num.max(n.w, n.h) <= step.to_u64() { picture.NATURAL } else { step }
 }
 
-pub fn Shelf.want(mut s: Shelf, session: str, thing: t3.show.Thing, edge: f32, now: u64) {
+pub fn Shelf.want(mut s: Shelf, session: str, thing: t3.show.Thing, edge: f32, now: u64, near: bool = true) {
     if !(thing.form() is .Picture | .Drawing || thing is .Mark { .. }) { return }
     let id = s.id(session, thing)
     let step = s.step_for(id, edge)
     if s.at(id, step) is .Some(i) {
         s.pics[i].seen = now
+        if near { s.pics[i].visible = now }
         if s.pics[i].stage is .Evicted && (edge == ORIGINAL || s.pics[i].after <= now) {
             s.pics[i].stage = .Wanted
             s.pics[i].after = 0
         }
         return
     }
-    s.pics.push(Pic { thing: thing.clone(), session: session.clone(), id, step, seen: now, born: now })
+    s.pics.push(Pic { thing: thing.clone(), session: session.clone(), id, step, seen: now, visible: if near { now } else { 0 }, born: now })
 }
 
 pub fn Shelf.know(mut s: Shelf, session: str, thing: t3.show.Thing, w: u64, h: u64, bytes: u64) {
@@ -273,7 +299,7 @@ pub fn Shelf.keeps(mut s: Shelf, id: u64, bytes: Vec<u8>, now: u64) {
 
 pub fn Shelf.lost(s: Shelf, session: str, thing: t3.show.Thing) -> Option<Why> {
     let id = s.id(session, thing)
-    for p in s.pics { if p.id == id && p.stage is .Lost(why) { return .Some(why) } }
+    for p in s.pics { if p.id == id && p.stage is .Lost(why) | .Paused(_, .Some(why)) { return .Some(why) } }
     .None
 }
 
@@ -332,39 +358,10 @@ pub fn Shelf.displace(mut s: Shelf, keep: u64, now: u64) -> Option<ui.ImageId> {
 
 pub fn Shelf.next(mut s: Shelf, now: u64) -> Option<u64> {
     let busy: u64 = 0
-    for p in s.pics { if p.stage is .Asked(_) | .Coming(_) | .Making { busy += 1 } }
+    for p in s.pics { if p.stage is .Loading(_) | .Making { busy += 1 } }
     if busy >= AT_ONCE { return .None }
     if s.pics.find_index({ p => p.stage is .Wanted && p.after <= now && p.step == picture.NATURAL }) is .Some(i) { return .Some(i) }
     s.pics.find_index({ p => p.stage is .Wanted && p.after <= now })
-}
-
-pub fn Shelf.asked(s: Shelf, ticket: u64) -> Option<u64> {
-    s.pics.find_index { p =>
-        match p.stage {
-            .Asked(t) | .Coming(t) => t == ticket
-            _ => false
-        }
-    }
-}
-
-pub fn Shelf.fail(mut s: Shelf, ticket: u64, why: Option<Why>, now: u64, hopes: bool = false) {
-    let .Some(i) = s.asked(ticket) else { return }
-    if hopes {
-        s.pics[i].stage = .Wanted
-        s.pics[i].after = now + SOON_THERE
-        return
-    }
-    s.pics[i].tries += 1
-    if why is .Some(w) { s.pics[i].stage = .Lost(w) } else if s.pics[i].tries >= TRIES { s.pics[i].stage = .Lost(.Missing) } else {
-        s.pics[i].stage = .Wanted
-        s.pics[i].after = now + AGAIN * s.pics[i].tries
-    }
-}
-
-pub fn Shelf.arrived(mut s: Shelf, ticket: u64, move bytes: Vec<u8>, now: u64) {
-    let .Some(i) = s.asked(ticket) else { return }
-    s.keeps(s.pics[i].id, bytes, now)
-    s.makes(i, move bytes)
 }
 
 pub fn Shelf.makes(mut s: Shelf, i: u64, move bytes: Vec<u8>) {

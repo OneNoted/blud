@@ -1,0 +1,238 @@
+namespace front
+
+@derive(Eq, Show)
+pub enum Reader {
+    Picture(u64, u32)
+    Plate(u64)
+    App(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Loading { Local, Asking, Fetching, Paused(front.show.Why, Option<u64>) }
+
+pub struct Read {
+    pub id: u64
+    pub ticket: u64
+    pub source: u64
+    pub origin: front.show.Origin
+    pub thing: t3.show.Thing
+    pub phase: Loading
+    pub readers: Vec<Reader>
+    pub renewed: bool = false
+    pub attempts: u64 = 0
+}
+
+pub struct Loader {
+    pub active: Vec<Read> = []
+    pub due: Option<u64> = .None
+}
+
+fn Loader.at(l: Loader, ticket: u64) -> Option<u64> { l.active.find_index({ x => x.ticket == ticket && !(x.phase is .Paused(_, _)) }) }
+
+priv fn State.ask_asset(mut s: State, i: u64) {
+    let next = s.next_ticket()
+    s.loader.active[i].ticket = next
+    s.loader.active[i].phase = .Asking
+    let x = s.loader.active[i]
+    if x.thing is .App { item, .. } {
+        let .Some(r) = s.apps.at(item) else { return }
+        let doc = front.apps.document(std.hash.fnv1a("${s.seed}-app-${s.fresh_leaf()}"), std.hash.fnv1a("${s.names} $item ${s.seed}"))
+        let body = t3.apps.address(s.apps.all[r].app, doc)
+        return s.order_to(x.origin.host.clone(), .Ask { ticket: .App(next), tag: t3.show.ADDRESS, payload: body, repeat: true })
+    }
+    let payload = t3.show.ask_address(x.origin.session, x.thing)
+    s.order_to(x.origin.host.clone(), .Ask { ticket: .Show(next), tag: t3.show.ADDRESS, payload, repeat: true })
+}
+
+fn State.load_asset(mut s: State, origin: front.show.Origin, thing: t3.show.Thing, move reader: Reader) -> u64 {
+    let near = if thing is .Path(path) && s.keeps_file(path) { path.clone() } else { "" }
+    let real = if near.is_empty() { s.source_of(thing) } else { thing.clone() }
+    let from = if real is .Mark { cwd, .. } { front.show.Origin { session: origin.session.clone(), host: front.far.host(cwd) } } else { origin.clone() }
+    let source = from.id(real)
+    for x in mut s.loader.active {
+        if x.source != source { continue }
+        if !x.readers.contains(reader) { x.readers.push(move reader) }
+        return x.id
+    }
+    let id = s.next_ticket()
+    let i = s.loader.active.len()
+    s.loader.active.push(Read { id, ticket: id, source, origin: from.clone(), thing: move real, phase: .Local, readers: [move reader] })
+    if !near.is_empty() { s.desk.chores.push(.Asset { ticket: id, host: from.host.clone(), path: near }) }
+    else { s.ask_asset(i) }
+    id
+}
+
+fn State.local_asset(mut s: State, ticket: u64, move bytes: Option<Vec<u8>>) needs { front.look.Skin } {
+    let .Some(i) = s.loader.at(ticket) else { return }
+    if !(s.loader.active[i].phase is .Local) { return }
+    if move bytes is .Some(all) { return s.deliver(i, move all) }
+    let real = s.source_of(s.loader.active[i].thing)
+    if real is .Kept { .. } {
+        s.loader.active[i].source = s.loader.active[i].origin.id(real)
+        s.loader.active[i].thing = move real
+        s.ask_asset(i)
+    } else { s.missed_asset(i, .Unreadable) }
+}
+
+fn State.addressed(mut s: State, i: u64, address: t3.show.Address) {
+    if !(s.loader.active[i].phase is .Asking) { return }
+    let next = s.next_ticket()
+    s.loader.active[i].ticket = next
+    s.loader.active[i].phase = .Fetching
+    let from = s.loader.active[i].origin.host.clone()
+    if address.w > 0 {
+        for r in s.loader.active[i].readers.clone() {
+            if r is .Picture(id, _) && s.shelf.pics.find({ p => p.id == id }) is .Some(pic) { s.learns(pic.session.clone(), pic.thing.clone(), address.w, address.h) }
+        }
+    }
+    let ticket: line.Ticket = if s.loader.active[i].thing is .App { .. } { .App(next) } else { .Show(next) }
+    s.order_to(from, .Fetch(line.Errand { ticket, path: address.path.clone() }))
+}
+
+fn State.deliver(mut s: State, i: u64, move bytes: Vec<u8>) needs { front.look.Skin } {
+    let .Ok(x) = move try s.loader.active.remove(i) else { return }
+    let left = x.readers.len()
+    for r in move x.readers {
+        left -= 1
+        let body = if left == 0 { std.mem.take(mut bytes) } else { bytes.clone() }
+        match r {
+            .Picture(id, step) => if s.shelf.pics.find_index({ p => p.id == id && p.step == step && p.stage is .Loading(n) && n == x.id }) is .Some(k) {
+                s.shelf.keeps(id, body, s.time.ns)
+                s.shelf.makes(k, move body)
+            }
+            .App(item) => if s.apps.at(item) is .Some(k) && s.apps.all[k].stage is .Loading(n) && n == x.id {
+                s.apps.all[k].page = move body
+                s.apps.all[k].stage = .Ready
+            }
+            .Plate(id) => if s.rack.held.find_index({ h => h.print.id == id && h.stage is .Loading(n) && n == x.id }) is .Some(k) { s.rack.arrived(k, move body) }
+        }
+    }
+}
+
+fn State.missed_asset(mut s: State, i: u64, why: front.show.Why) {
+    let x = s.loader.active[i]
+    if why is .Closed && x.phase is .Fetching && !x.renewed {
+        s.loader.active[i].renewed = true
+        return s.ask_asset(i)
+    }
+    if why.passes() { return s.pause_read(i, why) }
+    let waits = why is .Missing && s.hopes(x.origin.session, x.thing)
+    let .Ok(lost) = move try s.loader.active.remove(i) else { return }
+    for r in move lost.readers { match r {
+        .Picture(id, step) => for p in mut s.shelf.pics { if p.id == id && p.step == step && p.stage is .Loading(n) && n == lost.id { p.stage = if waits { .Waiting } else { .Lost(why) } } }
+        .App(item) => if s.apps.at(item) is .Some(k) && s.apps.all[k].stage is .Loading(n) && n == lost.id { s.app_ends(k, .Lost(.Read(why))) }
+        .Plate(id) => for h in mut s.rack.held { if h.print.id == id && h.stage is .Loading(n) && n == lost.id { h.stage = .Lost(.Read(why)) } }
+    } }
+}
+
+fn State.resume_reads(mut s: State, session: str) {
+    for i in 0..s.shelf.pics.len() {
+        let p = s.shelf.pics[i]
+        if p.stage is .Waiting && p.session == session && !s.hopes(session, p.thing) { s.shelf.pics[i].stage = .Wanted }
+    }
+}
+
+priv fn State.reading(s: State, id: u64, r: Reader) -> bool {
+    match r {
+        .Picture(pic, step) => s.shelf.pics.any({ p => p.id == pic && p.step == step && p.stage is .Loading(n) | .Paused(n, _) && n == id })
+        .Plate(page) => s.rack.held.any({ h => h.print.id == page && h.stage is .Loading(n) | .Paused(n, _) && n == id })
+        .App(item) => s.apps.at(item) is .Some(i) && s.apps.all[i].stage is .Loading(n) | .Paused(n, _) && n == id
+    }
+}
+
+fn State.prune_reads(mut s: State) {
+    let i = s.loader.active.len()
+    while i > 0 {
+        i -= 1
+        let x = s.loader.active[i]
+        if !x.readers.any({ r => s.reading(x.id, r) }) { let _ = try s.loader.active.remove(i) }
+    }
+}
+
+fn State.app_page(mut s: State, i: u64, move answer: AppHeard) needs { front.look.Skin } {
+    let x = s.loader.active[i]
+    let .App { item, .. } = x.thing else { return }
+    let .Some(r) = s.apps.at(item) else { return }
+    if !(s.apps.all[r].stage is .Loading(id) && id == x.id) { return }
+    match move answer {
+        .Said { value, .. } if x.phase is .Asking => {
+            let .Some((path, proof)) = t3.apps.read_address(value) else { return s.missed_asset(i, .Invalid) }
+            if proof.is_empty() {
+                let _ = try s.loader.active.remove(i)
+                return s.app_ends(r, .Left(true))
+            }
+            s.apps.all[r].proof = proof
+            s.addressed(i, t3.show.Address { path })
+        }
+        .Bytes { body, .. } if x.phase is .Fetching => s.deliver(i, move body)
+        .PageLost { why, .. } => s.missed_asset(i, why)
+        .Silent(_) => s.missed_asset(i, .Silent)
+        .Refused { .. } => s.missed_asset(i, .Closed)
+        _ => s.missed_asset(i, .Invalid)
+    }
+}
+
+fn State.pause_read(mut s: State, i: u64, why: front.show.Why) {
+    let read = s.loader.active[i]
+    let at: Option<u64> = if read.attempts < 3 { .Some(s.time.ns + (1_000_000_000u64 << read.attempts)) } else { .None }
+    s.loader.active[i].phase = .Paused(why, at)
+    s.read_waits(i)
+}
+
+priv fn State.read_waits(mut s: State, i: u64) {
+    let phase = s.loader.active[i].phase
+    let paused = phase is .Paused(_, _)
+    let why: Option<front.show.Why> = if phase is .Paused(reason, .None) { .Some(reason) } else { .None }
+    let id = s.loader.active[i].id
+    for reader in s.loader.active[i].readers.clone() {
+        if !s.reading(id, reader) { continue }
+        match reader {
+            .Picture(pic, step) => for p in mut s.shelf.pics { if p.id == pic && p.step == step { p.stage = if paused { .Paused(id, why) } else { .Loading(id) } } }
+            .Plate(page) => for h in mut s.rack.held { if h.print.id == page { h.stage = if paused { .Paused(id, why) } else { .Loading(id) } } }
+            .App(item) => if s.apps.at(item) is .Some(r) {
+                s.apps.all[r].stage = if paused { .Paused(id, why) } else { .Loading(id) }
+                s.app_lays(r)
+            }
+        }
+    }
+}
+
+priv fn State.looking(s: State, r: Reader) -> bool {
+    let now = s.time.ns
+    match r {
+        .Picture(pic, step) => s.shelf.pics.any({ p => p.id == pic && p.step == step && p.visible == now })
+        .Plate(page) => s.rack.held.any({ h => h.print.id == page && h.seen == now && h.near })
+        .App(item) => s.apps.at(item) is .Some(i) && s.apps.all[i].seen == now
+    }
+}
+
+pub fn Loader.wake(mut l: Loader, host: Option<str> = .None, source: Option<u64> = .None) {
+    for x in mut l.active {
+        if host is .Some(h) && h != x.origin.host || source is .Some(k) && k != x.source { continue }
+        if x.phase is .Paused(why, _) {
+            x.phase = .Paused(why, .Some(0))
+            x.attempts = 0
+        }
+    }
+}
+
+fn State.retry_file(mut s: State, session: str, thing: t3.show.Thing) {
+    s.loader.wake(.None, .Some(s.origin(session).id(thing)))
+}
+
+fn State.settle_reads(mut s: State) {
+    s.loader.due = .None
+    if !s.seen { return }
+    for i in 0..s.loader.active.len() {
+        let x = s.loader.active[i]
+        let .Paused(_, .Some(at)) = x.phase else { continue }
+        if !(s.status_at(x.origin.host) is .Live) || !x.readers.any({ r => s.reading(x.id, r) && s.looking(r) }) { continue }
+        if at > s.time.ns {
+            s.loader.due = .Some(std.num.min(s.loader.due ?? at, at))
+            continue
+        }
+        if at > 0 { s.loader.active[i].attempts += 1 }
+        s.ask_asset(i)
+        s.read_waits(i)
+    }
+}
