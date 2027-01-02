@@ -12,13 +12,15 @@ struct Wire {
     notes: std.sync.Channel<Packet>
     orders: std.sync.Channel<line.In>
     missing: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    transfers: std.sync.Mutex<Transfers> = std.sync.Mutex.new(Transfers {})
 }
 
 struct End { wire: std.sync.Shared<Wire> }
 
 fn release(move n: End) {
     std.sync.Shared.release_with(move n.wire) { move w =>
-        let Wire { notes, orders, .. } = move w
+        let Wire { notes, orders, transfers, .. } = move w
+        let _ = std.sync.Mutex.into_inner(move transfers)
         std.sync.Channel.release(move notes)
         std.sync.Channel.release(move orders)
     }
@@ -438,13 +440,16 @@ priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys
     let windows: Map<str, Window> = Map.new()
     let waiting = line.NEVER.to_u64()
     let previous = ""
+    let road = Road {}
     let pairing = Pairing {}
     let retry: Option<line.Cause> = .None
     loop {
         let stir = false
         for o in move std.mem.take(mut out) {
             match move o {
-                .Dial { pipe, network, address } => tell(40, w.id | pipe, "$network ${address.host} ${address.port} ${if address.tls { "1" } else { "0" }}")
+                .Dial { pipe, network, address } => {
+                    if !(road.dial(w.id | pipe, network, address) ?? false) { l.step(now, .Closed(pipe), mut out) }
+                }
                 .Write { pipe, bytes } => { let _ = signal(41, w.id | pipe, bytes) }
                 .Close(pipe) => { let _ = signal(42, w.id | pipe, []) }
                 .Keep { ticket, file: f, bytes } => {
@@ -561,7 +566,11 @@ priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys
             5 => .Kept(n)
             6 => .Unkept(n)
             7 | 28 => signature(n, kind == 28, move data)
-            8 => .Network(if n == 0 { .None } else { .Some(line.Network { id: n, kind: if !data.is_empty() && data[0] == 1 { .Mobile } else { .Local } }) })
+            8 => {
+                let changed = road.change(n, data)
+                if changed is .Network(.Some(_)) && bell.since != 0 { let _ = invoke(.Soon, 0, [0]) ?? 0 }
+                move changed
+            }
             9 => {
                 if n != 0 { let _ = hush(mut windows, w.id, now.mono, true) }
                 .Presence(if n == 0 { .Front } else if n == 1 { .Behind } else { .Away })
@@ -651,6 +660,11 @@ priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys
 @export("Java_io_github_onenoted_blud_Core_run")
 pub fn worker(_env: u64, _class: u64, handle: u64) {
     let w = std.hot.box_into_inner<End>(handle)
-    provide { std.sys.Host, Java, AndroidSignIn } { std.sync.Shared.with(w.wire) { wire => listen(wire, wire.room) } }
+    provide { std.sys.Host, Java, AndroidSignIn, MediaFiles } {
+        std.sync.Shared.with(w.wire) { wire =>
+            listen(wire, wire.room)
+            std.sync.Mutex.with(wire.transfers) { mut t => t.stop() }
+        }
+    }
     release(move w)
 }

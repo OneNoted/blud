@@ -1,0 +1,78 @@
+namespace phone
+
+priv layer Files: SavedFiles needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> { std.sys.Fs.read("/$path") ?? [] }
+    fn create(name: str) -> Option<Destination> {
+        let n = std.num.parse_u64(name) ?? return .None
+        if std.sys.Fs.exists("/open-$n") ?? true { return .None }
+        std.sys.Fs.write("/open-$n", []) ?? return .None
+        .Some(Destination { uri: n, output: n })
+    }
+    fn write(target: Destination, bytes: [u8]) -> bool {
+        if bytes.is_empty() { return false }
+        let path = "/open-${target.uri}"
+        let all = std.sys.Fs.read(path) ?? return false
+        if all.len() != target.written { return false }
+        all.push_bytes(bytes)
+        (try std.sys.Fs.write(path, all)) is .Ok(_)
+    }
+    fn finish(move target: Destination, commit: bool) -> Option<str> {
+        let path = "/open-${target.uri}"
+        let done = "/done-${target.uri}"
+        let all = std.sys.Fs.read(path) ?? return .None
+        std.sys.Fs.remove(path) ?? return .None
+        if !commit || target.uri == 99 { return .None }
+        std.sys.Fs.write(done, all) ?? return .None
+        .Some(done)
+    }
+}
+
+test "downloads with the same number on two computers keep their own bytes and progress" {
+    provide { std.sys.MemFs, Files } {
+        let a = Transfers {}
+        let b = Transfers {}
+        assert a.run("a", .Open { id: 8, name: "1" }).is_empty()
+        assert b.run("b", .Open { id: 8, name: "2" }).is_empty()
+        assert a.run("a", .Part { id: 8, bytes: [1, 2] }) == [front.save.Made.Going { id: 8, done: 2, of: 0 }]
+        assert b.run("b", .Part { id: 8, bytes: [3] }) == [front.save.Made.Going { id: 8, done: 1, of: 0 }]
+        assert a.run("a", .Part { id: 8, bytes: [4] }) == [front.save.Made.Going { id: 8, done: 3, of: 0 }]
+        assert !std.sys.Fs.exists("/done-1")?
+        assert b.run("b", .Close(8)) == [front.save.Made.Kept { id: 8, path: "/done-2" }]
+        assert a.run("a", .Close(8)) == [front.save.Made.Kept { id: 8, path: "/done-1" }]
+        assert std.sys.Fs.read("/done-1")? == [1, 2, 4] && std.sys.Fs.read("/done-2")? == [3]
+        assert a.open.is_empty() && b.open.is_empty()
+    }
+}
+
+test "downloads discard partial files on replacement, cancellation, failure and shutdown" {
+    provide { std.sys.MemFs, Files } {
+        let a = Transfers {}
+        assert a.run("a", .Open { id: 2, name: "no" }) == [front.save.Made.Lost { id: 2, why: .Room }]
+        assert a.run("a", .Open { id: 2, name: "1" }).is_empty()
+        assert a.run("a", .Open { id: 2, name: "2" }).is_empty()
+        assert !std.sys.Fs.exists("/open-1")?
+        assert a.run("a", .Part { id: 2, bytes: [] }) == [front.save.Made.Lost { id: 2, why: .Room }]
+        assert !std.sys.Fs.exists("/open-2")?
+        assert a.run("a", .Close(2)) == [front.save.Made.Lost { id: 2, why: .Room }]
+        assert a.run("a", .Open { id: 3, name: "99" }).is_empty()
+        assert a.run("a", .Close(3)) == [front.save.Made.Lost { id: 3, why: .Room }]
+        for i in 1u64..4 { assert a.run("a", .Open { id: i, name: "$i" }).is_empty() }
+        assert a.run("a", .Drop(2)).is_empty() && !std.sys.Fs.exists("/open-2")?
+        a.stop()
+        a.stop()
+        assert a.open.is_empty() && !std.sys.Fs.exists("/open-1")? && !std.sys.Fs.exists("/open-3")?
+        assert a.run("a", .Open { id: 4, name: "4" }).is_empty() && !std.sys.Fs.exists("/open-4")?
+    }
+}
+
+test "a copy publishes once, from the vault that holds the file" {
+    provide { std.sys.MemFs, Files } {
+        let a = Transfers {}
+        std.sys.Fs.create_dir("/c-old")?
+        std.sys.Fs.write("/c-old/file-p@c-old", [7, 8, 9])?
+        assert a.run("c-new", .Copy { id: 5, name: "1", from: "file-p@c-old/lake.png" }) == [front.save.Made.Going { id: 5, done: 3, of: 3 }, .Kept { id: 5, path: "/done-1" }]
+        assert std.sys.Fs.read("/done-1")? == [7, 8, 9]
+        assert a.run("c-new", .Copy { id: 6, name: "2", from: "file-p/lake.png" }) == [front.save.Made.Lost { id: 6, why: .Room }]
+        assert !std.sys.Fs.exists("/done-2")? && a.open.is_empty()
+    }
+}

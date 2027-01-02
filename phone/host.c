@@ -99,6 +99,18 @@ bool blud_shell_call(uint32_t slot, jobject target, const jvalue *args, uint64_t
     return checked(env, methods[slot].call);
 }
 
+jobject blud_shell_hold(jobject ref) {
+    JNIEnv *env = here();
+    if (!env || !ref) return NULL;
+    jobject global = (*env)->NewGlobalRef(env, ref);
+    return checked(env, __func__) ? global : NULL;
+}
+
+void blud_shell_release(jobject ref) {
+    JNIEnv *env = here();
+    if (env && ref) (*env)->DeleteGlobalRef(env, ref);
+}
+
 void blud_shell_drop(jobject ref) {
     JNIEnv *env = here();
     if (env && ref) (*env)->DeleteLocalRef(env, ref);

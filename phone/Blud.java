@@ -453,13 +453,15 @@ public final class Blud extends Activity {
     }
 
     private static String sheets(String room) throws Vault.Unavailable {
+        byte[] pending = Core.pendingDesk(room + "/sheets");
+        if (pending != null) return Shell.text(pending);
         Vault.Opened data = Vault.opened(room + "/sheets");
         return data.state() == Vault.State.DAMAGED ? damagedDesk(room + "/sheets") : Shell.text(data.bytes());
     }
 
     private static String desk(String room) throws Vault.Unavailable {
         if (room.isEmpty()) return "";
-        byte[] pending = Core.desks.pending(room + "/desk");
+        byte[] pending = Core.pendingDesk(room + "/desk");
         if (pending != null) return namedFiles(Shell.text(pending));
         Vault.Opened current = Vault.opened(room + "/desk");
         if (current.state() == Vault.State.DAMAGED) return damagedDesk(room + "/desk");
@@ -520,7 +522,7 @@ public final class Blud extends Activity {
                         .put("sheets", sheets(id)));
                 } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
             }
-            if (desks.keySet().stream().noneMatch(id -> Core.desks.pending(id + "/desk") != null))
+            if (desks.keySet().stream().noneMatch(id -> Core.pendingDesk(id + "/desk") != null))
                 Vault.clean(desks, System.currentTimeMillis() - 86400000L);
             byte[] data = Shell.bytes(welcome + saved + "\n" + sheets + "\n" + extra);
             runOnUiThread(() -> {
@@ -727,6 +729,7 @@ public final class Blud extends Activity {
         startActivityForResult(picker, 85);
     }
 
+    private static native byte[] webBytes(java.io.InputStream in);
     private String webRequest, webRoom;
 
     void chooseWebFile(String request) {
@@ -750,7 +753,8 @@ public final class Blud extends Activity {
                  java.io.InputStream in = getContentResolver().openInputStream(uri)) {
                 if (row != null && row.moveToFirst() && !row.isNull(0)) name = row.getString(0).replaceAll("[/\\\\\\p{Cntrl}\"]", "_");
                 if (name.trim().isEmpty() || ".".equals(name) || "..".equals(name)) name = "file";
-                data = PhoneLog.readBytes(in, 50 * 1024 * 1024);
+                byte[] read = in == null ? null : webBytes(in);
+                if (read != null) data = read;
             } catch (Exception unreadable) { data = new byte[0]; }
             byte[] header = Shell.bytes(request + "\n" + name + "\0");
             byte[] reply = ByteBuffer.allocate(header.length + data.length).put(header).put(data).array();
