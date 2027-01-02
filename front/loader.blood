@@ -27,7 +27,12 @@ pub struct Loader {
     pub due: Option<u64> = .None
 }
 
-fn Loader.at(l: Loader, ticket: u64) -> Option<u64> { l.active.find_index({ x => x.ticket == ticket && !(x.phase is .Paused(_, _)) }) }
+fn State.current_read(mut s: State, ticket: u64) -> Option<u64> {
+    let i = s.loader.active.find_index({ x => x.ticket == ticket && !(x.phase is .Paused(_, _)) })?
+    if s.has_readers(i) { return .Some(i) }
+    let _ = try s.loader.active.remove(i)
+    .None
+}
 
 priv fn State.ask_asset(mut s: State, i: u64) {
     let next = s.next_ticket()
@@ -44,31 +49,44 @@ priv fn State.ask_asset(mut s: State, i: u64) {
     s.order_to(x.origin.host.clone(), .Ask { ticket: .Show(next), tag: t3.show.ADDRESS, payload, repeat: true })
 }
 
-fn State.load_asset(mut s: State, origin: front.show.Origin, thing: t3.show.Thing, move reader: Reader) -> u64 {
-    let near = if thing is .Path(path) && s.keeps_file(path) { path.clone() } else { "" }
-    let real = if near.is_empty() { s.source_of(thing) } else { thing.clone() }
+priv fn State.read_source(s: State, origin: front.show.Origin, thing: t3.show.Thing) -> (front.show.Origin, t3.show.Thing) {
+    let real = s.source_of(thing)
     let from = if real is .Mark { cwd, .. } { front.show.Origin { session: origin.session.clone(), host: front.far.host(cwd) } } else { origin.clone() }
+    (from, real)
+}
+
+fn State.load_asset(mut s: State, origin: front.show.Origin, thing: t3.show.Thing, move reader: Reader) {
+    let (from, real) = s.read_source(origin, thing)
     let source = from.id(real)
-    for x in mut s.loader.active {
-        if x.source != source { continue }
-        if !x.readers.contains(reader) { x.readers.push(move reader) }
-        return x.id
+    if s.loader.active.find_index({ x => x.source == source }) is .Some(i) {
+        if s.has_readers(i) { return s.join_read(i, move reader) }
+        let _ = try s.loader.active.remove(i)
     }
     let id = s.next_ticket()
     let i = s.loader.active.len()
-    s.loader.active.push(Read { id, ticket: id, source, origin: from.clone(), thing: move real, phase: .Local, readers: [move reader] })
-    if !near.is_empty() { s.desk.chores.push(.Asset { ticket: id, host: from.host.clone(), path: near }) }
+    s.loader.active.push(Read { id, ticket: id, source, origin: from.clone(), thing: move real, phase: .Local, readers: [] })
+    s.join_read(i, move reader)
+    if thing is .Path(path) && s.keeps_file(path) { s.desk.chores.push(.Asset { ticket: id, host: from.host.clone(), path: path.clone() }) }
     else { s.ask_asset(i) }
-    id
+}
+
+priv fn State.join_read(mut s: State, i: u64, move reader: Reader) {
+    s.reader_stage(i, reader)
+    if !s.loader.active[i].readers.contains(reader) { s.loader.active[i].readers.push(move reader) }
+}
+
+fn Loader.leave(mut l: Loader, reader: Reader) {
+    for x in mut l.active { x.readers.retain { r => r != reader } }
+    l.active.retain { x => !x.readers.is_empty() }
 }
 
 fn State.local_asset(mut s: State, ticket: u64, move bytes: Option<Vec<u8>>) needs { front.look.Skin } {
-    let .Some(i) = s.loader.at(ticket) else { return }
+    let .Some(i) = s.current_read(ticket) else { return }
     if !(s.loader.active[i].phase is .Local) { return }
     if move bytes is .Some(all) { return s.deliver(i, move all) }
-    let real = s.source_of(s.loader.active[i].thing)
+    let (from, real) = s.read_source(s.loader.active[i].origin, s.loader.active[i].thing)
     if real is .Kept { .. } {
-        s.loader.active[i].source = s.loader.active[i].origin.id(real)
+        s.loader.active[i].source = from.id(real)
         s.loader.active[i].thing = move real
         s.ask_asset(i)
     } else { s.missed_asset(i, .Unreadable) }
@@ -140,12 +158,16 @@ priv fn State.reading(s: State, id: u64, r: Reader) -> bool {
     }
 }
 
+priv fn State.has_readers(s: State, i: u64) -> bool {
+    let x = s.loader.active[i]
+    x.readers.any({ r => s.reading(x.id, r) })
+}
+
 fn State.prune_reads(mut s: State) {
     let i = s.loader.active.len()
     while i > 0 {
         i -= 1
-        let x = s.loader.active[i]
-        if !x.readers.any({ r => s.reading(x.id, r) }) { let _ = try s.loader.active.remove(i) }
+        if !s.has_readers(i) { let _ = try s.loader.active.remove(i) }
     }
 }
 
@@ -180,19 +202,23 @@ fn State.pause_read(mut s: State, i: u64, why: front.show.Why) {
 }
 
 priv fn State.read_waits(mut s: State, i: u64) {
+    for reader in s.loader.active[i].readers.clone() {
+        if s.reading(s.loader.active[i].id, reader) { s.reader_stage(i, reader) }
+    }
+}
+
+priv fn State.reader_stage(mut s: State, i: u64, reader: Reader) {
     let phase = s.loader.active[i].phase
     let paused = phase is .Paused(_, _)
     let why: Option<front.show.Why> = if phase is .Paused(reason, .None) { .Some(reason) } else { .None }
     let id = s.loader.active[i].id
-    for reader in s.loader.active[i].readers.clone() {
-        if !s.reading(id, reader) { continue }
-        match reader {
-            .Picture(pic, step) => for p in mut s.shelf.pics { if p.id == pic && p.step == step { p.stage = if paused { .Paused(id, why) } else { .Loading(id) } } }
-            .Plate(page) => for h in mut s.rack.held { if h.print.id == page { h.stage = if paused { .Paused(id, why) } else { .Loading(id) } } }
-            .App(item) => if s.apps.at(item) is .Some(r) {
-                s.apps.all[r].stage = if paused { .Paused(id, why) } else { .Loading(id) }
-                s.app_lays(r)
-            }
+    match reader {
+        .Picture(pic, step) => for p in mut s.shelf.pics { if p.id == pic && p.step == step { p.stage = if paused { .Paused(id, why) } else { .Loading(id) } } }
+        .Plate(page) => for h in mut s.rack.held { if h.print.id == page { h.stage = if paused { .Paused(id, why) } else { .Loading(id) } } }
+        .App(item) => if s.apps.at(item) is .Some(r) {
+            let changed = s.apps.all[r].stage is .Paused(_, .Some(_)) || why.is_some()
+            s.apps.all[r].stage = if paused { .Paused(id, why) } else { .Loading(id) }
+            if changed { s.app_lays(r) }
         }
     }
 }
@@ -217,7 +243,8 @@ pub fn Loader.wake(mut l: Loader, host: Option<str> = .None, source: Option<u64>
 }
 
 fn State.retry_file(mut s: State, session: str, thing: t3.show.Thing) {
-    s.loader.wake(.None, .Some(s.origin(session).id(thing)))
+    let (from, real) = s.read_source(s.origin(session), thing)
+    s.loader.wake(.None, .Some(from.id(real)))
 }
 
 fn State.settle_reads(mut s: State) {
