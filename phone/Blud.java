@@ -17,14 +17,14 @@ import org.bloodlang.ui.BloodView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.UUID;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
 public final class Blud extends Activity {
     private static final int ALERTS = 11;
     private static final int DOWNLOAD = 12;
     private static final int SHOOT = 13;
-    private static final ScheduledExecutorService files = Executors.newSingleThreadScheduledExecutor();
+    private static final Executor files = Executors.newSingleThreadExecutor();
     final Media media = new Media(this);
     FrameLayout glass;
     BloodView view;
@@ -86,7 +86,7 @@ public final class Blud extends Activity {
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
         if (!prefs.getBoolean("imported", false) && Vault.inside("prefs.json").isFile()) {
-            reading(files, () -> !isDestroyed() && !isFinishing(), () -> {
+            reading(() -> !isDestroyed() && !isFinishing(), () -> {
                 byte[] saved = Vault.opened("prefs.json").bytes();
                 try {
                     JSONObject old = new JSONObject(Shell.text(saved));
@@ -205,7 +205,7 @@ public final class Blud extends Activity {
             for (String item : themes) if (item.startsWith(skin + " ")) change.putString("theme", skin);
             change.apply();
         }
-        reading(files, () -> Shell.active == this, () -> {
+        reading(() -> Shell.active == this, () -> {
             Vault.Opened data = Vault.opened("places.json");
             try {
                 JSONObject kept = data.state() == Vault.State.MISSING ? new JSONObject() : new JSONObject(Shell.text(data.bytes()));
@@ -299,7 +299,7 @@ public final class Blud extends Activity {
     private void keep() {
         try {
             String saved = places.put("on", room.isEmpty() ? "" : room.substring(2)).put("all", all).toString();
-            files.execute(() -> {
+            Core.files.execute(() -> {
                 if (!Core.put(Shell.bytes("places.json\n" + saved))) Shell.send(Shell.STORAGE, "Cannot save the list of computers");
             });
         } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
@@ -319,8 +319,8 @@ public final class Blud extends Activity {
     private String storageState = "";
     private AlertDialog storageDialog;
 
-    private void reading(ScheduledExecutorService worker, java.util.function.BooleanSupplier current, Vault.Read read) {
-        Vault.whenReady(worker, current, event -> runOnUiThread(() -> {
+    private void reading(java.util.function.BooleanSupplier current, Vault.Read read) {
+        Vault.whenReady(Core.files, current, event -> runOnUiThread(() -> {
             if (current.getAsBoolean()) storage(event);
         }), read);
     }
@@ -481,7 +481,7 @@ public final class Blud extends Activity {
                 names.add(title(id));
             }
         }
-        reading(Core.files, () -> Shell.active == this && turn == generation, () -> {
+        reading(() -> Shell.active == this && turn == generation, () -> {
             String saved = desk(selected);
             java.util.Map<String, String> desks = new java.util.HashMap<>();
             if (!selected.isEmpty()) desks.put(selected, saved);
@@ -850,10 +850,14 @@ public final class Blud extends Activity {
         String name = fileName(uri);
         try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
             if (in == null || !Vault.putFile(where + "/" + path.substring(0, path.indexOf('/')), name, in)) throw new java.io.IOException();
-        } catch (Exception problem) { Shell.send(Shell.STORAGE, "Cannot read this file or it exceeds 32 MB"); }
+        } catch (Exception problem) {
+            name = "";
+            Shell.send(Shell.STORAGE, "Cannot read this file or it exceeds 32 MB");
+        }
+        byte[] result = Shell.bytes(path + "\n" + name);
         runOnUiThread(() -> {
             Blud on = Shell.active;
-            if (on != null) on.view.postEvent(127, Shell.bytes(path + "\n" + name));
+            if (on != null) on.view.postEvent(127, result);
         });
     }
 
