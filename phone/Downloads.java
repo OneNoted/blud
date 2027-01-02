@@ -9,19 +9,15 @@ import android.provider.MediaStore;
 import android.webkit.MimeTypeMap;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.util.HashMap;
 import java.util.Locale;
 
 final class Downloads {
-    private static final HashMap<Long, Downloads> open = new HashMap<>();
-    private final ContentResolver resolver = Core.on.getContentResolver();
-    private final Uri uri;
-    private OutputStream out;
-    private long size;
-
-    private Downloads(String name) throws IOException {
+    static Uri create(String name) throws IOException {
+        if (android.os.Build.VERSION.SDK_INT <= 28 && Core.on.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            Shell.ui(107, 0, "");
+            return null;
+        }
+        ContentResolver resolver = Core.on.getContentResolver();
         ContentValues meta = new ContentValues();
         meta.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
         String suffix = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
@@ -30,59 +26,31 @@ final class Downloads {
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             meta.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/blud");
             meta.put(MediaStore.MediaColumns.IS_PENDING, 1);
-            uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, meta);
+            return resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, meta);
         } else {
             java.io.File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
             if (!dir.exists() && !dir.mkdirs()) throw new IOException();
             java.io.File made = Shares.fresh(dir, new java.io.File(name).getName());
             meta.put(MediaStore.MediaColumns.DATA, made.getPath());
-            uri = resolver.insert(MediaStore.Files.getContentUri("external"), meta);
+            return resolver.insert(MediaStore.Files.getContentUri("external"), meta);
         }
-        if (uri == null) throw new IOException();
     }
 
-    private static void drop(long id) {
-        Downloads file = open.remove(id);
-        if (file == null) return;
-        try { if (file.out != null) file.out.close(); } catch (IOException ignored) {}
-        try { file.resolver.delete(file.uri, null, null); } catch (RuntimeException ignored) {}
+    static OutputStream open(Uri uri) throws IOException {
+        return Core.on.getContentResolver().openOutputStream(uri, "w");
     }
 
-    static byte[] write(int code, long id, byte[] bytes) {
-        try {
-            if (code == 23) { drop(id); return null; }
-            if (code == 20) {
-                drop(id);
-                if (android.os.Build.VERSION.SDK_INT <= 28 && Core.on.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    Shell.ui(107, 0, "");
-                    return null;
-                }
-                Downloads file = new Downloads(Shell.text(bytes));
-                open.put(id, file);
-                file.out = file.resolver.openOutputStream(file.uri, "w");
-                if (file.out == null) throw new IOException();
-                return new byte[]{1};
-            }
-            Downloads file = open.get(id);
-            if (file == null) return null;
-            if (code == 21) {
-                file.out.write(bytes);
-                file.size += bytes.length;
-                return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(file.size).array();
-            }
-            file.out.close();
-            if (android.os.Build.VERSION.SDK_INT >= 29) {
-                ContentValues meta = new ContentValues();
-                meta.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                if (file.resolver.update(file.uri, meta, null, null) != 1) throw new IOException();
-            }
-            open.remove(id);
-            Shell.ui(105, 0, file.uri.toString());
-            return Shell.bytes(file.uri.toString());
-        } catch (RuntimeException | IOException error) {
-            drop(id);
-            return null;
+    static void discard(Uri uri) {
+        Core.on.getContentResolver().delete(uri, null, null);
+    }
+
+    static String publish(Uri uri) throws IOException {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            ContentValues meta = new ContentValues();
+            meta.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            if (Core.on.getContentResolver().update(uri, meta, null, null) != 1) throw new IOException();
         }
+        return uri.toString();
     }
 
     static void show(Blud on, String path) {
