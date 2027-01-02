@@ -43,7 +43,7 @@ final class ToolPages {
         return "<!doctype html><script>delete window.RTCPeerConnection;delete window.webkitRTCPeerConnection;delete window.WebTransport;</script>" + body;
     }
 
-    private static final int LEFT = 1, RIGHT = 2, UP = 4, DOWN = 8, DRAGS = 16;
+    private static final int LEFT = 1, RIGHT = 2, UP = 4, DOWN = 8, DRAGS = 16, PATIENCE = 120;
 
     static boolean keeps(int holds, float dx, float dy) {
         if (holds < 0) return false;
@@ -143,7 +143,7 @@ final class ToolPages {
                 if (event.getPointerCount() > 1) kept = true;
                 else if (Math.hypot(dx, dy) > slop) {
                     if (keeps(holds, dx, dy)) kept = true;
-                    else if (holds >= 0 || Math.hypot(dx, dy) > 2 * slop) {
+                    else if (holds >= 0 || event.getEventTime() - event.getDownTime() > PATIENCE) {
                         MotionEvent cancel = MotionEvent.obtain(event);
                         cancel.setAction(MotionEvent.ACTION_CANCEL);
                         super.dispatchTouchEvent(cancel);
