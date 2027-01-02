@@ -6,6 +6,8 @@ pub enum Turn { Name, Nap, Hue, Group, Copy, More, Delete }
 @derive(Copy, Eq, Show)
 enum Deed { New, Kids, Beside, Pull, Stop, Limit, Wake, Name, Pin, Unread, Nap, Copy, Editor, More, Settle, Back, Archive, Delete, Link, Path, Branch, Answer, Group, Hue, Sound, Move, Save, Up, Down, Files, Settings, Old, Tidy, Away, Apart, Now, Change, Sooner, Later, Off }
 
+pub const UNREACHED: str = "No connection, so nothing can be changed"
+
 @derive(Eq, Show)
 struct Offer { text: str = "", hint: str = "", off: bool = false }
 
@@ -53,6 +55,18 @@ priv fn deed(word: str) -> Option<Deed> {
     .None
 }
 
+fn needs(t: Turn) -> Deed {
+    match t {
+        .Name => .Name
+        .Nap => .Nap
+        .Hue => .Hue
+        .Group => .Group
+        .Copy => .Copy
+        .More => .More
+        .Delete => .Delete
+    }
+}
+
 fn listed(t: Topic) -> bool { t is .Session(_) | .Project(_) | .Group(_) | .Waits(_) | .Line { .. } }
 
 fn sheet(t: Topic, turn: Option<Turn>, offers: (Deed) -> Option<Offer>) -> Vec<front.menu.Item> {
@@ -68,13 +82,15 @@ fn sheet(t: Topic, turn: Option<Turn>, offers: (Deed) -> Option<Offer>) -> Vec<f
 
 namespace front
 
+const KEEP: str = "keep"
+
 priv fn offer(yes: bool, text: str = "", hint: str = "") -> Option<front.about.Offer> { if yes { .Some(front.about.Offer { text: text.clone(), hint: hint.clone() }) } else { .None } }
 
 priv fn waits(yes: bool, still: bool) -> Option<front.about.Offer> { if yes { .Some(front.about.Offer { hint: if still { "Still working" } else { "" }, off: still }) } else { .None } }
 
 priv fn State.session_offers(s: State, id: str, d: front.about.Deed) -> Option<front.about.Offer> {
     let one = s.sessions.get_view(id)?
-    let live = s.status_at(s.host(id)) is .Live | .Unsure
+    let live = s.reaches(id)
     let works = one.state is .Working
     let (root, side) = (one.root(), !one.beside.is_empty())
     let sleeps = one.asleep(s.time.now)
@@ -116,7 +132,7 @@ priv fn State.home_done(s: State, project: str) -> Vec<str> { [one.id.clone() fo
 
 priv fn State.project_offers(s: State, id: str, d: front.about.Deed) -> Option<front.about.Offer> {
     let p = s.projects.get_view(id)?
-    let live = s.status_at(s.host(id)) is .Live | .Unsure
+    let live = s.reaches(id)
     match d {
         .New => offer(true)
         .Files | .Path => offer(!p.folder.is_empty(), "", if d is .Path { s.near_home(p.folder) } else { "" })
@@ -147,30 +163,42 @@ priv fn State.line_offers(s: State, chat: str, run: str, d: front.about.Deed) ->
 
 fn State.list_items(s: State, topic: front.about.Topic, turn: Option<front.about.Turn> = .None, words: str = "") -> Vec<front.menu.Item> {
     if topic is .Waits(chat) { return if s.chat(chat) is .Some(i) { [front.menu.Item { id: "line ${l.run}", text: front.list.plain(l.item.text), hint: s.waits_from(l.item), mark: .Sign(.Clock) } for l in front.queue.lines(s.chats[i].talk, s.chats[i].queue)] } else { [] } }
-    let name = s.named(topic)
-    match turn {
-        .Some(.Name) => return s.name_items(topic, words, name)
-        .Some(.Nap) => return if topic is .Session(id) { s.nap_items(id, words) } else { [] }
-        .Some(.Hue) => return if topic is .Session(id) { s.hue_items(id) } else { [] }
-        .Some(.Group) => return if topic is .Session(id) { s.group_items(id, words) } else { [] }
-        .Some(.Delete) => return [front.about.item("delete", "Delete it for good", .X), front.about.item("archive", "Archive it", .Archive), front.about.item("keep", "Keep it", .Check)]
-        _ => {}
+    if turn is .Some(t) && !(t is .Copy | .More) {
+        let (can, why) = if s.offers_on(topic, front.about.needs(t)) is .Some(o) { (!o.off, o.hint.clone()) } else { (false, "") }
+        let all = match t {
+            .Name => s.name_items(topic, words, s.named(topic))
+            .Nap => if topic is .Session(id) { s.nap_items(id, words) } else { [] }
+            .Hue => if topic is .Session(id) { s.hue_items(id) } else { [] }
+            .Group => if topic is .Session(id) { s.group_items(id, words) } else { [] }
+            _ => [front.about.item("delete", "Delete it for good", .X), front.about.item("archive", "Archive it", .Archive), front.about.item(KEEP, "Keep it", .Check)][..].to_vec()
+        }
+        if !can { for i in mut all { if i.id != KEEP {
+            i.off = true
+            i.hint = why.clone()
+        } } }
+        return all
     }
-    let out = front.about.sheet(topic, turn) { d => match topic {
-        .Session(id) => s.session_offers(id, d)
-        .Project(id) => s.project_offers(id, d)
-        .Group(_) => offer(true)
-        .Line { chat, run } => s.line_offers(chat, run, d)
-        _ => .None
-    } }
+    let out = front.about.sheet(topic, turn) { d => s.offers_on(topic, d) }
     if turn is .None && topic is .Session(id) {
         if s.sessions.get_view(id) is .Some(one) { for k in 0..one.tracks.len() {
             let at = out.find_index({ i => i.rule }) ?? out.len()
             let _ = try out.insert(at, front.about.item("issue $k", "${one.tracks[k].mark} ${one.tracks[k].title}", .Ring))
         } }
-        if !(s.status_at(s.host(id)) is .Live | .Unsure) { out.push(front.menu.Item { id: "", text: "No connection, so nothing can be changed", mark: .Sign(.Monitor), off: true, rule: true }) }
+        if !s.fingers && !s.reaches(id) { out.push(front.menu.Item { id: "", text: front.about.UNREACHED, mark: .Sign(.Monitor), off: true, rule: true }) }
     }
     out
+}
+
+fn State.reaches(s: State, id: str) -> bool { s.status_at(s.host(id)) is .Live | .Unsure }
+
+priv fn State.offers_on(s: State, topic: front.about.Topic, d: front.about.Deed) -> Option<front.about.Offer> {
+    match topic {
+        .Session(id) => s.session_offers(id, d)
+        .Project(id) => s.project_offers(id, d)
+        .Group(_) => offer(true)
+        .Line { chat, run } => s.line_offers(chat, run, d)
+        _ => .None
+    }
 }
 
 fn State.named(s: State, topic: front.about.Topic) -> str {
