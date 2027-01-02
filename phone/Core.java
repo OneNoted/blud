@@ -402,6 +402,19 @@ final class Core {
         });
     }
 
+    private void renew(byte[] data) {
+        if (this != pending || joining == 0) return;
+        int at = cut(data);
+        Core target = named(new String(data, 0, at, StandardCharsets.UTF_8));
+        if (target == null || target == this || at == data.length) {
+            Shell.ui(131, (long)id << 48, Long.toString(joining));
+            return;
+        }
+        target.joining = joining;
+        target.post(19, joining, Arrays.copyOfRange(data, at + 1, data.length));
+        drop(name);
+    }
+
     void keep(long ticket, byte[] asked, boolean adds) {
         int at = cut(asked);
         jobs.add(new Job(ticket, name + "/" + new String(asked, 0, at, StandardCharsets.UTF_8), Arrays.copyOfRange(asked, Math.min(at + 1, asked.length), asked.length), adds));
@@ -470,6 +483,7 @@ final class Core {
         switch (code) {
             case Shell.CORE_WRITE: one.write(rest, data); break;
             case Shell.CORE_CLOSE: one.close(rest); break;
+            case Shell.CORE_RENEW: main.post(() -> one.renew(data)); break;
             case Shell.CORE_KEEP: one.keep(rest, data, false); break;
             case Shell.CORE_ADD: one.keep(rest, data, true); break;
             case Shell.CORE_SIGN: one.sign(rest, data); break;

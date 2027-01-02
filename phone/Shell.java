@@ -19,7 +19,7 @@ final class Report {
 }
 
 final class Shell {
-    static final int CORE_OWES=39, CORE_WRITE=41, CORE_CLOSE=42, CORE_KEEP=43, CORE_ADD=44, CORE_SIGN=45, CORE_STIR=48;
+    static final int CORE_OWES=39, CORE_RENEW=40, CORE_WRITE=41, CORE_CLOSE=42, CORE_KEEP=43, CORE_ADD=44, CORE_SIGN=45, CORE_STIR=48;
     static final int SCANNED=51, STORAGE=53;
     private static final Handler main = new Handler(Looper.getMainLooper());
     static volatile Blud active;
@@ -48,6 +48,14 @@ final class Shell {
                 if (code == 131 || code == 137) core.joining = 0;
                 if (code == 131 && core == Core.pending) Core.drop(core.name);
                 if (on != null && !on.isFinishing()) on.view.postEvent(code, bytes(code == 137 ? parts[0] + "\n" + (core.name.equals(on.room) ? "" : core.name) : value));
+                return;
+            }
+            if (code == 149) {
+                Core one = which(n);
+                if (one == null || one != Core.pending || one.joining == 0) return;
+                String[] words = value.split("\n", 3);
+                if (on == null || on.isFinishing() || words.length != 3) one.post(21, 0, null);
+                else on.choices.confirm(words[0], words[2], words[1], () -> one.post(21, 1, null), () -> one.post(21, 0, null));
                 return;
             }
             if (on == null || on.isFinishing()) return;

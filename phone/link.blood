@@ -4,7 +4,14 @@ enum Packet {
     Returned(Reply)
     Word(front.Word)
     Waiting(Vec<line.fleet.Waits>)
+    Unsent
+    Unreadable(str)
 }
+
+priv const NO_KEY: u32 = 1
+priv const DAMAGED: u32 = 2
+priv const NEWER: u32 = 4
+priv const UNSENT: u32 = 8
 
 struct Wire {
     room: str
@@ -72,7 +79,13 @@ fn news(handle: u64) -> Vec<Packet> {
 fn Wire.read_news(w: Wire) -> Vec<Packet> {
     let got: Vec<Packet> = []
     let _ = w.notes.drain(mut got)
-    if w.missing.load(.Acquire) != 0 { got.push(.Word(.Status(.Stuck(.NoKey)))) }
+    let missing = w.missing.load(.Acquire)
+    if missing & NO_KEY != 0 { got.push(.Word(.Status(.Stuck(.NoKey)))) }
+    if missing & (DAMAGED | NEWER) != 0 {
+        got.push(.Word(.Status(.Stuck(.SignedOut))))
+        got.push(.Unreadable(if missing & DAMAGED != 0 { "Damaged sign-in" } else { "Update blud to read this sign-in" }))
+    }
+    if missing & UNSENT != 0 { got.push(.Unsent) }
     got
 }
 
@@ -233,6 +246,11 @@ fn start_key(id: u64, mut computer: line.Computer, saved: str) -> Vec<u8> needs 
         if !bound || same { return halves }
     }
     let .Some((serial, waiting)) = SignIn.invitation(id)? else { fail .LostKey }
+    if is_renewal(waiting) {
+        let _ = renewal(waiting, computer, halves) ?? fail .Rejected { serial, message: front.far.KEY_FAILED }
+        computer.login = .Nothing
+        return halves
+    }
     let .Some(invite) = invited(waiting) else { fail .Rejected { serial, message: front.far.BAD_LINK } }
     if !for_computer(computer, invite) { fail .Rejected { serial, message: front.far.trouble(.WrongComputer) } }
     let key = SignIn.public_key(true) ?? fail .Rejected { serial, message: front.far.KEY_FAILED }
@@ -335,6 +353,8 @@ struct Pairing {
     serial: u64 = 0
     saving: u64 = 0
     deadline: Deadline = .None
+    rooms: Rooms = Rooms {}
+    offer: Option<Offer> = .None
 }
 
 fn Pairing.join(serial: u64, invite: line.pairing.Invite, now: i64) -> Pairing {
@@ -367,7 +387,8 @@ fn invitation(i: line.pairing.Invite) -> str {
 }
 
 fn invited(data: [u8]) -> Option<line.pairing.Invite> {
-    let i = line.pairing.Invite.load(std.json.Cursor.new(data)) ?? return .None
+    let text = std.text.from_utf8_lossy(data)
+    let i = line.pairing.Invite.load(std.json.Cursor.new(text[..text.find("\n") ?? text.len()])) ?? return .None
     if i.addresses.is_empty() || i.code.is_empty() { return .None }
     i.transient = true
     .Some(i)
@@ -394,7 +415,12 @@ fn retrying(status: line.Status) -> Option<line.Cause> {
     }
 }
 
-fn Wire.key_lost(w: Wire) { w.missing.store(1, .Release) }
+fn Wire.blocked(w: Wire, why: Startup) needs { SignIn } {
+    let box = SignIn.record("${w.room}/outbox") ?? []
+    let unsent = line.fleet.waiting(box).any({ item => !item.done })
+    let reason = match why { .Damaged => DAMAGED, .Newer => NEWER, _ => NO_KEY }
+    w.missing.store(if unsent { reason | UNSENT } else { reason }, .Release)
+}
 
 priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys.Fs } {
     let out: Vec<line.Out> = []
@@ -404,15 +430,16 @@ priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys
         let delay = why.delay(attempt)
         if why is .Rejected { serial, message } {
             tell(131, w.id, "$serial\n$message")
-        } else if why is .LostKey {
-            w.key_lost()
+        } else if why is .LostKey | .Damaged | .Newer {
+            w.blocked(why)
             let _ = signal(9, w.id, [])
-        } else if why is .FileKey { tell(146, 0, "") } else if why is .Damaged {
-            tell(58, 0, "$room/computer")
-            tell(132, 0, "$room/computer")
-        } else if attempt == 0 || delay == 0 {
+            if why is .Damaged {
+                tell(58, 0, "$room/computer")
+                tell(132, 0, "$room/computer")
+            }
+            if why is .Newer { tell(62, w.id, "Update blud to read this computer") }
+        } else if why is .FileKey { tell(146, 0, "") } else if attempt == 0 || delay == 0 {
             tell(62, w.id, match why {
-                .Newer => "Update blud to read this computer"
                 .Key => "Android could not open the sign-in key. Trying again."
                 .Random => "Android could not start a secure connection"
                 _ => "Storage unavailable. Trying again."
@@ -453,8 +480,7 @@ priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys
                 .Close(pipe) => { let _ = signal(42, w.id | pipe, []) }
                 .Keep { ticket, file: f, bytes } => {
                     if f is .Computer {
-                        pairing.writes(ticket, l.computer, l.joining())
-                        save(43, w.id | ticket, file(f), bound_record(bytes, current))
+                        pairing.keep(w.id, ticket, l.computer, l.joining(), bound_record(bytes, current))
                     } else { save(43, w.id | ticket, file(f), bytes) }
                 }
                 .Sign { id, text } => { let _ = signal(45, w.id | id, sign_request(current, text)) }
@@ -588,9 +614,17 @@ priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys
             15 => { l.listen(n != 0); bell.enable(n.to_i64()); .Tick }
             17 => { bell.receipt(std.text.from_utf8_lossy(data), n != 0); .Tick }
             18 => { bell.visible(std.text.from_utf8_lossy(data)); .Tick }
-            19 => {
+            19 => if is_renewal(data) {
+                let key = SignIn.public_key(false) ?? []
+                let .Ok(fresh) = move try renewal(data, l.computer, key) else { tell(131, w.id, "$n\n${front.far.KEY_FAILED}"); continue }
+                l.hold_key(public_point(key) ?? continue)
+                current = move key
+                pairing = Pairing { serial: n }
+                .Order(.Renew(move fresh))
+            } else {
                 let .Some(invite) = invited(data) else { tell(131, w.id, "$n\n${front.far.BAD_LINK}"); continue }
                 pairing = Pairing.join(n, invite, now.mono)
+                pairing.rooms = rooms(data)
                 tell(148, w.id, "$n")
                 if (try pairing_key(mut l, invite, mut current)) is .Err(_) {
                     pairing.failed(w.id, front.far.KEY_FAILED)
@@ -617,6 +651,11 @@ priv fn listen(w: Wire, room: str) needs { Java, SignIn, std.sys.Random, std.sys
                 .Tick
             }
             21 => {
+                if std.mem.take(mut pairing.offer) is .Some(offer) {
+                    if n == 0 { pairing.failed(w.id, "The computer you chose has not changed.") }
+                    else { offer.accept(w.id, pairing.saving) }
+                    continue
+                }
                 if n == 0 && l.joining() { pairing.failed(w.id, front.far.DECLINED) }
                 .Order(.Agree(n != 0))
             }
