@@ -13,22 +13,17 @@ import com.google.zxing.qrcode.QRCodeReader;
 import java.util.Map;
 
 final class Reading {
-    static final int WAYS = 6;
-    private static final Map<DecodeHintType, Object> hard = Map.of(DecodeHintType.TRY_HARDER, Boolean.TRUE);
+    private static final Map<DecodeHintType, Object> hard = java.util.Collections.singletonMap(DecodeHintType.TRY_HARDER, Boolean.TRUE);
     private final QRCodeReader reader = new QRCodeReader();
     private byte[] small = new byte[0];
-    private int way;
 
-    String read(byte[] light, int stride, int wide, int tall) {
+    String read(byte[] light, int stride, int wide, int tall, int now) {
         int side = Math.min(wide, tall) & ~1, left = (wide - side) / 2, top = (tall - side) / 2;
-        int now = way;
         LuminanceSource from = now < 4
             ? new PlanarYUVLuminanceSource(light, stride, tall, 0, 0, wide, tall, false)
             : half(light, stride, left, top, side / 2);
         if ((now & 1) != 0) from = from.invert();
-        String found = look(now == 2 || now == 3 ? new GlobalHistogramBinarizer(from) : new HybridBinarizer(from));
-        way = found == null ? (now + 1) % WAYS : now;
-        return found;
+        return look(now == 2 || now == 3 ? new GlobalHistogramBinarizer(from) : new HybridBinarizer(from));
     }
 
     private LuminanceSource half(byte[] light, int stride, int left, int top, int side) {

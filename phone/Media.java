@@ -28,10 +28,8 @@ final class Media {
     private WebView live;
     private MediaPlayer player;
     private SurfaceView movie;
-    private boolean ready, paused, showing;
-    private int generation, position;
-    private String ticket = "";
-    private int[] screen;
+    private static final int PREPARED = 1, SHOWN = 2, HIDDEN = 3, TICK = 4, BACKGROUND = 5, SIZE = 6, FINISHED = 7, FAILED = 8;
+    private long playback;
 
     final ToolPages apps;
     Media(Blud on) { this.on = on; apps = new ToolPages(on); }
@@ -268,82 +266,53 @@ final class Media {
         return sheet;
     }
 
-    private final Runnable clock = this::tick;
+    private static native long createPlayer();
+    private static native void closePlayer(long handle);
+    private native void update(long handle, int code, long id, String input, MediaPlayer active, float density, int width, int height);
 
-    private void tick() {
+    private final Runnable clock = () -> event(TICK, 0, null);
+
+    void event(int code, long id, String input) {
+        if (playback == 0) playback = createPlayer();
+        update(playback, code, id, input, player, on.view.getResources().getDisplayMetrics().density, 0, 0);
+    }
+
+    private void changed(MediaPlayer active, int code, int w, int h) {
+        if (player == active) update(playback, code, 0, null, active, 1, w, h);
+    }
+
+    private void note(int code, long delay, byte[] input) {
         on.view.removeCallbacks(clock);
-        if (!ready) return;
-        on.view.postEvent(114, Shell.bytes(ticket + " " + player.getCurrentPosition() + " " + paused));
-        if (!paused && showing) on.view.postDelayed(clock, 250);
+        on.view.postEvent(code, input);
+        if (delay > 0) on.view.postDelayed(clock, delay);
     }
 
-    void pause() {
-        paused = true;
-        if (!ready) return;
-        if (player.isPlaying()) player.pause();
-        tick();
-        if (movie == null) on.view.postEvent(115, Shell.bytes(ticket));
-    }
+    void pause() { if (player != null) event(BACKGROUND, 0, null); }
 
-    private void start() {
-        if (!ready || !showing || paused) return;
-        player.start();
-        tick();
-    }
-
-    void control(long id, String what) {
-        if (!Long.toString(id).equals(ticket)) return;
-        if (what.equals("toggle")) {
-            if (paused) { paused = false; start(); }
-            else pause();
-        } else if (what.startsWith("at-")) {
-            position = (int)Math.min(Integer.MAX_VALUE, Long.parseLong(what.substring(3)));
-            if (ready) player.seekTo(position, MediaPlayer.SEEK_CLOSEST);
-        }
-    }
-
-    void stop() {
-        generation++;
+    private void release() {
         on.view.removeCallbacks(clock);
-        ready = showing = paused = false;
-        ticket = "";
-        if (player != null) { player.release(); player = null; }
-        if (movie != null) {
-            SurfaceView old = movie;
-            movie = null;
-            on.glass.removeView(old);
-        }
+        MediaPlayer old = player;
+        player = null;
+        if (old != null) old.release();
+        if (movie != null) { on.glass.removeView(movie); movie = null; }
     }
 
     void close() {
         if (on.view == null) return;
         apps.close();
-        stop();
+        release();
+        closePlayer(playback);
+        playback = 0;
         hide();
         on.view.removeCallbacks(finish);
         finish.run();
     }
 
-    void screen(String where) {
-        if (where.isEmpty()) { screen = null; if (movie != null) stop(); return; }
-        String[] parts = where.split(" ");
-        float ratio = on.view.getResources().getDisplayMetrics().density;
-        screen = new int[4];
-        for (int i = 0; i < 4; i++) screen[i] = Math.round(ratio * Float.parseFloat(parts[i]));
-        place();
-    }
-
-    private void place() {
-        if (movie == null || screen == null) return;
-        int w = screen[2], h = screen[3];
-        if (ready && player.getVideoWidth() > 0 && player.getVideoHeight() > 0) {
-            float scale = Math.min((float)w / player.getVideoWidth(), (float)h / player.getVideoHeight());
-            w = Math.round(scale * player.getVideoWidth());
-            h = Math.round(scale * player.getVideoHeight());
-        }
-        FrameLayout.LayoutParams rect = new FrameLayout.LayoutParams(Math.max(1, w), Math.max(1, h), Gravity.TOP | Gravity.START);
-        rect.leftMargin = screen[0] + (screen[2] - w) / 2;
-        rect.topMargin = screen[1] + (screen[3] - h) / 2;
+    private void place(float x, float y, float w, float h) {
+        if (movie == null) return;
+        FrameLayout.LayoutParams rect = new FrameLayout.LayoutParams((int)w, (int)h, Gravity.TOP | Gravity.START);
+        rect.leftMargin = (int)x;
+        rect.topMargin = (int)y;
         if (movie.getParent() == null) on.glass.addView(movie, rect);
         else movie.setLayoutParams(rect);
     }
@@ -355,60 +324,42 @@ final class Media {
             @Override public void surfaceCreated(SurfaceHolder holder) {
                 if (active != player) return;
                 active.setDisplay(holder);
-                showing = true;
-                start();
+                event(SHOWN, 0, null);
             }
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder holder) {
                 if (active != player) return;
-                showing = false;
-                if (ready && active.isPlaying()) active.pause();
-                active.setDisplay(null);
+                event(HIDDEN, 0, null);
+                if (active == player) active.setDisplay(null);
             }
         });
-        place();
+        event(SIZE, 0, null);
     }
 
-    private void ended(int run, boolean failed) {
-        if (generation != run) return;
-        on.view.postEvent(91, Shell.bytes(ticket));
-        stop();
-        if (failed) on.note("Cannot play this file");
-    }
-
-    void play(String data) {
-        stop();
-        int run = generation;
-        String[] parts = data.split("\n", 4);
-        ticket = parts[0];
-        position = (int)Math.min(Integer.MAX_VALUE, Long.parseLong(parts[1]));
+    private void load(String path, boolean video) {
+        MediaPlayer active = new MediaPlayer();
+        player = active;
         Shell.art.execute(() -> {
             try {
-                File file = copy(parts[3]);
+                File file = copy(path);
                 on.runOnUiThread(() -> {
                     try {
-                        if (run != generation || on.isDestroyed()) return;
-                        if (!Core.seen) { ended(run, false); return; }
-                        MediaPlayer active = new MediaPlayer();
-                        player = active;
+                        if (player != active || on.isDestroyed()) return;
+                        if (!Core.seen) { event(FINISHED, 0, null); return; }
                         active.setDataSource(file.getPath());
-                        if ("true".equals(parts[2])) film(active); else showing = true;
+                        if (video) film(active);
                         active.setOnPreparedListener(p -> {
-                            if (p != player) return;
-                            ready = true;
-                            place();
-                            if (position != 0) p.seekTo(position, MediaPlayer.SEEK_CLOSEST);
-                            if (paused) tick(); else start();
+                            if (p == player) changed(p, PREPARED, p.getVideoWidth(), p.getVideoHeight());
                         });
-                        active.setOnSeekCompleteListener(p -> { if (p == player) tick(); });
-                        active.setOnVideoSizeChangedListener((p, w, h) -> { if (p == player) place(); });
-                        active.setOnCompletionListener(p -> ended(run, false));
-                        active.setOnErrorListener((p, a, b) -> { ended(run, true); return true; });
+                        active.setOnSeekCompleteListener(p -> changed(p, TICK, 0, 0));
+                        active.setOnVideoSizeChangedListener((p, w, h) -> changed(p, SIZE, w, h));
+                        active.setOnCompletionListener(p -> changed(p, FINISHED, 0, 0));
+                        active.setOnErrorListener((p, a, b) -> { changed(p, FAILED, 0, 0); return true; });
                         active.prepareAsync();
-                    } catch (IOException | RuntimeException failed) { ended(run, true); }
+                    } catch (IOException | RuntimeException failed) { changed(active, FAILED, 0, 0); }
                     finally { file.delete(); }
                 });
-            } catch (IOException problem) { on.runOnUiThread(() -> ended(run, true)); }
+            } catch (IOException | RuntimeException problem) { on.runOnUiThread(() -> changed(active, FAILED, 0, 0)); }
         });
     }
 }
