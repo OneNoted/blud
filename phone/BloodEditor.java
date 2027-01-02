@@ -307,10 +307,12 @@ final class BloodEditor extends FrameLayout {
             if (!ValueAnimator.areAnimatorsEnabled()) return;
             ValueAnimator flow = ValueAnimator.ofFloat(0, 1).setDuration(460);
             flow.setInterpolator(new DecelerateInterpolator(1.4f));
+            setLayerType(LAYER_TYPE_SOFTWARE, null);
             flow.addUpdateListener(now -> {
                 float k = now.getAnimatedFraction() < 1 ? (float) now.getAnimatedValue() : 1;
                 if (k >= 1 || line != this) {
                     getPaint().setShader(null);
+                    setLayerType(LAYER_TYPE_NONE, null);
                 } else {
                     float wide = Math.max(getWidth(), 1), band = Math.max(wide * 0.35f, 60), lag = wide * 0.3f;
                     float slope = lag / Math.max(getLineHeight(), 1), head = k * (wide + band + lag * getLineCount());
