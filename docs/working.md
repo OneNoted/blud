@@ -85,7 +85,8 @@ What would be sent is printed as `did: sends`, every request as `did: asks`. `LO
 
 - What it found is in `dist/explore/LAYOUT.json`, with the steps that lead there, the seed, a trace and a picture. `bombadil trace --screenshots FOLDER TRACE` shows every step. The program itself is at `~/.cache/blud-explore`.
 - The rules are in `tools/explore/rules`, one function each, and say in a sentence what is wrong. They see only what is drawn and what the world knows, never a name from the code. `acts.ts` chooses what to do next.
-- A new rule needs its name in `hunt.ts` and a defect of the same name in `stand.py`, a toy client of two hundred lines. `tools/explore/run.sh prove` plays the toy with every defect in turn. A rule that misses its own defect, or complains about the sound toy, fails. It takes a minute.
+- A new rule needs its name in `hunt.ts` and a defect of the same name in `stand.py`, a toy client of two hundred lines. `tools/explore/run.sh prove` plays the toy with every defect in turn. A rule that misses its own defect, or complains about the sound toy, fails. Each run starts with the same few steps for its layout, then Bombadil chooses freely.
+- To run one case, use `tools/explore/run.sh prove desktop 2 good` or `tools/explore/run.sh prove desktop 3 searchLosesTheList`. The seed chooses the sessions. To repeat the exact steps, use the command printed on failure with `--reproduce`. For a GitHub run, unpack the `prove-traces` artifact into `dist/explore/prove/` first.
 - A fault that is known and waits for its repair goes into `rules/known.json` as `{"rule": "...", "key": "..."}`, both as printed. Take it out with the repair, never to make a run pass.
 - A rule that complains wrongly is repaired in the rule. Look at the picture first.
 - `EXPLORE_SEED` starts at another seed, `EXPLORE_JOBS` sets how many run at once (4), `BLUD_EXPLORE` takes a driver that is built already.
