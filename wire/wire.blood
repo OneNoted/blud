@@ -177,7 +177,7 @@ fn Pipe.drink(p: Pipe) -> std.bytes.Bytes needs { std.sys.Net, seal.Native } fai
     got
 }
 
-fn save(shelf: Shelf, file: line.File, bytes: [u8], whole: bool) -> bool needs { std.sys.Fs } {
+fn save(shelf: Shelf, file: line.File, bytes: [u8]) -> bool needs { std.sys.Fs } {
     let path = match file {
         .Computer => return true
         .List => shelf.list.clone()
@@ -185,20 +185,9 @@ fn save(shelf: Shelf, file: line.File, bytes: [u8], whole: bool) -> bool needs {
     }
     if path.is_empty() { return true }
     try {
-        if whole {
-            let f = std.sys.AtomicFile.create(path, 0o600)?
-            let put = try f.write_all(bytes)
-            if put is .Err(_) {
-                f.abort()
-                return false
-            }
-            f.commit()?
-        } else {
-            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
-            defer std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.write_all(fd, bytes)?
-            std.sys.Fs.sync(fd, .Stable)?
-        }
+        let f = std.sys.AtomicFile.create(path, 0o600)?
+        if (try f.write_all(bytes)) is .Err(_) { f.abort(); return false }
+        f.commit()?
         true
     } catch { std.sys.IoError { .. } => false }
 }
@@ -209,6 +198,7 @@ priv fn opened(bytes: [u8]) -> Option<line.Computer> {
 }
 
 pub struct Seat {
+    pub invite: Option<line.pairing.Invite> = .None
     pub computer: line.Computer
     pub device: Option<wire.keep.Device> = .None
     pub shelf: Shelf
@@ -217,7 +207,28 @@ pub struct Seat {
 @derive(Copy, Eq, Show)
 pub enum End { Closed, Moved }
 
-pub enum News { Note(line.Note), Keep(line.Computer), Broke }
+pub enum News { Note(line.Note), Keep(line.Computer), Broke, Waiting { all: Vec<line.fleet.Waits>, aside: str } }
+
+fn restore(move setup: line.Setup, path: str, at: i64, mut out: Vec<line.Out>) -> (line.Line, str) needs { std.sys.Fs } {
+    let failed = false
+    if !path.is_empty() {
+        setup.outbox = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => []
+            std.sys.IoError { .. } => {
+                failed = true
+                out.push(.Note(.Disk { works: false }))
+                []
+            }
+        }
+    }
+    let l = line.Line.start(move setup, mut out)
+    if failed { l.outbox_blocked = true; return (l, "") }
+    if !l.outbox_blocked { return (l, "") }
+    let aside = "$path.damaged-$at"
+    if (try std.sys.Fs.rename(path, aside)) is .Err(_) { return (l, "") }
+    l.outbox_blocked = false
+    (l, aside)
+}
 
 priv fn write_pipe(mut poller: std.sys.Poller, mut pipes: Vec<Pipe>, pipe: u64, bytes: [u8], mut todo: Vec<line.In>) needs { std.sys.Net, std.sys.Poll, std.sys.ProcSys, seal.Native } {
     if pipes.find_index({ p => p.n == pipe }) is .Some(i) {
@@ -272,27 +283,29 @@ fn sign(device: Option<wire.keep.Device>, id: u64, text: str) -> line.In needs {
 
 pub fn run(move me: Seat, post: Post, tell: (move News) -> bool) -> End
     needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.ProcSys, seal.Native } fails { std.sys.IoError } {
-    let Seat { computer, device, shelf } = move me
+    let Seat { computer, invite, device, shelf } = move me
     let (ssh, remote) = (computer.ssh.clone(), computer.remote.clone())
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register_fd(mut poller, post.ear.borrow(), WAKE, std.sys.Interest.of(.Readable))?
     let heard = std.bytes.Bytes.new()
     let out: Vec<line.Out> = []
-    let l = line.Line.start(line.Setup {
+    let (l, aside) = restore(line.Setup {
         seed: seed()
         key: if device is .Some(d) { d.key.clone() } else { line.proof.Key { x: [], y: [] } }
         client: line.pass.Client { label: "blud", kind: "desktop", system: "linux", rights: [r.clone() for r in RIGHTS] }
         computer: move computer
+        invite: move invite
         list: std.sys.Fs.read(shelf.list) ?? []
-        outbox: if shelf.outbox.is_empty() { [] } else { std.sys.Fs.read(shelf.outbox) ?? [] }
-    }, mut out)
+    }, shelf.outbox, now().wall / 1_000, mut out)
+    if !shelf.outbox.is_empty() && !l.outbox_blocked { let _ = tell(.Waiting { all: l.pending(), aside }) }
     let pipes = Vec.new_linear<Pipe>()
     let turns: Map<str, u64> = Map.new()
     let todo: Vec<line.In> = [.Network(.Some(line.Network { id: 1, kind: .Local })), .Presence(.Front)]
     let alarm = line.NEVER
     let events: Vec<std.sys.PollEvent> = []
     let end: End = .Closed
+    let flushed = false
     loop {
         let leaves = post.orders.is_closed()
         while post.orders.try_recv() is .Ok(one) { todo.push(move one) }
@@ -329,10 +342,9 @@ pub fn run(move me: Seat, post: Post, tell: (move News) -> bool) -> End
                     hang_up(mut poller, move p)
                 } }
                 .Keep { ticket, file, bytes } => {
-                    let done = if file is .Computer { if opened(bytes) is .Some(c) { tell(.Keep(move c)) } else { true } } else { post.leaving.load(.SeqCst) != 0 || save(shelf, file, bytes, true) }
+                    let done = if file is .Computer { if opened(bytes) is .Some(c) { tell(.Keep(move c)) } else { true } } else { post.leaving.load(.SeqCst) != 0 || save(shelf, file, bytes) }
                     todo.push(if done { .Kept(ticket) } else { .Unkept(ticket) })
                 }
-                .Append { ticket, file, bytes } => todo.push(if post.leaving.load(.SeqCst) != 0 || save(shelf, file, bytes, false) { .Kept(ticket) } else { .Unkept(ticket) })
             }
         }
         if (broke || todo.any({ t => t is .Closed(_) })) && !tell(.Broke) {
@@ -340,7 +352,14 @@ pub fn run(move me: Seat, post: Post, tell: (move News) -> bool) -> End
             break
         }
         if !todo.is_empty() { continue }
-        if leaves { break }
+        if leaves {
+            if !flushed {
+                flushed = true
+                l.flush_outbox(mut out)
+                if !out.is_empty() { continue }
+            }
+            break
+        }
         let wait: Option<u64> = if alarm == line.NEVER { .None } else { .Some(std.num.max(alarm - now().mono, 0).to_u64() * MILLI) }
         events.clear()
         let _ = try std.sys.Poll.wait(mut poller, mut events, wait)

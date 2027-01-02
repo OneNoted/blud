@@ -135,9 +135,10 @@ test "one thing at a time per session, sessions side by side" {
     for i in [message("a")?, message("b")?, message("c", "s2")?] { let _ = b.write(i.clone(), 0, 0) }
     assert !b.write(message("a")?, 0, 0)
     assert planned(b) == [(0, .Fly), (2, .Fly)]
-    b.items[0].waits_for = 1
+    b.change("a")
     assert planned(b) == [(2, .Fly)]
-    b.items[0].waits_for = 0
+    let _ = b.snapshot()
+    let _ = b.saved(true)
     b.items[0].state = .Refused("no")
     b.items[2].pipe = 4
     assert planned(b) == [(1, .Fly)]
@@ -220,7 +221,7 @@ test "own messages are known by their ids, also after a restart" {
     let _ = b.write(message("a")?, 0, 10)
     assert b.is_own("ma") && !b.is_own("mb") && !b.is_own("")
     let raw = b.whole()
-    raw.push_bytes(farewell("a", "ma"))
+    raw.push_bytes(line.disk.seal(.Outbox, r#"{"gone":"a","word":"ma"}"#))
     let (again, shape) = Box.open(raw)
     assert shape is .Whole && again.items.is_empty() && again.is_own("ma")
     let (later, _) = Box.open(again.whole())
@@ -283,7 +284,7 @@ priv fn stored() -> Vec<u8> fails { Unfit } {
     raw.push_bytes(a.record())
     raw.push_bytes(message("b")?.record())
     raw.push_bytes(message("c")?.record())
-    raw.push_bytes(farewell("b", "mb"))
+    raw.push_bytes(line.disk.seal(.Outbox, r#"{"gone":"b","word":"mb"}"#))
     raw
 }
 
@@ -317,13 +318,38 @@ test "records of a newer blud are kept, not sent and not lost" {
     assert again.from_newer() == 1 && again.items == b.items
 }
 
-test "a long log is written anew once it is mostly history" {
-    let b = Box.open([]).0
-    let _ = b.write(message("a")?, 0, 0)
-    b.note_written(60_000)
-    assert !b.should_rewrite()
-    b.note_written(60_000)
-    assert b.should_rewrite()
-    let _ = b.whole()
-    assert !b.should_rewrite()
+test "even a long history becomes one current record per waiting item on the next save" {
+    let raw: Vec<u8> = []
+    let record = message("a")?.record()
+    while raw.len() < 120_000 { raw.push_bytes(record) }
+    let b = Box.open(raw).0
+    assert b.whole() == record
+}
+
+test "every old reason has one meaning and an unknown hold never offers to send" {
+    let i = message("a")?
+    for reason in REASONS {
+        i.state = .Held(reason.clone())
+        let (b, shape) = Box.open(i.record())
+        assert shape is .Whole && b.items[0].state == i.state
+        let act = if reason is .NoSession { "drop" } else if reason is .Behind | .Editing { "" } else { "send" }
+        assert line.words.of_item(i.state, false, "").act == act
+    }
+    let old = r#"{"id":"a","tag":"orchestration.dispatchCommand","payload":"{\"type\":\"message.dispatch\",\"commandId\":\"a\",\"threadId\":\"s1\",\"messageId\":\"ma\"}","state":"held","why":"kept breaking","at":0,"after":0,"flownAt":0,"drops":0,"misses":0,"wanted":false,"unwanted":false,"doubt":false}"#
+    let saved: Vec<u8> = b"BLUD\x04\x01\x00\x00\x1e\x01\x00\x00\xc1\xef\xdc\x94"
+    saved.push_str(old)
+    let (b, shape) = Box.open(saved)
+    assert shape is .Whole && b.items[0].state is .Held(.KeptBreaking) && b.items[0].id == "a"
+    for reason in ["", "later"] {
+        let raw = line.disk.seal(.Outbox, old.replace("kept breaking", reason))
+        raw.push_bytes(message("b", "s2")?.record())
+        let (mixed, shape) = Box.open(raw)
+        assert shape is .Whole && mixed.items[0].state == .Held(.Unknown(reason.clone()))
+        assert line.words.of_item(mixed.items[0].state, true, "").act.is_empty()
+        assert !mixed.confirm("a", "new", 1, 0) && planned(mixed) == [(1, .Fly)]
+        let (again, next) = Box.open(mixed.whole())
+        assert next is .Whole && again.items == mixed.items
+        raw.push_bytes(line.disk.seal(.Outbox, r#"{"gone":"a"}"#))
+        assert Box.open(raw).0.items == [message("b", "s2")?]
+    }
 }

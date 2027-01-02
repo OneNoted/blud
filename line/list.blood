@@ -19,9 +19,6 @@ pub struct News {
     pub at: Vec<(str, u64)> = []
 }
 
-@derive(Eq, Show)
-priv enum Touched { Session(str), Project(str) }
-
 pub struct List {
     pub cursor: u64 = 0
     priv key: std.crypto.SipKey
@@ -60,41 +57,6 @@ pub fn merge(base: str, patch: str) -> str fails { std.json.Bad } {
     std.text.from_utf8_lossy(out)
 }
 
-priv fn Touched.key(t: Touched) -> str {
-    match t {
-        .Session(id) => "s$id"
-        .Project(id) => "p$id"
-    }
-}
-
-priv fn once(seen: Vec<Touched>) -> Vec<u64> {
-    let order = [(seen[i].key(), i) for i in 0..seen.len()]
-    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
-    order.dedup_by { a, b => a.0 == b.0 }
-    let out = [x.1 for x in order]
-    out.sort_u64()
-    out
-}
-
-priv fn List.replace(mut l: List, snapshot: std.json.Cursor, asked_from: u64) -> bool fails { std.json.Bad } {
-    let at = snapshot.u64_or("snapshotSequence", 0)?
-    if at < l.cursor && at >= asked_from { return false }
-    let sessions: std.SecureMap<str, str> = std.SecureMap.with_key(l.key)
-    let projects: std.SecureMap<str, str> = std.SecureMap.with_key(l.key)
-    if snapshot.opt_field("projects")? is .Some(all) {
-        let each = all
-        while each.next_elem()? is .Some(p) { projects.insert(p.field("id")?.as_str()?, written(p)?) }
-    }
-    if snapshot.opt_field("threads")? is .Some(all) {
-        let each = all
-        while each.next_elem()? is .Some(s) { sessions.insert(s.field("id")?.as_str()?, written(s)?) }
-    }
-    l.sessions = sessions
-    l.projects = projects
-    l.cursor = at
-    true
-}
-
 pub fn List.rows(l: List) -> Vec<Row> {
     let out: Vec<Row> = []
     l.projects.for_each { id, json => out.push(.Project { id: id.clone(), json: json.clone() }) }
@@ -102,87 +64,83 @@ pub fn List.rows(l: List) -> Vec<Row> {
     out
 }
 
-priv fn List.row(l: List, of: Touched) -> Row {
-    match of {
-        .Session(id) => if l.sessions.get_view_str(id) is .Some(json) { .Session { id: id.clone(), json: json.to_owned() } } else { .NoSession(id.clone()) }
-        .Project(id) => if l.projects.get_view_str(id) is .Some(json) { .Project { id: id.clone(), json: json.to_owned() } } else { .NoProject(id.clone()) }
+priv fn change(mut rows: std.SecureMap<str, Row>, base: List, item: std.json.Cursor, kind: str, at: u64, mut news: News) fails { std.json.Bad } {
+    if kind == "project.updated" {
+        let p = item.field("project")?
+        let id = p.field("id")?.as_str()?
+        return rows.insert("p$id", .Project { id, json: written(p)? })
     }
-}
-
-priv fn List.apply(mut l: List, item: std.json.Cursor, mut news: News, mut seen: Vec<Touched>) fails { std.json.Bad } {
+    if kind == "project.removed" {
+        let id = item.field("projectId")?.as_str()?
+        return rows.insert("p$id", .NoProject(id))
+    }
+    if !(kind is "thread.updated" | "thread.patched" | "thread.removed") { return }
     let active = item.str_or("location", "active")? == "active"
-    match item.str_or("kind", "")? {
-        "project.updated" => {
-            let p = item.field("project")?
-            let id = p.field("id")?.as_str()?
-            seen.push(.Project(id.clone()))
-            l.projects.insert(id, written(p)?)
+    let id = if kind == "thread.updated" { item.field("thread")?.field("id")?.as_str()? } else { item.field("threadId")?.as_str()? }
+    news.at.push((id.clone(), at))
+    if !active || kind == "thread.removed" { return rows.insert("s$id", .NoSession(id)) }
+    let json = if kind == "thread.updated" { written(item.field("thread")?)? } else {
+        let old: Option<str> = match rows.get_view_str("s$id") {
+            .Some(.Session { json, .. }) => .Some(json.clone())
+            .Some(_) => .None
+            .None => if news.reset { .None } else { base.sessions.get_cloned_str(id) }
         }
-        "project.removed" => {
-            let id = item.field("projectId")?.as_str()?
-            let _ = l.projects.remove(id)
-            seen.push(.Project(id))
-        }
-        "thread.updated" => {
-            let s = item.field("thread")?
-            let id = s.field("id")?.as_str()?
-            if active { l.sessions.insert(id.clone(), written(s)?) } else { let _ = l.sessions.remove(id) }
-            seen.push(.Session(id))
-        }
-        "thread.patched" => {
-            let id = item.field("threadId")?.as_str()?
-            if !active {
-                let _ = l.sessions.remove(id)
-            } else {
-                let .Some(base) = l.sessions.get_cloned_str(id) else {
-                    news.torn = true
-                    return
-                }
-                l.sessions.insert(id.clone(), merge(base, written(item.field("patch")?)?)?)
-            }
-            seen.push(.Session(id))
-        }
-        "thread.removed" => {
-            let id = item.field("threadId")?.as_str()?
-            let _ = l.sessions.remove(id)
-            seen.push(.Session(id))
-        }
-        _ => {}
+        let .Some(prev) = old else { news.torn = true; return }
+        merge(prev, written(item.field("patch")?)?)?
     }
+    rows.insert("s$id", .Session { id, json })
 }
 
 pub fn List.hear(mut l: List, values: str, asked_from: u64) -> News fails { std.json.Bad } {
     let news = News {}
-    let seen: Vec<Touched> = []
+    let rows: std.SecureMap<str, Row> = std.SecureMap.with_key(l.key)
+    let cursor = l.cursor
     let each = std.json.Cursor.new(values)
     while each.next_elem()? is .Some(item) {
-        match item.str_or("kind", "")? {
+        let kind = item.str_or("kind", "")?
+        match kind {
             "snapshot" => {
                 if item.opt_field("resolvedRepositoryIdentityRoots")? is .Some(_) { continue }
-                let before = l.cursor
-                if l.replace(item.field("snapshot")?, asked_from)? {
-                    news.reset = true
-                    news.rewound = l.cursor < before
-                    seen.clear()
+                let snapshot = item.field("snapshot")?
+                let at = snapshot.u64_or("snapshotSequence", 0)?
+                if at < cursor && at >= asked_from { continue }
+                news = News { reset: true, rewound: at < cursor, synced: news.synced }
+                rows.clear()
+                for name in ["projects", "threads"] {
+                    let .Some(all) = snapshot.opt_field(name)? else { continue }
+                    while all.next_elem()? is .Some(row) {
+                        let id = row.field("id")?.as_str()?
+                        let json = written(row)?
+                        if name == "projects" { rows.insert("p$id", .Project { id, json }) } else { rows.insert("s$id", .Session { id, json }) }
+                    }
                 }
+                cursor = at
             }
-            "snapshot-required" => news.beyond = true
+            "snapshot-required" => return News { beyond: true }
             "synchronized" => {
-                l.cursor = std.num.max(l.cursor, item.u64_or("throughSequence", 0)?)
+                cursor = std.num.max(cursor, item.u64_or("throughSequence", 0)?)
                 news.synced = true
             }
             _ => {
                 let at = item.u64_or("sequence", 0)?
-                if at <= l.cursor { continue }
-                let had = seen.len()
-                l.apply(item, mut news, mut seen)?
-                if seen.len() > had && seen[had] is .Session(id) { news.at.push((id.clone(), at)) }
-                if news.torn { break }
-                l.cursor = at
+                if at <= cursor { continue }
+                change(mut rows, l, item, kind, at, mut news)?
+                if news.torn { return News { torn: true } }
+                cursor = at
             }
         }
     }
-    news.rows = if news.reset { l.rows() } else { [l.row(seen[i]) for i in once(seen)] }
+    if news.reset { l.sessions.clear(); l.projects.clear() }
+    for row in rows.values_view() {
+        match row {
+            .Session { id, json } => l.sessions.insert(id.clone(), json.clone())
+            .Project { id, json } => l.projects.insert(id.clone(), json.clone())
+            .NoSession(id) => { let _ = l.sessions.remove(id) }
+            .NoProject(id) => { let _ = l.projects.remove(id) }
+        }
+    }
+    l.cursor = cursor
+    news.rows = if news.reset { l.rows() } else { rows.values() }
     news
 }
 
