@@ -105,6 +105,7 @@ final class Shell {
                     if (n != 0) on.view.postEvent(135, null);
                 }
                 case 135 -> on.recreate();
+                case 151 -> on.soften((int)n);
                 case 113 -> on.choices.dismiss(n == 1);
                 case 114, 115 -> on.media.event(code, n, value);
                 case 121, 122, 123, 124 -> on.media.apps.receive(code, Long.toUnsignedString(n), value);

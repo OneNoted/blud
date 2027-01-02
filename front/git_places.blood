@@ -1,0 +1,170 @@
+namespace front.git
+
+@derive(Eq, Show)
+pub struct Place {
+    pub folder: str
+    pub branch: str = ""
+    pub last: i64 = 0
+    pub order: u64 = 0
+    pub added: u64 = 0
+    pub gone: u64 = 0
+}
+
+@derive(Eq, Hash, Show)
+pub struct Repository {
+    pub host: str = ""
+    pub name: str = ""
+}
+
+@derive(Eq, Hash)
+priv struct Head {
+    repo: Repository
+    name: str
+}
+
+priv fn repository(host: str, name: str) -> Repository {
+    Repository { host: std.text.ascii_lower_str(host), name: std.text.ascii_lower_str(name) }
+}
+
+priv fn repo_of(link: t3.say.Tied) -> Repository { repository(link.host, link.repository) }
+
+@derive(Eq, Show)
+pub struct Work {
+    pub repo: Repository = Repository {}
+    pub places: Vec<Place> = []
+    pub links: Vec<t3.say.Tied> = []
+    pub missing: str = ""
+    pub partial: bool = false
+}
+
+priv fn literal(word: str) -> str {
+    let a = word.trim()
+    let x = ""
+    if a.starts_with("'") || a.starts_with("\"") {
+        let q = a[..1].clone()
+        let end = a[1..].find(q) ?? return ""
+        x = a[1..end + 1].clone()
+        if a.len() > end + 2 && !a[end + 2..].starts_with(" ") && !a[end + 2..].starts_with("&&") && !a[end + 2..].starts_with(";") { return "" }
+    } else {
+        for c in a.chars() {
+            if c is ' ' | '\t' | '\n' | '&' | ';' | '|' { break }
+            x.push_char(c)
+        }
+    }
+    if !x.starts_with("/") || x.contains("$$") || x.contains("`") || x.contains("\\") || x.contains("*") || x.contains("?") || x.contains("/../") || x.ends_with("/..") { return "" }
+    x
+}
+
+priv fn command_folder(command: str) -> str {
+    let said = command.trim()
+    for prefix in ["cd -- ", "cd ", "git -C "] { if said.starts_with(prefix) { return literal(said[prefix.len()..]) } }
+    ""
+}
+
+priv fn place_at(roots: Vec<Place>, path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..roots.len() {
+        let root = roots[i].folder
+        if (path == root || path.starts_with("$root/")) && !(found is .Some(k) && roots[k].folder.len() >= root.len()) { found = .Some(i) }
+    }
+    found
+}
+
+priv fn Place.touch(mut p: Place, at: i64, order: u64) {
+    if at > p.last || at == p.last && order > p.order { p.last = at; p.order = order }
+}
+
+pub fn worked(home: str, project: t3.list.Project, refs: Vec<t3.find.Branch>, ties: Vec<t3.say.Tied>, items: Vec<t3.session.Item>) -> Work {
+    let host = front.far.host(home)
+    let roots: Vec<Place> = [Place { folder: home.clone() }]
+    for b in refs {
+        if b.far || !b.here && !b.away.starts_with("/") { continue }
+        let folder = front.far.mark(host, b.away)
+        if b.here || folder == home { roots[0].branch = b.name.clone() }
+        else { roots.push(Place { folder, branch: b.name.clone() }) }
+    }
+    let out = Work { repo: repository(project.host, project.repository) }
+    let seen: Set<str> = Set.new()
+    for j in 0..items.len() {
+        let item = items[j]
+        if !(item.stage is .Done) || !item.id.is_empty() && !seen.insert(item.id.clone()) { continue }
+        let paths: Vec<str> = []
+        let edit: Option<(u64, u64)> = .None
+        match item.kind {
+            .Did(.Ran { command, exit, .. }) => {
+                if exit is .Some(code) && code != 0 { continue }
+                let folder = command_folder(command)
+                if !folder.is_empty() { paths.push(folder) } else if item.cwd.starts_with("/") { paths.push(item.cwd.clone()) }
+            }
+            .Did(.Changed { files, added, gone, .. }) => {
+                for f in files { if !f.path.is_empty() { paths.push(f.path.clone()) } }
+                edit = .Some((added, gone))
+            }
+            _ => continue
+        }
+        let changed: Option<u64> = .None
+        let split = false
+        for path in paths {
+            if path == ".." || path.starts_with("../") || path.contains("/../") || path.ends_with("/..") { out.partial = true; split = true; continue }
+            let at = if path.starts_with("/") { front.far.mark(host, path) } else if item.cwd.starts_with("/") { front.far.mark(host, "${item.cwd}/$path") } else { "$home/$path" }
+            let .Some(i) = place_at(roots, at) else { out.partial = true; out.missing = at; split = true; continue }
+            roots[i].touch(std.num.max(item.ended, item.began), j + 1)
+            if edit is .Some(_) {
+                if changed is .Some(k) && k != i { split = true }
+                changed = .Some(i)
+            }
+        }
+        if edit is .Some((a, d)) && changed is .Some(i) {
+            if split || a + d == 0 { out.partial = true } else { roots[i].added += a; roots[i].gone += d }
+        }
+    }
+    for link in ties {
+        let repo = repo_of(link)
+        if link.source == "stack-dismissed" || link.number == 0 || out.links.any({ p => p.number == link.number && repo_of(p) == repo }) { continue }
+        let same = !project.repository.is_empty() && repo == out.repo
+        let at: Option<u64> = if same && !link.head.is_empty() { roots.find_index({ p => p.branch == link.head }) } else { .None }
+        if !(link.source is "created" | "agent" | "stack") && !(at is .Some(i) && roots[i].order != 0) { continue }
+        if !same && !project.repository.is_empty() { out.partial = true }
+        if at is .Some(i) { roots[i].touch(link.linked, 1) }
+        out.links.push(link.clone())
+    }
+    for p in roots { if p.order > 0 { out.places.push(p.clone()) } }
+    if out.places.is_empty() { out.places.push(roots[0].clone()) }
+    out.places.sort_by { a, b => if a.last == b.last { b.order.cmp(a.order) } else { b.last.cmp(a.last) } }
+    out
+}
+
+@derive(Copy)
+pub struct Total {
+    pub added: u64 = 0
+    pub gone: u64 = 0
+    pub partial: bool = false
+}
+
+priv fn Total.count(mut total: Total, lines: Option<(u64, u64)>) {
+    if lines is .Some((a, d)) { total.added += a; total.gone += d } else { total.partial = true }
+}
+
+pub fn Work.total(work: Work, trees: Map<str, Tree>) -> Total {
+    let t = Total { partial: work.partial }
+    let heads: Set<Head> = Set.new()
+    let unnamed = false
+    for link in work.links {
+        let repo = repo_of(link)
+        if link.head.is_empty() { unnamed = unnamed || repo == work.repo }
+        else if !heads.insert(Head { repo, name: link.head.clone() }) { continue }
+        t.count(link.lines)
+    }
+    for p in work.places {
+        let .Some(tree) = trees.get_view(p.folder) else { t.partial = true; continue }
+        let .Some(n) = tree.near else { t.partial = true; continue }
+        if !p.branch.is_empty() && p.branch != n.branch { t.partial = true; continue }
+        let head = Head { repo: work.repo.clone(), name: n.branch.clone() }
+        if n.main || n.branch.is_empty() {
+            if heads.contains(head) { continue }
+            if p.added != 0 || p.gone != 0 { t.count(if unnamed { .None } else { .Some((p.added, p.gone)) }) }
+            else if work.links.is_empty() && work.places.len() == 1 { t.partial = true }
+        } else if heads.insert(move head) { t.count(if unnamed { .None } else { n.changes }) }
+    }
+    t
+}

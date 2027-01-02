@@ -6,7 +6,8 @@ from fontTools.svgLib.path import parse_path
 from pathops import Path, LineCap, LineJoin, simplify
 
 SOURCE, FONT, CODE = sys.argv[1:4]
-UNIT, STROKE, BASE = 64, 1.25, 13
+UNIT, STROKE, BASE, MID = 64, 1.25, 13, 8
+LEANS = {"play"}
 
 def shape(row):
     name, line, rings, dots, fill, needle = row.split("|")
@@ -40,8 +41,10 @@ def shape(row):
     if fill:
         parse_path(fill, pen)
     whole.simplify(fix_winding=True)
+    left, top, right, low = whole.bounds
+    x, y = 0 if name in LEANS else MID - (left + right) / 2, MID - (top + low) / 2
     out = TTGlyphPen(None)
-    whole.transform(UNIT, 0, 0, -UNIT, 0, BASE * UNIT).draw(Cu2QuPen(out, 0.6, reverse_direction=False))
+    whole.transform(UNIT, 0, 0, -UNIT, x * UNIT, (BASE - y) * UNIT).draw(Cu2QuPen(out, 0.6, reverse_direction=False))
     return name, out.glyph()
 
 rows = open(SOURCE).read().splitlines()[1:]
