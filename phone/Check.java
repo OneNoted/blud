@@ -55,17 +55,22 @@ public final class Check extends JobService {
         all.schedule(new JobInfo.Builder(LOOK, new ComponentName(on, Check.class)).setPeriodic(every).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).build());
     }
 
-    private static native int numberFor(long jobs, String core, String pending);
+    private static native int numberFor(long jobs, String core, String pending, boolean send);
 
-    private static int number(JobScheduler all, String core) {
+    private static int number(JobScheduler all, String core, boolean send) {
         Map<String, String> pending = new HashMap<>();
         for (JobInfo job : all.getAllPendingJobs()) pending.put(Integer.toString(job.getId()), job.getExtras().getString("core", ""));
-        return numberFor(jobs, core, new JSONObject(pending).toString());
+        return numberFor(jobs, core, new JSONObject(pending).toString(), send);
+    }
+
+    static synchronized void press(Context on, Core core, byte[] action) {
+        core.post(Core.PRESS, 0, action);
+        deliver(on, core.name, true);
     }
 
     static synchronized void deliver(Context on, String core, boolean now) {
         JobScheduler all = on.getSystemService(JobScheduler.class);
-        int id = number(all, core);
+        int id = number(all, core, true);
         if (id < 0) return;
         JobInfo old = all.getPendingJob(id);
         if (old != null && (!now || old.getMinLatencyMillis() == 0)) return;
@@ -79,7 +84,7 @@ public final class Check extends JobService {
 
     static synchronized void delivered(Context on, String core) {
         JobScheduler all = on.getSystemService(JobScheduler.class);
-        int id = number(all, core);
+        int id = number(all, core, false);
         if (id < 0) return;
         JobInfo job = all.getPendingJob(id);
         if (job != null && core.equals(job.getExtras().getString("core"))) all.cancel(id);
@@ -146,9 +151,9 @@ public final class Check extends JobService {
         return retry;
     }
 
-    static void heard(Core core) {
-        String name = core.name;
-        long through = hearing(jobs, name);
+    static long through(Core core) { return core == null ? 0 : hearing(jobs, core.name); }
+
+    static void heard(String name, long through) {
         if (through != 0) main.postDelayed(() -> { if (settle(jobs, name, through, false)) Core.hold(); }, SETTLES);
     }
 
