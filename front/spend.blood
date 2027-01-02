@@ -79,7 +79,7 @@ pub fn bill(t: t3.talk.Talk, run: str, can: front.under.Can) -> Option<Bill> {
 }
 
 pub fn value(c: t3.usage.Count) -> str {
-    if c.tokens() == 0 || c.unpriced == c.tokens() { "Unknown" } else if c.partial || c.unpriced > 0 { "at least ${part(c.cost)}" } else { front.spent.usd(c.cost, true) }
+    if c.tokens() == 0 || c.unpriced == c.tokens() { "Unknown" } else if c.partial || c.unpriced > 0 { "~${part(c.cost)}" } else { front.spent.usd(c.cost, true) }
 }
 
 priv fn part(cost: f64) -> str {
@@ -91,21 +91,91 @@ priv fn part(cost: f64) -> str {
     front.spent.usd(cost, true)
 }
 
-priv fn bar(mut sheet: front.sheet.Sheet, y: f32, text: str, tokens: u64, rate: t3.cost.Rate, full: t3.usage.Count, tone: front.look.Tone) -> f32 needs { front.ink.Letters } {
-    let cost = rate.cost(tokens)
-    let more = front.spent.grouped(tokens)
-    let amount = if cost is .Some(n) { part(n) } else { "Unknown" }
-    if cost is .Some(n) && full.cost > 0.0 && full.unpriced == full.other && !full.partial {
-        let share = (n / full.cost).to_f32()
-        more.push("  ·  ${std.f32.round(share * 100.0).to_u64()}%")
-        let room = sheet.w - 36.0
-        return front.hub.gauge(mut sheet, 18.0, y, room, text, more, amount, share, tone, false) + 7.0
-    }
-    let x = sheet.line(text, 18.0, y, front.sheet.SMALL)
-    let end = sheet.line_end(amount, sheet.w - 18.0, y, front.sheet.SMALL, .Medium, if cost is .None { .Asks } else { .Body })
-    sheet.fade(more, x + 7.0, y + 1.0, front.sheet.TINY, .Text, .Faint, end - x - 12.0)
-    y + 25.0
+const CELL: f32 = 8.0
+const CELL_GAP: f32 = 2.0
+const WARM: f32 = 0.5
+const MUCH: u64 = 20_000
+
+struct Part { name: str, tokens: u64, cost: Option<f64>, tone: front.look.Tone }
+
+priv fn parts(c: t3.usage.Count, r: t3.cost.Price) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let all: [(str, u64, t3.cost.Rate, front.look.Tone); 4] = [("Input", c.fresh, r.input, .Work), ("Cache read", c.cached, r.read, .Teal), ("Cache write", c.kept, r.write, .Makes), ("Output", c.out, r.output, .Bright)]
+    for (name, tokens, rate, tone) in all { if tokens > 0 { out.push(Part { name: name.clone(), tokens, cost: rate.cost(tokens), tone }) } }
+    out
 }
+
+priv fn blocks(mut s: front.sheet.Sheet, y: f32, all: Vec<Part>) {
+    let priced = all.any({ p => p.cost is .Some(n) && n > 0.0 })
+    let shares = [if priced { (p.cost ?? 0.0).to_f32() } else { p.tokens.to_f32() } for p in all]
+    let sum: f32 = 0.0
+    for x in shares { sum += x }
+    if sum <= 0.0 { return }
+    let many = ((s.w - 36.0 + CELL_GAP) / (CELL + CELL_GAP)).to_u64()
+    let (k, end): (u64, f32) = (0, shares[0])
+    for i in 0..many {
+        let at = (i.to_f32() + 0.5) / many.to_f32() * sum
+        while at > end && k + 1 < all.len() { k += 1; end += shares[k] }
+        s.slabs.push(front.sheet.Slab { x: 18.0 + i.to_f32() * (CELL + CELL_GAP), y, w: CELL, h: CELL, fill: all[k].tone, round: 1.5 })
+    }
+}
+
+priv fn row(mut s: front.sheet.Sheet, y: f32, p: Part, full: f64) -> f32 needs { front.ink.Letters } {
+    s.slabs.push(front.sheet.Slab { x: 18.0, y: y + 6.0, w: CELL, h: CELL, fill: p.tone, round: 1.5 })
+    let x = s.line(p.name, 36.0, y, front.sheet.SMALL)
+    let end = s.line_end(if p.cost is .Some(n) { part(n) } else { "No price" }, s.w - 18.0, y, front.sheet.SMALL, .Medium, if p.cost is .None { .Quiet } else { .Body })
+    let more = front.spent.grouped(p.tokens)
+    if p.cost is .Some(n) && full > 0.0 { more.push("  ·  ${std.f32.round((n / full).to_f32() * 100.0).to_u64()}%") }
+    s.fade(more, x + 7.0, y + 1.0, front.sheet.TINY, .Text, .Faint, end - x - 12.0)
+    y + 24.0
+}
+
+pub fn warmth(c: t3.usage.Count) -> f32 {
+    let read = c.fresh + c.cached + c.kept
+    if read == 0 { 1.0 } else { c.cached.to_f32() / read.to_f32() }
+}
+
+const MISSED: f32 = 0.6
+
+@derive(Eq, Show)
+pub struct Miss {
+    pub tokens: u64
+    pub cost: f64 = 0.0
+    pub idle: i64 = 0
+    pub turned: bool = false
+}
+
+pub fn missed(t: t3.talk.Talk, run: str, can: front.under.Can) -> Option<Miss> {
+    if run.is_empty() { return .None }
+    for i in 0..t.books.spent.len() {
+        let now = t.books.spent[i]
+        if now.run != run { continue }
+        let j = i
+        while j > 0 && t.books.spent[j - 1].thread != now.thread { j -= 1 }
+        if j == 0 { continue }
+        let was = t.books.spent[j - 1]
+        if was.used < MUCH || now.used == 0 || now.used * 10 < was.used * 7 { continue }
+        let grown = if now.used > was.used { now.used - was.used } else { 0 }
+        let taken = now.fresh + now.kept
+        let again = if taken > grown { taken - grown } else { 0 }
+        if again.to_f32() < was.used.to_f32() * MISSED { continue }
+        let out = Miss { tokens: std.num.min(again, was.used), turned: !was.model.is_empty() && !now.model.is_empty() && was.model != now.model }
+        if t3.cost.price_of(can.prices, now.model, now.maker) is .Some(price) {
+            let rate = if now.kept > now.fresh { price.write } else { price.input }
+            if rate.cost(out.tokens) is .Some(full) && price.read.cost(out.tokens) is .Some(less) && full > less { out.cost = full - less }
+        }
+        if was.run != run && t.runs.find({ r => r.id == was.run }) is .Some(old) && t.runs.find({ r => r.id == run }) is .Some(new) && old.ended > 0 && new.began > old.ended { out.idle = new.began - old.ended }
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn Miss.words(m: Miss) -> (str, str) {
+    let why = if m.turned { "Cache missed, the model changed" } else if m.idle >= 300_000 { "Cache missed after ${front.word.lasted(m.idle)}" } else { "Cache missed" }
+    (why, "${front.spent.count(m.tokens.to_f64())} tokens sent again${if m.cost > 0.0 { ", ~${front.spent.usd(m.cost)}" } else { "" }}")
+}
+
+pub fn is_cold(c: t3.usage.Count) -> bool { c.fresh + c.cached + c.kept >= MUCH && warmth(c) < WARM }
 
 priv fn rule(mut s: front.sheet.Sheet, y: f32) {
     s.slabs.push(front.sheet.Slab { x: 16.0, y, w: s.w - 32.0, h: 1.0, fill: .Edge })
@@ -119,27 +189,31 @@ pub fn detail(b: Bill, session: str, w: f32) -> front.sheet.Sheet needs { front.
     let right = s.line_end(if b.total.tokens() == 0 && b.total.partial { "Usage unknown" } else { "${front.spent.grouped(b.total.tokens())} tokens" }, edge, 39.0, front.sheet.TINY)
     s.fade("At API prices", 18.0, 39.0, front.sheet.TINY, .Text, .Faint, right - 26.0)
     let y: f32 = 74.0
-    if b.total.partial || b.total.unpriced > 0 {
-        let words = if b.total.unpriced > 0 { "${front.spent.grouped(b.total.unpriced)} tokens have no known price" } else { "Some usage is missing" }
-        s.fade(words, 18.0, y - 6.0, front.sheet.TINY, .Text, .Asks, w - 36.0)
-        y += 22.0
-    }
-    for i in 0..b.models.len() {
-        let m = b.models[i]
-        let tone: front.look.Tone = if i % 2 == 0 { .Work } else { .Teal }
-        let (sign, _) = front.menu.maker_of(m.maker, m.name)
-        s.sign(sign, 18.0, y + 2.0, tone, 16.0)
-        let model = if m.mixed { "Multiple models" } else if m.name.is_empty() { "Unknown model" } else { front.card.model(m.name) }
+    for m in b.models {
         let c = t3.usage.Count { other: 0, unpriced: m.count.unpriced - m.count.other, ..m.count }
-        let left = s.line_end(value(c), edge, y, front.sheet.SMALL, .Bold, .Strong)
-        s.fade(model, 41.0, y, front.sheet.SMALL, .Bold, .Strong, left - 49.0)
-        y += 27.0
+        let (sign, _) = front.menu.maker_of(m.maker, m.name)
+        s.sign(sign, 18.0, y + 2.0, .Body, 16.0)
+        let model = if m.mixed { "Multiple models" } else if m.name.is_empty() { "Unknown model" } else { front.card.model(m.name) }
+        let left = if b.models.len() > 1 { s.line_end(value(c), edge, y, front.sheet.SMALL, .Bold, .Strong) } else { edge }
+        s.fade(model, 41.0, y, front.sheet.SMALL, .Medium, .Body, left - 49.0)
+        y += 30.0
         if c.partial && c.tokens() == 0 { continue }
-        let rates = m.price
-        y = bar(mut s, y, "Input", c.fresh, rates.input, c, tone)
-        y = bar(mut s, y, "Cache read", c.cached, rates.read, c, tone)
-        y = bar(mut s, y, "Cache write", c.kept, rates.write, c, tone)
-        y = bar(mut s, y, "Output", c.out, rates.output, c, tone) + 12.0
+        let all = parts(c, m.price)
+        if all.is_empty() { continue }
+        blocks(mut s, y, all)
+        y += CELL + 14.0
+        for p in all { y = row(mut s, y, p, c.cost) }
+        y += 10.0
+    }
+    let cold = is_cold(b.total)
+    if b.total.cached + b.total.kept > 0 {
+        s.sign(if cold { .Gauge } else { .Check }, 18.0, y + 2.0, if cold { .Asks } else { .Done }, 15.0)
+        s.fade("${std.f32.round(warmth(b.total) * 100.0).to_u64()}% read from the cache", 41.0, y, front.sheet.SMALL, .Text, if cold { .Asks } else { .Body }, w - 59.0)
+        y += 30.0
+    }
+    if b.total.partial || b.total.unpriced > 0 {
+        s.fade(if b.total.unpriced > 0 { "${front.spent.grouped(b.total.unpriced)} tokens have no known price" } else { "Some usage is missing" }, 18.0, y - 4.0, front.sheet.TINY, .Text, .Quiet, w - 36.0)
+        y += 22.0
     }
     if b.total.other > 0 {
         let _ = s.line("Other usage", 18.0, y, front.sheet.SMALL)
