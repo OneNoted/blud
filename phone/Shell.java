@@ -117,7 +117,7 @@ final class Shell {
 
     static final java.util.concurrent.Executor art = java.util.concurrent.Executors.newSingleThreadExecutor();
     static native boolean reach(byte[] address);
-    private static native void draw(long batch);
+    private static native void draw(long batch, android.content.Context context);
 
     private static long history;
     private static native long beginHistory(String before);
@@ -159,11 +159,9 @@ final class Shell {
         if (code == 14 && active != null) return bytes(history(n, null));
         if (code == 13 && active != null) return bytes(active.face(n == 1));
         if (code == 12) return bytes(android.os.Build.MODEL);
-        if (code == 5 || code == 10 || code == 15) {
+        if (code == 10 || code == 15) {
             Blud on = active;
-            String file = code == 15 ? "lucide.txt" : code == 5 ? text(data) : "Maths.ttf";
-            if (file.contains("/") || file.contains("..")) return null;
-            if (on != null) try (java.io.InputStream in = on.getAssets().open("fonts/" + file)) {
+            if (on != null) try (java.io.InputStream in = on.getAssets().open(code == 15 ? "fonts/lucide.txt" : "fonts/Maths.ttf")) {
                 java.io.ByteArrayOutputStream font = new java.io.ByteArrayOutputStream();
                 byte[] block = new byte[16384];
                 for (int k; (k = in.read(block)) >= 0;) font.write(block, 0, k);
@@ -202,7 +200,7 @@ final class Shell {
         else if (code == 95) {
             if (Measure.ENABLED) android.util.Log.i("BludFrame", "ticks=" + (n / 10 % 1000) + " reason=" + n % 10 + " events=" + n / 10000000 + " external=" + (n / 10000 % 1000));
         }
-        else if (code == 59) art.execute(() -> draw(n));
+        else if (code == 59) art.execute(() -> draw(n, Core.on));
         else if (code == 50) Core.spawn(n);
         else if (code == 58) Vault.protect(text(data));
         else if (code == 9) {

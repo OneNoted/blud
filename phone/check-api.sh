@@ -22,6 +22,7 @@ awk -F'"' '/Java.bind\(\./ {
 }' android.blood > "$work/methods"
 test -s "$work/methods"
 while read -r owner name sig shared; do
+    if [ "$name" = "<init>" ]; then name=$(printf "%s" "$owner" | tr / .); fi
     case "$owner" in
         io/github/onenoted/blud/*) check "$app/$owner.class" "$name" "$sig" "$shared" ;;
         *) for jar in "$old" "$new"; do check "jar:file:$(realpath "$jar")!/$owner.class" "$name" "$sig" "$shared"; done ;;

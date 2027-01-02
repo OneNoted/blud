@@ -67,7 +67,7 @@ bool blud_shell_bind(uint32_t slot, const char *owner, const char *name, const c
         p = *p == 'L' ? strchr(p, ';') + 1 : p + 1;
         methods[slot].count++;
     }
-    methods[slot].result = p[1];
+    methods[slot].result = !shared && !strcmp(name, "<init>") ? 'N' : p[1];
     return true;
 }
 
@@ -85,9 +85,10 @@ bool blud_shell_call(uint32_t slot, jobject target, const jvalue *args, uint64_t
     jmethodID id = methods[slot].id;
     jclass owner = methods[slot].owner;
     bool shared = methods[slot].shared;
-    if (shared != (target == NULL)) return false;
+    if ((shared || methods[slot].result == 'N') != (target == NULL)) return false;
 #define CALL(kind) (shared ? (*env)->CallStatic##kind##MethodA(env, owner, id, args) : (*env)->Call##kind##MethodA(env, target, id, args))
     switch (methods[slot].result) {
+        case 'N': *result = (uintptr_t)(*env)->NewObjectA(env, owner, id, args); break;
         case 'L': case '[': *result = (uintptr_t)CALL(Object); break;
         case 'J': *result = CALL(Long); break;
         case 'I': *result = (uint32_t)CALL(Int); break;
