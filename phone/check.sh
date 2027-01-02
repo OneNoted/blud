@@ -9,9 +9,9 @@ run() { java -cp "$1:$reader${jar:+:$jar}" "io.github.onenoted.blud.$2Check" "$3
 jar=
 (
     mkdir "$out/plain"
-    javac -J-XX:TieredStopAtLevel=1 --release 17 -cp "$reader" -d "$out/plain" DeskWrites.java checks/DeskWritesCheck.java Lines.java Shares.java Reading.java \
-        checks/LinesCheck.java checks/SharesCheck.java checks/ReadingCheck.java
-    for check in DeskWrites Lines Shares; do run "$out/plain" "$check" "$out"; done
+    javac -J-XX:TieredStopAtLevel=1 --release 17 -cp "$reader" -d "$out/plain" Shares.java Reading.java \
+        checks/SharesCheck.java checks/ReadingCheck.java
+    run "$out/plain" Shares "$out"
     run "$out/plain" Reading checks/codes
 ) &
 plain=$!

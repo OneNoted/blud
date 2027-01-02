@@ -167,7 +167,6 @@ public final class Check extends JobService {
         if (!open.remove(id, one)) return;
         if (one.service != null) {
             one.service.jobFinished(one.asked, how.equals("late") && id != LOOK);
-            Report.add("looked in the background, " + how);
         }
         Core.hold();
     }

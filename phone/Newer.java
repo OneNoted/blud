@@ -46,7 +46,7 @@ public final class Newer extends BroadcastReceiver {
 
     private static SharedPreferences kept(Context on) { return on.getSharedPreferences("newer", 0); }
 
-    private static PackageInfo own(Context on) {
+    static PackageInfo own(Context on) {
         try { return on.getPackageManager().getPackageInfo(on.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES); } catch (PackageManager.NameNotFoundException never) { throw new IllegalStateException(never); }
     }
 

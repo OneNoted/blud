@@ -43,7 +43,7 @@ public final class Watch extends Service {
             Core.hold();
         } catch (RuntimeException late) {
             refused = true;
-            Report.add("the quiet line could not start, " + late.getClass().getName());
+            Shell.fault("startForegroundService", late);
         }
     }
 
@@ -76,7 +76,7 @@ public final class Watch extends Service {
             if (Build.VERSION.SDK_INT >= 34) startForeground(Bell.WATCH, say(this, Bell.quiet()), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
             else startForeground(Bell.WATCH, say(this, Bell.quiet()));
         } catch (RuntimeException refused) {
-            Report.add("the quiet line was refused, " + refused.getClass().getName());
+            Shell.fault("startForeground", refused);
             runs = false;
             Watch.refused = true;
             stopSelf();
@@ -90,7 +90,7 @@ public final class Watch extends Service {
     @Override public void onDestroy() {
         runs = false;
         Core.hold();
-        Report.add("watched for " + (SystemClock.elapsedRealtime() - began) / 1000 + " s, woke " + (Core.wakes.get() - wakes) + " times, " + (Pipe.in.get() - in) + " bytes in, " + (Pipe.out.get() - out) + " out");
+        Report.note(5, SystemClock.elapsedRealtime() - began, Core.wakes.get() - wakes, Pipe.in.get() - in, Pipe.out.get() - out, null);
         super.onDestroy();
     }
 

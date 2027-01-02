@@ -10,13 +10,16 @@ import android.view.HapticFeedbackConstants;
 import java.nio.charset.StandardCharsets;
 
 final class Report {
-    static void add(String line) {
-        if (line.startsWith("line ") || line.startsWith("watched for ") || line.startsWith("signed in ")) android.util.Log.i("Pocket", Lines.clean(line));
+    private static native String log(int event, long a, long b, long c, long d, String extra);
+
+    static void note(int event, long a, long b, long c, long d, String extra) {
+        String line = log(event, a, b, c, d, extra);
+        if (line != null) android.util.Log.i("Pocket", line);
     }
 }
 
 final class Shell {
-    static final int CORE_OWES=39, CORE_DIAL=40, CORE_WRITE=41, CORE_CLOSE=42, CORE_KEEP=43, CORE_ADD=44, CORE_SIGN=45, CORE_STIR=48;
+    static final int CORE_OWES=39, CORE_WRITE=41, CORE_CLOSE=42, CORE_KEEP=43, CORE_ADD=44, CORE_SIGN=45, CORE_STIR=48;
     static final int SCANNED=51, STORAGE=53;
     private static final Handler main = new Handler(Looper.getMainLooper());
     static volatile Blud active;
@@ -119,9 +122,44 @@ final class Shell {
     static native boolean reach(byte[] address);
     private static native void draw(long batch);
 
+    private static long history;
+    private static native long beginHistory(String before);
+    private static native String steps(long history, boolean past, byte[] input);
+
+    private static synchronized String history(long field, byte[] note) {
+        android.content.SharedPreferences prefs = Core.on.getSharedPreferences("history", 0);
+        if (history == 0) history = beginHistory(prefs.getString("steps", ""));
+        if (field == 1) return Newer.own(Core.on).versionName;
+        String log = steps(history, field == 2, note);
+        if (note != null && log != null) prefs.edit().putString("steps", log).apply();
+        return log == null ? "" : log;
+    }
+
+    private static final java.util.concurrent.Executor web = java.util.concurrent.Executors.newFixedThreadPool(2);
+    private static native byte[] request(int code, long id, byte[] data);
+
+    private static java.net.HttpURLConnection openRequest(String url, boolean upload, String header, String value) throws java.io.IOException {
+        java.net.HttpURLConnection connection = (java.net.HttpURLConnection)new java.net.URL(url).openConnection();
+        connection.setInstanceFollowRedirects(!upload);
+        connection.setUseCaches(false);
+        connection.setConnectTimeout(10000);
+        connection.setReadTimeout(15000);
+        connection.setRequestProperty(header, value);
+        connection.setDoOutput(upload);
+        if (upload) connection.setRequestMethod("POST");
+        return connection;
+    }
+
+    private static void dispatch(Blud on, int code, long id, byte[] input) {
+        String room = on.room;
+        web.execute(() -> {
+            byte[] result = request(code, id, input);
+            main.post(() -> { if (!on.isDestroyed() && room.equals(on.room)) on.view.postEvent(code, result); });
+        });
+    }
+
     static byte[] ask(int code, long n, byte[] data) {
-        if (code >= 20 && code <= 23) return Downloads.write(code, n, data);
-        if (code == 14 && active != null) return bytes(PhoneLog.read(active, n));
+        if (code == 14 && active != null) return bytes(history(n, null));
         if (code == 13 && active != null) return bytes(active.family(n == 1));
         if (code == 12) return bytes(android.os.Build.MODEL);
         if (code == 5 || code == 10 || code == 15) {
@@ -143,8 +181,8 @@ final class Shell {
     static long tell(int code, long n, byte[] data) {
         if (code >= 39 && code <= 48) return Core.tell(code, n, data) ? 1 : 0;
         if (code == 14) return android.os.Build.VERSION.SDK_INT;
-        if (code == 118 && active != null) PhoneLog.add(active, text(data));
-        else if ((code == 119 || code == 120) && active != null) PhoneLog.request(active, code, n, data);
+        if (code == 118 && active != null) history(0, data);
+        else if ((code == 119 || code == 120) && active != null) dispatch(active, code, n, data);
         else if (code == 99 || code == 96) {
             main.post(() -> {
                 Blud on = active;
@@ -157,14 +195,7 @@ final class Shell {
             Core one = which(n);
             if (one != null) main.post(() -> one.forgotten(text(data).equals("ended")));
         }
-        else if (code == 129 || code == 130) {
-            Core one = which(n);
-            if (one != null) Core.desks.after(one.name + "/desk", () -> one.post(code == 129 ? 23 : 24, 0, data));
-        }
-        else if (code == 76 || code == 78) {
-            Core one = which(n);
-            if (one != null) Core.desks.write(one.name + (code == 76 ? "/desk" : "/sheets"), data);
-        }
+        else if (code == 76 || code == 78 || code == 129 || code == 130) Core.edit((int)(n >>> 48), code, data);
         else if (code == 60) art.execute(() -> {
             Core one = which(n);
             if (one != null && Core.put(data)) Vault.thin(one.name, false);

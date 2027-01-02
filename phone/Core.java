@@ -35,8 +35,29 @@ final class Core {
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static final ExecutorService keys = Executors.newSingleThreadExecutor();
     static final ScheduledExecutorService files = Executors.newSingleThreadScheduledExecutor();
-    static final DeskWrites desks = new DeskWrites(files, Core::put,
-            () -> Shell.send(Shell.STORAGE, "Cannot save changes on this phone. Retrying."));
+    private static long desks;
+    private static native long makeDesks();
+    private static synchronized native void forgetDesk(long handle, String room);
+    private static synchronized native byte[] readDesk(long handle, String key);
+    private static native boolean editDesk(long handle, String room, int core, int code, byte[] bytes);
+    private static native void saveDesk(long handle, String key, long ticket);
+
+    static byte[] pendingDesk(String key) { return readDesk(desks, key); }
+
+    static synchronized void edit(int id, int code, byte[] bytes) {
+        Core core = byId(id);
+        if (core != null && !editDesk(desks, core.name, id, code, bytes)) Shell.send(Shell.STORAGE, "Cannot save changes on this phone.");
+    }
+
+    private static void deskLater(String key, long ticket, long seconds) {
+        files.schedule(() -> saveDesk(desks, key, ticket), seconds, TimeUnit.SECONDS);
+    }
+
+    private static void deskReady(int id, int event, byte[] bytes) {
+        Core core = byId(id);
+        if (core != null) core.post(event, 0, bytes);
+    }
+
     static Context on;
     static Core pending;
     String paired;
@@ -46,10 +67,6 @@ final class Core {
     static volatile String visible = "";
     private static int last;
     private static boolean watched;
-    private static long shift;
-    private static long road;
-    private static int roadKind;
-    private static final Map<Long, Network> roads = new ConcurrentHashMap<>();
     static final AtomicLong wakes = new AtomicLong();
 
     private record News(int kind, long n, byte[] data) { }
@@ -83,6 +100,8 @@ final class Core {
 
     static synchronized void ready(Context any) {
         if (on != null) return;
+        desks = makeDesks();
+        if (desks == 0) throw new OutOfMemoryError();
         on = any.getApplicationContext();
         Vault.open(on);
         Bell.begin(on);
@@ -98,7 +117,11 @@ final class Core {
             all.remove(made.id);
             return 0;
         }
-        made.post(NETWORK, road, new byte[] { (byte)roadKind });
+        ConnectivityManager manager = on.getSystemService(ConnectivityManager.class);
+        Network active = manager.getActiveNetwork();
+        NetworkCapabilities capabilities = active == null ? null : manager.getNetworkCapabilities(active);
+        if (capabilities == null) made.post(NETWORK, 0, new byte[] {0});
+        else made.post(NETWORK, active.getNetworkHandle(), transports(capabilities));
         made.listen();
         made.settle();
         return made.near;
@@ -134,7 +157,7 @@ final class Core {
     static synchronized void retire() {
         for (Core one : all()) {
             stop(one);
-            desks.forget(one.name);
+            forgetDesk(desks, one.name);
             Bell.forget(on, one.name);
             Check.delivered(on, one.name);
         }
@@ -144,7 +167,7 @@ final class Core {
         for (Core one : all()) if (one.name.equals(name)) stop(one);
         Bell.forget(on, name);
         Check.delivered(on, name);
-        desks.forget(name);
+        forgetDesk(desks, name);
         files.execute(() -> Vault.wipe(name));
     }
 
@@ -334,7 +357,7 @@ final class Core {
     static byte[] next(int id, long until) {
         Core one = byId(id);
         if (one != null && one.born > 0) {
-            Report.add("line " + one.id + " ready after " + (SystemClock.elapsedRealtime() - one.born) + " ms");
+            Report.note(1, one.id, SystemClock.elapsedRealtime() - one.born, 0, 0, null);
             one.born = 0;
         }
         return one == null || one.over ? new byte[] { STOP } : one.next(until);
@@ -348,12 +371,14 @@ final class Core {
         return at;
     }
 
-    void dial(long n, String asked) {
-        String[] p = asked.split(" ");
-        Network over = roads.get(Long.parseUnsignedLong(p[0]));
-        Pipe made = new Pipe(this, n);
-        pipes.put(n, made);
-        made.open(over, p[1], Integer.parseInt(p[2]), p[3].equals("1"));
+    static synchronized boolean dial(long id, Network network, String host, int port, boolean tls) {
+        Core core = all.get((int)(id >>> 48));
+        if (core == null || core.over) return false;
+        long n = id & 0xffffffffffffL;
+        Pipe made = new Pipe(core, n);
+        core.pipes.put(n, made);
+        made.open(network, host, port, tls);
+        return true;
     }
 
     void write(long n, byte[] bytes) {
@@ -403,50 +428,28 @@ final class Core {
         for (Job one : done) if (one.ticket != 0) post(fine ? KEPT : UNKEPT, one.ticket, null);
     }
 
-    private static void tell(Network now, NetworkCapabilities can) {
-        boolean cable = can.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || can.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
-        int kind = cable ? 0 : 1;
-        long made = now.getNetworkHandle() * 8 + kind * 4 + (can.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ? shift % 4 : 0);
-        synchronized (roads) {
-            if (made == road) return;
-            roads.put(made, now);
-            road = made;
-            roadKind = kind;
-        }
-        Report.add("network " + (kind == 0 ? "at home" : "mobile") + (can.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ? " with vpn" : ""));
-        for (Core one : all.values()) one.post(NETWORK, made, new byte[] { (byte)kind });
-        if (rings) Bell.soon(0);
+    private static byte[] transports(NetworkCapabilities can) {
+        return new byte[] {1,
+            (byte)(can.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? 1 : 0),
+            (byte)(can.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ? 1 : 0),
+            (byte)(can.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ? 1 : 0)};
     }
 
-    private static void lost(Network gone) {
-        synchronized (roads) {
-            Network had = roads.get(road);
-            if (had == null || !had.equals(gone)) return;
-            road = 0;
-        }
-        for (Core one : all.values()) one.post(NETWORK, 0, new byte[1]);
+    private static synchronized void changed(long handle, byte[] data) {
+        for (Core one : all.values()) one.post(NETWORK, handle, data);
     }
 
     static synchronized void watch() {
-        ConnectivityManager net = on.getSystemService(ConnectivityManager.class);
         if (watched) return;
         watched = true;
-        Network now = net.getActiveNetwork();
-        NetworkCapabilities can = now == null ? null : net.getNetworkCapabilities(now);
-        if (can != null) tell(now, can);
+        ConnectivityManager net = on.getSystemService(ConnectivityManager.class);
         net.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
-            @Override public void onCapabilitiesChanged(Network at, NetworkCapabilities has) { tell(at, has); }
-            @Override public void onLost(Network gone) { lost(gone); }
+            @Override public void onCapabilitiesChanged(Network at, NetworkCapabilities has) { changed(at.getNetworkHandle(), transports(has)); }
+            @Override public void onLost(Network gone) { changed(gone.getNetworkHandle(), new byte[] {0}); }
         });
         net.registerNetworkCallback(new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(), new ConnectivityManager.NetworkCallback() {
-            private void moved() {
-                shift++;
-                Network at = net.getActiveNetwork();
-                NetworkCapabilities has = at == null ? null : net.getNetworkCapabilities(at);
-                if (has != null && has.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) tell(at, has);
-            }
-            @Override public void onAvailable(Network fresh) { moved(); }
-            @Override public void onLost(Network gone) { moved(); }
+            @Override public void onAvailable(Network fresh) { changed(0, new byte[] {2}); }
+            @Override public void onLost(Network gone) { changed(0, new byte[] {2}); }
         });
     }
 
@@ -456,7 +459,7 @@ final class Core {
         else Check.delivered(on, name);
     }
 
-    static boolean road() { return road != 0; }
+    static boolean road() { return on != null && on.getSystemService(ConnectivityManager.class).getActiveNetwork() != null; }
 
     static boolean tell(int code, long n, byte[] data) {
         int id = (int)(n >>> 48);
@@ -464,7 +467,6 @@ final class Core {
         Core one = all.get(id);
         if (one == null) return false;
         switch (code) {
-            case Shell.CORE_DIAL: one.dial(rest, new String(data, StandardCharsets.UTF_8)); break;
             case Shell.CORE_WRITE: one.write(rest, data); break;
             case Shell.CORE_CLOSE: one.close(rest); break;
             case Shell.CORE_KEEP: one.keep(rest, data, false); break;

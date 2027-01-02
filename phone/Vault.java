@@ -310,7 +310,7 @@ final class Vault {
             throw error;
         }
         long took = android.os.SystemClock.elapsedRealtime() - began;
-        if (!timed || took > 400) Report.add("signed in " + took + " ms");
+        if (!timed || took > 400) Report.note(4, took, 0, 0, 0, null);
         timed = true;
         return out;
     }
